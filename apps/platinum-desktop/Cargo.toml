@@ -21,12 +21,10 @@ gpui-kit = { version = "=0.12.0", features = ["syntect", "speech"] }
 
 platinum-core = { path = "crates/platinum-core" }
 platinum-theorem = { path = "crates/platinum-theorem" }
-platinum-desktop = { path = "crates/platinum-desktop" }
 platinum-t3-bridge = { path = "crates/platinum-t3-bridge" }
 
 anyhow = "1"
 axum = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures = "0.3"

@@ -9,9 +9,13 @@ description = "Current typed Theorem transport (/api/chat/v1, /api/environment/v
 [lints]
 workspace = true
 
+[features]
+default = []
+local-server = ["dep:axum"]
+
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
+axum = { workspace = true, optional = true }
 futures.workspace = true
 platinum-core.workspace = true
 portable-pty.workspace = true
@@ -23,3 +27,6 @@ thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 vt100.workspace = true
+
+[dev-dependencies]
+platinum-theorem = { path = ".", features = ["local-server"] }

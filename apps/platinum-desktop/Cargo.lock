@@ -5912,21 +5912,15 @@ name = "platinum-acceptance-driver"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
- "gpui-kit",
  "platinum-core",
- "platinum-desktop",
  "platinum-t3-bridge",
  "platinum-theorem",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -5980,6 +5974,7 @@ dependencies = [
  "axum",
  "futures",
  "platinum-core",
+ "platinum-theorem",
  "portable-pty",
  "reqwest",
  "serde",

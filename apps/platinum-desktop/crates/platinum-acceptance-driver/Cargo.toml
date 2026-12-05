@@ -11,19 +11,13 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
-gpui-kit = { version = "=0.12.0", features = ["syntect", "speech", "test-support"] }
 platinum-core.workspace = true
-platinum-desktop.workspace = true
 platinum-t3-bridge.workspace = true
-platinum-theorem.workspace = true
-reqwest.workspace = true
+platinum-theorem = { path = "../platinum-theorem", features = ["local-server"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 uuid.workspace = true

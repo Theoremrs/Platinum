@@ -5,6 +5,7 @@
 
 pub mod chat_client;
 pub mod connection;
+#[cfg(feature = "local-server")]
 pub mod local_server;
 pub mod resources;
 pub mod scm;
