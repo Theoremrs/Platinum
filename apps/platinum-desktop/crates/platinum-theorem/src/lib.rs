@@ -1,0 +1,11 @@
+//! Production Theorem transport (`/api/chat/v1`, `/v1/theorem/agent/stream`,
+//! `/api/resources/v1`), per-environment connection supervisor, real OS PTY
+//! terminal registry, real scoped Git/hunk/review service, and loopback Theorem
+//! contract server.
+
+pub mod chat_client;
+pub mod connection;
+pub mod local_server;
+pub mod resources;
+pub mod scm;
+pub mod terminal;

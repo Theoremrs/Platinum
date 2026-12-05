@@ -1,0 +1,20 @@
+[package]
+name = "platinum-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Renderer-free domain types, identity fences, scoped settings, stream projection, panels, and migration for Platinum Desktop 1.0."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
