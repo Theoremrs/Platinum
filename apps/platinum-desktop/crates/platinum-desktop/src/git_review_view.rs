@@ -17,9 +17,10 @@ use crate::controller::DesktopController;
 
 /// Multi-repository Git, Hunk Commit, and Anchored Review panel (`PTD-017`, `PTD-020`, `PTD-021`, `PTD-AT-11`, `PTD-AT-14`).
 ///
-/// Renders unified/split diffs via GPUI Kit `Diff` + `DiffState`, lets users
-/// select individual hunks per repository, prepares and confirms selected-hunk
-/// commits with stale-HEAD refusal, and manages anchored review drafts.
+/// Renders unified/split diffs via GPUI Kit `Diff` + `DiffState`, displays exact
+/// repository HEAD & dirty hunk counts, lets users select individual hunks per
+/// repository, prepares and confirms selected-hunk commits with stale-HEAD refusal,
+/// and manages anchored review drafts.
 pub struct GitReviewView {
     controller: Entity<DesktopController>,
     diff_state: Entity<DiffState>,
@@ -95,11 +96,18 @@ impl Render for GitReviewView {
         let ctrl = self.controller.read(cx);
         let repos = ctrl.workspace_repos.clone();
         let selected_repo = ctrl.selected_repo_id.clone();
-        let hunks = selected_repo
+        let active_group = selected_repo
             .as_ref()
             .and_then(|rid| ctrl.repo_diffs.get(rid))
+            .cloned();
+        let hunks = active_group
+            .as_ref()
             .map(|g| g.hunks.clone())
             .unwrap_or_default();
+        let head_short = active_group
+            .as_ref()
+            .map(|g| g.head[..8.min(g.head.len())].to_string())
+            .unwrap_or_else(|| "--------".to_string());
         let selected_hunks = ctrl.selected_hunk_keys.clone();
         let has_prepared = ctrl.prepared_commit.is_some();
         let git_error = ctrl.last_git_error.clone();
@@ -116,8 +124,8 @@ impl Render for GitReviewView {
 
         v_flex()
             .id("platinum-git-review-panel")
-            .w(rems(28.0))
-            .min_w(rems(22.0))
+            .w(rems(32.0))
+            .min_w(rems(24.0))
             .h_full()
             .min_h_0()
             .border_l_1()
@@ -138,7 +146,12 @@ impl Render for GitReviewView {
                             .gap_2()
                             .items_center()
                             .child(Icon::new(IconName::FileDiff).xsmall())
-                            .child(div().text_xs().font_semibold().child("Git & Review")),
+                            .child(div().text_xs().font_semibold().child("Git & Review"))
+                            .child(
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child(format!("HEAD {head_short}")),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -191,12 +204,17 @@ impl Render for GitReviewView {
                 h_flex()
                     .px_3()
                     .py_2()
-                    .gap_1()
+                    .gap_1p5()
                     .flex_wrap()
                     .border_b_1()
                     .border_color(theme.border)
+                    .bg(theme.sidebar)
                     .children(repos.into_iter().map(|repo| {
                         let is_selected = selected_repo.as_ref() == Some(&repo.repository_id);
+                        let repo_hunks = ctrl
+                            .repo_diffs
+                            .get(&repo.repository_id)
+                            .map_or(0, |g| g.hunks.len());
                         let ctrl_sel = self.controller.clone();
                         let rid = repo.repository_id.clone();
                         Button::new(SharedString::from(format!(
@@ -205,7 +223,7 @@ impl Render for GitReviewView {
                         )))
                         .xsmall()
                         .icon(IconName::GitBranch)
-                        .label(repo.label)
+                        .label(format!("{} ({repo_hunks})", repo.label))
                         .when(is_selected, |b| b.primary())
                         .when(!is_selected, |b| b.outline())
                         .on_click(move |_, _, cx| {
@@ -240,10 +258,18 @@ impl Render for GitReviewView {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(format!("Diff hunks ({})", hunks.len())),
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(format!("Selected Hunks ({} available)", hunks.len())),
+                            )
+                            .when(has_prepared, |row| {
+                                row.child(Tag::info().outline().xsmall().child("HEAD locked"))
+                            }),
                     )
                     .children(hunks.into_iter().enumerate().map(|(hunk_idx, hunk)| {
                         let rid = selected_repo.clone();
@@ -256,12 +282,7 @@ impl Render for GitReviewView {
                         Checkbox::new(SharedString::from(format!("hunk-cb-{key}")))
                             .xsmall()
                             .checked(checked)
-                            .label(format!(
-                                "{} {} ({})",
-                                hunk.path,
-                                hunk.header.trim(),
-                                hunk_idx
-                            ))
+                            .label(format!("{} · {}", hunk.path, hunk.header.trim()))
                             .on_click(move |_, _, cx| {
                                 if let Some(ref r) = rid {
                                     let r = r.clone();
@@ -320,31 +341,64 @@ impl Render for GitReviewView {
                     v_flex()
                         .px_3()
                         .py_2()
-                        .gap_1()
+                        .gap_1p5()
                         .border_t_1()
                         .border_color(theme.border)
+                        .bg(theme.sidebar)
                         .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .child(format!("Anchored Reviews ({})", reviews.len())),
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(Icon::new(IconName::GitPullRequest).xsmall())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .child(format!("Anchored Reviews ({})", reviews.len())),
+                                ),
                         )
                         .children(reviews.into_iter().map(|draft| {
                             let ctrl_reanchor = self.controller.clone();
                             let draft_id = draft.draft_id.clone();
                             h_flex()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
                                 .justify_between()
                                 .items_center()
                                 .gap_2()
-                                .child(div().text_xs().truncate().child(format!(
-                                    "{}:{} — {}",
-                                    draft.path, draft.line, draft.body
-                                )))
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(format!("{}:{}", draft.path, draft.line)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(draft.body),
+                                        ),
+                                )
                                 .when(draft.stale, |row| {
                                     row.child(
                                         h_flex()
+                                            .flex_shrink_0()
                                             .gap_1()
-                                            .child(Tag::warning().xsmall().child("Stale"))
+                                            .child(
+                                                Tag::warning()
+                                                    .outline()
+                                                    .xsmall()
+                                                    .child("Stale HEAD"),
+                                            )
                                             .child(
                                                 Button::new(SharedString::from(format!(
                                                     "reanchor-{}",
@@ -361,6 +415,9 @@ impl Render for GitReviewView {
                                                 }),
                                             ),
                                     )
+                                })
+                                .when(!draft.stale, |row| {
+                                    row.child(Tag::success().outline().xsmall().child("Anchored"))
                                 })
                         })),
                 )

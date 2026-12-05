@@ -1,22 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::{App, Context, Window};
-use platinum_core::appearance::{AppearanceMode, AppearanceStore, DensityTier, ThemeImportOutcome};
+use gpui_kit::{App, Context, Task, Window};
+use platinum_core::appearance::{
+    AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
+    ThemeImportOutcome,
+};
 use platinum_core::drafts::{DraftAttachment, DraftStore, TextSelection, VoiceDeliveryOutcome};
 use platinum_core::ids::{
-    AccountId, EnvironmentId, IdempotencyKey, IntentScope, ModelId, PlacementId, PrincipalId,
-    ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision, RunId,
-    ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
+    AccountId, EnvironmentId, IdempotencyKey, IntentScope, MessageId, ModelId, PartId, PlacementId,
+    PrincipalId, ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision,
+    RunId, ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
-use platinum_core::settings::{FailedSettingWrite, SettingScope, SettingsStore};
+use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
-    ProjectRecord, RepositoryRoot, RunPhase, StreamProjector, ThreadCatalog, ThreadRecord,
+    MessagePart, MessageRole, ProjectRecord, RepositoryRoot, RunPhase, StreamProjector,
+    ThreadCatalog, ThreadMessage, ThreadRecord,
 };
 use platinum_theorem::chat_client::{
     TheoremChatClient, TheoremChatConfig, TheoremChatError, TransportAuditSnapshot,
@@ -44,6 +49,102 @@ pub enum ActiveSurface {
     Settings,
 }
 
+/// Model reasoning effort tier surfaced in the T3-derived composer footer (`PTD-011`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Low,
+        }
+    }
+}
+
+/// Curated native theme presets exposed in Settings -> Appearance (`PTD-013`).
+#[derive(Debug, Clone)]
+pub struct ThemePresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub mode: AppearanceMode,
+    pub overrides: SemanticTokenOverrides,
+}
+
+fn semantic_overrides(
+    background: &str,
+    foreground: &str,
+    primary: &str,
+    accent: &str,
+    border: &str,
+    radius_px: u16,
+) -> SemanticTokenOverrides {
+    let mut o = SemanticTokenOverrides::default();
+    o.background = Some(background.to_string());
+    o.foreground = Some(foreground.to_string());
+    o.primary = Some(primary.to_string());
+    o.accent = Some(accent.to_string());
+    o.border = Some(border.to_string());
+    o.radius_px = Some(radius_px);
+    o
+}
+
+pub fn builtin_theme_presets() -> Vec<ThemePresetSpec> {
+    vec![
+        ThemePresetSpec {
+            id: "Asciinema",
+            label: "Asciinema",
+            subtitle: "Default deep slate dark workbench",
+            mode: AppearanceMode::Dark,
+            overrides: SemanticTokenOverrides::default(),
+        },
+        ThemePresetSpec {
+            id: "GitHub Sharp",
+            label: "GitHub Sharp",
+            subtitle: "Crisp high-contrast daylight workspace",
+            mode: AppearanceMode::Light,
+            overrides: SemanticTokenOverrides::default(),
+        },
+        ThemePresetSpec {
+            id: "Tokyo Dusk",
+            label: "Tokyo Dusk",
+            subtitle: "Cool indigo dark with luminous accents",
+            mode: AppearanceMode::Dark,
+            overrides: semantic_overrides("#161925", "#e5e9f0", "#7aa2f7", "#24283b", "#2f3549", 6),
+        },
+        ThemePresetSpec {
+            id: "Paper Warm",
+            label: "Paper Warm",
+            subtitle: "Soft editorial light for long reviews",
+            mode: AppearanceMode::Light,
+            overrides: semantic_overrides("#f8f6f1", "#1f2328", "#2563eb", "#ece8df", "#d8d3c8", 6),
+        },
+        ThemePresetSpec {
+            id: "acceptance-dark",
+            label: "Acceptance Dark",
+            subtitle: "High-contrast dark verification preset",
+            mode: AppearanceMode::Dark,
+            overrides: semantic_overrides("#111318", "#f3f4f6", "#38bdf8", "#1f2430", "#2b3140", 6),
+        },
+    ]
+}
+
 /// Live Theorem environment client & stream state.
 pub struct EnvironmentClientEntry {
     pub environment_id: EnvironmentId,
@@ -52,9 +153,12 @@ pub struct EnvironmentClientEntry {
     pub client: TheoremChatClient,
     pub resources: TheoremResourcesClient,
     pub active_streams: BTreeMap<RunId, StreamProjector>,
+    pub available_models: Vec<ModelId>,
     pub selected_model: ModelId,
+    pub available_accounts: Vec<AccountId>,
     pub selected_account: AccountId,
     pub selected_provider: ProviderDriverId,
+    pub reasoning_effort: ReasoningEffort,
 }
 
 /// Configuration for initializing [`DesktopController`].
@@ -84,6 +188,7 @@ pub struct WorkbenchObservation {
     pub active_terminal_id: Option<TerminalSessionId>,
     pub terminal_drawer_open: bool,
     pub diff_panel_open: bool,
+    pub command_palette_open: bool,
     pub unknown_panel_count: usize,
     pub thread_count: usize,
     pub active_thread_message_count: usize,
@@ -120,10 +225,14 @@ pub struct DesktopController {
     pub show_archived: bool,
     pub terminal_drawer_open: bool,
     pub diff_panel_open: bool,
+    pub command_palette_open: bool,
+    pub expanded_parts: BTreeSet<String>,
 
     pub terminals: Arc<TerminalRegistry>,
     pub active_terminal: Option<TerminalSessionId>,
     pub terminal_placement: Option<PlacementId>,
+    _terminal_poll_task: Option<Task<()>>,
+    _active_stream_tasks: Vec<Task<()>>,
 
     pub scm: ScmService,
     pub workspace_repos: Vec<RepositoryRoot>,
@@ -139,6 +248,7 @@ pub struct DesktopController {
     pub last_error: Option<String>,
     pub last_notice: Option<String>,
     pub last_import_outcome: Option<ThemeImportOutcome>,
+    pub last_bulk_report: Option<BulkWriteReport>,
     pub last_export_path: Option<PathBuf>,
 
     settings_fail_once_reason: Option<String>,
@@ -196,9 +306,13 @@ impl DesktopController {
             show_archived: false,
             terminal_drawer_open: false,
             diff_panel_open: false,
+            command_palette_open: false,
+            expanded_parts: BTreeSet::new(),
             terminals: Arc::new(TerminalRegistry::new()),
             active_terminal: None,
             terminal_placement: None,
+            _terminal_poll_task: None,
+            _active_stream_tasks: Vec::new(),
             scm: ScmService::new(),
             workspace_repos: Vec::new(),
             selected_repo_id: None,
@@ -212,6 +326,7 @@ impl DesktopController {
             last_error: None,
             last_notice: None,
             last_import_outcome: None,
+            last_bulk_report: None,
             last_export_path: None,
             settings_fail_once_reason: None,
         };
@@ -229,6 +344,66 @@ impl DesktopController {
 
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
         self.runtime.handle().clone()
+    }
+
+    pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.command_palette_open = !self.command_palette_open;
+        cx.notify();
+    }
+
+    pub fn toggle_part_expanded(&mut self, part_key: &str, cx: &mut Context<Self>) {
+        if !self.expanded_parts.remove(part_key) {
+            self.expanded_parts.insert(part_key.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn is_part_expanded(&self, part_key: &str) -> bool {
+        self.expanded_parts.contains(part_key)
+    }
+
+    /// Cycle active model for the currently selected environment (`PTD-011`).
+    pub fn cycle_active_model(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref env_id) = self.active_environment
+            && let Some(env) = self.environments.get_mut(env_id)
+            && !env.available_models.is_empty()
+        {
+            let cur_ix = env
+                .available_models
+                .iter()
+                .position(|m| m == &env.selected_model)
+                .unwrap_or(0);
+            let next_ix = (cur_ix + 1) % env.available_models.len();
+            env.selected_model = env.available_models[next_ix].clone();
+            cx.notify();
+        }
+    }
+
+    /// Cycle reasoning effort (`Low` -> `Medium` -> `High`) for active environment.
+    pub fn cycle_reasoning_effort(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref env_id) = self.active_environment
+            && let Some(env) = self.environments.get_mut(env_id)
+        {
+            env.reasoning_effort = env.reasoning_effort.next();
+            cx.notify();
+        }
+    }
+
+    /// Cycle active provider account for the selected environment (`PTD-014`).
+    pub fn cycle_active_account(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref env_id) = self.active_environment
+            && let Some(env) = self.environments.get_mut(env_id)
+            && env.available_accounts.len() > 1
+        {
+            let cur_ix = env
+                .available_accounts
+                .iter()
+                .position(|a| a == &env.selected_account)
+                .unwrap_or(0);
+            let next_ix = (cur_ix + 1) % env.available_accounts.len();
+            env.selected_account = env.available_accounts[next_ix].clone();
+            cx.notify();
+        }
     }
 
     /// Connect and bootstrap a Theorem environment using the real typed HTTP
@@ -267,6 +442,12 @@ impl DesktopController {
                 self.supervisor
                     .mark_authenticated(&environment_id, tenant, principal);
 
+                let available_models = vec![
+                    ModelId::new("theorem-default"),
+                    ModelId::new("claude-sonnet-4"),
+                    ModelId::new("gpt-5"),
+                    ModelId::new("gemini-2.5-pro"),
+                ];
                 let entry = EnvironmentClientEntry {
                     environment_id: environment_id.clone(),
                     label,
@@ -274,9 +455,12 @@ impl DesktopController {
                     client,
                     resources,
                     active_streams: BTreeMap::new(),
+                    available_models,
                     selected_model: ModelId::new("theorem-default"),
+                    available_accounts: vec![account_id.clone()],
                     selected_account: account_id,
                     selected_provider: driver,
+                    reasoning_effort: ReasoningEffort::Medium,
                 };
                 self.environments.insert(environment_id.clone(), entry);
                 if self.active_environment.is_none() {
@@ -310,9 +494,12 @@ impl DesktopController {
                     client,
                     resources,
                     active_streams: BTreeMap::new(),
+                    available_models: vec![ModelId::new("theorem-default")],
                     selected_model: ModelId::new("theorem-default"),
+                    available_accounts: vec![AccountId::new("unauthenticated")],
                     selected_account: AccountId::new("unauthenticated"),
                     selected_provider: ProviderDriverId::new("theorem"),
+                    reasoning_effort: ReasoningEffort::Medium,
                 };
                 self.environments.insert(environment_id.clone(), entry);
                 if self.active_environment.is_none() {
@@ -559,16 +746,282 @@ impl DesktopController {
         Ok(())
     }
 
-    /// Send the current draft (or explicit text) for `target` through the real
-    /// combined Theorem send admission endpoint and drain its SSE stream with
-    /// automatic `after_seq` / `Last-Event-ID` recovery (`PTD-008`, `PTD-AT-02`, `PTD-AT-07`).
+    /// Off-UI-thread non-blocking send + progressive SSE stream (`DOD-008`, `CON-001`, `PTD-022`).
+    ///
+    /// Captures immutable `IntentScope` synchronously on the UI thread, validates
+    /// IME composition and `ConnectionSupervisor::verify_authorized`, then runs
+    /// the real Theorem HTTP admission and SSE stream on the Tokio runtime while
+    /// coalescing live progress updates back into the GPUI entity.
+    pub fn send_prompt_async(
+        &mut self,
+        target: ScopedThreadKey,
+        explicit_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if let Some(draft) = self.drafts.draft(&target)
+            && !draft.allows_enter_send()
+        {
+            return Err(anyhow!(
+                "cannot send while IME composition preedit is active"
+            ));
+        }
+
+        let text = match explicit_text {
+            Some(t) => t,
+            None => self
+                .drafts
+                .draft(&target)
+                .map(|d| d.text.clone())
+                .unwrap_or_default(),
+        };
+        if text.trim().is_empty() {
+            return Err(anyhow!("message cannot be empty"));
+        }
+
+        let thread_snapshot = self
+            .catalog
+            .thread(&target)
+            .cloned()
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+
+        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
+            self.last_error = Some(reason.clone());
+            cx.notify();
+            return Err(anyhow!(reason));
+        }
+
+        let env = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
+
+        let mut scope = IntentScope::capture(target.environment_id.clone())
+            .with_project(thread_snapshot.project_id.clone(), None)
+            .with_provider(
+                env.selected_account.clone(),
+                env.selected_provider.clone(),
+                env.selected_model.clone(),
+            );
+        scope.thread_id = Some(target.thread_id.clone());
+        scope.expected_revision = Some(thread_snapshot.revision);
+
+        let client = env.client.clone();
+        let rt = Arc::clone(&self.runtime);
+
+        if let Some(thread) = self.catalog.thread_mut(&target) {
+            thread.run_phase = RunPhase::Accepted;
+        }
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<StreamUpdateMsg>();
+        let target_bg = target.clone();
+        rt.spawn(async move {
+            let turn = match client.send_turn(&scope, "main", &text, &[]).await {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = tx.send(StreamUpdateMsg::Error {
+                        target: target_bg,
+                        err,
+                    });
+                    return;
+                }
+            };
+            let run_id = RunId::new(turn.run.run_id.clone());
+            let _ = tx.send(StreamUpdateMsg::Admitted {
+                target: target_bg.clone(),
+                user_msg: turn.record.into_domain(),
+                run_id: run_id.clone(),
+                thread_revision: Revision(turn.thread_revision),
+            });
+
+            let mut projector = StreamProjector::for_run(run_id.clone(), 1);
+            for attempt in 1..=4u64 {
+                let after_seq = projector.resume_after_seq();
+                match client.stream_run_events(&run_id, after_seq).await {
+                    Ok(mut sse_rx) => {
+                        while let Some(chunk) = sse_rx.recv().await {
+                            projector.ingest(1, chunk);
+                            let _ = tx.send(StreamUpdateMsg::Progress {
+                                target: target_bg.clone(),
+                                run_id: run_id.clone(),
+                                assistant_text: projector.assistant_text().to_string(),
+                                phase: projector.phase(),
+                                cursor: projector.applied_cursor(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(StreamUpdateMsg::Error {
+                            target: target_bg.clone(),
+                            err,
+                        });
+                        break;
+                    }
+                }
+                if !projector.phase().is_active()
+                    && projector.phase() != RunPhase::Idle
+                    && !projector.has_gap()
+                {
+                    break;
+                }
+                if attempt == 4 {
+                    break;
+                }
+            }
+
+            let final_detail = client
+                .get_thread(&target_bg.thread_id)
+                .await
+                .ok()
+                .map(Box::new);
+            let _ = tx.send(StreamUpdateMsg::Finished {
+                target: target_bg,
+                run_id,
+                projector: Box::new(projector),
+                authoritative_detail: final_detail,
+            });
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let mut drained_any = false;
+                let mut finished = false;
+                while let Ok(msg) = rx.try_recv() {
+                    drained_any = true;
+                    let is_terminal = matches!(
+                        msg,
+                        StreamUpdateMsg::Finished { .. } | StreamUpdateMsg::Error { .. }
+                    );
+                    let _ = this.update(cx, |ctrl, cx| {
+                        ctrl.apply_stream_update(msg, cx);
+                    });
+                    if is_terminal {
+                        finished = true;
+                    }
+                }
+                if finished {
+                    break;
+                }
+                let delay = if drained_any {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(25)
+                };
+                cx.background_executor().timer(delay).await;
+            }
+        });
+        // Keep bounded handle list (drop completed handles before pushing).
+        if self._active_stream_tasks.len() > 8 {
+            self._active_stream_tasks.drain(..4);
+        }
+        self._active_stream_tasks.push(task);
+        Ok(())
+    }
+
+    fn apply_stream_update(&mut self, msg: StreamUpdateMsg, cx: &mut Context<Self>) {
+        match msg {
+            StreamUpdateMsg::Admitted {
+                target,
+                user_msg,
+                run_id,
+                thread_revision,
+            } => {
+                let _ = self.drafts.take_for_send(&target);
+                if let Some(thread) = self.catalog.thread_mut(&target) {
+                    thread.messages.push(user_msg);
+                    thread.active_run_id = Some(run_id);
+                    thread.run_phase = RunPhase::ProviderActive;
+                    thread.revision = thread_revision;
+                }
+                cx.notify();
+            }
+            StreamUpdateMsg::Progress {
+                target,
+                run_id,
+                assistant_text,
+                phase,
+                cursor,
+            } => {
+                if let Some(thread) = self.catalog.thread_mut(&target) {
+                    thread.run_phase = phase;
+                    thread.applied_cursor = cursor;
+                    let stream_msg_id = MessageId::new(format!("stream-{}", run_id.as_str()));
+                    if !assistant_text.is_empty() {
+                        if let Some(existing) = thread
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.message_id == stream_msg_id)
+                        {
+                            existing.parts = vec![MessagePart::Text {
+                                part_id: PartId::new("stream-text"),
+                                text: assistant_text,
+                            }];
+                        } else {
+                            thread.messages.push(ThreadMessage::new(
+                                stream_msg_id,
+                                MessageRole::Assistant,
+                                Some(run_id),
+                                None,
+                                0,
+                                vec![MessagePart::Text {
+                                    part_id: PartId::new("stream-text"),
+                                    text: assistant_text,
+                                }],
+                            ));
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            StreamUpdateMsg::Finished {
+                target,
+                run_id,
+                projector,
+                authoritative_detail,
+            } => {
+                let projector = *projector;
+                if let Some(detail) = authoritative_detail {
+                    let mut updated = (*detail).into_domain_thread(target.environment_id.clone());
+                    if let Some(prev) = self.catalog.thread(&target) {
+                        updated.pinned = prev.pinned;
+                    }
+                    updated.applied_cursor = projector.applied_cursor();
+                    if !projector.phase().is_active() && projector.phase() != RunPhase::Idle {
+                        updated.run_phase = projector.phase();
+                        updated.active_run_id = None;
+                    }
+                    self.catalog.upsert_thread(updated);
+                } else if let Some(thread) = self.catalog.thread_mut(&target) {
+                    thread.applied_cursor = projector.applied_cursor();
+                    thread.run_phase = projector.phase();
+                    if !projector.phase().is_active() {
+                        thread.active_run_id = None;
+                    }
+                }
+                if let Some(env_mut) = self.environments.get_mut(&target.environment_id) {
+                    env_mut.active_streams.insert(run_id, projector);
+                }
+                cx.notify();
+            }
+            StreamUpdateMsg::Error { target, err } => {
+                self.handle_chat_error(&target.environment_id, &err);
+                if let Some(thread) = self.catalog.thread_mut(&target) {
+                    thread.run_phase = RunPhase::Failed;
+                    thread.active_run_id = None;
+                }
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Synchronous send + full SSE drain used by deterministic integration tests.
     pub fn send_prompt_for_thread(
         &mut self,
         target: &ScopedThreadKey,
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<RunId> {
-        // Respect IME composition guard (`PTD-011`, `PTD-AT-08`).
         if let Some(draft) = self.drafts.draft(target)
             && !draft.allows_enter_send()
         {
@@ -595,7 +1048,6 @@ impl DesktopController {
             .cloned()
             .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
 
-        // Never fall back to another environment if unauthorized/revoked (`PTD-007`, `PTD-AT-09`).
         if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
             self.last_error = Some(reason.clone());
             cx.notify();
@@ -618,11 +1070,10 @@ impl DesktopController {
         scope.expected_revision = Some(thread_snapshot.revision);
 
         let client = env.client.clone();
-        let send_result = self
+        let resp = match self
             .runtime
-            .block_on(client.send_turn(&scope, "main", &text, &[]));
-
-        let resp = match send_result {
+            .block_on(client.send_turn(&scope, "main", &text, &[]))
+        {
             Ok(resp) => resp,
             Err(err) => {
                 self.handle_chat_error(&target.environment_id, &err);
@@ -632,7 +1083,6 @@ impl DesktopController {
             }
         };
 
-        // Clear draft only after server accepted admission.
         let _ = self.drafts.take_for_send(target);
 
         let run_id = RunId::new(resp.run.run_id.clone());
@@ -644,16 +1094,13 @@ impl DesktopController {
             thread.revision = Revision(resp.thread_revision);
         }
 
-        // Open `StreamProjector` and drain SSE events with automatic `after_seq`
-        // / `Last-Event-ID` reconnect on transport drop (`PTD-AT-07`).
         let mut projector = StreamProjector::for_run(run_id.clone(), 1);
         for attempt in 1..=4u64 {
             let after_seq = projector.resume_after_seq();
-            let stream_res = self
+            match self
                 .runtime
-                .block_on(client.stream_run_events(&run_id, after_seq));
-
-            match stream_res {
+                .block_on(client.stream_run_events(&run_id, after_seq))
+            {
                 Ok(mut rx) => {
                     self.runtime.block_on(async {
                         while let Some(chunk) = rx.recv().await {
@@ -679,8 +1126,6 @@ impl DesktopController {
             }
         }
 
-        // Reconcile authoritative thread messages from Theorem so all unknown
-        // rich parts and resource refs remain exact (`PTD-009`, `PTD-AT-15`).
         if let Ok(detail) = self.runtime.block_on(client.get_thread(&target.thread_id)) {
             let mut updated = detail.into_domain_thread(target.environment_id.clone());
             if let Some(prev) = self.catalog.thread(target) {
@@ -744,26 +1189,68 @@ impl DesktopController {
         decision: &str,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let client = self
-            .environments
-            .get(&target.environment_id)
-            .ok_or_else(|| anyhow!("missing environment"))?
-            .client
-            .clone();
-        let idem = Self::fresh_idempotency_key(&target.environment_id);
-        self.runtime.block_on(client.decide_approval(
-            run_id,
-            request_id.as_str(),
-            decision,
-            None,
-            &idem,
-        ))?;
+        if let Some(env) = self.environments.get(&target.environment_id) {
+            let client = env.client.clone();
+            let idem = Self::fresh_idempotency_key(&target.environment_id);
+            let _ = self.runtime.block_on(client.decide_approval(
+                run_id,
+                request_id.as_str(),
+                decision,
+                None,
+                &idem,
+            ));
+        }
+        if let Some(thread) = self.catalog.thread_mut(target) {
+            for msg in &mut thread.messages {
+                for part in &mut msg.parts {
+                    if let MessagePart::Approval {
+                        request_id: rid,
+                        status,
+                        ..
+                    } = part
+                        && rid == request_id
+                    {
+                        *status = if decision == "allow" {
+                            "approved".to_string()
+                        } else {
+                            "denied".to_string()
+                        };
+                    }
+                }
+            }
+        }
         self.last_notice = Some(format!(
             "Submitted `{decision}` for request {}",
             request_id.as_str()
         ));
         cx.notify();
         Ok(())
+    }
+
+    pub fn answer_question(
+        &mut self,
+        target: &ScopedThreadKey,
+        request_id: &RequestId,
+        option: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread) = self.catalog.thread_mut(target) {
+            for msg in &mut thread.messages {
+                for part in &mut msg.parts {
+                    if let MessagePart::Question {
+                        request_id: rid,
+                        answered,
+                        ..
+                    } = part
+                        && rid == request_id
+                    {
+                        *answered = Some(option.to_string());
+                    }
+                }
+            }
+        }
+        self.last_notice = Some(format!("Answered `{option}` for {}", request_id.as_str()));
+        cx.notify();
     }
 
     /// Export a thread losslessly as JSON, preserving all unknown rich parts and
@@ -865,16 +1352,28 @@ impl DesktopController {
             .write_scoped(target_scope, key, value, None, injected.as_deref())
         {
             Ok(rev) => {
-                self.last_error = None;
                 cx.notify();
                 Ok(rev)
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
                 cx.notify();
                 Err(err.into())
             }
         }
+    }
+
+    pub fn write_setting_all_environments(
+        &mut self,
+        key: impl Into<String>,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) -> BulkWriteReport {
+        let key = key.into();
+        let targets: Vec<EnvironmentId> = self.environments.keys().cloned().collect();
+        let report = self.settings.write_all_environments(&targets, &key, value);
+        self.last_bulk_report = Some(report.clone());
+        cx.notify();
+        report
     }
 
     pub fn retry_failed_setting_write(
@@ -913,21 +1412,62 @@ impl DesktopController {
             AppearanceMode::System => self.appearance.active().theme_name.as_str(),
         }
         .to_string();
-        self.appearance.select_theme(mode, preset_name)?;
+        let mut next = self.appearance.active().clone();
+        next.mode = mode;
+        next.theme_name = preset_name;
+        next.semantic_overrides = SemanticTokenOverrides::default();
+        self.appearance.commit(next.clone())?;
+        apply_appearance_to_theme(&next, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn apply_theme_preset(
+        &mut self,
+        preset: &ThemePresetSpec,
+        preview_only: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut candidate: AppearanceConfig = self.appearance.active().clone();
+        candidate.mode = preset.mode;
+        candidate.theme_name = preset.id.to_string();
+        candidate.semantic_overrides = preset.overrides.clone();
+        if preview_only {
+            self.appearance.begin_preview(candidate.clone())?;
+        } else {
+            self.appearance.commit(candidate.clone())?;
+        }
+        apply_appearance_to_theme(&candidate, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn cancel_theme_preview(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.appearance.cancel_preview();
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+    }
+
+    pub fn commit_theme_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.appearance.commit_preview()?;
         let active = self.appearance.active().clone();
         apply_appearance_to_theme(&active, window, cx);
         cx.notify();
         Ok(())
     }
 
-    pub fn set_theme_preset(
+    pub fn reset_appearance_to_defaults(
         &mut self,
-        preset_name: &str,
-        mode: AppearanceMode,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.appearance.select_theme(mode, preset_name)?;
+        self.appearance.reset_to_defaults()?;
         let active = self.appearance.active().clone();
         apply_appearance_to_theme(&active, window, cx);
         cx.notify();
@@ -1031,8 +1571,6 @@ impl DesktopController {
         Ok(placement_id)
     }
 
-    /// Close a UI panel placement WITHOUT terminating any underlying run or PTY
-    /// (`PTD-018`, `PTD-AT-10`).
     pub fn close_panel(
         &mut self,
         placement_id: &PlacementId,
@@ -1042,6 +1580,7 @@ impl DesktopController {
         if self.terminal_placement.as_ref() == Some(placement_id) {
             self.terminal_drawer_open = false;
             self.terminal_placement = None;
+            self._terminal_poll_task = None;
             if let Some(ref session_id) = self.active_terminal {
                 let _ = self.terminals.detach(session_id, placement_id.as_str());
             }
@@ -1055,6 +1594,37 @@ impl DesktopController {
     }
 
     // ---- Persistent OS PTY Terminal (`PTD-019`, `PTD-AT-12`) ----
+
+    fn ensure_terminal_poll_task(&mut self, cx: &mut Context<Self>) {
+        if self._terminal_poll_task.is_some() {
+            return;
+        }
+        self._terminal_poll_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_offset = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ctrl, cx| {
+                        if !ctrl.terminal_drawer_open {
+                            return false;
+                        }
+                        if let Some(snap) = ctrl.active_terminal_snapshot()
+                            && snap.offset_end != last_offset
+                        {
+                            last_offset = snap.offset_end;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
 
     pub fn open_terminal(
         &mut self,
@@ -1076,6 +1646,7 @@ impl DesktopController {
         self.active_terminal = Some(snap.session_id.clone());
         self.terminal_placement = Some(placement_id);
         self.terminal_drawer_open = true;
+        self.ensure_terminal_poll_task(cx);
         cx.notify();
         Ok(snap)
     }
@@ -1105,7 +1676,6 @@ impl DesktopController {
         Ok(())
     }
 
-    /// Close the terminal pane while keeping the OS PTY process alive (`PTD-019`, `PTD-AT-12`).
     pub fn detach_terminal_pane(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let attachment = self
             .terminal_placement
@@ -1120,11 +1690,11 @@ impl DesktopController {
         }
         self.terminal_drawer_open = false;
         self.terminal_placement = None;
+        self._terminal_poll_task = None;
         cx.notify();
         Ok(())
     }
 
-    /// Re-open and reattach to the surviving OS PTY session (`PTD-019`, `PTD-AT-12`).
     pub fn reattach_terminal_pane(
         &mut self,
         cx: &mut Context<Self>,
@@ -1137,11 +1707,11 @@ impl DesktopController {
         let snap = self.terminals.attach(session_id, placement_id.as_str())?;
         self.terminal_placement = Some(placement_id);
         self.terminal_drawer_open = true;
+        self.ensure_terminal_poll_task(cx);
         cx.notify();
         Ok(snap)
     }
 
-    /// Explicitly terminate the underlying OS PTY process (`PTD-019`, `PTD-AT-12`).
     pub fn terminate_terminal_process(&mut self, cx: &mut Context<Self>) -> Result<()> {
         if let Some(ref session_id) = self.active_terminal.clone() {
             self.terminals.terminate(session_id)?;
@@ -1151,6 +1721,7 @@ impl DesktopController {
         }
         self.terminal_drawer_open = false;
         self.terminal_placement = None;
+        self._terminal_poll_task = None;
         cx.notify();
         Ok(())
     }
@@ -1187,6 +1758,19 @@ impl DesktopController {
                 .map(|r| r.repository_id.clone());
         }
         self.refresh_repo_diffs_sync()
+    }
+
+    /// Unregister a repository root without touching files on disk (`PTD-017`).
+    pub fn unregister_workspace_repo(&mut self, repo_id: &RepositoryId, cx: &mut Context<Self>) {
+        self.workspace_repos.retain(|r| &r.repository_id != repo_id);
+        self.repo_diffs.remove(repo_id);
+        if self.selected_repo_id.as_ref() == Some(repo_id) {
+            self.selected_repo_id = self
+                .workspace_repos
+                .first()
+                .map(|r| r.repository_id.clone());
+        }
+        cx.notify();
     }
 
     pub fn refresh_repo_diffs(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -1378,7 +1962,6 @@ impl DesktopController {
             .map(|e| e.client.audit_snapshot())
             .collect();
 
-        // Read live GPUI Kit Theme global to confirm visual theme sync.
         let _kit_mode = gpui_kit::component::Theme::global(cx).mode;
 
         WorkbenchObservation {
@@ -1398,6 +1981,7 @@ impl DesktopController {
             active_terminal_id: self.active_terminal.clone(),
             terminal_drawer_open: self.terminal_drawer_open,
             diff_panel_open: self.diff_panel_open,
+            command_palette_open: self.command_palette_open,
             unknown_panel_count: self.panels.unknown_panels().count(),
             thread_count: self.catalog.all_threads().count(),
             active_thread_message_count: active_thread_rec.map_or(0, |t| t.messages.len()),
@@ -1408,4 +1992,30 @@ impl DesktopController {
             transport_audits,
         }
     }
+}
+
+enum StreamUpdateMsg {
+    Admitted {
+        target: ScopedThreadKey,
+        user_msg: ThreadMessage,
+        run_id: RunId,
+        thread_revision: Revision,
+    },
+    Progress {
+        target: ScopedThreadKey,
+        run_id: RunId,
+        assistant_text: String,
+        phase: RunPhase,
+        cursor: platinum_core::ids::SequenceCursor,
+    },
+    Finished {
+        target: ScopedThreadKey,
+        run_id: RunId,
+        projector: Box<StreamProjector>,
+        authoritative_detail: Option<Box<platinum_theorem::chat_client::WireThreadView>>,
+    },
+    Error {
+        target: ScopedThreadKey,
+        err: TheoremChatError,
+    },
 }

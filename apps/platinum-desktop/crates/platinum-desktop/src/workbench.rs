@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, h_flex, h_resizable, resizable_panel,
     v_flex,
@@ -12,9 +13,11 @@ use gpui_kit::{
 use platinum_core::appearance::AppearanceMode;
 
 use crate::actions::{
-    CloseActivePanel, FocusComposer, NewThread, OpenHome, OpenSettings, Quit, RefreshWorkspace,
-    StopActiveRun, ToggleDiffPanel, ToggleSidebar, ToggleTerminalPanel, ToggleThemeMode,
+    CloseActivePanel, FocusComposer, NewThread, OpenCommandPalette, OpenHome, OpenSettings, Quit,
+    RefreshWorkspace, StopActiveRun, ToggleDiffPanel, ToggleSidebar, ToggleTerminalPanel,
+    ToggleThemeMode,
 };
+use crate::command_palette::CommandPaletteView;
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::git_review_view::GitReviewView;
@@ -26,7 +29,8 @@ use crate::thread_view::ThreadWorkspaceView;
 
 /// Top-level native Platinum Desktop workbench composing the T3-derived
 /// sidebar, center workspace (Home / Onboarding / Thread + Composer / Settings),
-/// persistent OS PTY terminal drawer, and multi-repository Git & Review panel.
+/// persistent OS PTY terminal drawer, multi-repository Git & Review panel, and
+/// `⌘K` Command Palette overlay.
 pub struct WorkbenchView {
     focus_handle: FocusHandle,
     controller: Entity<DesktopController>,
@@ -35,6 +39,7 @@ pub struct WorkbenchView {
     settings_view: Entity<SettingsView>,
     terminal_view: Entity<TerminalView>,
     git_review_view: Entity<GitReviewView>,
+    command_palette: Entity<CommandPaletteView>,
     _subscription: Subscription,
 }
 
@@ -53,6 +58,7 @@ impl WorkbenchView {
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
+        let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
         let subscription = cx.observe(&controller, |_, _, cx| cx.notify());
 
         Self {
@@ -63,6 +69,7 @@ impl WorkbenchView {
             settings_view,
             terminal_view,
             git_review_view,
+            command_palette,
             _subscription: subscription,
         }
     }
@@ -75,8 +82,28 @@ impl WorkbenchView {
         self.thread_workspace.read(cx).composer()
     }
 
+    pub fn settings_view(&self) -> Entity<SettingsView> {
+        self.settings_view.clone()
+    }
+
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self.controller.update(cx, |ctrl, cx| {
+            ctrl.toggle_command_palette(cx);
+            ctrl.command_palette_open
+        });
+        if opened {
+            let handle = self.command_palette.read(cx).input_focus_handle(cx);
+            window.focus(&handle, cx);
+        }
     }
 
     fn on_new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
@@ -101,7 +128,12 @@ impl WorkbenchView {
 
     fn on_stop_run(&mut self, _: &StopActiveRun, _: &mut Window, cx: &mut Context<Self>) {
         self.controller.update(cx, |ctrl, cx| {
-            let _ = ctrl.cancel_active_run(cx);
+            if ctrl.command_palette_open {
+                ctrl.command_palette_open = false;
+                cx.notify();
+            } else {
+                let _ = ctrl.cancel_active_run(cx);
+            }
         });
     }
 
@@ -193,7 +225,10 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.controller.update(cx, |ctrl, cx| {
-            if ctrl.terminal_drawer_open {
+            if ctrl.command_palette_open {
+                ctrl.command_palette_open = false;
+                cx.notify();
+            } else if ctrl.terminal_drawer_open {
                 let _ = ctrl.detach_terminal_pane(cx);
             } else if ctrl.diff_panel_open {
                 ctrl.diff_panel_open = false;
@@ -220,10 +255,12 @@ impl Render for WorkbenchView {
         let active_surface = ctrl.active_surface;
         let terminal_open = ctrl.terminal_drawer_open;
         let diff_open = ctrl.diff_panel_open;
+        let palette_open = ctrl.command_palette_open;
         let is_dark = ctrl.appearance.active().mode == AppearanceMode::Dark;
         let theme_name = ctrl.appearance.active().theme_name.clone();
 
         let ctrl_sidebar = self.controller.clone();
+        let ctrl_cmd = self.controller.clone();
         let ctrl_theme = self.controller.clone();
         let ctrl_settings = self.controller.clone();
         let ctrl_term = self.controller.clone();
@@ -248,6 +285,7 @@ impl Render for WorkbenchView {
             .key_context("PlatinumWorkbench")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_new_thread))
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_stop_run))
@@ -259,6 +297,7 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_close_active_panel))
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -290,13 +329,26 @@ impl Render for WorkbenchView {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("Platinum Desktop • {theme_name}")),
+                                        .child(format!("Platinum Desktop · {theme_name}")),
                                 ),
                         )
                         .child(
                             h_flex()
                                 .gap_1()
                                 .items_center()
+                                .child(
+                                    Button::new("platinum-tb-cmd")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Search)
+                                        .label("Commands")
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_cmd.update(cx, |ctrl, cx| {
+                                                ctrl.toggle_command_palette(cx);
+                                            });
+                                        }),
+                                )
+                                .child(Kbd::label("⌘K"))
                                 .child(
                                     Button::new("platinum-tb-theme")
                                         .xsmall()
@@ -384,8 +436,8 @@ impl Render for WorkbenchView {
                         h_resizable("platinum-workbench-split")
                             .child(
                                 resizable_panel()
-                                    .size(px(260.0))
-                                    .size_range(px(200.0)..px(420.0))
+                                    .size(px(264.0))
+                                    .size_range(px(210.0)..px(420.0))
                                     .child(self.sidebar.clone()),
                             )
                             .child(resizable_panel().child(center_pane))
@@ -395,5 +447,6 @@ impl Render for WorkbenchView {
                     })
                     .when(diff_open, |el| el.child(self.git_review_view.clone())),
             )
+            .when(palette_open, |el| el.child(self.command_palette.clone()))
     }
 }

@@ -18,12 +18,14 @@ use gpui_kit::{
 };
 use platinum_core::appearance::AppearanceMode;
 use platinum_core::drafts::VoiceDeliveryOutcome;
-use platinum_core::ids::{EnvironmentId, ProjectId, RepositoryId};
+use platinum_core::ids::{EnvironmentId, MessageId, PartId, ProjectId, RepositoryId, RequestId};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
-use platinum_core::stream::UnknownRichPart;
+use platinum_core::stream::{MessagePart, MessageRole, ThreadMessage, UnknownRichPart};
 use platinum_desktop::actions::bind_keys_and_menus;
-use platinum_desktop::{ActiveSurface, DesktopController, DesktopLaunchConfig, WorkbenchView};
+use platinum_desktop::{
+    ActiveSurface, DesktopController, DesktopLaunchConfig, ReasoningEffort, WorkbenchView,
+};
 use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
 use platinum_theorem::terminal::process_is_alive;
 use serde_json::{Map, json};
@@ -160,6 +162,47 @@ fn workbench_home_new_thread_send_and_stream_over_real_theorem(cx: &mut TestAppC
         window.render_frame(cx);
         window.click("platinum-send-btn", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+
+    // `platinum-send-btn` executes HTTP admission and SSE streaming off the UI thread;
+    // advance the test executor clock cleanly until the real loopback SSE stream finishes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
+        cx.run_until_parked();
+        let obs = cx.update(|cx| controller.read(cx).observe(cx));
+        if obs.active_thread_message_count >= 2
+            && !obs.active_run_phase.is_some_and(|p| p.is_active())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async off-UI-thread SSE stream (messages={}, phase={:?}, err={:?})",
+            obs.active_thread_message_count,
+            obs.active_run_phase,
+            obs.last_error
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Confirm composer cleared automatically upon server admission.
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let composer_val = view
+            .read(cx)
+            .composer(cx)
+            .read(cx)
+            .textarea_state()
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(
+            composer_val, "",
+            "composer textarea must clear automatically after Theorem admission"
+        );
     })
     .unwrap();
 
@@ -606,4 +649,179 @@ fn multi_repo_git_selected_hunk_commit_and_stale_head_refusal(cx: &mut TestAppCo
         remaining_diff.contains("line 23 hunk-one"),
         "unselected hunk 1 must remain intact in worktree"
     );
+}
+
+#[gpui_kit::test]
+fn command_palette_opens_switches_theme_and_navigates(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!controller.read(cx).command_palette_open);
+
+        // Open Command Palette via TitleBar trigger.
+        window.click("platinum-tb-cmd", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).command_palette_open);
+
+        // Switch theme directly through the Command Palette.
+        window.click("cmd-theme-Tokyo Dusk", cx);
+        window.render_frame(cx);
+        assert!(
+            !controller.read(cx).command_palette_open,
+            "executing a palette command must close the palette"
+        );
+        assert_eq!(
+            controller.read(cx).appearance.active().theme_name,
+            "Tokyo Dusk"
+        );
+
+        // Re-open palette and navigate to Settings.
+        window.click("platinum-tb-cmd", cx);
+        window.render_frame(cx);
+        window.click("cmd-open-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
+        assert!(!controller.read(cx).command_palette_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+
+    let thread_key = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok".to_string()),
+                cx,
+            )
+            .expect("bootstrap");
+            let key = ctrl
+                .create_thread(Some("Interactive Controls".to_string()), cx)
+                .expect("create thread");
+            if let Some(thread) = ctrl.catalog.thread_mut(&key) {
+                thread.messages.push(ThreadMessage::new(
+                    MessageId::new("msg-rich-1"),
+                    MessageRole::Assistant,
+                    None,
+                    None,
+                    1,
+                    vec![
+                        MessagePart::Reasoning {
+                            part_id: PartId::new("r1"),
+                            summary: "Evaluating GPUI Kit state ownership".to_string(),
+                            text: "Keep durable stores separate from transient view state."
+                                .to_string(),
+                        },
+                        MessagePart::Question {
+                            part_id: PartId::new("q1"),
+                            request_id: RequestId::new("req-q1"),
+                            prompt: "Which theme preset should we default to?".to_string(),
+                            options: vec!["Asciinema".to_string(), "Tokyo Dusk".to_string()],
+                            answered: None,
+                        },
+                    ],
+                ));
+            }
+            cx.notify();
+            key
+        })
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // Toggle collapsible reasoning disclosure and click an interactive question option.
+        window.click("reasoning-hdr-0-0", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).is_part_expanded("part-0-0"));
+
+        window.click("q-opt-0-1-1", cx);
+        window.render_frame(cx);
+        let answered = controller
+            .read(cx)
+            .catalog
+            .thread(&thread_key)
+            .and_then(|t| t.messages.first())
+            .and_then(|m| match m.parts.get(1) {
+                Some(MessagePart::Question { answered, .. }) => answered.clone(),
+                _ => None,
+            });
+        assert_eq!(answered.as_deref(), Some("Tokyo Dusk"));
+
+        // Cycle model, reasoning effort, and attach workspace context from composer bar.
+        window.click("platinum-composer-model", cx);
+        window.click("platinum-composer-effort", cx);
+        window.click("platinum-composer-attach", cx);
+        window.render_frame(cx);
+
+        let (model, effort, att_count) = {
+            let ctrl = controller.read(cx);
+            let env = ctrl
+                .environments
+                .get(&EnvironmentId::new("local"))
+                .expect("env");
+            let atts = ctrl
+                .drafts
+                .draft(&thread_key)
+                .map_or(0, |d| d.attachments.len());
+            (
+                env.selected_model.as_str().to_string(),
+                env.reasoning_effort,
+                atts,
+            )
+        };
+        assert_ne!(model, "theorem-default", "model selector must cycle models");
+        assert_eq!(effort, ReasoningEffort::High);
+        assert_eq!(att_count, 1);
+
+        // Open Settings -> Appearance page and verify Preview -> Cancel -> Preview -> Commit.
+        window.click("platinum-tb-settings", cx);
+        let settings_view = view.read(cx).settings_view();
+        settings_view.update(cx, |sv, cx| sv.select_page(1, cx));
+        window.render_frame(cx);
+
+        window.click("theme-preview-Paper Warm", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).appearance.is_previewing());
+        assert_eq!(
+            controller.read(cx).appearance.active().mode,
+            AppearanceMode::Light
+        );
+
+        window.click("platinum-theme-cancel-preview", cx);
+        window.render_frame(cx);
+        assert!(!controller.read(cx).appearance.is_previewing());
+        assert_eq!(
+            controller.read(cx).appearance.active().mode,
+            AppearanceMode::Dark,
+            "canceling preview must restore committed dark theme"
+        );
+
+        window.click("theme-preview-Paper Warm", cx);
+        window.render_frame(cx);
+        window.click("platinum-theme-commit-preview", cx);
+        window.render_frame(cx);
+        assert!(!controller.read(cx).appearance.is_previewing());
+        assert_eq!(
+            controller.read(cx).appearance.active().theme_name,
+            "Paper Warm"
+        );
+        assert_eq!(
+            controller.read(cx).appearance.active().mode,
+            AppearanceMode::Light
+        );
+    })
+    .unwrap();
+
+    server.shutdown();
 }

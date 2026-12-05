@@ -29,3 +29,10 @@ tracing-subscriber.workspace = true
 gpui-kit = { version = "=0.12.0", features = ["syntect", "speech", "test-support"] }
 platinum-theorem = { path = "../platinum-theorem", features = ["local-server"] }
 tempfile.workspace = true
+
+[[test]]
+name = "screenshots"
+# Uses GPUI Kit's real Metal/WGPU offscreen renderer on the main thread.
+# Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
+test = false
+harness = false

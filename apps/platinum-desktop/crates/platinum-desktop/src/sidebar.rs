@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -14,7 +15,8 @@ use platinum_theorem::connection::{AuthState, TransportHealth};
 use crate::controller::{ActiveSurface, DesktopController};
 
 /// T3-derived resizable left sidebar owning environment/project selection,
-/// thread search, shelves (Pinned / Active / Archived), and bottom utility rail.
+/// thread search, repository dirty-hunk badges, thread shelves (Pinned / Working
+/// / Threads / Archived), and bottom utility rail.
 pub struct SidebarView {
     controller: Entity<DesktopController>,
     search_input: Entity<InputState>,
@@ -27,7 +29,7 @@ impl SidebarView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter threads…"));
         let ctrl_for_search = controller.clone();
         let search_sub = cx.subscribe(&search_input, move |_, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -69,9 +71,20 @@ impl Render for SidebarView {
             })
             .collect();
 
-        let repos = ctrl.workspace_repos.clone();
+        let repos: Vec<_> = ctrl
+            .workspace_repos
+            .iter()
+            .map(|r| {
+                let hunk_count = ctrl
+                    .repo_diffs
+                    .get(&r.repository_id)
+                    .map_or(0, |g| g.hunks.len());
+                (r.clone(), hunk_count)
+            })
+            .collect();
 
         let mut pinned_threads = Vec::new();
+        let mut working_threads = Vec::new();
         let mut active_threads = Vec::new();
         let mut archived_threads = Vec::new();
 
@@ -88,12 +101,15 @@ impl Render for SidebarView {
                 archived_threads.push(thread.clone());
             } else if thread.pinned {
                 pinned_threads.push(thread.clone());
+            } else if thread.run_phase.is_active() {
+                working_threads.push(thread.clone());
             } else {
                 active_threads.push(thread.clone());
             }
         }
 
         let controller_new = self.controller.clone();
+        let controller_cmd = self.controller.clone();
         let controller_home = self.controller.clone();
         let controller_settings = self.controller.clone();
         let controller_term = self.controller.clone();
@@ -110,9 +126,10 @@ impl Render for SidebarView {
             .border_color(theme.sidebar_border)
             .text_color(theme.sidebar_foreground)
             .child(
+                // Top brand header + New Thread
                 h_flex()
                     .px_3()
-                    .py_2()
+                    .py_2p5()
                     .gap_2()
                     .items_center()
                     .justify_between()
@@ -126,80 +143,126 @@ impl Render for SidebarView {
                             .child(div().text_sm().font_semibold().child("Platinum")),
                     )
                     .child(
-                        Button::new("platinum-new-thread")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label("New")
-                            .on_click(move |_, _window, cx| {
-                                controller_new.update(cx, |ctrl, cx| {
-                                    if let Err(err) = ctrl.create_thread(None, cx) {
-                                        ctrl.last_error = Some(err.to_string());
-                                        cx.notify();
-                                    }
-                                });
-                            }),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("platinum-sidebar-cmd")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Command)
+                                    .on_click(move |_, _, cx| {
+                                        controller_cmd.update(cx, |ctrl, cx| {
+                                            ctrl.toggle_command_palette(cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("platinum-new-thread")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("New")
+                                    .on_click(move |_, _window, cx| {
+                                        controller_new.update(cx, |ctrl, cx| {
+                                            if let Err(err) = ctrl.create_thread(None, cx) {
+                                                ctrl.last_error = Some(err.to_string());
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            ),
                     ),
             )
+            .when(!envs.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(theme.sidebar_border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.muted_foreground)
+                                        .child("ENVIRONMENTS"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{}", envs.len())),
+                                ),
+                        )
+                        .children(envs.into_iter().map(|(env_id, label, conn)| {
+                            let is_selected = active_env.as_ref() == Some(&env_id);
+                            let ctrl_env = self.controller.clone();
+                            let env_for_click = env_id.clone();
+                            let (status_label, is_error, is_connected) = match conn {
+                                Some(ref c) => match (&c.auth, &c.transport) {
+                                    (AuthState::Unauthorized { .. }, _) => ("Re-auth", true, false),
+                                    (_, TransportHealth::Connected) => ("Live", false, true),
+                                    (_, TransportHealth::Reconnecting) => ("Syncing", false, false),
+                                    (_, TransportHealth::Disconnected) => ("Offline", false, false),
+                                    (_, TransportHealth::Connecting) => {
+                                        ("Connecting", false, false)
+                                    }
+                                },
+                                None => ("Offline", false, false),
+                            };
+                            let status_tag = if is_error {
+                                Tag::danger().outline().xsmall().child(status_label)
+                            } else if is_connected {
+                                Tag::success().outline().xsmall().child(status_label)
+                            } else {
+                                Tag::secondary().xsmall().child(status_label)
+                            };
+                            h_flex()
+                                .id(SharedString::from(format!("env-row-{}", env_id.as_str())))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .when(is_selected, |el| el.bg(theme.list_active))
+                                .on_click(move |_, _, cx| {
+                                    let target = env_for_click.clone();
+                                    ctrl_env.update(cx, |ctrl, cx| {
+                                        let _ = ctrl.select_environment(target, cx);
+                                    });
+                                })
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(Icon::new(IconName::Server).xsmall())
+                                        .child(
+                                            div().text_xs().font_medium().truncate().child(label),
+                                        ),
+                                )
+                                .child(status_tag)
+                        })),
+                )
+            })
             .child(
-                v_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Environments"),
-                    )
-                    .children(envs.into_iter().map(|(env_id, label, conn)| {
-                        let is_selected = active_env.as_ref() == Some(&env_id);
-                        let ctrl_env = self.controller.clone();
-                        let env_for_click = env_id.clone();
-                        let (status_label, is_error) = match conn {
-                            Some(ref c) => match (&c.auth, &c.transport) {
-                                (AuthState::Unauthorized { .. }, _) => ("Re-auth", true),
-                                (_, TransportHealth::Connected) => ("Connected", false),
-                                (_, TransportHealth::Reconnecting) => ("Reconnecting", false),
-                                (_, TransportHealth::Disconnected) => ("Offline", false),
-                                (_, TransportHealth::Connecting) => ("Connecting", false),
-                            },
-                            None => ("Offline", false),
-                        };
-                        let status_tag = if is_error {
-                            Tag::danger().xsmall().child(status_label)
-                        } else {
-                            Tag::secondary().xsmall().child(status_label)
-                        };
-                        h_flex()
-                            .id(SharedString::from(format!("env-row-{}", env_id.as_str())))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .when(is_selected, |el| el.bg(theme.list_active))
-                            .on_click(move |_, _, cx| {
-                                let target = env_for_click.clone();
-                                ctrl_env.update(cx, |ctrl, cx| {
-                                    let _ = ctrl.select_environment(target, cx);
-                                });
-                            })
-                            .child(div().text_xs().truncate().child(label))
-                            .child(status_tag)
-                    })),
-            )
-            .child(
+                // Search filter
                 div()
                     .px_3()
                     .py_2()
                     .child(Input::new(&self.search_input).small().cleanable(true)),
             )
             .child(
+                // Scrollable shelves
                 v_flex()
                     .id("platinum-sidebar-scroll")
                     .flex_1()
@@ -207,7 +270,7 @@ impl Render for SidebarView {
                     .overflow_y_scroll()
                     .px_2()
                     .py_1()
-                    .gap_2()
+                    .gap_3()
                     .when(!repos.is_empty(), |el| {
                         el.child(
                             v_flex()
@@ -216,12 +279,16 @@ impl Render for SidebarView {
                                     div()
                                         .px_2()
                                         .text_xs()
+                                        .font_medium()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("Repositories ({})", repos.len())),
+                                        .child(format!("REPOSITORIES ({})", repos.len())),
                                 )
-                                .children(repos.into_iter().map(|repo| {
+                                .children(repos.into_iter().map(|(repo, hunk_count)| {
                                     let ctrl_repo = self.controller.clone();
                                     let rid = repo.repository_id.clone();
+                                    let is_selected = ctrl.selected_repo_id.as_ref()
+                                        == Some(&repo.repository_id)
+                                        && diff_open;
                                     h_flex()
                                         .id(SharedString::from(format!(
                                             "sidebar-repo-{}",
@@ -232,7 +299,9 @@ impl Render for SidebarView {
                                         .gap_2()
                                         .rounded_md()
                                         .items_center()
+                                        .justify_between()
                                         .cursor_pointer()
+                                        .when(is_selected, |el| el.bg(theme.list_active))
                                         .on_click(move |_, _, cx| {
                                             let rid = rid.clone();
                                             ctrl_repo.update(cx, |ctrl, cx| {
@@ -241,14 +310,40 @@ impl Render for SidebarView {
                                                 let _ = ctrl.refresh_repo_diffs(cx);
                                             });
                                         })
-                                        .child(Icon::new(IconName::GitBranch).xsmall())
-                                        .child(div().text_xs().truncate().child(repo.label))
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(Icon::new(IconName::GitBranch).xsmall())
+                                                .child(
+                                                    div().text_xs().truncate().child(repo.label),
+                                                ),
+                                        )
+                                        .when(hunk_count > 0, |row| {
+                                            row.child(
+                                                Tag::warning()
+                                                    .outline()
+                                                    .xsmall()
+                                                    .child(format!("{hunk_count}Δ")),
+                                            )
+                                        })
                                 })),
                         )
                     })
+                    .when(!working_threads.is_empty(), |el| {
+                        el.child(render_thread_shelf(
+                            "WORKING",
+                            &working_threads,
+                            active_thread.as_ref(),
+                            &self.controller,
+                            cx,
+                        ))
+                    })
                     .when(!pinned_threads.is_empty(), |el| {
                         el.child(render_thread_shelf(
-                            "Pinned",
+                            "PINNED",
                             &pinned_threads,
                             active_thread.as_ref(),
                             &self.controller,
@@ -256,7 +351,7 @@ impl Render for SidebarView {
                         ))
                     })
                     .child(render_thread_shelf(
-                        "Threads",
+                        "THREADS",
                         &active_threads,
                         active_thread.as_ref(),
                         &self.controller,
@@ -264,7 +359,7 @@ impl Render for SidebarView {
                     ))
                     .when(show_archived && !archived_threads.is_empty(), |el| {
                         el.child(render_thread_shelf(
-                            "Archived",
+                            "ARCHIVED",
                             &archived_threads,
                             active_thread.as_ref(),
                             &self.controller,
@@ -273,9 +368,10 @@ impl Render for SidebarView {
                     }),
             )
             .child(
+                // Bottom utility rail
                 v_flex()
                     .p_2()
-                    .gap_1()
+                    .gap_1p5()
                     .border_t_1()
                     .border_color(theme.sidebar_border)
                     .child(
@@ -376,6 +472,19 @@ impl Render for SidebarView {
                                         });
                                     }),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Quick jump"),
+                            )
+                            .child(Kbd::label("⌘K")),
                     ),
             )
     }
@@ -395,6 +504,7 @@ fn render_thread_shelf(
             div()
                 .px_2()
                 .text_xs()
+                .font_medium()
                 .text_color(theme.muted_foreground)
                 .child(format!("{title} ({})", threads.len())),
         )
@@ -414,10 +524,10 @@ fn render_thread_shelf(
             let ctrl_select = controller.clone();
             let phase_badge = match thread.run_phase {
                 RunPhase::Accepted | RunPhase::ProviderActive | RunPhase::SettlementPending => {
-                    Some("Working")
+                    Some(("Working", false, false))
                 }
-                RunPhase::WaitingForUser => Some("Needs input"),
-                RunPhase::Failed => Some("Failed"),
+                RunPhase::WaitingForUser => Some(("Input", true, false)),
+                RunPhase::Failed => Some(("Failed", false, true)),
                 _ => None,
             };
 
@@ -444,13 +554,32 @@ fn render_thread_shelf(
                     h_flex()
                         .min_w_0()
                         .flex_1()
-                        .gap_1()
+                        .gap_1p5()
                         .items_center()
-                        .child(Icon::new(IconName::MessageSquare).xsmall())
-                        .child(div().text_xs().truncate().child(thread.title.clone())),
+                        .child(
+                            Icon::new(if thread.pinned {
+                                IconName::Pin
+                            } else {
+                                IconName::MessageSquare
+                            })
+                            .xsmall(),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .when(is_active, |d| d.font_medium())
+                                .truncate()
+                                .child(thread.title.clone()),
+                        ),
                 )
-                .when_some(phase_badge, |el, badge| {
-                    el.child(Tag::info().xsmall().child(badge))
+                .when_some(phase_badge, |el, (badge, warn, danger)| {
+                    el.child(if danger {
+                        Tag::danger().outline().xsmall().child(badge)
+                    } else if warn {
+                        Tag::warning().outline().xsmall().child(badge)
+                    } else {
+                        Tag::info().outline().xsmall().child(badge)
+                    })
                 })
         }))
 }

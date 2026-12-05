@@ -3,30 +3,33 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
+    SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
 };
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Axis, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rems,
 };
 use platinum_core::appearance::{AppearanceMode, DensityTier};
 use platinum_core::parity::layer1_parity_inventory;
 use platinum_core::settings::SettingScope;
 use serde_json::json;
 
-use crate::controller::{ActiveSurface, DesktopController};
+use crate::controller::{ActiveSurface, DesktopController, builtin_theme_presets};
 
 /// Complete T3-aligned Settings & Appearance surface built with GPUI Kit
 /// `Settings`, `SettingPage`, `SettingGroup`, and `SettingItem`.
 ///
 /// Enforces:
-/// - Explicit scope switching (`This device` / `Environment` / `Project`)
+/// - Explicit scope switching (`This device` / `Environment` / `Project`) + inheritance visibility
 /// - Failed-write retention with captured target scope and explicit `Retry` (`PTD-012`, `PTD-AT-04`)
-/// - Live Theme / Appearance updates & CSS/JSON import/export (`PTD-013`, `PTD-AT-05`)
+/// - Explicit named-target bulk writes across environments with partial outcomes (`PTD-012`)
+/// - Live Theme / Appearance gallery with Preview / Cancel / Commit / Reset & CSS/JSON import/export (`PTD-013`, `PTD-AT-05`)
+/// - Environments, Multi-Repo registration, Keybindings reference, and Legacy Migration / Parity Ledger
 pub struct SettingsView {
     controller: Entity<DesktopController>,
     settings_state: Entity<SettingsState>,
@@ -57,12 +60,26 @@ impl SettingsView {
         }
     }
 
+    pub fn select_page(&self, page_ix: usize, cx: &mut Context<Self>) {
+        self.settings_state.update(cx, |state, cx| {
+            state.set_selected_index(
+                SelectIndex {
+                    page_ix,
+                    group_ix: None,
+                },
+                cx,
+            );
+        });
+    }
+
     fn build_pages(&self, cx: &mut Context<Self>) -> Vec<SettingPage> {
         let ctrl_ref = self.controller.clone();
-        let parity_count = layer1_parity_inventory().len();
-        let migration_summary = self
-            .controller
-            .read(cx)
+        let ctrl_read = self.controller.read(cx);
+        let active_theme_name = ctrl_read.appearance.active().theme_name.clone();
+        let is_previewing = ctrl_read.appearance.is_previewing();
+        let parity_items = layer1_parity_inventory();
+        let parity_count = parity_items.len();
+        let migration_summary = ctrl_read
             .migration_outcome
             .as_ref()
             .map(|r| {
@@ -71,29 +88,33 @@ impl SettingsView {
                     r.receipt.preserved_legacy_hashes.len()
                 )
             })
-            .unwrap_or_else(|| "Fresh Platinum Desktop profile".to_string());
+            .unwrap_or_else(|| {
+                "Fresh Platinum Desktop profile (no legacy migration required)".to_string()
+            });
 
-        let env_summaries: Vec<String> = self
-            .controller
-            .read(cx)
+        let env_summaries: Vec<(String, String, String, u64, String)> = ctrl_read
             .environments
             .values()
             .map(|e| {
                 let audit = e.client.audit_snapshot();
-                format!(
-                    "{} ({}) — {} — paths: {}, mcp: {}, retired: {}",
-                    e.label,
-                    e.base_url,
+                (
+                    e.label.clone(),
+                    e.base_url.clone(),
                     audit.classification,
-                    audit.source_paths.len(),
-                    audit.mcp_chat_calls,
-                    audit.retired_runtime_calls
+                    audit.mcp_chat_calls + audit.retired_runtime_calls,
+                    format!(
+                        "{} · {}",
+                        e.selected_account.as_str(),
+                        e.selected_model.as_str()
+                    ),
                 )
             })
             .collect();
 
+        let repos = ctrl_read.workspace_repos.clone();
+        let bulk_report = ctrl_read.last_bulk_report.clone();
         let theme_json_state = self.theme_json_input.clone();
-        let last_import = self.controller.read(cx).last_import_outcome.clone();
+        let last_import = ctrl_read.last_import_outcome.clone();
 
         vec![
             SettingPage::new("General")
@@ -165,12 +186,262 @@ impl SettingsView {
                             .default_value(true),
                         )
                         .description("Require confirmation before permanent thread deletion."),
+                        SettingItem::new(
+                            "Bulk Environment Update",
+                            SettingField::render({
+                                let c = ctrl_ref.clone();
+                                let report = bulk_report;
+                                move |_, _, cx| {
+                                    let c_bulk = c.clone();
+                                    let theme = cx.theme();
+                                    v_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("platinum-settings-bulk-apply")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Apply Send-on-Enter to all connected environments")
+                                                .on_click(move |_, _, cx| {
+                                                    c_bulk.update(cx, |ctrl, cx| {
+                                                        let val = ctrl
+                                                            .settings
+                                                            .resolve_effective(
+                                                                ctrl.settings.active_scope(),
+                                                                "composer.send_on_enter",
+                                                            )
+                                                            .value;
+                                                        ctrl.write_setting_all_environments(
+                                                            "composer.send_on_enter",
+                                                            val,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                        .when_some(report.clone(), |el, r| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!(
+                                                        "Last bulk write: {} succeeded, {} failed",
+                                                        r.succeeded.len(),
+                                                        r.failed.len()
+                                                    )),
+                                            )
+                                        })
+                                }
+                            }),
+                        )
+                        .description(
+                            "Explicit named-target write across every connected environment, reporting partial outcomes.",
+                        ),
                     ]),
                 ]),
             SettingPage::new("Appearance")
-                .icon(IconName::Sun)
+                .icon(IconName::Palette)
                 .groups(vec![
-                    SettingGroup::new().title("Live Theme & Typography").items(vec![
+                    SettingGroup::new().title("Theme Presets (Live Preview & Commit)").items(vec![
+                        SettingItem::new(
+                            "Native Theme Gallery",
+                            SettingField::render({
+                                let c = ctrl_ref.clone();
+                                let current_name = active_theme_name;
+                                move |_, _, cx| {
+                                    let theme = cx.theme();
+                                    let c_commit = c.clone();
+                                    let c_cancel = c.clone();
+                                    let c_reset = c.clone();
+                                    v_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            h_flex().gap_2().flex_wrap().children(
+                                                builtin_theme_presets().into_iter().map(|preset| {
+                                                    let is_active = current_name == preset.id;
+                                                    let c_apply = c.clone();
+                                                    let c_prev = c.clone();
+                                                    let preset_apply = preset.clone();
+                                                    let preset_prev = preset.clone();
+                                                    v_flex()
+                                                        .w(rems(14.5))
+                                                        .p_3()
+                                                        .gap_1p5()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(if is_active {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .bg(theme.secondary)
+                                                        .child(
+                                                            h_flex()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .child(preset.label),
+                                                                )
+                                                                .child(
+                                                                    Tag::secondary().xsmall().child(
+                                                                        match preset.mode {
+                                                                            AppearanceMode::Dark => {
+                                                                                "Dark"
+                                                                            }
+                                                                            AppearanceMode::Light => {
+                                                                                "Light"
+                                                                            }
+                                                                            AppearanceMode::System => {
+                                                                                "System"
+                                                                            }
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(preset.subtitle),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    Button::new(SharedString::from(
+                                                                        format!(
+                                                                            "theme-apply-{}",
+                                                                            preset.id
+                                                                        ),
+                                                                    ))
+                                                                    .xsmall()
+                                                                    .when(is_active, |b| b.primary())
+                                                                    .when(!is_active, |b| b.outline())
+                                                                    .label(if is_active {
+                                                                        "Active"
+                                                                    } else {
+                                                                        "Apply"
+                                                                    })
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let p =
+                                                                                preset_apply.clone();
+                                                                            c_apply.update(
+                                                                                cx,
+                                                                                |ctrl, cx| {
+                                                                                    let _ = ctrl
+                                                                                        .apply_theme_preset(
+                                                                                            &p,
+                                                                                            false,
+                                                                                            Some(
+                                                                                                window,
+                                                                                            ),
+                                                                                            cx,
+                                                                                        );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    Button::new(SharedString::from(
+                                                                        format!(
+                                                                            "theme-preview-{}",
+                                                                            preset.id
+                                                                        ),
+                                                                    ))
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .label("Preview")
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let p =
+                                                                                preset_prev.clone();
+                                                                            c_prev.update(
+                                                                                cx,
+                                                                                |ctrl, cx| {
+                                                                                    let _ = ctrl
+                                                                                        .apply_theme_preset(
+                                                                                            &p,
+                                                                                            true,
+                                                                                            Some(
+                                                                                                window,
+                                                                                            ),
+                                                                                            cx,
+                                                                                        );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .when(is_previewing, |row| {
+                                                    row.child(
+                                                        Button::new("platinum-theme-commit-preview")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .icon(IconName::Check)
+                                                            .label("Commit preview")
+                                                            .on_click(move |_, window, cx| {
+                                                                c_commit.update(cx, |ctrl, cx| {
+                                                                    let _ = ctrl.commit_theme_preview(
+                                                                        Some(window),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("platinum-theme-cancel-preview")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Cancel preview")
+                                                            .on_click(move |_, window, cx| {
+                                                                c_cancel.update(cx, |ctrl, cx| {
+                                                                    ctrl.cancel_theme_preview(
+                                                                        Some(window),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("platinum-theme-reset")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::RotateCcw)
+                                                        .label("Reset defaults")
+                                                        .on_click(move |_, window, cx| {
+                                                            c_reset.update(cx, |ctrl, cx| {
+                                                                let _ = ctrl
+                                                                    .reset_appearance_to_defaults(
+                                                                        Some(window),
+                                                                        cx,
+                                                                    );
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                }
+                            }),
+                        )
+                        .layout(Axis::Vertical)
+                        .description(
+                            "Preview, commit, cancel, or reset native GPUI Kit themes live without losing drafts, selection, focus, or PTY sessions.",
+                        ),
+                    ]),
+                    SettingGroup::new().title("Typography & Density").items(vec![
                         SettingItem::new(
                             "Dark Mode",
                             SettingField::switch(
@@ -196,9 +467,7 @@ impl SettingsView {
                             )
                             .default_value(true),
                         )
-                        .description(
-                            "Applies live without dropping active drafts, selection, focus, or PTYs.",
-                        ),
+                        .description("Quick toggle between Asciinema Dark and GitHub Sharp Light."),
                         SettingItem::new(
                             "Density",
                             SettingField::dropdown(
@@ -268,7 +537,7 @@ impl SettingsView {
                         SettingItem::new(
                             "Theme Payload",
                             SettingField::render({
-                                let c = ctrl_ref;
+                                let c = ctrl_ref.clone();
                                 let json_state = theme_json_state;
                                 let import_outcome = last_import;
                                 move |_, _, cx| {
@@ -342,22 +611,24 @@ impl SettingsView {
                                 }
                             }),
                         )
+                        .layout(Axis::Vertical)
                         .description(
                             "Supported semantic tokens apply natively; unsupported CSS/web fields are preserved verbatim without claiming native rendering.",
                         ),
                     ]),
                 ]),
-            SettingPage::new("Environments")
-                .icon(IconName::Layers)
+            SettingPage::new("Environments & Accounts")
+                .icon(IconName::Server)
                 .groups(vec![
                     SettingGroup::new()
-                        .title("Theorem Connections & Transport Audit")
+                        .title("Theorem Machines & Provider Accounts")
                         .items(vec![SettingItem::new(
                             "Connected Environments",
                             SettingField::render(move |_, _, cx| {
                                 let theme = cx.theme();
                                 v_flex()
-                                    .gap_1()
+                                    .w_full()
+                                    .gap_2()
                                     .when(env_summaries.is_empty(), |el| {
                                         el.child(
                                             div()
@@ -366,19 +637,178 @@ impl SettingsView {
                                                 .child("No Theorem environments connected."),
                                         )
                                     })
-                                    .children(
-                                        env_summaries
-                                            .iter()
-                                            .cloned()
-                                            .map(|line| div().text_xs().child(line)),
-                                    )
+                                    .children(env_summaries.iter().cloned().map(
+                                        |(label, url, class, legacy, acct)| {
+                                            h_flex()
+                                                .p_2p5()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.secondary)
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .child(label),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!("{url} · {acct}")),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Tag::info()
+                                                                .outline()
+                                                                .xsmall()
+                                                                .child(class),
+                                                        )
+                                                        .child(
+                                                            Tag::secondary()
+                                                                .xsmall()
+                                                                .child(format!("legacy: {legacy}")),
+                                                        ),
+                                                )
+                                        },
+                                    ))
                             }),
+                        )
+                        .layout(Axis::Vertical)]),
+                ]),
+            SettingPage::new("Projects & Repos")
+                .icon(IconName::GitBranch)
+                .groups(vec![
+                    SettingGroup::new()
+                        .title("Tracked Multi-Repository Roots")
+                        .items(vec![SettingItem::new(
+                            "Registered Repositories",
+                            SettingField::render({
+                                let c = ctrl_ref;
+                                move |_, _, cx| {
+                                    let theme = cx.theme();
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .when(repos.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("No local repositories registered. Pass --workspace-root at launch."),
+                                            )
+                                        })
+                                        .children(repos.iter().cloned().map(|repo| {
+                                            let c_rm = c.clone();
+                                            let rid = repo.repository_id.clone();
+                                            h_flex()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.secondary)
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(Icon::new(IconName::Folder).xsmall())
+                                                        .child(
+                                                            v_flex()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .child(repo.label),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(
+                                                                            repo.path
+                                                                                .display()
+                                                                                .to_string(),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "repo-unreg-{}",
+                                                        repo.repository_id.as_str()
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Unregister")
+                                                    .on_click(move |_, _, cx| {
+                                                        let r = rid.clone();
+                                                        c_rm.update(cx, |ctrl, cx| {
+                                                            ctrl.unregister_workspace_repo(&r, cx);
+                                                        });
+                                                    }),
+                                                )
+                                        }))
+                                }
+                            }),
+                        )
+                        .layout(Axis::Vertical)
+                        .description(
+                            "Unregistering a repository removes it from Platinum's sidebar without deleting files on disk (PTD-017).",
                         )]),
+                ]),
+            SettingPage::new("Keybindings")
+                .icon(IconName::Keyboard)
+                .groups(vec![
+                    SettingGroup::new()
+                        .title("Global Native macOS Shortcuts")
+                        .items(vec![SettingItem::new(
+                            "Keyboard Reference",
+                            SettingField::render(move |_, _, cx| {
+                                let theme = cx.theme();
+                                let bindings = [
+                                    ("⌘K", "Open Command Palette"),
+                                    ("⌘N", "New Thread"),
+                                    ("⌘L", "Focus Prompt Composer"),
+                                    ("⌘B", "Toggle Left Sidebar"),
+                                    ("⌘J", "Toggle Persistent Terminal Drawer"),
+                                    ("⌘D", "Toggle Multi-Repo Git & Review Panel"),
+                                    ("⌘,", "Open Settings & Appearance"),
+                                    ("⇧⌘H", "Navigate to Home"),
+                                    ("⇧⌘T", "Switch Light / Dark Theme Live"),
+                                    ("Esc", "Close Palette / Stop Active Run"),
+                                ];
+                                v_flex().w_full().gap_1().children(bindings.into_iter().map(
+                                    |(key, desc)| {
+                                        h_flex()
+                                            .py_1()
+                                            .justify_between()
+                                            .items_center()
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .child(div().text_xs().child(desc))
+                                            .child(Kbd::label(key))
+                                    },
+                                ))
+                            }),
+                        )
+                        .layout(Axis::Vertical)]),
                 ]),
             SettingPage::new("Migration & Parity")
                 .icon(IconName::Info)
                 .groups(vec![
-                    SettingGroup::new().title("Layer 1 Status").items(vec![
+                    SettingGroup::new().title("Layer 1 Status & Data Safety").items(vec![
                         SettingItem::new(
                             "Legacy Browser Profile",
                             SettingField::render(move |_, _, _| {
@@ -392,7 +822,7 @@ impl SettingsView {
                             "T3 Layer 1 Parity Inventory",
                             SettingField::render(move |_, _, _| {
                                 div().text_xs().child(format!(
-                                    "{parity_count} T3 Code areas classified (Layer 2 Unity/Theo & Layer 3 Ladybird deferred)."
+                                    "{parity_count} T3 Code areas classified (Layer 2 Unity/Theo & Layer 3 Ladybird explicitly deferred)."
                                 ))
                             }),
                         ),

@@ -49,11 +49,16 @@ pub fn apply_appearance_to_theme(
             && let Ok(color) = try_parse_color(raw)
         {
             theme.colors.background = color;
+            theme.colors.sidebar = color;
+            theme.colors.title_bar = color;
+            theme.colors.popover = color;
         }
         if let Some(ref raw) = config.semantic_overrides.foreground
             && let Ok(color) = try_parse_color(raw)
         {
             theme.colors.foreground = color;
+            theme.colors.sidebar_foreground = color;
+            theme.colors.popover_foreground = color;
         }
         if let Some(ref raw) = config.semantic_overrides.primary
             && let Ok(color) = try_parse_color(raw)
@@ -65,11 +70,15 @@ pub fn apply_appearance_to_theme(
             && let Ok(color) = try_parse_color(raw)
         {
             theme.colors.accent = color;
+            theme.colors.secondary = color;
+            theme.colors.list_active = color;
         }
         if let Some(ref raw) = config.semantic_overrides.border
             && let Ok(color) = try_parse_color(raw)
         {
             theme.colors.border = color;
+            theme.colors.sidebar_border = color;
+            theme.colors.title_bar_border = color;
         }
     });
 }

@@ -6,6 +6,7 @@ actions!(
         Quit,
         NewThread,
         FocusComposer,
+        OpenCommandPalette,
         StopActiveRun,
         ToggleSidebar,
         ToggleTerminalPanel,
@@ -23,6 +24,7 @@ actions!(
 pub fn bind_keys_and_menus(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-k", OpenCommandPalette, None),
         KeyBinding::new("cmd-n", NewThread, None),
         KeyBinding::new("cmd-l", FocusComposer, None),
         KeyBinding::new("escape", StopActiveRun, Some("PlatinumWorkbench")),
@@ -40,6 +42,7 @@ pub fn bind_keys_and_menus(cx: &mut App) {
         Menu {
             name: "Platinum".into(),
             items: vec![
+                MenuItem::action("Command Palette…", OpenCommandPalette),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("Quit Platinum", Quit),

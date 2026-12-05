@@ -27,8 +27,9 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let command_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Run shell command in PTY…"));
+        let command_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Send command to persistent OS PTY…")
+        });
         let ctrl_for_input = controller.clone();
         let input_sub = cx.subscribe_in(
             &command_input,
@@ -79,16 +80,16 @@ impl Render for TerminalView {
         v_flex()
             .id("platinum-terminal-panel")
             .w_full()
-            .h(rems(16.0))
+            .h(rems(15.5))
             .min_h(rems(10.0))
             .border_t_1()
             .border_color(theme.border)
-            .bg(theme.background)
+            .bg(theme.sidebar)
             .text_color(theme.foreground)
             .child(
                 h_flex()
                     .px_3()
-                    .py_1()
+                    .py_1p5()
                     .gap_2()
                     .items_center()
                     .justify_between()
@@ -99,20 +100,22 @@ impl Render for TerminalView {
                             .gap_2()
                             .items_center()
                             .child(Icon::new(IconName::SquareTerminal).xsmall())
-                            .child(div().text_xs().font_semibold().child("Terminal"))
+                            .child(div().text_xs().font_semibold().child("Persistent Terminal"))
                             .when_some(snap.as_ref(), |el, s| {
                                 let status_tag = if s.alive {
-                                    Tag::success().xsmall().child("Running")
+                                    Tag::success().outline().xsmall().child("PTY Live")
                                 } else {
                                     Tag::secondary().xsmall().child("Exited")
                                 };
                                 el.child(status_tag).child(
-                                    div().text_xs().text_color(theme.muted_foreground).child(
-                                        format!(
-                                            "PID {} • {}×{} • epoch {}",
-                                            s.pid, s.rows, s.cols, s.epoch.0
-                                        ),
-                                    ),
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "pid {} · {}×{} · epoch {} · {} B",
+                                            s.pid, s.rows, s.cols, s.epoch.0, s.offset_end
+                                        )),
                                 )
                             }),
                     )
@@ -170,13 +173,14 @@ impl Render for TerminalView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_3()
+                    .bg(theme.background)
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
                     .child(SharedString::from(
                         snap.as_ref()
                             .map(|s| {
                                 if s.screen_text.trim().is_empty() {
-                                    "PTY ready. Enter a command below.".to_string()
+                                    "OS PTY attached. Enter a command below.".to_string()
                                 } else {
                                     s.screen_text.clone()
                                 }
@@ -189,8 +193,16 @@ impl Render for TerminalView {
                     .px_3()
                     .py_2()
                     .gap_2()
+                    .items_center()
                     .border_t_1()
                     .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child("$"),
+                    )
                     .child(
                         div()
                             .flex_1()
