@@ -1,31 +1,118 @@
-//! Entry point for Platinum Desktop 1.0 (browser-free native workbench).
+use std::path::PathBuf;
 
-use gpui_kit::{
-    AppContext as _, IntoElement, ParentElement as _, Render, Styled as _, Window, WindowOptions,
-    component::ActiveTheme as _, div,
-};
+use clap::Parser;
+use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use platinum_core::ids::EnvironmentId;
+use platinum_desktop::actions::bind_keys_and_menus;
+use platinum_desktop::{DesktopController, DesktopLaunchConfig, WorkbenchView};
+use tracing_subscriber::EnvFilter;
 
-struct BootstrapShell;
+#[derive(Debug, Parser)]
+#[command(
+    name = "platinum-desktop",
+    version,
+    about = "Native browser-free Platinum Desktop workbench for Theorem"
+)]
+struct Cli {
+    /// Directory for durable Platinum Desktop state (settings, appearance, onboarding, panels).
+    #[arg(long)]
+    profile_dir: Option<PathBuf>,
 
-impl Render for BootstrapShell {
-    fn render(&mut self, _: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .p_4()
-            .child("Platinum Desktop 1.0")
-    }
+    /// Optional legacy browser profile directory for read-only preference migration.
+    #[arg(long)]
+    legacy_profile_dir: Option<PathBuf>,
+
+    /// Optional Theorem HTTP base URL to connect on startup (e.g. http://127.0.0.1:4100).
+    #[arg(long)]
+    theorem_url: Option<String>,
+
+    /// Optional bearer token for the startup Theorem environment.
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Workspace repository roots to attach to the multi-repo Git & Review panel.
+    #[arg(long = "workspace-root")]
+    workspace_roots: Vec<PathBuf>,
+
+    /// Open the native window, verify mount, and exit cleanly after first frame.
+    #[arg(long)]
+    verify_window: bool,
+}
+
+fn default_profile_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("platinum-desktop")
 }
 
 fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let profile_dir = cli.profile_dir.unwrap_or_else(default_profile_dir);
+    let launch = DesktopLaunchConfig {
+        profile_dir,
+        legacy_profile_dir: cli.legacy_profile_dir,
+        workspace_roots: cli.workspace_roots,
+    };
+
+    let theorem_url = cli.theorem_url;
+    let token = cli.token;
+    let verify_window = cli.verify_window;
+
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| BootstrapShell)
+            bind_keys_and_menus(cx);
+
+            let controller = cx.new(|_| {
+                DesktopController::load(launch.clone()).expect("load platinum desktop stores")
+            });
+
+            if let Some(url) = theorem_url.clone() {
+                controller.update(cx, |ctrl, cx| {
+                    let _ = ctrl.connect_environment(
+                        EnvironmentId::new("local"),
+                        "Local Theorem",
+                        url,
+                        token.clone(),
+                        cx,
+                    );
+                });
+            }
+
+            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            };
+
+            let ctrl_for_window = controller.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| WorkbenchView::new(ctrl_for_window.clone(), window, cx))
             })
-            .expect("open Platinum Desktop window");
+            .expect("open platinum desktop window");
+
+            cx.activate(true);
+
+            if verify_window {
+                let obs = controller.read(cx).observe(cx);
+                println!(
+                    "{}",
+                    serde_json::to_string(&obs).expect("serialize window verification")
+                );
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
         });
 }

@@ -461,19 +461,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-compat"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3293517e7da05b02ea72ba703bf2acc2906a53b2addf2c08fb65de7a90530891"
-dependencies = [
- "futures-core",
- "futures-io",
- "once_cell",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "async-executor"
 version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5960,11 +5947,8 @@ name = "platinum-desktop"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "async-compat",
- "chrono",
  "clap",
  "dirs 6.0.0",
- "futures",
  "gpui-kit",
  "platinum-core",
  "platinum-theorem",
@@ -5974,7 +5958,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

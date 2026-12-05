@@ -1,1 +1,15 @@
-//! Native GPUI Kit 0.12.0 desktop workbench for Platinum on Theorem.
+//! Platinum Desktop 1.0 — browser-free native GPUI Kit 0.12.0 workbench for Theorem.
+
+pub mod actions;
+pub mod composer;
+pub mod controller;
+pub mod git_review_view;
+pub mod settings_view;
+pub mod sidebar;
+pub mod terminal_view;
+pub mod theme_bridge;
+pub mod thread_view;
+pub mod workbench;
+
+pub use controller::{ActiveSurface, DesktopController, DesktopLaunchConfig, WorkbenchObservation};
+pub use workbench::WorkbenchView;
