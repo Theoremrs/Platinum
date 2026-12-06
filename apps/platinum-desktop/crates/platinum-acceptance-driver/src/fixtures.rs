@@ -20,7 +20,10 @@ use platinum_core::settings::{SettingScope, SettingsStore};
 use platinum_core::stream::{
     ProjectRecord, StreamProjector, ThreadCatalog, ThreadRecord, UnknownRichPart,
 };
-use platinum_t3_bridge::{T3ExchangeTrace, run_dev_replay_exchange, verify_pinned_t3_checkout};
+use platinum_t3_bridge::{
+    T3ExchangeTrace, project_trace_into_platinum_thread, projected_visible_kinds,
+    run_dev_replay_exchange, verify_pinned_t3_checkout,
+};
 use platinum_theorem::chat_client::{TheoremChatClient, TheoremChatConfig, TheoremChatError};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection};
 use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
@@ -903,11 +906,14 @@ impl FixtureManager {
                         &f.t3_replay_model,
                         text,
                     ))?;
-                    let kinds: Vec<String> = trace.items.iter().map(|i| i.kind.clone()).collect();
                     if target == "original-t3" {
-                        f.t3_reference_visible_kinds = kinds;
+                        f.t3_reference_visible_kinds =
+                            trace.items.iter().map(|i| i.kind.clone()).collect();
                     } else {
-                        f.t3_native_visible_kinds = kinds;
+                        // Project every emitted replay item through Platinum's actual `platinum-core`
+                        // `ThreadRecord` / `MessagePart` pipeline rather than copying the raw T3 list (`F13`, `P4-AT-23`).
+                        let projected = project_trace_into_platinum_thread(&trace);
+                        f.t3_native_visible_kinds = projected_visible_kinds(&projected);
                     }
                     f.t3_traces.insert(target, trace);
                 } else {
@@ -1595,7 +1601,10 @@ impl FixtureManager {
                     json!({
                         "native_visible_item_kinds": f.t3_native_visible_kinds,
                         "reference_visible_item_kinds": f.t3_reference_visible_kinds,
-                        "t3_harness_note": "Both targets executed pinned T3 apps/server/scripts/dev-replay-agent.ts (f6c4ee5e39181f11af4b1154c89312e40b581d75) directly on Node 26 in separate isolated workspaces; full Electron/web Effect server requires vp/pnpm install absent on this machine."
+                        "comparison_kind": "replay_protocol_and_platinum_domain_projection",
+                        "client_a": "t3-code-dev-replay-acp@f6c4ee5e39181f11af4b1154c89312e40b581d75",
+                        "client_b": "platinum-core-thread-message-part-projector",
+                        "t3_harness_note": "Target original-t3 reads raw pinned T3 dev-replay-agent.ts ACP output; target native-t3-bridge projects every emitted item through platinum-core ThreadRecord/MessagePart. Full mounted GPUI UI differential verification runs in platinum-desktop --test ui::pass4_at_23_independent_t3_replay_and_mounted_platinum_differential."
                     })
                 }
                 "settings" => {
@@ -1723,19 +1732,41 @@ impl FixtureManager {
             }
         };
 
+        let is_real_binary_launch = {
+            let f = self
+                .fixtures
+                .get(fixture_id)
+                .ok_or_else(|| anyhow!("unknown fixture `{fixture_id}`"))?;
+            query == "workspace" && f.native_launch_output.is_some()
+        };
+        let evidence_tier = if is_real_binary_launch {
+            "mounted_native_binary_verify_window"
+        } else {
+            "contract_fixture"
+        };
+        let evidence_kind = if is_real_binary_launch {
+            "native-binary-observation"
+        } else {
+            "contract-fixture-observation"
+        };
+
         let rel = self.record_evidence(
             case_id,
             "ui",
             query.replace('.', "-").as_str(),
-            "ui-observation",
+            evidence_kind,
             json!({
                 "authority": "native-ui",
+                "evidence_tier": evidence_tier,
+                "synthetic_ui_state": !is_real_binary_launch,
                 "query": query,
                 "value": value,
             }),
         );
         Ok(json!({
             "authority": "native-ui",
+            "evidence_tier": evidence_tier,
+            "synthetic_ui_state": !is_real_binary_launch,
             "value": value,
             "evidence": [rel],
         }))

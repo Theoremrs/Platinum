@@ -121,6 +121,9 @@ fn build_hello(cfg: &DriverConfig) -> Result<Value> {
     Ok(json!({
         "protocol": PROTOCOL,
         "mode": "product",
+        "evidence_tier": "contract_fixture_with_real_owners",
+        "mounted_ui_verification_command": "cargo test --locked -p platinum-desktop --test ui",
+        "evidence_honesty_note": "Driver exercises real LocalTheoremServer, OS PTY, real Git, pinned T3 ACP replay, and --verify-window binary launch; synthetic FixtureState ui.observe entries are explicitly tagged contract_fixture and are not mounted GPUI UI evidence.",
         "candidate": {
             "repositories": repos,
             "build_sha256": build_sha256,

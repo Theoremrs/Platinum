@@ -221,6 +221,155 @@ pub fn visible_item_kinds(trace: &T3ExchangeTrace) -> Vec<String> {
     kinds
 }
 
+/// Project a T3 replay trace through Platinum's actual `platinum_core::stream` domain model
+/// (`ThreadRecord`, `ThreadMessage`, `MessagePart`) so differential verification compares
+/// Platinum's real domain projection against the raw T3 ACP trace (`P4-05`, `P4-AT-23`).
+pub fn project_trace_into_platinum_thread(
+    trace: &T3ExchangeTrace,
+) -> platinum_core::stream::ThreadRecord {
+    use platinum_core::ids::{EnvironmentId, MessageId, PartId, ProjectId, RequestId, ThreadId};
+    use platinum_core::stream::{
+        MessagePart, MessageRole, RequestDeliveryState, ThreadMessage, ThreadRecord,
+        UnknownRichPart,
+    };
+
+    let mut thread = ThreadRecord::new(
+        EnvironmentId::new("t3-differential"),
+        ProjectId::new("proj-oracle"),
+        ThreadId::new("thr-oracle"),
+        format!("T3 Oracle ({})", trace.replay_model),
+    );
+    let mut assistant_parts = Vec::new();
+    for (ix, item) in trace.items.iter().enumerate() {
+        match item.kind.as_str() {
+            "user_message" => {
+                thread.messages.push(ThreadMessage::new(
+                    MessageId::new(item.id.clone()),
+                    MessageRole::User,
+                    None,
+                    None,
+                    ix as i64,
+                    vec![MessagePart::Text {
+                        part_id: PartId::new(format!("p-user-{ix}")),
+                        text: item.text.clone().unwrap_or_default(),
+                    }],
+                ));
+            }
+            "assistant_message" => {
+                assistant_parts.push(MessagePart::Text {
+                    part_id: PartId::new(format!("p-text-{ix}")),
+                    text: item.text.clone().unwrap_or_default(),
+                });
+            }
+            "reasoning" => {
+                assistant_parts.push(MessagePart::Reasoning {
+                    part_id: PartId::new(format!("p-reason-{ix}")),
+                    summary: "Reasoning".into(),
+                    text: item.text.clone().unwrap_or_default(),
+                });
+            }
+            "tool_call" => {
+                assistant_parts.push(MessagePart::ToolActivity {
+                    part_id: PartId::new(format!("p-tool-{ix}")),
+                    tool_name: item.title.clone().unwrap_or_else(|| item.id.clone()),
+                    status: item.status.clone().unwrap_or_else(|| "completed".into()),
+                    detail: item.text.clone().unwrap_or_default(),
+                });
+            }
+            "plan" => {
+                assistant_parts.push(MessagePart::Plan {
+                    part_id: PartId::new(format!("p-plan-{ix}")),
+                    title: item.title.clone().unwrap_or_else(|| "Plan".into()),
+                    steps: Vec::new(),
+                });
+            }
+            "approval_request" => {
+                let status = item.status.clone().unwrap_or_else(|| "approved".into());
+                assistant_parts.push(MessagePart::Approval {
+                    part_id: PartId::new(format!("p-appr-{ix}")),
+                    request_id: RequestId::new(item.id.clone()),
+                    run_id: None,
+                    action_summary: item
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "Tool permission".into()),
+                    status: status.clone(),
+                    delivery: RequestDeliveryState::Acknowledged {
+                        outcome: status,
+                        receipt_seq: None,
+                    },
+                });
+            }
+            "user_input_request" => {
+                let ans = item.status.clone().unwrap_or_else(|| "answered".into());
+                assistant_parts.push(MessagePart::Question {
+                    part_id: PartId::new(format!("p-q-{ix}")),
+                    request_id: RequestId::new(item.id.clone()),
+                    run_id: None,
+                    prompt: item.title.clone().unwrap_or_else(|| "Question".into()),
+                    options: Vec::new(),
+                    answered: Some(ans.clone()),
+                    delivery: RequestDeliveryState::Acknowledged {
+                        outcome: ans,
+                        receipt_seq: None,
+                    },
+                });
+            }
+            other => {
+                assistant_parts.push(MessagePart::Unknown(UnknownRichPart {
+                    kind: other.to_string(),
+                    schema_version: 1,
+                    resource_ref: None,
+                    payload: serde_json::to_value(item).unwrap_or(Value::Null),
+                    extra: serde_json::Map::new(),
+                }));
+            }
+        }
+    }
+    if !assistant_parts.is_empty() {
+        thread.messages.push(ThreadMessage::new(
+            MessageId::new("msg-assistant-projected"),
+            MessageRole::Assistant,
+            None,
+            None,
+            trace.items.len() as i64,
+            assistant_parts,
+        ));
+    }
+    thread
+}
+
+/// Derive canonical visible item kinds from Platinum's projected `ThreadRecord` (`P4-AT-23`).
+pub fn projected_visible_kinds(thread: &platinum_core::stream::ThreadRecord) -> Vec<String> {
+    use platinum_core::stream::{MessagePart, MessageRole};
+
+    let mut kinds = Vec::new();
+    for msg in &thread.messages {
+        if msg.role == MessageRole::User {
+            kinds.push("user_message".to_string());
+            continue;
+        }
+        for part in &msg.parts {
+            let kind = match part {
+                MessagePart::Text { .. } => "assistant_message".to_string(),
+                MessagePart::Reasoning { .. } => "reasoning".to_string(),
+                MessagePart::ToolActivity { .. } => "tool_call".to_string(),
+                MessagePart::Plan { .. } => "plan".to_string(),
+                MessagePart::Approval { .. } => "approval_request".to_string(),
+                MessagePart::Question { .. } => "user_input_request".to_string(),
+                MessagePart::CommandActivity { .. } => "command".to_string(),
+                MessagePart::FileActivity { .. } => "file_edit".to_string(),
+                MessagePart::SubagentActivity { .. } => "subagent".to_string(),
+                MessagePart::Attachment { .. } => "attachment".to_string(),
+                MessagePart::ErrorNotice { .. } => "error".to_string(),
+                MessagePart::Unknown(u) => u.kind.clone(),
+            };
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
 /// Locate a pinned T3 checkout via explicit override or `PLATINUM_T3_ORACLE_REPO`.
 pub fn resolve_t3_repo_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(p) = explicit
