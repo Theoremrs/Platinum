@@ -11,16 +11,17 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, rems,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 
 use crate::controller::DesktopController;
 
 /// Multi-repository Code Review, Changed Files, Branch Switcher & Selective
-/// File/Hunk Commit surface (`PTD-017`, `PTD-020`, `PTD-021`, `P3-10`, `P3-AT-24`, `P3-AT-26`).
+/// File/Hunk Commit surface (`PTD-017`, `PTD-020`, `PTD-021`, `P3-10`, `P4-03`, `F12`).
 pub struct GitReviewView {
     controller: Entity<DesktopController>,
     commit_input: Entity<InputState>,
+    review_notes_expanded: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -47,6 +48,7 @@ impl GitReviewView {
         Self {
             controller,
             commit_input,
+            review_notes_expanded: false,
             _subscriptions: vec![commit_sub, ctrl_sub],
         }
     }
@@ -56,6 +58,7 @@ impl Render for GitReviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let d = ctrl.appearance.resolved_density();
         let repos = ctrl.workspace_repos.clone();
         let selected_repo = ctrl.selected_repo_id.clone();
         let expanded = ctrl.diff_panel_expanded;
@@ -112,7 +115,6 @@ impl Render for GitReviewView {
         let ctrl_expand = self.controller.clone();
         let ctrl_refresh = self.controller.clone();
         let ctrl_commit = self.controller.clone();
-        let ctrl_pr = self.controller.clone();
         let ctrl_close = self.controller.clone();
         let ctrl_branch = self.controller.clone();
         let selected_repo_for_commit = selected_repo.clone();
@@ -196,17 +198,9 @@ impl Render for GitReviewView {
                                 Button::new("platinum-git-pr")
                                     .xsmall()
                                     .ghost()
+                                    .disabled(true)
                                     .label("PR")
-                                    .tooltip("Publish pull request (requires host credentials)")
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_pr.update(cx, |ctrl, cx| {
-                                            ctrl.last_git_error = Some(
-                                                "Pull request publishing requires configured Git host credentials (not authorized in this environment)."
-                                                    .to_string(),
-                                            );
-                                            cx.notify();
-                                        });
-                                    }),
+                                    .tooltip("Pull request publishing is not yet implemented for this Git host"),
                             )
                             .child(
                                 Button::new("platinum-git-expand")
@@ -406,18 +400,17 @@ impl Render for GitReviewView {
                         .child(Alert::success("platinum-git-status", status)),
                 )
             })
-            // Inline hunk-selectable diff list
+            // Inline hunk-selectable diff list (flattened sections with left selection gutter, `P4-03`, `P4-AT-16`)
             .child(
                 v_flex()
                     .id("platinum-git-diff-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_3()
-                    .gap_3()
                     .when(hunks.is_empty(), |el| {
                         el.child(
                             div()
+                                .px_3()
                                 .py_6()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
@@ -447,20 +440,23 @@ impl Render for GitReviewView {
                             .collect();
 
                         v_flex()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if checked { theme.primary } else { theme.border })
-                            .overflow_hidden()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .border_l_2()
+                            .when(checked, |el| el.border_color(theme.primary))
                             .child(
                                 h_flex()
-                                    .px_3()
-                                    .py_2()
+                                    .min_h(px(d.row_height_px))
+                                    .px(px(d.row_inset_x_px + 2.0))
+                                    .py(px(d.row_inset_y_px))
                                     .gap_2()
                                     .items_center()
                                     .justify_between()
-                                    .bg(theme.secondary)
-                                    .border_b_1()
-                                    .border_color(theme.border)
+                                    .bg(if checked {
+                                        theme.list_active
+                                    } else {
+                                        theme.sidebar
+                                    })
                                     .child(
                                         h_flex()
                                             .min_w_0()
@@ -614,88 +610,100 @@ impl Render for GitReviewView {
                     }),
             )
             .when(!reviews.is_empty(), |el| {
+                let notes_expanded = self.review_notes_expanded;
+                let this_notes = cx.entity();
                 el.child(
                     v_flex()
                         .px_3()
-                        .py_2()
-                        .gap_1p5()
+                        .py_1p5()
+                        .gap_1()
                         .border_t_1()
                         .border_color(theme.border)
                         .bg(theme.background)
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(Icon::new(IconName::MessageSquare).xsmall())
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("Review notes ({})", reviews.len())),
-                                ),
+                            h_flex().items_center().justify_between().child(
+                                Button::new("platinum-git-toggle-notes")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(if notes_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .label(format!("Review notes ({})", reviews.len()))
+                                    .on_click(move |_, _, cx| {
+                                        this_notes.update(cx, |v, cx| {
+                                            v.review_notes_expanded = !v.review_notes_expanded;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
                         )
-                        .children(reviews.into_iter().map(|draft| {
-                            let ctrl_reanchor = self.controller.clone();
-                            let draft_id = draft.draft_id.clone();
-                            h_flex()
-                                .px_2p5()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.secondary)
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .truncate()
-                                                .child(format!("{}:{}", draft.path, draft.line)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .truncate()
-                                                .child(draft.body),
-                                        ),
-                                )
-                                .when(draft.stale, |row| {
-                                    row.child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .gap_1()
+                        .when(notes_expanded, |col| {
+                            col.children(reviews.into_iter().map(|draft| {
+                                let ctrl_reanchor = self.controller.clone();
+                                let draft_id = draft.draft_id.clone();
+                                h_flex()
+                                    .min_h(px(d.row_height_px))
+                                    .px(px(d.row_inset_x_px))
+                                    .py(px(d.row_inset_y_px))
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .flex_1()
                                             .child(
-                                                Tag::warning()
-                                                    .outline()
-                                                    .xsmall()
-                                                    .child("Line moved"),
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "{}:{}",
+                                                        draft.path, draft.line
+                                                    )),
                                             )
                                             .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "reanchor-{}",
-                                                    draft.draft_id
-                                                )))
-                                                .xsmall()
-                                                .outline()
-                                                .label("Re-anchor")
-                                                .on_click(move |_, _, cx| {
-                                                    let id = draft_id.clone();
-                                                    ctrl_reanchor.update(cx, |ctrl, cx| {
-                                                        ctrl.reanchor_review_draft(&id, cx);
-                                                    });
-                                                }),
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(draft.body),
                                             ),
                                     )
-                                })
-                        })),
+                                    .when(draft.stale, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .child(
+                                                    Tag::warning()
+                                                        .outline()
+                                                        .xsmall()
+                                                        .child("Line moved"),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "reanchor-{}",
+                                                        draft.draft_id
+                                                    )))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Re-anchor")
+                                                    .on_click(move |_, _, cx| {
+                                                        let id = draft_id.clone();
+                                                        ctrl_reanchor.update(cx, |ctrl, cx| {
+                                                            ctrl.reanchor_review_draft(&id, cx);
+                                                        });
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                            }))
+                        }),
                 )
             })
     }

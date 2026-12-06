@@ -354,7 +354,6 @@ impl Render for WorkbenchView {
         let files_open = ctrl.files_panel_open && active_surface != ActiveSurface::Settings;
         let palette_open = ctrl.command_palette_open;
         let notifications_open = ctrl.notifications_open;
-        let is_dark = ctrl.appearance.active().mode == AppearanceMode::Dark;
 
         let active_account = ctrl.active_account_id();
         let unread_notifications = ctrl.notifications.unread_count(active_account.as_ref());
@@ -385,10 +384,7 @@ impl Render for WorkbenchView {
         let ctrl_files = self.controller.clone();
         let ctrl_term = self.controller.clone();
         let ctrl_diff = self.controller.clone();
-        let ctrl_devices = self.controller.clone();
         let ctrl_notifs = self.controller.clone();
-        let ctrl_theme = self.controller.clone();
-        let ctrl_settings = self.controller.clone();
         let ctrl_notifs_close = self.controller.clone();
 
         let primary_content = match active_surface {
@@ -695,28 +691,6 @@ impl Render for WorkbenchView {
                                         }),
                                 )
                                 .child(
-                                    Button::new("platinum-tb-devices")
-                                        .small()
-                                        .when(active_surface == ActiveSurface::Devices, |b| {
-                                            b.secondary()
-                                        })
-                                        .when(active_surface != ActiveSurface::Devices, |b| {
-                                            b.ghost()
-                                        })
-                                        .icon(app_icon_name(AppIcon::Devices))
-                                        .accessibility_label("Devices & Runtimes")
-                                        .tooltip_with_action(
-                                            "Devices & Runtimes",
-                                            &OpenDevices,
-                                            None,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_devices.update(cx, |ctrl, cx| {
-                                                ctrl.open_devices_for_environment(None, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
                                     div()
                                         .relative()
                                         .child(
@@ -751,61 +725,6 @@ impl Render for WorkbenchView {
                                                     .rounded_full()
                                                     .bg(theme.primary),
                                             )
-                                        }),
-                                )
-                                .child(
-                                    Button::new("platinum-tb-theme")
-                                        .small()
-                                        .ghost()
-                                        .icon(app_icon_name(if is_dark {
-                                            AppIcon::ThemeLight
-                                        } else {
-                                            AppIcon::ThemeDark
-                                        }))
-                                        .accessibility_label(if is_dark {
-                                            "Switch to Light Theme"
-                                        } else {
-                                            "Switch to Dark Theme"
-                                        })
-                                        .tooltip_with_action(
-                                            if is_dark {
-                                                "Switch to Light Theme"
-                                            } else {
-                                                "Switch to Dark Theme"
-                                            },
-                                            &ToggleThemeMode,
-                                            None,
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            ctrl_theme.update(cx, |ctrl, cx| {
-                                                let next = match ctrl.appearance.active().mode {
-                                                    AppearanceMode::Dark => AppearanceMode::Light,
-                                                    AppearanceMode::Light
-                                                    | AppearanceMode::System => {
-                                                        AppearanceMode::Dark
-                                                    }
-                                                };
-                                                let _ = ctrl.set_theme_mode(next, Some(window), cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("platinum-tb-settings")
-                                        .small()
-                                        .when(active_surface == ActiveSurface::Settings, |b| {
-                                            b.secondary()
-                                        })
-                                        .when(active_surface != ActiveSurface::Settings, |b| {
-                                            b.ghost()
-                                        })
-                                        .icon(app_icon_name(AppIcon::Settings))
-                                        .accessibility_label("Settings")
-                                        .tooltip_with_action("Settings", &OpenSettings, None)
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_settings.update(cx, |ctrl, cx| {
-                                                ctrl.active_surface = ActiveSurface::Settings;
-                                                cx.notify();
-                                            });
                                         }),
                                 ),
                         ),

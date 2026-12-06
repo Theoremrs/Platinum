@@ -366,12 +366,36 @@ impl Render for TopologyCanvasView {
             })
             .collect();
 
+        // Declutter midpoint pills (`P4-03`): show transport routes & peer links (plus any
+        // currently selected structural edge) and stagger colliding pills so labels never overlap!
+        let mut placed_pills: Vec<WorldPoint> = Vec::new();
         let edge_pills: Vec<(String, WorldPoint, String, Hsla, bool)> = edge_visuals
             .iter()
+            .filter(|ev| {
+                ev.selected
+                    || matches!(
+                        edge_by_id.get(ev.geom.edge_id.as_str()).map(|e| &e.kind),
+                        Some(
+                            TopologyEdgeKind::ClientRoute { .. }
+                                | TopologyEdgeKind::PeerLink { .. }
+                        )
+                    )
+            })
             .map(|ev| {
+                let mut pt = layout_state.world_to_screen(ev.geom.midpoint);
+                let mut attempts = 0;
+                while placed_pills
+                    .iter()
+                    .any(|p| (p.x - pt.x).abs() < 92.0 && (p.y - pt.y).abs() < 26.0)
+                    && attempts < 8
+                {
+                    pt.y += 26.0;
+                    attempts += 1;
+                }
+                placed_pills.push(pt);
                 (
                     ev.geom.edge_id.clone(),
-                    layout_state.world_to_screen(ev.geom.midpoint),
+                    pt,
                     ev.geom.pill_label.clone(),
                     ev.color,
                     ev.selected,

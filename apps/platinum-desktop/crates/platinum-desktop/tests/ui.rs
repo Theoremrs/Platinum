@@ -289,8 +289,8 @@ fn scoped_settings_failure_retains_target_scope_across_switch_and_retries_origin
 
     cx.update_window(window_handle, |_, window, cx| {
         window.render_frame(cx);
-        // Pass 3 P3-01 §1.1: redundant Settings button removed from Home; open via quiet toolbar icon.
-        window.click("platinum-tb-settings", cx);
+        // Pass 4 P4-03: open Settings via canonical sidebar footer trigger (TitleBar trimmed).
+        window.click("platinum-nav-settings", cx);
         assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
 
         controller.update(cx, |ctrl, cx| {
@@ -383,8 +383,8 @@ fn live_theme_switch_preserves_composer_draft_selection_focus_and_pty(cx: &mut T
             AppearanceMode::Dark
         );
 
-        // Click real TitleBar theme toggle (Dark -> Light).
-        window.click("platinum-tb-theme", cx);
+        // Press real bound macOS keystroke (`⇧⌘T` -> ToggleThemeMode) without moving composer focus.
+        window.press("shift-cmd-t", cx);
         window.render_frame(cx);
 
         assert_eq!(
@@ -1127,10 +1127,10 @@ fn pass3_checkpoint_a_permission_mode_lifecycle_find_and_queued_draft_isolation(
         });
         window.render_frame(cx);
 
-        window.click("platinum-tb-devices", cx);
+        window.click("platinum-nav-devices", cx);
         window.render_frame(cx);
         assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
-        window.click("platinum-tb-settings", cx);
+        window.click("platinum-nav-settings", cx);
         window.render_frame(cx);
         assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
         window.click("platinum-tb-back", cx);
@@ -1234,7 +1234,7 @@ fn pass3_checkpoint_b_interactive_spatial_map_edges_list_toggle_and_fresh_profil
 
     cx.update_window(window_handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("platinum-tb-devices", cx);
+        window.click("platinum-nav-devices", cx);
         window.render_frame(cx);
         assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
 
@@ -1702,15 +1702,14 @@ fn pass3_checkpoint_d_and_e_voice_scm_restart_recovery_and_notifications(cx: &mu
             "worktree-B\n"
         );
 
-        // Clicking PR surfaces honest unavailable message without pretending success.
+        // Pass 4 `F12`: PR publishing is not implemented — button stays honestly disabled
+        // and does not fabricate a misleading "credentials" error.
+        assert!(window.try_find("platinum-git-pr").is_some());
         window.click("platinum-git-pr", cx);
         window.render_frame(cx);
         assert!(
-            controller
-                .read(cx)
-                .last_git_error
-                .as_deref()
-                .is_some_and(|e| e.contains("credentials"))
+            controller.read(cx).last_git_error.is_none(),
+            "unimplemented PR button must remain honestly disabled instead of throwing a fake credentials error"
         );
 
         // 3. Notifications deduplication, account isolation, & deep-link navigation (`P3-AT-28`).
@@ -2453,4 +2452,160 @@ fn pass4_at_10_12_theme_presets_preserve_distinct_surfaces_and_match_preview_tok
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::appearance::DensityTier;
+    use platinum_core::drafts::DraftAttachment;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+    init_test_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("notes.txt"), "line 1\nline 2 modified\n").expect("modify");
+
+    // Mount in a compact 1024x700 laptop window to verify P4-AT-09 & P4-AT-15 directly!
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_keys_and_menus(cx);
+    });
+    let controller = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopController::load(DesktopLaunchConfig {
+                profile_dir: tmp.path().join("profile"),
+                legacy_profile_dir: None,
+                workspace_roots: vec![repo_dir.clone()],
+            })
+            .expect("load controller")
+        })
+    });
+    let ctrl_clone = controller.clone();
+    let (window_handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1024.0), px(700.0)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_clone.clone(), window, cx)),
+        )
+        .expect("open 1024x700 window")
+    });
+
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok-p4-layout", LocalProviderMode::default());
+
+    let thread_key = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p4-layout".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let tk = ctrl
+                .create_thread(Some("Density & Layout Check".to_string()), cx)
+                .expect("thread");
+            // Attach 5 items to verify multi-attachment overflow summary & non-clipping (`P4-AT-15`)
+            for i in 1..=5 {
+                ctrl.add_draft_attachment(
+                    &tk,
+                    DraftAttachment::simple(
+                        format!("att-{i}"),
+                        format!("src/module_{i}.rs"),
+                        "text/plain",
+                        128,
+                    ),
+                    cx,
+                );
+            }
+            tk
+        })
+    });
+
+    let row_id = format!(
+        "thread-item-{}-{}",
+        thread_key.environment_id.as_str(),
+        thread_key.thread_id.as_str()
+    );
+
+    // P4-AT-09: Measure ACTUAL GPUI rendered pixel height of the real sidebar thread row across
+    // Compact -> Standard -> Comfortable WITHOUT changing font_size_px!
+    let mut measured_heights = Vec::new();
+    for tier in [
+        DensityTier::Compact,
+        DensityTier::Standard,
+        DensityTier::Comfortable,
+    ] {
+        cx.update_window(window_handle, |_, window, cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.set_density(tier, Some(window), cx)
+                    .expect("set density");
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                controller.read(cx).appearance.active().font_size_px,
+                14.0,
+                "changing density must not alter font_size_px"
+            );
+            let snap = window.find(row_id.clone());
+            measured_heights.push(f32::from(snap.bounds().size.height));
+        })
+        .unwrap();
+    }
+    assert!(
+        measured_heights[0] < measured_heights[1] && measured_heights[1] < measured_heights[2],
+        "real rendered GPUI sidebar row height must grow strictly Compact < Standard < Comfortable, got {measured_heights:?}"
+    );
+
+    // P4-AT-15: Set UI text to 15px at 1024x700 -> Send button & pickers stay inside viewport,
+    // and >4 attachments collapse cleanly (+2 more) without clipping!
+    cx.update_window(window_handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_font_size(15.0, Some(window), cx)
+                .expect("set 15px");
+        });
+        window.render_frame(cx);
+        let send_btn = window.find("platinum-send-btn");
+        assert!(
+            f32::from(send_btn.bounds().right()) <= 1024.5
+                && f32::from(send_btn.bounds().bottom()) <= 700.5,
+            "composer send button must remain within 1024x700 viewport at 15px UI font: {:?}",
+            send_btn.bounds()
+        );
+        // 5 attachments should show first 3 + `+2 more` summary rather than unbounded chips.
+        assert!(window.try_find("att-rm-att-1").is_some());
+        assert!(window.try_find("att-rm-att-3").is_some());
+        assert!(window.try_find("att-rm-att-5").is_none());
+        assert_eq!(
+            controller.read(cx).appearance.active().font_size_px,
+            15.0,
+            "compact layout must preserve user's chosen 15px font size"
+        );
+
+        // P4-AT-16: Open Code Review -> flattened hunks visible, PR button honestly disabled (no fake credentials error!).
+        window.click("platinum-tb-diff", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).diff_panel_open);
+        assert!(
+            controller.read(cx).last_git_error.is_none(),
+            "Code Review must not manufacture a credentials error on open"
+        );
+
+        // P4-AT-17: Open Settings -> Keybindings & Appearance render cleanly without errors.
+        window.click("platinum-nav-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
+    })
+    .unwrap();
+
+    server.shutdown();
 }

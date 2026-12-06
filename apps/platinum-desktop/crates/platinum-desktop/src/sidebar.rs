@@ -546,6 +546,7 @@ fn render_thread_row(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let d = controller.read(cx).appearance.resolved_density();
     let is_active = active_thread == Some(&thread.key);
     let key_for_select = thread.key.clone();
     let ctrl_select = controller.clone();
@@ -563,62 +564,67 @@ fn render_thread_row(
         _ => None,
     };
 
-    h_flex()
-        .id(SharedString::from(format!(
-            "thread-item-{}-{}",
-            thread.key.environment_id.as_str(),
-            thread.key.thread_id.as_str()
-        )))
-        .px_2()
-        .py_1p5()
-        .gap_2()
-        .rounded_md()
-        .items_center()
-        .justify_between()
-        .cursor_pointer()
-        .when(is_active, |el| el.bg(theme.list_active))
-        .on_click(move |_, _, cx| {
-            let key = key_for_select.clone();
-            ctrl_select.update(cx, |ctrl, cx| ctrl.select_thread(key, cx));
-        })
-        .child(
-            v_flex()
-                .min_w_0()
-                .flex_1()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_1p5()
-                        .items_center()
-                        .when(thread.pinned, |row| {
-                            row.child(app_icon(AppIcon::Pin).xsmall())
-                        })
-                        .child(
+    Button::new(SharedString::from(format!(
+        "thread-item-{}-{}",
+        thread.key.environment_id.as_str(),
+        thread.key.thread_id.as_str()
+    )))
+    .w_full()
+    .h(px(d.row_height_px))
+    .px(px(d.row_inset_x_px))
+    .rounded(px(d.radius_sm_px))
+    .justify_start()
+    .when(is_active, |b| b.secondary())
+    .when(!is_active, |b| b.ghost())
+    .on_click(move |_, _, cx| {
+        let key = key_for_select.clone();
+        ctrl_select.update(cx, |ctrl, cx| ctrl.select_thread(key, cx));
+    })
+    .child(
+        h_flex()
+            .w_full()
+            .gap(px(d.control_gap_px))
+            .items_center()
+            .justify_between()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .when(thread.pinned, |row| {
+                                row.child(app_icon(AppIcon::Pin).xsmall())
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .when(is_active, |d| d.font_medium())
+                                    .truncate()
+                                    .child(thread.title.clone()),
+                            ),
+                    )
+                    .when(show_env_meta, |col| {
+                        col.child(
                             div()
                                 .text_xs()
-                                .when(is_active, |d| d.font_medium())
+                                .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(thread.title.clone()),
-                        ),
-                )
-                .when(show_env_meta, |col| {
-                    col.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(env_name),
-                    )
-                }),
-        )
-        .when_some(phase_badge, |el, (badge, warn, danger)| {
-            el.child(if danger {
-                Tag::danger().outline().xsmall().child(badge)
-            } else if warn {
-                Tag::warning().outline().xsmall().child(badge)
-            } else {
-                Tag::info().outline().xsmall().child(badge)
-            })
-        })
+                                .child(env_name),
+                        )
+                    }),
+            )
+            .when_some(phase_badge, |el, (badge, warn, danger)| {
+                el.child(if danger {
+                    Tag::danger().outline().xsmall().child(badge)
+                } else if warn {
+                    Tag::warning().outline().xsmall().child(badge)
+                } else {
+                    Tag::info().outline().xsmall().child(badge)
+                })
+            }),
+    )
 }

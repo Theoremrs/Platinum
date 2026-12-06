@@ -6,7 +6,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, rems,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::EnvironmentId;
 use platinum_core::topology::{
@@ -436,15 +436,17 @@ fn render_accessible_list(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let d = controller.read(cx).appearance.resolved_density();
     v_flex()
         .id("platinum-devices-list")
         .size_full()
         .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
-        .gap_3()
+        .gap(px(d.control_gap_px))
         .child(
             div()
+                .pb_1()
                 .text_xs()
                 .font_semibold()
                 .text_color(theme.muted_foreground)
@@ -455,49 +457,59 @@ fn render_accessible_list(
             let is_active = active_env.is_some() && node.environment_id.as_ref() == active_env;
             let nid = node.id.clone();
             let c = controller.clone();
-            Button::new(SharedString::from(format!(
-                "topo-list-node-{}",
-                node.id.as_str()
-            )))
-            .w_full()
-            .h_auto()
-            .justify_start()
-            .when(is_sel, |b| b.secondary())
-            .when(!is_sel, |b| b.ghost())
-            .on_click(move |_, _, cx| {
-                let id = nid.clone();
-                c.update(cx, |ctrl, cx| ctrl.select_topology_node(id, cx));
-            })
-            .child(
-                h_flex()
-                    .w_full()
-                    .py_1()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(div().text_xs().font_semibold().child(node.label.clone()))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "topo-list-node-{}",
+                    node.id.as_str()
+                )))
+                .w_full()
+                .min_h(px(d.row_height_px))
+                .px(px(d.row_inset_x_px))
+                .py(px(d.row_inset_y_px))
+                .border_b_1()
+                .border_color(theme.border)
+                .when(is_sel, |row| row.bg(theme.list_active))
+                .hover(|s| s.bg(theme.list_hover))
+                .cursor_pointer()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .on_click(move |_, _, cx| {
+                    let id = nid.clone();
+                    c.update(cx, |ctrl, cx| ctrl.select_topology_node(id, cx));
+                })
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_0p5()
+                        .child(div().text_xs().font_semibold().child(node.label.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
                                     "{} · {}",
                                     node.kind.category_label(),
                                     node.observation.short_label()
-                                ),
-                            )),
+                                )),
+                        ),
+                )
+                .when(is_active, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.primary)
+                            .child("Default target"),
                     )
-                    .when(is_active, |row| {
-                        row.child(Tag::info().outline().xsmall().child("Active target"))
-                    }),
-            )
+                })
         }))
         .when(!edges.is_empty(), |el| {
             el.child(
                 div()
-                    .pt_2()
+                    .pt(px(d.section_gap_px * 0.6))
+                    .pb_1()
                     .text_xs()
                     .font_semibold()
                     .text_color(theme.muted_foreground)
@@ -520,15 +532,14 @@ fn render_accessible_list(
                 h_flex()
                     .id(SharedString::from(format!("topo-list-edge-{}", edge.id)))
                     .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if is_sel { theme.primary } else { theme.border })
-                    .bg(if is_sel {
-                        theme.list_active
-                    } else {
-                        theme.background
+                    .min_h(px(d.row_height_px))
+                    .px(px(d.row_inset_x_px))
+                    .py(px(d.row_inset_y_px))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .border_l_2()
+                    .when(is_sel, |row| {
+                        row.border_color(theme.primary).bg(theme.list_active)
                     })
                     .hover(|s| s.bg(theme.list_hover))
                     .cursor_pointer()

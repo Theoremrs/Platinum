@@ -4430,11 +4430,6 @@ impl DesktopController {
             context_binding: Some(binding),
         };
         self.drafts.add_attachment(&target, attachment.clone());
-        self.last_notice = Some(format!(
-            "Attached {} ({}) to thread.",
-            relative_path,
-            mode.short_label()
-        ));
         cx.notify();
         Ok(attachment)
     }

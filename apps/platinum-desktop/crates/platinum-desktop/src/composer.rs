@@ -354,6 +354,7 @@ impl Render for ComposerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let d = ctrl.appearance.resolved_density();
         let active_thread = ctrl.active_thread.clone();
         let active_rec = ctrl.active_thread_record().cloned();
         let is_archived = active_rec.as_ref().is_some_and(|t| !t.accepts_new_sends());
@@ -452,8 +453,8 @@ impl Render for ComposerView {
             .id("platinum-composer")
             .key_context("PlatinumComposer")
             .w_full()
-            .px_4()
-            .pb_3()
+            .px(px(d.page_inset_x_px))
+            .pb(px(d.composer_inset_y_px + 2.0))
             .pt_1()
             .bg(theme.background)
             .child(
@@ -461,12 +462,12 @@ impl Render for ComposerView {
                     .w_full()
                     .max_w(rems(48.0))
                     .mx_auto()
-                    .px_3p5()
-                    .py_3()
-                    .gap_2()
-                    .rounded_xl()
+                    .px(px(d.composer_inset_x_px))
+                    .py(px(d.composer_inset_y_px))
+                    .gap(px(d.control_gap_px))
+                    .rounded(px(d.radius_lg_px))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.input)
                     .bg(theme.secondary)
                     .when(is_archived, |el| {
                         el.child(
@@ -675,53 +676,77 @@ impl Render for ComposerView {
                         )
                     })
                     .when(!attachments.is_empty(), |el| {
-                        el.child(h_flex().gap_1p5().flex_wrap().children(
-                            attachments.into_iter().map(|att| {
-                                let att_id = att.attachment_id.clone();
-                                let c_rm = self.controller.clone();
-                                let t_rm = thread_for_chips.clone();
-                                let mode_badge = att
-                                    .context_binding
-                                    .as_ref()
-                                    .map(|b| b.mode.short_label());
-                                let label = if let Some(badge) = mode_badge {
-                                    format!("{} · {badge}", att.file_name)
-                                } else {
-                                    att.file_name.clone()
-                                };
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.background)
-                                    .child(div().text_xs().child(SharedString::from(label)))
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "att-rm-{att_id}"
-                                        )))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(app_icon_name(AppIcon::Close))
-                                        .accessibility_label(format!(
-                                            "Remove attachment {}",
-                                            att.file_name
-                                        ))
-                                        .tooltip("Remove from prompt (keeps source file)")
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ref k) = t_rm {
-                                                let key = k.clone();
-                                                c_rm.update(cx, |ctrl, cx| {
-                                                    ctrl.remove_draft_attachment(&key, &att_id, cx);
-                                                });
-                                            }
-                                        }),
+                        // Flattened attachment tokens inside the single composer boundary (`F04`, `P4-AT-14`, `P4-AT-15`)
+                        let total_att = attachments.len();
+                        let shown = if total_att > 4 { 3 } else { total_att };
+                        let hidden_count = total_att.saturating_sub(shown);
+                        el.child(
+                            h_flex()
+                                .pb_1()
+                                .gap_2()
+                                .flex_wrap()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .children(attachments.into_iter().take(shown).map(|att| {
+                                    let att_id = att.attachment_id.clone();
+                                    let c_rm = self.controller.clone();
+                                    let t_rm = thread_for_chips.clone();
+                                    let mode_badge = att
+                                        .context_binding
+                                        .as_ref()
+                                        .map(|b| b.mode.short_label());
+                                    let label = if let Some(badge) = mode_badge {
+                                        format!("{} · {badge}", att.file_name)
+                                    } else {
+                                        att.file_name.clone()
+                                    };
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(d.radius_sm_px))
+                                        .bg(theme.list_active)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(SharedString::from(label)),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "att-rm-{att_id}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(app_icon_name(AppIcon::Close))
+                                            .accessibility_label(format!(
+                                                "Remove attachment {}",
+                                                att.file_name
+                                            ))
+                                            .tooltip("Remove from prompt (keeps source file)")
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(ref k) = t_rm {
+                                                    let key = k.clone();
+                                                    c_rm.update(cx, |ctrl, cx| {
+                                                        ctrl.remove_draft_attachment(
+                                                            &key, &att_id, cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                        )
+                                }))
+                                .when(hidden_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("+{hidden_count} more")),
                                     )
-                            }),
-                        ))
+                                }),
+                        )
                     })
                     .when(speech_capturing && !speech_preview.is_empty(), |el| {
                         el.child(
@@ -742,7 +767,8 @@ impl Render for ComposerView {
                             .pt_1p5()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .flex_wrap()
+                            .gap(px(d.control_gap_px))
                             .child(
                                 // Left pickers: Model (+ account), Effort, Permission Mode, Runtime, Attach
                                 h_flex()

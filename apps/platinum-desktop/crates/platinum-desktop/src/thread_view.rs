@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, rems,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::{EnvironmentId, RequestId, RunId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
@@ -116,6 +116,7 @@ impl ThreadWorkspaceView {
     fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let d = ctrl.appearance.resolved_density();
         let onboarding_done = ctrl.onboarding.record().completed;
         let last_error = ctrl.last_error.clone();
 
@@ -207,9 +208,9 @@ impl ThreadWorkspaceView {
                     .w_full()
                     .max_w(rems(50.0))
                     .mx_auto()
-                    .px_6()
-                    .py_8()
-                    .gap_6()
+                    .px(px(d.page_inset_x_px + 6.0))
+                    .py(px(d.section_gap_px + 8.0))
+                    .gap(px(d.section_gap_px))
                     .child(
                         // Calm work-first header: no redundant Settings trigger or helper prose
                         h_flex()
@@ -475,14 +476,16 @@ impl ThreadWorkspaceView {
                                             "home-recent-{}",
                                             t.key.thread_id.as_str()
                                         )))
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_md()
+                                        .min_h(px(d.row_height_px))
+                                        .px(px(d.row_inset_x_px))
+                                        .py(px(d.row_inset_y_px))
+                                        .border_b_1()
+                                        .border_color(theme.border)
                                         .items_center()
                                         .justify_between()
-                                        .gap_3()
+                                        .gap(px(d.control_gap_px + 4.0))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(theme.secondary))
+                                        .hover(|s| s.bg(theme.list_hover))
                                         .on_click(move |_, _, cx| {
                                             let k = key.clone();
                                             ctrl_open.update(cx, |ctrl, cx| {
@@ -550,7 +553,7 @@ impl ThreadWorkspaceView {
                                                 }),
                                         ),
                                 )
-                                .child(h_flex().gap_2().flex_wrap().children(
+                                .child(v_flex().children(
                                     device_summaries.into_iter().map(
                                         |(nid, label, cat, status, degraded)| {
                                             let ctrl_sel = self.controller.clone();
@@ -560,15 +563,16 @@ impl ThreadWorkspaceView {
                                                     "home-dev-{}",
                                                     nid.as_str()
                                                 )))
-                                                .px_3()
-                                                .py_2()
-                                                .gap_2()
-                                                .rounded_md()
-                                                .border_1()
+                                                .min_h(px(d.row_height_px))
+                                                .px(px(d.row_inset_x_px))
+                                                .py(px(d.row_inset_y_px))
+                                                .gap(px(d.control_gap_px + 4.0))
+                                                .border_b_1()
                                                 .border_color(theme.border)
-                                                .bg(theme.secondary)
                                                 .items_center()
+                                                .justify_between()
                                                 .cursor_pointer()
+                                                .hover(|s| s.bg(theme.list_hover))
                                                 .on_click(move |_, _, cx| {
                                                     let target = node_id.clone();
                                                     ctrl_sel.update(cx, |ctrl, cx| {
@@ -578,8 +582,10 @@ impl ThreadWorkspaceView {
                                                     });
                                                 })
                                                 .child(
-                                                    v_flex()
-                                                        .gap_0p5()
+                                                    h_flex()
+                                                        .min_w_0()
+                                                        .gap_2()
+                                                        .items_center()
                                                         .child(
                                                             div()
                                                                 .text_xs()
@@ -595,9 +601,10 @@ impl ThreadWorkspaceView {
                                                 )
                                                 .when(degraded, |row| {
                                                     row.child(
-                                                        Tag::warning()
-                                                            .outline()
-                                                            .xsmall()
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.warning)
                                                             .child("Attention"),
                                                     )
                                                 })
@@ -612,6 +619,7 @@ impl ThreadWorkspaceView {
     fn render_onboarding(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let d = ctrl.appearance.resolved_density();
         let rec = ctrl.onboarding.record();
         let step = rec.current_step;
         let auth_state = ctrl.auth_state.clone();
@@ -624,7 +632,7 @@ impl ThreadWorkspaceView {
         v_flex()
             .id("platinum-onboarding")
             .size_full()
-            .p_6()
+            .p(px(d.page_inset_x_px + 6.0))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
@@ -779,6 +787,7 @@ impl ThreadWorkspaceView {
     fn render_thread(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let d = ctrl.appearance.resolved_density();
         let Some(thread) = ctrl.active_thread_record().cloned() else {
             return v_flex()
                 .size_full()
@@ -1036,11 +1045,40 @@ impl ThreadWorkspaceView {
                 )
             })
             .when_some(last_notice, |el, note| {
+                let ctrl_dismiss = self.controller.clone();
                 el.child(
-                    div()
-                        .px_4()
-                        .pt_2()
-                        .child(Alert::info("platinum-thread-notice", note)),
+                    h_flex()
+                        .id("platinum-thread-notice")
+                        .px(px(d.page_inset_x_px))
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(note),
+                        )
+                        .child(
+                            Button::new("platinum-thread-notice-dismiss")
+                                .xsmall()
+                                .ghost()
+                                .icon(app_icon_name(AppIcon::Close))
+                                .accessibility_label("Dismiss notice")
+                                .on_click(move |_, _, cx| {
+                                    ctrl_dismiss.update(cx, |ctrl, cx| {
+                                        ctrl.last_notice = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 )
             })
             .child(
@@ -1049,8 +1087,8 @@ impl ThreadWorkspaceView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .px_4()
-                    .py_2()
+                    .px(px(d.page_inset_x_px))
+                    .py(px(d.control_gap_px))
                     .child(MessageScroller::new(
                         "platinum-thread-messages",
                         self.scroller.clone(),
@@ -1209,6 +1247,7 @@ fn render_message_part(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let d = controller.read(cx).appearance.resolved_density();
     let part_key = format!("part-{msg_ix}-{part_ix}");
     let is_expanded = expanded_parts.contains(&part_key);
 
@@ -1748,11 +1787,9 @@ fn render_message_part(
                     "approval-pending-{msg_ix}-{part_ix}"
                 )))
                 .my_1()
-                .pl_3p5()
-                .pr_3()
-                .py_3()
-                .gap_2()
-                .rounded_lg()
+                .p(px(d.decision_pad_px))
+                .gap(px(d.control_gap_px))
+                .rounded(px(d.radius_lg_px))
                 .border_l_2()
                 .border_color(if retry_info.is_some() {
                     theme.danger
@@ -1896,23 +1933,24 @@ fn render_message_part(
         .title(code.clone())
         .into_any_element(),
 
-        // Local calm placeholder for unavailable future components (Details on demand)
+        // Quiet single-line placeholder for unavailable future components (Details on demand, `F03`)
         MessagePart::Unknown(unknown) => {
             let ctrl_raw = controller.clone();
             let toggle_key = part_key;
             let (human_title, obj_name) = human_unknown_part_summary(unknown);
             let raw_pretty = serde_json::to_string_pretty(&unknown.payload).unwrap_or_default();
+            let label = match obj_name {
+                Some(name) => format!("{human_title} · {name}"),
+                None => human_title,
+            };
             v_flex()
                 .id(SharedString::from(format!(
                     "unknown-part-{msg_ix}-{part_ix}"
                 )))
-                .px_3()
-                .py_2()
-                .gap_1p5()
-                .rounded_md()
-                .border_1()
+                .py_1()
+                .gap_1()
+                .border_b_1()
                 .border_color(theme.border)
-                .bg(theme.secondary)
                 .child(
                     h_flex()
                         .justify_between()
@@ -1921,19 +1959,20 @@ fn render_message_part(
                         .child(
                             h_flex()
                                 .min_w_0()
-                                .gap_2()
+                                .gap_1p5()
                                 .items_center()
-                                .child(Icon::new(IconName::Box).xsmall())
-                                .child(div().text_xs().font_medium().child(human_title))
-                                .when_some(obj_name, |row, name| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(name),
-                                    )
-                                }),
+                                .child(
+                                    Icon::new(IconName::Box)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(label),
+                                ),
                         )
                         .child(
                             Button::new(SharedString::from(format!(
@@ -1941,11 +1980,7 @@ fn render_message_part(
                             )))
                             .ghost()
                             .xsmall()
-                            .label(if is_expanded {
-                                "Hide details"
-                            } else {
-                                "Details"
-                            })
+                            .label(if is_expanded { "Hide" } else { "Details" })
                             .on_click(move |_, _, cx| {
                                 let k = toggle_key.clone();
                                 ctrl_raw.update(cx, |ctrl, cx| ctrl.toggle_part_expanded(&k, cx));
@@ -1955,10 +1990,12 @@ fn render_message_part(
                 .when(is_expanded, |el| {
                     el.child(
                         v_flex()
-                            .p_2()
+                            .ml_3()
+                            .pl_3()
+                            .py_1()
                             .gap_1()
-                            .rounded_sm()
-                            .bg(theme.background)
+                            .border_l_2()
+                            .border_color(theme.border)
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!(

@@ -106,6 +106,7 @@ impl SettingsView {
         let ctrl_read = self.controller.read(cx);
         let active_theme_name = ctrl_read.appearance.active().theme_name.clone();
         let active_mode = ctrl_read.appearance.active().mode;
+        let density = ctrl_read.appearance.resolved_density();
         let is_previewing = ctrl_read.appearance.is_previewing();
         let parity_count = layer1_parity_inventory().len();
         let migration_summary = ctrl_read
@@ -773,11 +774,11 @@ impl SettingsView {
                                         .children(env_summaries.iter().cloned().map(
                                             |(label, _, _, _, acct)| {
                                                 h_flex()
-                                                    .p_2p5()
-                                                    .rounded_md()
-                                                    .border_1()
+                                                    .min_h(px(density.row_height_px))
+                                                    .px(px(density.row_inset_x_px))
+                                                    .py(px(density.row_inset_y_px))
+                                                    .border_b_1()
                                                     .border_color(theme.border)
-                                                    .bg(theme.secondary)
                                                     .justify_between()
                                                     .items_center()
                                                     .child(
@@ -799,9 +800,10 @@ impl SettingsView {
                                                             ),
                                                     )
                                                     .child(
-                                                        Tag::success()
-                                                            .outline()
-                                                            .xsmall()
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.success)
                                                             .child("Connected"),
                                                     )
                                             },
@@ -838,11 +840,11 @@ impl SettingsView {
                                                 let c_rm = c.clone();
                                                 let rid = repo.repository_id.clone();
                                                 h_flex()
-                                                    .p_2()
-                                                    .rounded_md()
-                                                    .border_1()
+                                                    .min_h(px(density.row_height_px))
+                                                    .px(px(density.row_inset_x_px))
+                                                    .py(px(density.row_inset_y_px))
+                                                    .border_b_1()
                                                     .border_color(theme.border)
-                                                    .bg(theme.secondary)
                                                     .justify_between()
                                                     .items_center()
                                                     .child(
@@ -984,7 +986,8 @@ impl SettingsView {
                                                 let chord_state_start = kb_chord_state.clone();
                                                 let chord_state_save = kb_chord_state.clone();
                                                 h_flex()
-                                                    .py_1p5()
+                                                    .min_h(px(density.row_height_px))
+                                                    .py(px(density.row_inset_y_px))
                                                     .gap_2()
                                                     .justify_between()
                                                     .items_center()
@@ -1612,7 +1615,7 @@ impl Render for SettingsView {
                 div().flex_1().min_h_0().child(
                     Settings::new("platinum-settings-shell")
                         .state(&self.settings_state)
-                        .with_group_variant(GroupBoxVariant::Outline)
+                        .with_group_variant(GroupBoxVariant::Normal)
                         .pages(pages),
                 ),
             )
