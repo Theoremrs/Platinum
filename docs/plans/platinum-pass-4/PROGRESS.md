@@ -12,4 +12,9 @@
 - [x] `P4-03` — Flatten & harmonize all views (`F03`, `F04`, `F12`, §3–§4) + real density consumption across sidebar, Home, Thread, Composer, Code Review, Devices Map/List, and Settings — verified by measured GPUI bounds (`P4-AT-09`, `P4-AT-14..17`)
 - [x] `P4-04` — Normal launch workspace recovery (`F09`), owner-projected capability catalog (`F10`), async non-blocking network/Git ops with cancellation/stale-result fencing (`F11`), active-run & uncertain-send recovery (`P4-AT-25`, `P4-AT-26`) — verified by 70/70 workspace tests including mounted GPUI tests `P4-AT-18..21`, `P4-AT-25`, `P4-AT-26`
 - [x] `P4-05` — Truthful acceptance driver & mounted UI / property / negative verification tests (`F13`, `P4-AT-22`, `P4-AT-23`) — verified by 72/72 workspace tests including mounted negative owner-disconnect test, property invariants, and independent T3 replay + mounted GPUI differential test
-- [ ] `P4-06` — Hardened macOS packaging (`F14`, `P4-AT-24`), honest terminal lifetime (`F15`), Pass 4 Metal screenshot audit & full verification gate
+- [x] `P4-06` — Hardened macOS packaging (`F14`, fatal signing errors, explicit `--dev-adhoc` vs `--developer-id [--notarize]`, `otool -L` browser-free audit, packaged `--verify-window` smoke launch; `P4-AT-24` distribution signing/notarization leg honestly blocked by 0 codesigning identities on host), honest in-process terminal lifetime (`F15`), and 12 visually-audited Pass 4 Retina Metal screenshots (`screenshots-pass4/`)
+
+## Deferred / Blocked Boundaries
+
+- **`P4-AT-24` (Distribution signing / notarization / Gatekeeper):** Script enforces strict fatal signing/verification and rejects missing identities (`exit 1`), verified directly; actual Developer ID signing, Apple notarization, stapling, and clean-account Gatekeeper assessment are **blocked** on this machine (`security find-identity -v -p codesigning` reports `0 valid identities found`). Ad-hoc `--dev-adhoc` bundle is NOT claimed as passing `P4-AT-24`.
+- **`LB-01` (`LB-AT-01`–`LB-AT-04`):** Ladybird shared-surface GPU integration is deferred to a separate bounded branch/package per Pass 4 §1 & §8 (`not_run / deferred`).

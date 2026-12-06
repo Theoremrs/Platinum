@@ -373,12 +373,14 @@ impl Render for TerminalView {
                                                 }),
                                             )
                                             .item(
-                                                PopupMenuItem::new("Close pane (keep running)")
-                                                    .on_click(move |_, _, cx| {
-                                                        c_close.update(cx, |ctrl, cx| {
-                                                            let _ = ctrl.detach_terminal_pane(cx);
-                                                        });
-                                                    }),
+                                                PopupMenuItem::new(
+                                                    "Close pane (keeps running while app stays open)",
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    c_close.update(cx, |ctrl, cx| {
+                                                        let _ = ctrl.detach_terminal_pane(cx);
+                                                    });
+                                                }),
                                             )
                                             .separator()
                                             .item(
@@ -400,7 +402,7 @@ impl Render for TerminalView {
                                     .ghost()
                                     .icon(app_icon_name(AppIcon::Close))
                                     .accessibility_label("Hide terminal pane")
-                                    .tooltip("Hide pane (process keeps running)")
+                                    .tooltip("Hide pane — in-process PTY keeps running while Platinum stays open (ends when app quits)")
                                     .on_click(move |_, _, cx| {
                                         ctrl_detach.update(cx, |ctrl, cx| {
                                             let _ = ctrl.detach_terminal_pane(cx);
@@ -563,7 +565,7 @@ impl Render for TerminalView {
                                 .text_color(theme.muted_foreground)
                                 .child(match snap.as_ref() {
                                     Some(s) => format!(
-                                        "{} · PID {} · gen {} · {}×{} · epoch {} · {} B · {}",
+                                        "{} (in-process; ends on app quit) · PID {} · gen {} · {}×{} · epoch {} · {} B · {}",
                                         s.backend_kind.label(),
                                         s.pid,
                                         s.process_generation,

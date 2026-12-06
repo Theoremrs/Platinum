@@ -367,9 +367,16 @@ impl Render for TopologyCanvasView {
             .collect();
 
         // Declutter midpoint pills (`P4-03`): show transport routes & peer links (plus any
-        // currently selected structural edge) and stagger colliding pills so labels never overlap!
-        let mut placed_pills: Vec<WorldPoint> = Vec::new();
-        let edge_pills: Vec<(String, WorldPoint, String, Hsla, bool)> = edge_visuals
+        // currently selected structural edge), stagger colliding pills, and keep pills clear of node cards!
+        let node_screen_rects: Vec<(f32, f32, f32, f32)> = node_cards
+            .iter()
+            .map(|(_, geom, _)| {
+                let o = layout_state.world_to_screen(WorldPoint::new(geom.x, geom.y));
+                (o.x, o.y, geom.width * zoom, geom.height * zoom)
+            })
+            .collect();
+        let mut placed_pills: Vec<(WorldPoint, f32)> = Vec::new();
+        let edge_pills: Vec<(String, WorldPoint, f32, String, Hsla, bool)> = edge_visuals
             .iter()
             .filter(|ev| {
                 ev.selected
@@ -382,21 +389,46 @@ impl Render for TopologyCanvasView {
                     )
             })
             .map(|ev| {
+                let label = ev.geom.pill_label.clone();
+                let pill_w = (label.chars().count() as f32 * 6.8 + 22.0).clamp(58.0, 160.0);
                 let mut pt = layout_state.world_to_screen(ev.geom.midpoint);
-                let mut attempts = 0;
-                while placed_pills
-                    .iter()
-                    .any(|p| (p.x - pt.x).abs() < 92.0 && (p.y - pt.y).abs() < 26.0)
-                    && attempts < 8
-                {
-                    pt.y += 26.0;
-                    attempts += 1;
+                for _ in 0..8 {
+                    let hits_pill = placed_pills.iter().any(|(p, pw)| {
+                        (p.x - pt.x).abs() < (pw + pill_w) * 0.5 + 4.0 && (p.y - pt.y).abs() < 26.0
+                    });
+                    if hits_pill {
+                        pt.y += 26.0;
+                        continue;
+                    }
+                    // If a pill's right edge encroaches on a node card, nudge it cleanly left of the node.
+                    if let Some(&(nx, _, nw, _)) =
+                        node_screen_rects.iter().find(|&&(nx, ny, nw, nh)| {
+                            let px_l = pt.x - pill_w * 0.5;
+                            let px_r = pt.x + pill_w * 0.5;
+                            let py_t = pt.y - 11.0;
+                            let py_b = pt.y + 11.0;
+                            px_r > nx - 6.0
+                                && px_l < nx + nw + 6.0
+                                && py_b > ny - 4.0
+                                && py_t < ny + nh + 4.0
+                        })
+                    {
+                        let candidate_x = nx - pill_w * 0.5 - 10.0;
+                        if (pt.x - candidate_x).abs() < nw {
+                            pt.x = candidate_x;
+                        } else {
+                            pt.y += 26.0;
+                        }
+                        continue;
+                    }
+                    break;
                 }
-                placed_pills.push(pt);
+                placed_pills.push((pt, pill_w));
                 (
                     ev.geom.edge_id.clone(),
                     pt,
-                    ev.geom.pill_label.clone(),
+                    pill_w,
+                    label,
                     ev.color,
                     ev.selected,
                 )
@@ -504,10 +536,9 @@ impl Render for TopologyCanvasView {
                     )
                     // Layer 2: Clickable route / edge midpoint pills (`This device`, `LAN`, `Tailscale`, `↑↓ Full access`)
                     .children(edge_pills.into_iter().map(
-                        |(edge_id, screen_mid, label, border_tint, is_sel)| {
+                        |(edge_id, screen_mid, pill_w, label, border_tint, is_sel)| {
                             let c_sel = self.controller.clone();
                             let eid_click = edge_id.clone();
-                            let pill_w = (label.len() as f32 * 6.8 + 20.0).clamp(58.0, 148.0);
                             div()
                                 .id(SharedString::from(format!("topo-edge-pill-{edge_id}")))
                                 .absolute()

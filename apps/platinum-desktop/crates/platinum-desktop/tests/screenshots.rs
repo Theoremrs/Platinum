@@ -49,7 +49,7 @@ fn main() {
 
     capture_all(&out_dir);
     println!(
-        "Captured all Platinum Desktop Pass-3 Metal screenshots to {}",
+        "Captured all Platinum Desktop Pass-4 Metal screenshots to {}",
         out_dir.display()
     );
 }
@@ -629,10 +629,23 @@ fn capture_all(out_dir: &Path) {
         })
     });
 
+    // Apply Pass 4 candidate warm-neutral + modest-violet dark palette (`Platinum Slate`) as baseline!
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            if let Some(slate) = builtin_theme_presets()
+                .into_iter()
+                .find(|p| p.id == "Platinum Slate")
+            {
+                let _ = ctrl.apply_theme_preset(&slate, false, Some(window), cx);
+            }
+        });
+    })
+    .unwrap();
+
     // -------------------------------------------------------------------------
-    // Shot 1: Integrated Header Calm Home (Dark)
+    // Shot 1: Pass 4 Warm-Neutral Calm Home (Platinum Slate Dark)
     // -------------------------------------------------------------------------
-    save_shot(&mut cx, handle, out_dir, "01-home-integrated-dark.png");
+    save_shot(&mut cx, handle, out_dir, "01-home-platinum-slate-dark.png");
 
     // -------------------------------------------------------------------------
     // Shot 2: Integrated Thread (Permission Mode + Queued Follow-Up + File Chip + Speech)
@@ -679,7 +692,7 @@ fn capture_all(out_dir: &Path) {
             ctrl.open_terminal(repo_theorem.clone(), 20, 100, cx)
                 .expect("spawn OS PTY");
             ctrl.send_terminal_command(
-                "printf '\\033[1;32m✓ PASS\\033[0m \\033[38;2;97;175;239mplatinum-desktop\\033[0m \\033[1;33m57/57 tests\\033[0m · 日本語🚀\\n' && git status -sb",
+                "printf '\\033[1;32m✓ PASS\\033[0m \\033[38;2;97;175;239mplatinum-desktop\\033[0m \\033[1;33m72/72 tests\\033[0m · 日本語🚀\\n' && git status -sb",
                 cx,
             )
             .expect("send ANSI command to PTY");
@@ -769,7 +782,7 @@ fn capture_all(out_dir: &Path) {
     save_shot(&mut cx, handle, out_dir, "08-devices-list-view-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 9: Focused Single-Sidebar Settings — Clean Appearance (Zero Helper Prose)
+    // Shot 9: Focused Single-Sidebar Settings — Pass 4 Clean Appearance (`Platinum Slate` + live preview parity)
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
@@ -780,11 +793,11 @@ fn capture_all(out_dir: &Path) {
             ctrl.set_settings_scope(env_scope, cx);
             ctrl.inject_next_settings_write_failure("connection paused");
             let _ = ctrl.write_setting_value("composer.send_on_enter", json!(false), cx);
-            if let Some(tokyo) = builtin_theme_presets()
+            if let Some(slate) = builtin_theme_presets()
                 .into_iter()
-                .find(|p| p.id == "Tokyo Dusk")
+                .find(|p| p.id == "Platinum Slate")
             {
-                let _ = ctrl.apply_theme_preset(&tokyo, true, Some(window), cx);
+                let _ = ctrl.apply_theme_preset(&slate, true, Some(window), cx);
             }
         });
         let settings_view = view.read(cx).settings_view();
@@ -799,7 +812,7 @@ fn capture_all(out_dir: &Path) {
     );
 
     // -------------------------------------------------------------------------
-    // Shot 10: Editable Searchable Keybindings Settings Page (`P3-06 #7`)
+    // Shot 10: Editable Searchable Keybindings Settings Page (`P3-06 #7`, `P4-03`)
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, _, cx| {
         let settings_view = view.read(cx).settings_view();
@@ -809,12 +822,19 @@ fn capture_all(out_dir: &Path) {
     save_shot(&mut cx, handle, out_dir, "10-settings-keybindings-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 11: Integrated Light Theme Composition (GitHub Sharp Light)
+    // Shot 11: Pass 4 Candidate Warm-Neutral Light Composition (`Platinum Paper`)
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
             ctrl.cancel_theme_preview(Some(window), cx);
-            let _ = ctrl.set_theme_mode(AppearanceMode::Light, Some(window), cx);
+            if let Some(paper) = builtin_theme_presets()
+                .into_iter()
+                .find(|p| p.id == "Platinum Paper")
+            {
+                let _ = ctrl.apply_theme_preset(&paper, false, Some(window), cx);
+            } else {
+                let _ = ctrl.set_theme_mode(AppearanceMode::Light, Some(window), cx);
+            }
             ctrl.select_thread(main_thread_key.clone(), cx);
             ctrl.diff_panel_open = true;
             ctrl.diff_panel_expanded = false;
@@ -822,10 +842,15 @@ fn capture_all(out_dir: &Path) {
         });
     })
     .unwrap();
-    save_shot(&mut cx, handle, out_dir, "11-thread-light-refined.png");
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "11-thread-light-platinum-paper.png",
+    );
 
     // -------------------------------------------------------------------------
-    // Shot 12: Compact Laptop Window (1024x700) with Enlarged 15px Text
+    // Shot 12: Compact Laptop Window (1024x700) with Enlarged 15px Text (`P4-AT-14`)
     // -------------------------------------------------------------------------
     let ctrl_compact = controller.clone();
     let (compact_handle, _) = cx.update(|cx| {
@@ -846,11 +871,11 @@ fn capture_all(out_dir: &Path) {
     });
     cx.update_window(compact_handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
-            if let Some(tokyo) = builtin_theme_presets()
+            if let Some(slate) = builtin_theme_presets()
                 .into_iter()
-                .find(|p| p.id == "Tokyo Dusk")
+                .find(|p| p.id == "Platinum Slate")
             {
-                let _ = ctrl.apply_theme_preset(&tokyo, false, Some(window), cx);
+                let _ = ctrl.apply_theme_preset(&slate, false, Some(window), cx);
             }
             let _ = ctrl.set_font_size(15.0, Some(window), cx);
             ctrl.select_thread(main_thread_key.clone(), cx);
