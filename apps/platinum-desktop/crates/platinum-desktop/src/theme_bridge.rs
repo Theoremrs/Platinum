@@ -1,25 +1,43 @@
 use gpui_kit::component::theme::{Theme, ThemeMode as KitThemeMode, try_parse_color};
 use gpui_kit::{App, SharedString, Window, px};
-use platinum_core::appearance::{AppearanceConfig, AppearanceMode, DensityTier};
+use platinum_core::appearance::{AppearanceConfig, AppearanceMode, ResolvedPalette};
 
-/// Apply `AppearanceConfig` directly to the live GPUI Kit `Theme` global.
+/// Resolve the exact [`ResolvedPalette`] that [`apply_appearance_to_theme`] applies for `config`.
+pub fn resolve_theme_palette(
+    config: &AppearanceConfig,
+    window: Option<&Window>,
+) -> ResolvedPalette {
+    let system_is_dark = window
+        .map(|win| KitThemeMode::from(win.appearance()) == KitThemeMode::Dark)
+        .unwrap_or(true);
+    config.resolved_palette(system_is_dark)
+}
+
+/// Apply `AppearanceConfig` directly to the live GPUI Kit `Theme` global (`P4-02`, `F01`, `F02`).
 ///
-/// Updates theme mode, typography scale, density radius, and supported semantic
-/// color overrides in place without recreating windows, view entities, composer
-/// text/focus, or terminal sessions (`PTD-013`, `PTD-AT-05`).
+/// Maps every resolved semantic role cleanly to its distinct GPUI Kit `ThemeColor` slot without
+/// collapsing `canvas`, `panel`, `elevated`, `selection`, or `action_accent` onto one color,
+/// and updates typography/radii in place without recreating windows or losing draft/focus/PTY state.
 pub fn apply_appearance_to_theme(
     config: &AppearanceConfig,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
+    let system_is_dark = window
+        .as_deref()
+        .map(|win| KitThemeMode::from(win.appearance()) == KitThemeMode::Dark)
+        .unwrap_or(true);
+    let palette = config.resolved_palette(system_is_dark);
+    let density = config.resolved_density();
+
     let target_mode = match config.mode {
         AppearanceMode::Dark => KitThemeMode::Dark,
         AppearanceMode::Light => KitThemeMode::Light,
         AppearanceMode::System => {
-            if let Some(win) = window.as_deref() {
-                KitThemeMode::from(win.appearance())
-            } else {
+            if system_is_dark {
                 KitThemeMode::Dark
+            } else {
+                KitThemeMode::Light
             }
         }
     };
@@ -35,76 +53,107 @@ pub fn apply_appearance_to_theme(
         if !config.mono_font_family.trim().is_empty() {
             theme.mono_font_family = SharedString::from(config.mono_font_family.clone());
         }
-        theme.radius = if let Some(radius_px) = config.semantic_overrides.radius_px {
-            px(f32::from(radius_px))
-        } else {
-            match config.density {
-                DensityTier::Compact => px(4.0),
-                DensityTier::Standard => px(6.0),
-                DensityTier::Comfortable => px(8.0),
-            }
-        };
+        theme.radius = px(f32::from(palette.radius_sm_px).max(density.radius_sm_px));
+        theme.radius_lg = px(f32::from(palette.radius_lg_px).max(density.radius_lg_px));
 
-        // Tailor Light mode surfaces to avoid heavy gray slabs (`GitHub Sharp` / default Light):
-        // whisper-soft neutral tints keep conversation prose primary and controls legible.
-        if target_mode == KitThemeMode::Light && config.semantic_overrides.background.is_none() {
-            if let Ok(bg) = try_parse_color("#ffffff") {
-                theme.colors.background = bg;
-                theme.colors.popover = bg;
-            }
-            if let Ok(sidebar) = try_parse_color("#f8f9fb") {
-                theme.colors.sidebar = sidebar;
-                theme.colors.title_bar = sidebar;
-            }
-            if let Ok(secondary) = try_parse_color("#f4f6f9") {
-                theme.colors.secondary = secondary;
-                theme.colors.muted = secondary;
-            }
-            if let Ok(list_active) = try_parse_color("#eef2f7") {
-                theme.colors.list_active = list_active;
-            }
-            if let Ok(border) = try_parse_color("#e4e8ef") {
-                theme.colors.border = border;
-                theme.colors.sidebar_border = border;
-                theme.colors.title_bar_border = border;
-            }
+        // 1. Distinct Neutral Surfaces (`canvas != panel != elevated`, `P4-AT-10`)
+        if let Ok(canvas) = try_parse_color(&palette.canvas) {
+            theme.colors.background = canvas;
+            theme.colors.list = canvas;
+            theme.colors.table = canvas;
+        }
+        if let Ok(panel) = try_parse_color(&palette.panel) {
+            theme.colors.sidebar = panel;
+            theme.colors.title_bar = panel;
+            theme.colors.tab_bar = panel;
+            theme.colors.status_bar = panel;
+            theme.colors.group_box = panel;
+        }
+        if let Ok(elevated) = try_parse_color(&palette.elevated) {
+            theme.colors.popover = elevated;
+            theme.colors.secondary = elevated;
+            theme.colors.muted = elevated;
+            theme.colors.tab_active = elevated;
+            theme.colors.button_secondary = elevated;
+            theme.colors.button = elevated;
         }
 
-        if let Some(ref raw) = config.semantic_overrides.background
-            && let Ok(color) = try_parse_color(raw)
-        {
-            theme.colors.background = color;
-            theme.colors.sidebar = color;
-            theme.colors.title_bar = color;
-            theme.colors.popover = color;
+        // 2. Selection & Row Emphasis (kept distinct from primary action accent)
+        if let Ok(selection) = try_parse_color(&palette.selection) {
+            theme.colors.list_active = selection;
+            theme.colors.sidebar_accent = selection;
+            theme.colors.accent = selection;
+            theme.colors.table_active = selection;
+            theme.colors.list_hover = selection;
+            theme.colors.table_hover = selection;
         }
-        if let Some(ref raw) = config.semantic_overrides.foreground
-            && let Ok(color) = try_parse_color(raw)
-        {
-            theme.colors.foreground = color;
-            theme.colors.sidebar_foreground = color;
-            theme.colors.popover_foreground = color;
+
+        // 3. Text Hierarchy (`>= 4.5:1` across canvas/panel/elevated, `P4-AT-13`)
+        if let Ok(fg) = try_parse_color(&palette.text_primary) {
+            theme.colors.foreground = fg;
+            theme.colors.sidebar_foreground = fg;
+            theme.colors.popover_foreground = fg;
+            theme.colors.secondary_foreground = fg;
+            theme.colors.group_box_foreground = fg;
+            theme.colors.sidebar_accent_foreground = fg;
+            theme.colors.accent_foreground = fg;
+            theme.colors.tab_active_foreground = fg;
+            theme.colors.button_foreground = fg;
+            theme.colors.button_secondary_foreground = fg;
         }
-        if let Some(ref raw) = config.semantic_overrides.primary
-            && let Ok(color) = try_parse_color(raw)
-        {
-            theme.colors.primary = color;
-            theme.colors.button_primary = color;
+        if let Ok(fg_sec) = try_parse_color(&palette.text_secondary) {
+            theme.colors.muted_foreground = fg_sec;
+            theme.colors.tab_foreground = fg_sec;
+            theme.colors.description_list_label_foreground = fg_sec;
+            theme.colors.table_head_foreground = fg_sec;
         }
-        if let Some(ref raw) = config.semantic_overrides.accent
-            && let Ok(color) = try_parse_color(raw)
-        {
-            theme.colors.accent = color;
-            theme.colors.secondary = color;
-            theme.colors.muted = color;
-            theme.colors.list_active = color;
+
+        // 4. Structural Hairlines vs Interactive Control Borders (`>= 3.0:1`, `P4-AT-13`)
+        if let Ok(sep) = try_parse_color(&palette.separator) {
+            theme.colors.border = sep;
+            theme.colors.sidebar_border = sep;
+            theme.colors.title_bar_border = sep;
+            theme.colors.status_bar_border = sep;
+            theme.colors.table_row_border = sep;
+            theme.colors.window_border = sep;
         }
-        if let Some(ref raw) = config.semantic_overrides.border
-            && let Ok(color) = try_parse_color(raw)
-        {
-            theme.colors.border = color;
-            theme.colors.sidebar_border = color;
-            theme.colors.title_bar_border = color;
+        if let Ok(ctrl_border) = try_parse_color(&palette.control_border) {
+            theme.colors.input = ctrl_border;
+            theme.colors.list_active_border = ctrl_border;
+            theme.colors.table_active_border = ctrl_border;
+        }
+
+        // 5. Primary Action Accent & Focus Ring
+        if let Ok(action) = try_parse_color(&palette.action_accent) {
+            theme.colors.primary = action;
+            theme.colors.button_primary = action;
+            theme.colors.sidebar_primary = action;
+            theme.colors.link = action;
+            theme.colors.progress_bar = action;
+            theme.colors.caret = action;
+        }
+        if let Ok(action_fg) = try_parse_color(&palette.action_accent_fg) {
+            theme.colors.primary_foreground = action_fg;
+            theme.colors.button_primary_foreground = action_fg;
+            theme.colors.sidebar_primary_foreground = action_fg;
+        }
+        if let Ok(focus) = try_parse_color(&palette.focus) {
+            theme.colors.ring = focus;
+            theme.colors.drag_border = focus;
+        }
+
+        // 6. Semantic Status Roles (darker contrast-verified Light foregrounds, `P4-AT-13`)
+        if let Ok(warn) = try_parse_color(&palette.attention_fg) {
+            theme.colors.warning = warn;
+            theme.colors.yellow = warn;
+        }
+        if let Ok(danger) = try_parse_color(&palette.danger_fg) {
+            theme.colors.danger = danger;
+            theme.colors.red = danger;
+        }
+        if let Ok(success) = try_parse_color(&palette.success_fg) {
+            theme.colors.success = success;
+            theme.colors.green = success;
         }
     });
 }

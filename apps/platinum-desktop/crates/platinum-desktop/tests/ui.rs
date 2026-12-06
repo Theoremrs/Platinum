@@ -2403,3 +2403,54 @@ fn pass4_at_07_08_honest_cloud_actions_and_staged_vm_health_probe(cx: &mut TestA
     });
     assert_eq!(adapter.recorded_calls().len(), 1);
 }
+
+#[gpui_kit::test]
+fn pass4_at_10_12_theme_presets_preserve_distinct_surfaces_and_match_preview_tokens(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::theme::try_parse_color;
+    use platinum_desktop::builtin_theme_presets;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+
+    for preset in builtin_theme_presets() {
+        cx.update_window(window_handle, |_, window, cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.apply_theme_preset(&preset, false, Some(window), cx)
+                    .expect("apply preset");
+            });
+            window.render_frame(cx);
+
+            let colors = Theme::global(cx).colors;
+            let p = &preset.palette;
+
+            // P4-AT-10: distinct surfaces never collapse to one hex.
+            assert_ne!(
+                colors.background, colors.sidebar,
+                "{}: canvas and sidebar must remain distinct",
+                preset.id
+            );
+            assert_ne!(
+                colors.sidebar, colors.secondary,
+                "{}: sidebar and elevated surface must remain distinct",
+                preset.id
+            );
+            assert_ne!(
+                colors.background, colors.secondary,
+                "{}: canvas and elevated surface must remain distinct",
+                preset.id
+            );
+
+            // P4-AT-12: live GPUI Kit theme slots match the exact preview thumbnail palette tokens.
+            assert_eq!(colors.background, try_parse_color(&p.canvas).unwrap());
+            assert_eq!(colors.sidebar, try_parse_color(&p.panel).unwrap());
+            assert_eq!(colors.secondary, try_parse_color(&p.elevated).unwrap());
+            assert_eq!(colors.list_active, try_parse_color(&p.selection).unwrap());
+            assert_eq!(colors.primary, try_parse_color(&p.action_accent).unwrap());
+            assert_eq!(colors.border, try_parse_color(&p.separator).unwrap());
+            assert_eq!(colors.input, try_parse_color(&p.control_border).unwrap());
+        })
+        .unwrap();
+    }
+}

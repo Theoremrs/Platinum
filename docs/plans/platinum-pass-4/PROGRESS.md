@@ -8,7 +8,7 @@
 ## Work Package Status
 
 - [x] `P4-01` — Owner-confirmed approvals & questions (`F06`, `F07`), honest cloud actions (`F08`), real inline queue editor (`F05`) — verified by 60/60 workspace tests including mounted GPUI tests `P4-AT-01..08`
-- [ ] `P4-02` — Resolved semantic theme tokens (`F02`), v1→v2 migration, candidate warm-neutral + modest-violet theme, preview parity, real density geometry tokens (`F01`)
+- [x] `P4-02` — Resolved semantic theme tokens (`F02`), v1→v2 migration, candidate warm-neutral + modest-violet theme (`Platinum Slate` / `Platinum Paper`), preview parity, real density geometry tokens (`F01`) — verified by `P4-AT-09..13` unit & mounted UI tests
 - [ ] `P4-03` — Flatten & harmonize all views (`F03`, `F04`, `F12`, §3–§4) + real density consumption across views
 - [ ] `P4-04` — Normal launch workspace recovery (`F09`), owner-projected capability catalog (`F10`), async non-blocking network/Git ops with cancellation/stale-result fencing (`F11`), active-run & uncertain-send recovery (`P4-AT-25`, `P4-AT-26`)
 - [ ] `P4-05` — Truthful acceptance driver & mounted UI / property / negative verification tests (`F13`, `P4-AT-22`, `P4-AT-23`)

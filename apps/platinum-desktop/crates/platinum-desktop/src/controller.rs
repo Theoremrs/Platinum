@@ -117,85 +117,12 @@ impl ReasoningEffort {
     }
 }
 
-/// Curated native theme presets exposed in Settings -> Appearance (`PTD-013`).
-#[derive(Debug, Clone)]
-pub struct ThemePresetSpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub mode: AppearanceMode,
-    pub preview_bg: &'static str,
-    pub preview_sidebar: &'static str,
-    pub preview_surface: &'static str,
-    pub preview_accent: &'static str,
-    pub preview_border: &'static str,
-    pub overrides: SemanticTokenOverrides,
-}
+/// Curated native theme presets exposed in Settings -> Appearance (`PTD-013`, `P4-02`).
+pub type ThemePresetSpec = platinum_core::appearance::BuiltinThemePreset;
 
-fn semantic_overrides(
-    background: &str,
-    foreground: &str,
-    primary: &str,
-    accent: &str,
-    border: &str,
-    radius_px: u16,
-) -> SemanticTokenOverrides {
-    let mut o = SemanticTokenOverrides::default();
-    o.background = Some(background.to_string());
-    o.foreground = Some(foreground.to_string());
-    o.primary = Some(primary.to_string());
-    o.accent = Some(accent.to_string());
-    o.border = Some(border.to_string());
-    o.radius_px = Some(radius_px);
-    o
-}
-
+/// Canonical list of built-in Platinum Desktop themes backed by resolved semantic palettes.
 pub fn builtin_theme_presets() -> Vec<ThemePresetSpec> {
-    vec![
-        ThemePresetSpec {
-            id: "Asciinema",
-            label: "Asciinema",
-            mode: AppearanceMode::Dark,
-            preview_bg: "#111214",
-            preview_sidebar: "#16181c",
-            preview_surface: "#1f2228",
-            preview_accent: "#f4f5f7",
-            preview_border: "#2c3038",
-            overrides: SemanticTokenOverrides::default(),
-        },
-        ThemePresetSpec {
-            id: "Tokyo Dusk",
-            label: "Tokyo Dusk",
-            mode: AppearanceMode::Dark,
-            preview_bg: "#161925",
-            preview_sidebar: "#1a1e2e",
-            preview_surface: "#24283b",
-            preview_accent: "#7aa2f7",
-            preview_border: "#2f3549",
-            overrides: semantic_overrides("#161925", "#e5e9f0", "#7aa2f7", "#24283b", "#2f3549", 6),
-        },
-        ThemePresetSpec {
-            id: "GitHub Sharp",
-            label: "GitHub Sharp",
-            mode: AppearanceMode::Light,
-            preview_bg: "#ffffff",
-            preview_sidebar: "#f8f9fb",
-            preview_surface: "#f4f6f9",
-            preview_accent: "#1f2328",
-            preview_border: "#e4e8ef",
-            overrides: SemanticTokenOverrides::default(),
-        },
-        ThemePresetSpec {
-            id: "Paper Warm",
-            label: "Paper Warm",
-            mode: AppearanceMode::Light,
-            preview_bg: "#f8f6f1",
-            preview_sidebar: "#f2efe8",
-            preview_surface: "#ece8df",
-            preview_accent: "#2563eb",
-            preview_border: "#d8d3c8",
-            overrides: semantic_overrides("#f8f6f1", "#1f2328", "#2563eb", "#ece8df", "#d8d3c8", 6),
-        },
-    ]
+    platinum_core::appearance::builtin_theme_presets()
 }
 
 /// Live Theorem environment client & stream state.
@@ -2311,10 +2238,15 @@ impl DesktopController {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let preset_name = match mode {
-            AppearanceMode::Dark => "Asciinema",
-            AppearanceMode::Light => "GitHub Sharp",
-            AppearanceMode::System => self.appearance.active().theme_name.as_str(),
+        let current = self.appearance.active().theme_name.as_str();
+        let preset_name = match (mode, current) {
+            (AppearanceMode::Dark, "Platinum Paper") => "Platinum Slate",
+            (AppearanceMode::Light, "Platinum Slate") => "Platinum Paper",
+            (AppearanceMode::Dark, "Paper Warm") => "Tokyo Dusk",
+            (AppearanceMode::Light, "Tokyo Dusk") => "Paper Warm",
+            (AppearanceMode::Dark, _) => "Asciinema",
+            (AppearanceMode::Light, _) => "GitHub Sharp",
+            (AppearanceMode::System, name) => name,
         }
         .to_string();
         let mut next = self.appearance.active().clone();
@@ -2337,7 +2269,7 @@ impl DesktopController {
         let mut candidate: AppearanceConfig = self.appearance.active().clone();
         candidate.mode = preset.mode;
         candidate.theme_name = preset.id.to_string();
-        candidate.semantic_overrides = preset.overrides.clone();
+        candidate.semantic_overrides = preset.to_overrides();
         if preview_only {
             self.appearance.begin_preview(candidate.clone())?;
         } else {

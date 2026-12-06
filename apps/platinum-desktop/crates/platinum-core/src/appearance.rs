@@ -1,11 +1,15 @@
-//! Appearance, semantic theme selection, preview/cancel/commit, and lossless
-//! web-CSS import/export (`PTD-013`, `PTD-AT-05`, `PTD-P05`).
+//! Appearance, versioned semantic theme tokens (v2 with v1 compatibility migration),
+//! real density layout geometry tokens, WCAG contrast verification, preview/cancel/commit,
+//! and lossless web-CSS import/export (`PTD-013`, `PTD-AT-05`, `P4-02`, `P4-AT-09`..`AT-13`).
 
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Current durable appearance schema version (`v2` adds distinct semantic role tokens).
+pub const APPEARANCE_SCHEMA_VERSION: u32 = 2;
 
 /// Light, dark, or system-following appearance preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +42,7 @@ impl AppearanceMode {
     }
 }
 
-/// Application density tier (`gpui-kit-design-guides`).
+/// Application density tier driving real layout spacing & row geometry (`F01`, `P4-AT-09`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DensityTier {
@@ -48,10 +52,119 @@ pub enum DensityTier {
     Comfortable,
 }
 
-/// Semantic token subset supported natively by GPUI Kit themes.
+impl DensityTier {
+    /// Resolve concrete layout geometry tokens without changing font size (`P4-AT-09`).
+    #[must_use]
+    pub const fn resolved_density(self) -> ResolvedDensity {
+        match self {
+            Self::Compact => ResolvedDensity {
+                tier: Self::Compact,
+                row_height_px: 28.0,
+                row_inset_x_px: 8.0,
+                row_inset_y_px: 4.0,
+                control_gap_px: 4.0,
+                section_gap_px: 16.0,
+                decision_pad_px: 10.0,
+                composer_inset_x_px: 10.0,
+                composer_inset_y_px: 8.0,
+                page_inset_x_px: 14.0,
+                radius_sm_px: 5.0,
+                radius_lg_px: 8.0,
+            },
+            Self::Standard => ResolvedDensity {
+                tier: Self::Standard,
+                row_height_px: 32.0,
+                row_inset_x_px: 10.0,
+                row_inset_y_px: 6.0,
+                control_gap_px: 6.0,
+                section_gap_px: 20.0,
+                decision_pad_px: 12.0,
+                composer_inset_x_px: 12.0,
+                composer_inset_y_px: 10.0,
+                page_inset_x_px: 18.0,
+                radius_sm_px: 5.0,
+                radius_lg_px: 8.0,
+            },
+            Self::Comfortable => ResolvedDensity {
+                tier: Self::Comfortable,
+                row_height_px: 36.0,
+                row_inset_x_px: 12.0,
+                row_inset_y_px: 8.0,
+                control_gap_px: 8.0,
+                section_gap_px: 24.0,
+                decision_pad_px: 14.0,
+                composer_inset_x_px: 14.0,
+                composer_inset_y_px: 12.0,
+                page_inset_x_px: 22.0,
+                radius_sm_px: 5.0,
+                radius_lg_px: 8.0,
+            },
+        }
+    }
+}
+
+/// Concrete spacing and row geometry tokens consumed directly by desktop views (`F01`, `P4-AT-09`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedDensity {
+    pub tier: DensityTier,
+    pub row_height_px: f32,
+    pub row_inset_x_px: f32,
+    pub row_inset_y_px: f32,
+    pub control_gap_px: f32,
+    pub section_gap_px: f32,
+    pub decision_pad_px: f32,
+    pub composer_inset_x_px: f32,
+    pub composer_inset_y_px: f32,
+    pub page_inset_x_px: f32,
+    pub radius_sm_px: f32,
+    pub radius_lg_px: f32,
+}
+
+/// Versioned semantic color & geometry overrides (`v2` explicit role separation + `v1` compatibility fields).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SemanticTokenOverrides {
+    // ---- v2 explicit semantic role overrides (`P4-02`, `F02`) ----
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_primary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_secondary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_border: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_accent_fg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_fg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_fg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_fg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_sm_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_lg_px: Option<u16>,
+
+    // ---- Legacy v1 fields preserved for seamless v1 -> v2 migration (`P4-AT-11`) ----
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +177,478 @@ pub struct SemanticTokenOverrides {
     pub border: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_px: Option<u16>,
+}
+
+impl SemanticTokenOverrides {
+    /// Migrate legacy `v1` coarse token keys into explicit `v2` semantic roles without
+    /// misinterpreting legacy `accent` (which was a surface fill) as a high-emphasis `action_accent` (`P4-AT-11`).
+    pub fn migrate_legacy_v1(&mut self) {
+        if self.canvas.is_none()
+            && let Some(bg) = self.background.take()
+        {
+            self.canvas = Some(bg);
+        }
+        if self.text_primary.is_none()
+            && let Some(fg) = self.foreground.take()
+        {
+            self.text_primary = Some(fg);
+        }
+        if self.action_accent.is_none()
+            && let Some(primary) = self.primary.take()
+        {
+            self.action_accent = Some(primary);
+        }
+        // CRITICAL `P4-AT-11`: In v1, `accent` painted `secondary`/`muted`/`list_active`
+        // (surface fill), NOT primary buttons. Preserve it as `elevated` surface fill!
+        if self.elevated.is_none()
+            && let Some(legacy_surface) = self.accent.take()
+        {
+            self.elevated = Some(legacy_surface);
+        }
+        if self.separator.is_none()
+            && let Some(border) = self.border.take()
+        {
+            self.separator = Some(border);
+        }
+        if self.radius_sm_px.is_none()
+            && let Some(radius) = self.radius_px.take()
+        {
+            self.radius_sm_px = Some(radius);
+        }
+    }
+}
+
+/// Complete, opaque resolved color palette shared by BOTH the live GPUI Kit theme
+/// bridge AND Settings theme preview thumbnails (`F02`, `P4-AT-10`, `P4-AT-12`, `P4-AT-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPalette {
+    pub is_dark: bool,
+    pub canvas: String,
+    pub panel: String,
+    pub elevated: String,
+    pub text_primary: String,
+    pub text_secondary: String,
+    pub separator: String,
+    pub control_border: String,
+    pub selection: String,
+    pub focus: String,
+    pub action_accent: String,
+    pub action_accent_fg: String,
+    pub attention_fg: String,
+    pub attention_bg: String,
+    pub danger_fg: String,
+    pub danger_bg: String,
+    pub success_fg: String,
+    pub success_bg: String,
+    pub radius_sm_px: u16,
+    pub radius_lg_px: u16,
+}
+
+/// Built-in theme preset definition backed by a single canonical [`ResolvedPalette`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinThemePreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub mode: AppearanceMode,
+    pub palette: ResolvedPalette,
+}
+
+impl BuiltinThemePreset {
+    /// Convert this preset into clean `v2` semantic overrides.
+    pub fn to_overrides(&self) -> SemanticTokenOverrides {
+        let p = &self.palette;
+        SemanticTokenOverrides {
+            canvas: Some(p.canvas.clone()),
+            panel: Some(p.panel.clone()),
+            elevated: Some(p.elevated.clone()),
+            text_primary: Some(p.text_primary.clone()),
+            text_secondary: Some(p.text_secondary.clone()),
+            separator: Some(p.separator.clone()),
+            control_border: Some(p.control_border.clone()),
+            selection: Some(p.selection.clone()),
+            focus: Some(p.focus.clone()),
+            action_accent: Some(p.action_accent.clone()),
+            action_accent_fg: Some(p.action_accent_fg.clone()),
+            attention_fg: Some(p.attention_fg.clone()),
+            attention_bg: Some(p.attention_bg.clone()),
+            danger_fg: Some(p.danger_fg.clone()),
+            danger_bg: Some(p.danger_bg.clone()),
+            success_fg: Some(p.success_fg.clone()),
+            success_bg: Some(p.success_bg.clone()),
+            radius_sm_px: Some(p.radius_sm_px),
+            radius_lg_px: Some(p.radius_lg_px),
+            ..SemanticTokenOverrides::default()
+        }
+    }
+}
+
+/// Return all built-in Platinum Desktop theme presets, including the Pass 4 warm-neutral +
+/// modest-violet dark/light pair (`Platinum Slate` / `Platinum Paper`) alongside existing presets.
+pub fn builtin_theme_presets() -> Vec<BuiltinThemePreset> {
+    vec![
+        BuiltinThemePreset {
+            id: "Platinum Slate",
+            label: "Platinum Slate",
+            mode: AppearanceMode::Dark,
+            palette: ResolvedPalette {
+                is_dark: true,
+                canvas: "#18171B".into(),
+                panel: "#201F24".into(),
+                elevated: "#28262D".into(),
+                text_primary: "#ECE9E3".into(),
+                text_secondary: "#AAA4B1".into(),
+                separator: "#2E2C34".into(),
+                control_border: "#77707E".into(),
+                selection: "#322F3A".into(),
+                focus: "#C1AEF2".into(),
+                action_accent: "#C1AEF2".into(),
+                action_accent_fg: "#18171B".into(),
+                attention_fg: "#D8B56A".into(),
+                attention_bg: "#312A1D".into(),
+                danger_fg: "#F28B82".into(),
+                danger_bg: "#341F21".into(),
+                success_fg: "#7AD1A0".into(),
+                success_bg: "#1D3027".into(),
+                radius_sm_px: 5,
+                radius_lg_px: 8,
+            },
+        },
+        BuiltinThemePreset {
+            id: "Platinum Paper",
+            label: "Platinum Paper",
+            mode: AppearanceMode::Light,
+            palette: ResolvedPalette {
+                is_dark: false,
+                canvas: "#F6F3EE".into(),
+                panel: "#FEFDFC".into(),
+                elevated: "#FFFFFF".into(),
+                text_primary: "#28252D".into(),
+                text_secondary: "#655D6B".into(),
+                separator: "#DDD7CE".into(),
+                control_border: "#817886".into(),
+                selection: "#EAE4F2".into(),
+                focus: "#695383".into(),
+                action_accent: "#695383".into(),
+                action_accent_fg: "#FFFFFF".into(),
+                attention_fg: "#806018".into(),
+                attention_bg: "#F7EFE0".into(),
+                danger_fg: "#A63434".into(),
+                danger_bg: "#F9E8E8".into(),
+                success_fg: "#1E6B47".into(),
+                success_bg: "#E6F3EC".into(),
+                radius_sm_px: 5,
+                radius_lg_px: 8,
+            },
+        },
+        BuiltinThemePreset {
+            id: "Asciinema",
+            label: "Asciinema",
+            mode: AppearanceMode::Dark,
+            palette: ResolvedPalette {
+                is_dark: true,
+                canvas: "#111214".into(),
+                panel: "#16181C".into(),
+                elevated: "#1F2228".into(),
+                text_primary: "#F0F2F5".into(),
+                text_secondary: "#9FA6B2".into(),
+                separator: "#2B2F37".into(),
+                control_border: "#6C7280".into(),
+                selection: "#2A2F3A".into(),
+                focus: "#D6DCE8".into(),
+                action_accent: "#E8ECF2".into(),
+                action_accent_fg: "#111214".into(),
+                attention_fg: "#E0B45A".into(),
+                attention_bg: "#2D2618".into(),
+                danger_fg: "#F28B82".into(),
+                danger_bg: "#311E1F".into(),
+                success_fg: "#76CF9E".into(),
+                success_bg: "#1A2C23".into(),
+                radius_sm_px: 5,
+                radius_lg_px: 8,
+            },
+        },
+        BuiltinThemePreset {
+            id: "Tokyo Dusk",
+            label: "Tokyo Dusk",
+            mode: AppearanceMode::Dark,
+            palette: ResolvedPalette {
+                is_dark: true,
+                canvas: "#161925".into(),
+                panel: "#1B1F2E".into(),
+                elevated: "#24293B".into(),
+                text_primary: "#E5E9F0".into(),
+                text_secondary: "#9CA6C2".into(),
+                separator: "#2F3549".into(),
+                control_border: "#6F799A".into(),
+                selection: "#2C334C".into(),
+                focus: "#89B0FA".into(),
+                action_accent: "#89B0FA".into(),
+                action_accent_fg: "#141824".into(),
+                attention_fg: "#E0AF68".into(),
+                attention_bg: "#2D271C".into(),
+                danger_fg: "#F7768E".into(),
+                danger_bg: "#321E26".into(),
+                success_fg: "#73DACA".into(),
+                success_bg: "#1A2E2E".into(),
+                radius_sm_px: 5,
+                radius_lg_px: 8,
+            },
+        },
+        BuiltinThemePreset {
+            id: "GitHub Sharp",
+            label: "GitHub Sharp",
+            mode: AppearanceMode::Light,
+            palette: ResolvedPalette {
+                is_dark: false,
+                canvas: "#FFFFFF".into(),
+                panel: "#F6F8FA".into(),
+                elevated: "#EEF2F6".into(),
+                text_primary: "#1F2328".into(),
+                text_secondary: "#59636E".into(),
+                separator: "#DCE2E9".into(),
+                control_border: "#78828E".into(),
+                selection: "#E6EEF8".into(),
+                focus: "#1F2328".into(),
+                action_accent: "#1F2328".into(),
+                action_accent_fg: "#FFFFFF".into(),
+                attention_fg: "#8A5B00".into(),
+                attention_bg: "#FFF5DB".into(),
+                danger_fg: "#B52A2A".into(),
+                danger_bg: "#FDECEC".into(),
+                success_fg: "#1A6B37".into(),
+                success_bg: "#E6F5EC".into(),
+                radius_sm_px: 5,
+                radius_lg_px: 8,
+            },
+        },
+        BuiltinThemePreset {
+            id: "Paper Warm",
+            label: "Paper Warm",
+            mode: AppearanceMode::Light,
+            palette: ResolvedPalette {
+                is_dark: false,
+                canvas: "#F8F6F1".into(),
+                panel: "#F1EDE4".into(),
+                elevated: "#FAF8F4".into(),
+                text_primary: "#1F2328".into(),
+                text_secondary: "#5D5952".into(),
+                separator: "#D8D3C8".into(),
+                control_border: "#7F796E".into(),
+                selection: "#E4E8F2".into(),
+                focus: "#2558B8".into(),
+                action_accent: "#2558B8".into(),
+                action_accent_fg: "#FFFFFF".into(),
+                attention_fg: "#82590F".into(),
+                attention_bg: "#F6EDD9".into(),
+                danger_fg: "#AA3232".into(),
+                danger_bg: "#F8E7E7".into(),
+                success_fg: "#1E6942".into(),
+                success_bg: "#E5F2EB".into(),
+                radius_sm_px: 5,
+                radius_lg_px: 8,
+            },
+        },
+    ]
+}
+
+/// Parse `#RRGGBB` (or `#RGB`) into `(r, g, b)` bytes.
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let clean = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if clean.len() == 6 {
+        let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+        Some((r, g, b))
+    } else if clean.len() == 3 {
+        let r = u8::from_str_radix(&clean[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&clean[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&clean[2..3], 16).ok()? * 17;
+        Some((r, g, b))
+    } else {
+        None
+    }
+}
+
+fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Shift an sRGB color slightly lighter (`delta > 0`) or darker (`delta < 0`) so
+/// custom themes specifying only `canvas` still keep `canvas`, `panel`, and `elevated` distinct (`F02`).
+fn shift_hex_luminance(hex: &str, delta: i16) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(hex)?;
+    let clamp = |c: u8| -> u8 { (i16::from(c) + delta).clamp(0, 255) as u8 };
+    Some(format_hex_rgb(clamp(r), clamp(g), clamp(b)))
+}
+
+fn srgb_channel_linear(c: u8) -> f32 {
+    let v = f32::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Compute WCAG 2.1 relative luminance for `#RRGGBB`.
+pub fn relative_luminance_hex(hex: &str) -> Option<f32> {
+    let (r, g, b) = parse_hex_rgb(hex)?;
+    Some(
+        0.2126 * srgb_channel_linear(r)
+            + 0.7152 * srgb_channel_linear(g)
+            + 0.0722 * srgb_channel_linear(b),
+    )
+}
+
+/// Compute WCAG 2.1 contrast ratio (`1.0..=21.0`) between two opaque `#RRGGBB` colors (`P4-AT-13`).
+pub fn contrast_ratio_hex(fg: &str, bg: &str) -> Option<f32> {
+    let l1 = relative_luminance_hex(fg)?;
+    let l2 = relative_luminance_hex(bg)?;
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+/// Choose `#18171B` or `#FFFFFF` depending on whichever yields higher WCAG contrast on `bg_hex`.
+fn accessible_on_color(bg_hex: &str) -> String {
+    let dark_fg = "#18171B";
+    let light_fg = "#FFFFFF";
+    let c_dark = contrast_ratio_hex(dark_fg, bg_hex).unwrap_or(0.0);
+    let c_light = contrast_ratio_hex(light_fg, bg_hex).unwrap_or(0.0);
+    if c_dark >= c_light {
+        dark_fg.to_string()
+    } else {
+        light_fg.to_string()
+    }
+}
+
+/// Resolve an [`AppearanceConfig`] into one complete, non-collapsing [`ResolvedPalette`].
+///
+/// Used identically by both the live GPUI Kit theme bridge and Settings theme preview thumbnails (`P4-AT-12`).
+pub fn resolve_palette(config: &AppearanceConfig, system_is_dark: bool) -> ResolvedPalette {
+    let is_dark = match config.mode {
+        AppearanceMode::Dark => true,
+        AppearanceMode::Light => false,
+        AppearanceMode::System => system_is_dark,
+    };
+
+    let presets = builtin_theme_presets();
+    let mut base = presets
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(&config.theme_name))
+        .map(|p| p.palette.clone())
+        .unwrap_or_else(|| {
+            if is_dark {
+                presets
+                    .iter()
+                    .find(|p| p.id == "Asciinema")
+                    .expect("Asciinema preset")
+                    .palette
+                    .clone()
+            } else {
+                presets
+                    .iter()
+                    .find(|p| p.id == "GitHub Sharp")
+                    .expect("GitHub Sharp preset")
+                    .palette
+                    .clone()
+            }
+        });
+    base.is_dark = is_dark;
+
+    let mut ov = config.semantic_overrides.clone();
+    ov.migrate_legacy_v1();
+
+    let custom_canvas = ov.canvas.clone().filter(|s| parse_hex_rgb(s).is_some());
+    if let Some(ref c) = custom_canvas {
+        base.canvas = c.clone();
+        // If custom canvas was supplied without explicit panel/elevated, step them cleanly
+        // so canvas, panel, and elevated NEVER collapse to the exact same color (`F02`, `P4-AT-10`).
+        if ov.panel.is_none()
+            && let Some(stepped) = shift_hex_luminance(c, if is_dark { 8 } else { -7 })
+        {
+            base.panel = stepped;
+        }
+        if ov.elevated.is_none()
+            && let Some(stepped) = shift_hex_luminance(c, if is_dark { 16 } else { -14 })
+        {
+            base.elevated = stepped;
+        }
+    }
+    if let Some(p) = ov.panel.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.panel = p;
+    }
+    if let Some(e) = ov.elevated.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.elevated = e;
+    }
+    if let Some(fg) = ov.text_primary.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.text_primary = fg;
+    }
+    if let Some(fg2) = ov.text_secondary.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.text_secondary = fg2;
+    }
+    if let Some(sep) = ov.separator.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.separator = sep;
+    }
+    if let Some(cb) = ov.control_border.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.control_border = cb;
+    }
+    if let Some(sel) = ov.selection.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.selection = sel;
+    }
+    if let Some(acc) = ov.action_accent.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.action_accent = acc.clone();
+        if ov.focus.is_none() {
+            base.focus = acc.clone();
+        }
+        if ov.action_accent_fg.is_none() {
+            base.action_accent_fg = accessible_on_color(&acc);
+        }
+    }
+    if let Some(focus) = ov.focus.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.focus = focus;
+    }
+    if let Some(afg) = ov.action_accent_fg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.action_accent_fg = afg;
+    }
+    if let Some(v) = ov.attention_fg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.attention_fg = v;
+    }
+    if let Some(v) = ov.attention_bg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.attention_bg = v;
+    }
+    if let Some(v) = ov.danger_fg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.danger_fg = v;
+    }
+    if let Some(v) = ov.danger_bg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.danger_bg = v;
+    }
+    if let Some(v) = ov.success_fg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.success_fg = v;
+    }
+    if let Some(v) = ov.success_bg.filter(|s| parse_hex_rgb(s).is_some()) {
+        base.success_bg = v;
+    }
+    if let Some(r_sm) = ov.radius_sm_px {
+        base.radius_sm_px = r_sm.clamp(2, 16);
+    }
+    if let Some(r_lg) = ov.radius_lg_px {
+        base.radius_lg_px = r_lg.clamp(4, 24);
+    }
+
+    // Guarantee canvas, panel, and elevated stay distinct even if a custom theme collided two roles.
+    if base.panel.eq_ignore_ascii_case(&base.canvas)
+        && let Some(stepped) = shift_hex_luminance(&base.canvas, if is_dark { 8 } else { -7 })
+    {
+        base.panel = stepped;
+    }
+    if (base.elevated.eq_ignore_ascii_case(&base.canvas)
+        || base.elevated.eq_ignore_ascii_case(&base.panel))
+        && let Some(stepped) = shift_hex_luminance(&base.panel, if is_dark { 8 } else { -7 })
+    {
+        base.elevated = stepped;
+    }
+
+    base
 }
 
 fn default_terminal_font_family() -> String {
@@ -101,7 +686,7 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: APPEARANCE_SCHEMA_VERSION,
             mode: AppearanceMode::Dark,
             theme_name: "Asciinema".to_string(),
             font_family: ".SystemUIFont".to_string(),
@@ -115,6 +700,28 @@ impl Default for AppearanceConfig {
             semantic_overrides: SemanticTokenOverrides::default(),
             preserved_web_payload: Map::new(),
         }
+    }
+}
+
+impl AppearanceConfig {
+    /// Migrate any legacy `schema_version < 2` appearance record safely to `v2` (`P4-AT-11`).
+    pub fn migrate_to_current(&mut self) {
+        self.semantic_overrides.migrate_legacy_v1();
+        if self.schema_version < APPEARANCE_SCHEMA_VERSION {
+            self.schema_version = APPEARANCE_SCHEMA_VERSION;
+        }
+    }
+
+    /// Resolve concrete layout density geometry tokens for this config (`P4-AT-09`).
+    #[must_use]
+    pub const fn resolved_density(&self) -> ResolvedDensity {
+        self.density.resolved_density()
+    }
+
+    /// Resolve the full non-collapsing semantic palette for this config (`P4-AT-10`, `P4-AT-12`).
+    #[must_use]
+    pub fn resolved_palette(&self, system_is_dark: bool) -> ResolvedPalette {
+        resolve_palette(self, system_is_dark)
     }
 }
 
@@ -164,16 +771,17 @@ impl AppearanceStore {
         }
     }
 
-    /// Open or initialize a disk-backed appearance store.
+    /// Open or initialize a disk-backed appearance store, automatically migrating v1 configs to v2 (`P4-AT-11`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AppearanceError> {
         let path = path.as_ref().to_path_buf();
-        let committed = if path.exists() {
+        let mut committed = if path.exists() {
             let bytes = fs::read(&path).map_err(|err| AppearanceError::Io(err.to_string()))?;
             serde_json::from_slice(&bytes)
                 .map_err(|err| AppearanceError::InvalidJson(err.to_string()))?
         } else {
             AppearanceConfig::default()
         };
+        committed.migrate_to_current();
         Ok(Self {
             storage_path: Some(path),
             committed,
@@ -184,6 +792,16 @@ impl AppearanceStore {
     /// Return the currently effective appearance (active preview if present, else committed).
     pub fn active(&self) -> &AppearanceConfig {
         self.preview.as_ref().unwrap_or(&self.committed)
+    }
+
+    /// Return the active resolved density layout geometry (`P4-AT-09`).
+    pub fn resolved_density(&self) -> ResolvedDensity {
+        self.active().resolved_density()
+    }
+
+    /// Return the active resolved semantic palette (`P4-AT-10`, `P4-AT-12`).
+    pub fn resolved_palette(&self, system_is_dark: bool) -> ResolvedPalette {
+        self.active().resolved_palette(system_is_dark)
     }
 
     /// Return the last durably committed appearance.
@@ -197,7 +815,11 @@ impl AppearanceStore {
     }
 
     /// Begin or update an uncommitted preview without touching disk.
-    pub fn begin_preview(&mut self, candidate: AppearanceConfig) -> Result<(), AppearanceError> {
+    pub fn begin_preview(
+        &mut self,
+        mut candidate: AppearanceConfig,
+    ) -> Result<(), AppearanceError> {
+        candidate.migrate_to_current();
         validate_config(&candidate)?;
         self.preview = Some(candidate);
         Ok(())
@@ -209,7 +831,8 @@ impl AppearanceStore {
     }
 
     /// Commit the current preview (or an explicit config) durably to disk.
-    pub fn commit(&mut self, next: AppearanceConfig) -> Result<(), AppearanceError> {
+    pub fn commit(&mut self, mut next: AppearanceConfig) -> Result<(), AppearanceError> {
+        next.migrate_to_current();
         validate_config(&next)?;
         self.committed = next;
         self.preview = None;
@@ -241,11 +864,8 @@ impl AppearanceStore {
         self.commit(AppearanceConfig::default())
     }
 
-    /// Import a theme JSON payload (supporting T3/web JSON with CSS fields).
-    ///
-    /// Supported semantic tokens are mapped into `semantic_overrides`; unsupported
-    /// CSS or web-specific fields are preserved verbatim in `preserved_web_payload`
-    /// and never falsely claimed as rendered (`PTD-013`, `PTD-P05`).
+    /// Import a theme JSON payload (supporting v2 semantic tokens, legacy v1 tokens,
+    /// and T3/web JSON with CSS fields preserved losslessly).
     pub fn import_theme_json(
         &mut self,
         raw_json: &str,
@@ -279,6 +899,75 @@ impl AppearanceStore {
             let mut overrides = SemanticTokenOverrides::default();
             for (k, v) in colors {
                 match (k.as_str(), v.as_str()) {
+                    ("canvas", Some(val)) => {
+                        overrides.canvas = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("panel", Some(val)) => {
+                        overrides.panel = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("elevated", Some(val)) => {
+                        overrides.elevated = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("text_primary", Some(val)) => {
+                        overrides.text_primary = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("text_secondary", Some(val)) => {
+                        overrides.text_secondary = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("separator", Some(val)) => {
+                        overrides.separator = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("control_border", Some(val)) => {
+                        overrides.control_border = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("selection", Some(val)) => {
+                        overrides.selection = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("focus", Some(val)) => {
+                        overrides.focus = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("action_accent", Some(val)) => {
+                        overrides.action_accent = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("action_accent_fg", Some(val)) => {
+                        overrides.action_accent_fg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("attention_fg", Some(val)) => {
+                        overrides.attention_fg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("attention_bg", Some(val)) => {
+                        overrides.attention_bg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("danger_fg", Some(val)) => {
+                        overrides.danger_fg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("danger_bg", Some(val)) => {
+                        overrides.danger_bg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("success_fg", Some(val)) => {
+                        overrides.success_fg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    ("success_bg", Some(val)) => {
+                        overrides.success_bg = Some(val.to_string());
+                        rendered_semantic_keys.push(k.clone());
+                    }
+                    // Legacy v1 keys migrated safely on commit (`P4-AT-11`)
                     ("background", Some(val)) => {
                         overrides.background = Some(val.to_string());
                         rendered_semantic_keys.push(k.clone());
@@ -305,6 +994,7 @@ impl AppearanceStore {
                     }
                 }
             }
+            overrides.migrate_legacy_v1();
             next.semantic_overrides = overrides;
         }
 
@@ -337,21 +1027,30 @@ impl AppearanceStore {
             Value::String(cfg.mode.as_str().to_string()),
         );
 
+        let ov = &cfg.semantic_overrides;
         let mut colors = Map::new();
-        if let Some(bg) = &cfg.semantic_overrides.background {
-            colors.insert("background".into(), Value::String(bg.clone()));
-        }
-        if let Some(fg) = &cfg.semantic_overrides.foreground {
-            colors.insert("foreground".into(), Value::String(fg.clone()));
-        }
-        if let Some(primary) = &cfg.semantic_overrides.primary {
-            colors.insert("primary".into(), Value::String(primary.clone()));
-        }
-        if let Some(accent) = &cfg.semantic_overrides.accent {
-            colors.insert("accent".into(), Value::String(accent.clone()));
-        }
-        if let Some(border) = &cfg.semantic_overrides.border {
-            colors.insert("border".into(), Value::String(border.clone()));
+        for (k, opt) in [
+            ("canvas", &ov.canvas),
+            ("panel", &ov.panel),
+            ("elevated", &ov.elevated),
+            ("text_primary", &ov.text_primary),
+            ("text_secondary", &ov.text_secondary),
+            ("separator", &ov.separator),
+            ("control_border", &ov.control_border),
+            ("selection", &ov.selection),
+            ("focus", &ov.focus),
+            ("action_accent", &ov.action_accent),
+            ("action_accent_fg", &ov.action_accent_fg),
+            ("attention_fg", &ov.attention_fg),
+            ("attention_bg", &ov.attention_bg),
+            ("danger_fg", &ov.danger_fg),
+            ("danger_bg", &ov.danger_bg),
+            ("success_fg", &ov.success_fg),
+            ("success_bg", &ov.success_bg),
+        ] {
+            if let Some(val) = opt {
+                colors.insert(k.into(), Value::String(val.clone()));
+            }
         }
 
         for (k, v) in &cfg.preserved_web_payload {
@@ -438,7 +1137,6 @@ mod tests {
                 .contains(&"colors.custom-gradient-stop".to_string())
         );
 
-        // Reopen from disk and export: unsupported CSS must survive unchanged.
         let reopened = AppearanceStore::open(&path).expect("reopen");
         assert_eq!(reopened.active().theme_name, "acceptance-dark");
         let exported: Value =
@@ -469,5 +1167,162 @@ mod tests {
 
         store.cancel_preview();
         assert_eq!(store.active().theme_name, "Asciinema");
+    }
+
+    #[test]
+    fn p4_at_09_density_tiers_yield_strictly_ordered_geometry_tokens() {
+        let c = DensityTier::Compact.resolved_density();
+        let s = DensityTier::Standard.resolved_density();
+        let f = DensityTier::Comfortable.resolved_density();
+
+        assert!(c.row_height_px < s.row_height_px && s.row_height_px < f.row_height_px);
+        assert!(c.row_inset_x_px < s.row_inset_x_px && s.row_inset_x_px < f.row_inset_x_px);
+        assert!(c.control_gap_px < s.control_gap_px && s.control_gap_px < f.control_gap_px);
+        assert!(c.section_gap_px < s.section_gap_px && s.section_gap_px < f.section_gap_px);
+        assert!(c.decision_pad_px < s.decision_pad_px && s.decision_pad_px < f.decision_pad_px);
+        assert!(
+            c.composer_inset_x_px < s.composer_inset_x_px
+                && s.composer_inset_x_px < f.composer_inset_x_px
+        );
+    }
+
+    #[test]
+    fn p4_at_10_13_all_builtin_themes_keep_distinct_surfaces_and_meet_wcag_contrast() {
+        for preset in builtin_theme_presets() {
+            let p = &preset.palette;
+            // Distinct surface roles (`F02`, `P4-AT-10`)
+            assert_ne!(
+                p.canvas.to_ascii_lowercase(),
+                p.panel.to_ascii_lowercase(),
+                "{}: canvas and panel must differ",
+                preset.id
+            );
+            assert_ne!(
+                p.panel.to_ascii_lowercase(),
+                p.elevated.to_ascii_lowercase(),
+                "{}: panel and elevated must differ",
+                preset.id
+            );
+            assert_ne!(
+                p.canvas.to_ascii_lowercase(),
+                p.elevated.to_ascii_lowercase(),
+                "{}: canvas and elevated must differ",
+                preset.id
+            );
+
+            // WCAG 4.5:1 for primary & secondary text across canvas/panel/elevated (`P4-AT-13`)
+            for (surface_name, bg) in [
+                ("canvas", &p.canvas),
+                ("panel", &p.panel),
+                ("elevated", &p.elevated),
+            ] {
+                let c_primary = contrast_ratio_hex(&p.text_primary, bg).expect("ratio");
+                assert!(
+                    c_primary >= 4.5,
+                    "{}: text_primary on {surface_name} contrast {c_primary:.2} < 4.5",
+                    preset.id
+                );
+                let c_secondary = contrast_ratio_hex(&p.text_secondary, bg).expect("ratio");
+                assert!(
+                    c_secondary >= 4.5,
+                    "{}: text_secondary on {surface_name} contrast {c_secondary:.2} < 4.5",
+                    preset.id
+                );
+            }
+
+            // Primary action button foreground vs background >= 4.5:1
+            let c_btn = contrast_ratio_hex(&p.action_accent_fg, &p.action_accent).expect("btn");
+            assert!(
+                c_btn >= 4.5,
+                "{}: action_accent_fg on action_accent contrast {c_btn:.2} < 4.5",
+                preset.id
+            );
+
+            // Semantic status foregrounds on canvas & elevated >= 4.5:1
+            for (role, fg) in [
+                ("attention_fg", &p.attention_fg),
+                ("danger_fg", &p.danger_fg),
+                ("success_fg", &p.success_fg),
+            ] {
+                let cr = contrast_ratio_hex(fg, &p.canvas).expect("status ratio");
+                assert!(
+                    cr >= 4.5,
+                    "{}: {role} on canvas contrast {cr:.2} < 4.5",
+                    preset.id
+                );
+            }
+
+            // Control borders & focus ring >= 3.0:1 against canvas & panel (`P4-AT-13`)
+            let c_border_canvas =
+                contrast_ratio_hex(&p.control_border, &p.canvas).expect("border canvas");
+            let c_border_panel =
+                contrast_ratio_hex(&p.control_border, &p.panel).expect("border panel");
+            assert!(
+                c_border_canvas >= 3.0 && c_border_panel >= 3.0,
+                "{}: control_border contrast ({c_border_canvas:.2}, {c_border_panel:.2}) < 3.0",
+                preset.id
+            );
+            let c_focus = contrast_ratio_hex(&p.focus, &p.canvas).expect("focus");
+            assert!(
+                c_focus >= 3.0,
+                "{}: focus contrast {c_focus:.2} < 3.0",
+                preset.id
+            );
+        }
+    }
+
+    #[test]
+    fn p4_at_11_v1_saved_theme_migrates_without_misinterpreting_legacy_accent_as_primary() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("appearance.json");
+        // Saved v1 file where `accent` was a dark surface fill (`#24283b`) and `primary` was `#7aa2f7`.
+        let v1_json = r##"{
+            "schema_version": 1,
+            "mode": "dark",
+            "theme_name": "Legacy Tokyo Custom",
+            "font_family": ".SystemUIFont",
+            "font_size_px": 14.0,
+            "mono_font_family": "Menlo",
+            "mono_font_size_px": 13.0,
+            "density": "standard",
+            "reduced_motion": false,
+            "semantic_overrides": {
+                "background": "#161925",
+                "foreground": "#e5e9f0",
+                "primary": "#7aa2f7",
+                "accent": "#24283b",
+                "border": "#2f3549",
+                "radius_px": 6
+            },
+            "preserved_web_payload": {
+                "css": ".legacy-bar { opacity: 0.9; }"
+            }
+        }"##;
+        fs::write(&path, v1_json).expect("write v1");
+
+        let store = AppearanceStore::open(&path).expect("open & migrate v1");
+        let cfg = store.active();
+        assert_eq!(cfg.schema_version, APPEARANCE_SCHEMA_VERSION);
+        assert_eq!(cfg.theme_name, "Legacy Tokyo Custom");
+        assert_eq!(cfg.semantic_overrides.canvas.as_deref(), Some("#161925"));
+        assert_eq!(
+            cfg.semantic_overrides.action_accent.as_deref(),
+            Some("#7aa2f7")
+        );
+        assert_eq!(
+            cfg.semantic_overrides.elevated.as_deref(),
+            Some("#24283b"),
+            "legacy v1 `accent` surface fill must migrate to `elevated`, never overwriting `action_accent`"
+        );
+        assert_eq!(
+            cfg.preserved_web_payload.get("css").and_then(Value::as_str),
+            Some(".legacy-bar { opacity: 0.9; }")
+        );
+
+        let palette = store.resolved_palette(true);
+        assert_ne!(palette.canvas, palette.panel);
+        assert_ne!(palette.panel, palette.elevated);
+        assert_eq!(palette.action_accent, "#7aa2f7");
+        assert_eq!(palette.elevated, "#24283b");
     }
 }

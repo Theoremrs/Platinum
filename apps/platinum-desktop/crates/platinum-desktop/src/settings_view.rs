@@ -1350,19 +1350,22 @@ impl SettingsView {
     }
 }
 
-/// Visual mini-UI swatch card showing the preset's actual sidebar, canvas, surface,
-/// border, and accent colors instead of prose descriptions.
+/// Visual mini-UI swatch card painted directly from the preset's canonical `ResolvedPalette`
+/// so preview thumbnails always match the exact tokens applied to the live app (`P4-02`, `P4-AT-12`).
 fn render_theme_swatch_card(
     preset: &ThemePresetSpec,
     is_selected: bool,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let bg = try_parse_color(preset.preview_bg).unwrap_or(theme.background);
-    let sb = try_parse_color(preset.preview_sidebar).unwrap_or(theme.sidebar);
-    let surf = try_parse_color(preset.preview_surface).unwrap_or(theme.secondary);
-    let accent = try_parse_color(preset.preview_accent).unwrap_or(theme.primary);
-    let border = try_parse_color(preset.preview_border).unwrap_or(theme.border);
+    let p = &preset.palette;
+    let bg = try_parse_color(&p.canvas).unwrap_or(theme.background);
+    let sb = try_parse_color(&p.panel).unwrap_or(theme.sidebar);
+    let surf = try_parse_color(&p.elevated).unwrap_or(theme.secondary);
+    let sel = try_parse_color(&p.selection).unwrap_or(theme.list_active);
+    let accent = try_parse_color(&p.action_accent).unwrap_or(theme.primary);
+    let border = try_parse_color(&p.separator).unwrap_or(theme.border);
+    let text_muted = try_parse_color(&p.text_secondary).unwrap_or(theme.muted_foreground);
 
     v_flex()
         .w(rems(11.5))
@@ -1377,7 +1380,7 @@ fn render_theme_swatch_card(
         })
         .bg(theme.secondary)
         .child(
-            // Mini UI wireframe preview
+            // Mini UI wireframe preview using the exact resolved tokens (`canvas`, `panel`, `elevated`, `selection`, `action_accent`, `separator`)
             h_flex()
                 .w_full()
                 .h(px(64.0))
@@ -1387,7 +1390,7 @@ fn render_theme_swatch_card(
                 .bg(bg)
                 .overflow_hidden()
                 .child(
-                    // Mini sidebar
+                    // Mini sidebar (`panel` + `selection` row)
                     v_flex()
                         .w(px(34.0))
                         .h_full()
@@ -1396,12 +1399,12 @@ fn render_theme_swatch_card(
                         .bg(sb)
                         .border_r_1()
                         .border_color(border)
-                        .child(div().h(px(5.0)).w_full().rounded_sm().bg(accent))
+                        .child(div().h(px(5.0)).w_full().rounded_sm().bg(sel))
                         .child(div().h(px(4.0)).w(px(20.0)).rounded_sm().bg(surf))
                         .child(div().h(px(4.0)).w(px(16.0)).rounded_sm().bg(surf)),
                 )
                 .child(
-                    // Mini thread + composer area
+                    // Mini thread + composer area (`canvas` + `elevated` + `action_accent` button)
                     v_flex()
                         .flex_1()
                         .h_full()
@@ -1411,7 +1414,7 @@ fn render_theme_swatch_card(
                             v_flex()
                                 .gap_1()
                                 .child(div().h(px(5.0)).w(px(54.0)).rounded_sm().bg(surf))
-                                .child(div().h(px(4.0)).w(px(74.0)).rounded_sm().bg(border)),
+                                .child(div().h(px(4.0)).w(px(74.0)).rounded_sm().bg(text_muted)),
                         )
                         .child(
                             h_flex()
