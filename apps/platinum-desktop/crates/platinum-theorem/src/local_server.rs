@@ -71,7 +71,7 @@ impl Default for LocalDeviceAuthMode {
     }
 }
 
-/// Active boundary faults injected at the server/transport seam (`PTD-AT-06/07/09`).
+/// Active boundary faults injected at the server/transport seam (`PTD-AT-06/07/09`, `P4-AT-02/03/21/25/26`).
 #[derive(Debug, Clone, Default)]
 pub struct LocalServerFaults {
     /// Titles omitted from shell thread listings without deleting owner records (`PTD-AT-06`).
@@ -85,6 +85,27 @@ pub struct LocalServerFaults {
     pub revoked: bool,
     /// Controlled OAuth device-code approval/expiry behavior (`P3-AT-07`, `P3-AT-08`).
     pub device_auth_mode: LocalDeviceAuthMode,
+    /// Delay interactive approval/question command responses in ms (`P4-AT-02`, `P4-AT-03`).
+    pub command_delay_ms: Option<u64>,
+    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`).
+    pub global_delay_ms: Option<u64>,
+    /// Reject interactive approval/question commands with `(http_status, code, detail)` (`P4-AT-02`).
+    pub reject_commands_with: Option<(u16, String, String)>,
+    /// Admit a command idempotently on the owner, then drop/fail the HTTP response once (`P4-AT-03`).
+    pub drop_command_response_after_admit: bool,
+    /// Admit a turn send idempotently on the owner, then drop/fail the HTTP response once (`P4-AT-26`).
+    pub drop_send_response_after_admit: bool,
+}
+
+/// Authoritative owner record of an admitted approval or question decision (`P4-AT-01..04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedDecisionRecord {
+    pub run_id: String,
+    pub request_id: String,
+    pub kind: String,
+    pub value: String,
+    pub idempotency_key: String,
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +139,14 @@ struct PersistedOwnerState {
     admitted_permission_modes: Vec<(String, String)>,
     #[serde(default)]
     admitted_context_receipts: Vec<AdmittedContextReceipt>,
+    #[serde(default)]
+    admitted_approvals: Vec<AdmittedDecisionRecord>,
+    #[serde(default)]
+    admitted_questions: Vec<AdmittedDecisionRecord>,
+    #[serde(default)]
+    available_models: Vec<String>,
+    #[serde(default)]
+    available_accounts: Vec<String>,
 }
 
 struct ServerInner {
@@ -162,6 +191,10 @@ pub struct OwnerConversationReadback {
     pub admitted_permission_modes: Vec<(String, String)>,
     #[serde(default)]
     pub admitted_context_receipts: Vec<AdmittedContextReceipt>,
+    #[serde(default)]
+    pub admitted_approvals: Vec<AdmittedDecisionRecord>,
+    #[serde(default)]
+    pub admitted_questions: Vec<AdmittedDecisionRecord>,
 }
 
 /// Handle to a live loopback Theorem HTTP/SSE server.
@@ -198,10 +231,17 @@ impl LocalTheoremServer {
             };
             persisted.projects.insert(proj.project_id.clone(), proj);
         }
+        if persisted.available_models.is_empty() {
+            persisted.available_models = vec!["theorem-default".into()];
+        }
+        let principal_str: String = principal_id.into();
+        if persisted.available_accounts.is_empty() {
+            persisted.available_accounts = vec![principal_str.clone()];
+        }
 
         let inner = Arc::new(Mutex::new(ServerInner {
             tenant_id: tenant_id.into(),
-            principal_id: principal_id.into(),
+            principal_id: principal_str,
             bearer_token: bearer_token.into(),
             csrf_token: format!("chatcsrf_{}", uuid::Uuid::new_v4().simple()),
             storage_path,
@@ -392,6 +432,168 @@ impl LocalTheoremServer {
         }
     }
 
+    /// Configure the authoritative model & account capability catalog projected on bootstrap (`P4-AT-20`).
+    pub fn set_capabilities(&self, models: Vec<String>, accounts: Vec<String>) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.state.available_models = models;
+        guard.state.available_accounts = accounts;
+        guard.flush();
+    }
+
+    /// Seed a pending interactive question on a thread+run at the owner boundary (`P4-AT-01..05`).
+    pub fn seed_pending_question(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        request_id: &str,
+        prompt: &str,
+        options: Vec<String>,
+    ) {
+        self.seed_active_run(thread_id, run_id);
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        if let Some(st) = guard.state.threads.get_mut(thread_id) {
+            st.messages.push(WireChatMessage {
+                message_id: format!("msg-q-{}", uuid::Uuid::new_v4().simple()),
+                thread_id: thread_id.to_string(),
+                branch_id: st.thread.selected_branch_id.clone(),
+                role: "assistant".into(),
+                run_id: Some(run_id.to_string()),
+                created_at_ms: 1,
+                parts: vec![WireStoredPart {
+                    part_id: format!("part-q-{request_id}"),
+                    part_type: "question".into(),
+                    payload: json!({
+                        "requestId": request_id,
+                        "runId": run_id,
+                        "prompt": prompt,
+                        "options": options,
+                    }),
+                }],
+            });
+            st.thread.revision += 1;
+            guard.flush();
+        }
+    }
+
+    /// Seed a pending interactive tool approval on a thread+run at the owner boundary (`P4-AT-01..05`).
+    pub fn seed_pending_approval(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        approval_id: &str,
+        summary: &str,
+    ) {
+        self.seed_active_run(thread_id, run_id);
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        if let Some(st) = guard.state.threads.get_mut(thread_id) {
+            st.messages.push(WireChatMessage {
+                message_id: format!("msg-a-{}", uuid::Uuid::new_v4().simple()),
+                thread_id: thread_id.to_string(),
+                branch_id: st.thread.selected_branch_id.clone(),
+                role: "assistant".into(),
+                run_id: Some(run_id.to_string()),
+                created_at_ms: 1,
+                parts: vec![WireStoredPart {
+                    part_id: format!("part-a-{approval_id}"),
+                    part_type: "tool_approval".into(),
+                    payload: json!({
+                        "approvalId": approval_id,
+                        "runId": run_id,
+                        "summary": summary,
+                        "status": "requires_action",
+                    }),
+                }],
+            });
+            st.thread.revision += 1;
+            guard.flush();
+        }
+    }
+
+    /// Append additional ordered chunks (and optional completion) to a live held run so
+    /// tests can verify active-run recovery across disconnect/relaunch (`P4-AT-25`).
+    pub fn advance_held_run(&self, run_id: &str, chunks: &[&str], complete: bool) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let thread_id = guard.state.runs.get(run_id).map(|r| r.thread_id.clone());
+        let Some(thread_id) = thread_id else {
+            return;
+        };
+        let mut added_text = String::new();
+        let last_seq = {
+            let Some(run) = guard.state.runs.get_mut(run_id) else {
+                return;
+            };
+            for chunk in chunks {
+                added_text.push_str(chunk);
+                run.last_sequence += 1;
+                let seq = run.last_sequence;
+                run.events.push(WireProjectedEvent {
+                    schema: THEOREM_CHAT_SCHEMA.into(),
+                    run_id: run_id.to_string(),
+                    seq,
+                    kind: "message".into(),
+                    source_event_type: "CHAT.MESSAGE.PART".into(),
+                    payload: json!({ "type": "text", "text": chunk }),
+                    state_hash_after: None,
+                    idempotency_key: None,
+                });
+            }
+            if complete && !run.terminal {
+                run.last_sequence += 1;
+                let seq = run.last_sequence;
+                run.events.push(WireProjectedEvent {
+                    schema: THEOREM_CHAT_SCHEMA.into(),
+                    run_id: run_id.to_string(),
+                    seq,
+                    kind: "run".into(),
+                    source_event_type: "RUN.CLOSED".into(),
+                    payload: json!({ "stopReason": "end_turn" }),
+                    state_hash_after: None,
+                    idempotency_key: None,
+                });
+                run.terminal = true;
+                run.status = "closed".into();
+            }
+            run.last_sequence
+        };
+        if let Some(st) = guard.state.threads.get_mut(&thread_id) {
+            if let Some(live) = &mut st.live_run {
+                live.cursor = last_seq;
+                if complete {
+                    live.status = Some("closed".into());
+                }
+            }
+            if complete && !added_text.is_empty() {
+                let full_text: String = guard
+                    .state
+                    .runs
+                    .get(run_id)
+                    .map(|r| {
+                        r.events
+                            .iter()
+                            .filter_map(|e| e.payload.get("text").and_then(Value::as_str))
+                            .collect()
+                    })
+                    .unwrap_or(added_text);
+                if let Some(st_mut) = guard.state.threads.get_mut(&thread_id) {
+                    st_mut.messages.push(WireChatMessage {
+                        message_id: format!("msg-a-{}", uuid::Uuid::new_v4().simple()),
+                        thread_id: thread_id.clone(),
+                        branch_id: st_mut.thread.selected_branch_id.clone(),
+                        role: "assistant".into(),
+                        run_id: Some(run_id.to_string()),
+                        created_at_ms: 2,
+                        parts: vec![WireStoredPart {
+                            part_id: format!("part-{}", uuid::Uuid::new_v4().simple()),
+                            part_type: "text".into(),
+                            payload: json!({ "text": full_text }),
+                        }],
+                    });
+                }
+            }
+        }
+        guard.flush();
+    }
+
     /// Independently read authoritative owner state directly from the server store.
     pub fn read_owner_state(&self, thread_id: Option<&str>) -> OwnerConversationReadback {
         let guard = self.inner.lock().expect("server lock poisoned");
@@ -460,6 +662,8 @@ impl LocalTheoremServer {
             unknown_parts,
             admitted_permission_modes: guard.state.admitted_permission_modes.clone(),
             admitted_context_receipts: guard.state.admitted_context_receipts.clone(),
+            admitted_approvals: guard.state.admitted_approvals.clone(),
+            admitted_questions: guard.state.admitted_questions.clone(),
         }
     }
 
@@ -551,10 +755,28 @@ fn check_auth(
     Ok(())
 }
 
+async fn maybe_sleep_delay(state: &Arc<Mutex<ServerInner>>, include_command_delay: bool) {
+    let delay_ms = {
+        let guard = state.lock().expect("server lock poisoned");
+        let cmd = if include_command_delay {
+            guard.faults.command_delay_ms
+        } else {
+            None
+        };
+        cmd.or(guard.faults.global_delay_ms)
+    };
+    if let Some(ms) = delay_ms
+        && ms > 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
 async fn handle_bootstrap(
     State(state): State<Arc<Mutex<ServerInner>>>,
     headers: HeaderMap,
 ) -> Response {
+    maybe_sleep_delay(&state, false).await;
     let guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
@@ -569,6 +791,8 @@ async fn handle_bootstrap(
             next_cursor: None,
         },
         upload_limits: json!({ "maxBytes": 10_485_760_u64 }),
+        available_models: guard.state.available_models.clone(),
+        available_accounts: guard.state.available_accounts.clone(),
     };
     let mut resp = (StatusCode::OK, Json(body)).into_response();
     if let Ok(hv) = HeaderValue::from_str(&guard.csrf_token) {
@@ -606,6 +830,7 @@ async fn handle_create_project(
     headers: HeaderMap,
     Json(body): Json<CreateProjectBody>,
 ) -> Response {
+    maybe_sleep_delay(&state, false).await;
     let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
@@ -701,6 +926,7 @@ async fn handle_create_thread(
     headers: HeaderMap,
     Json(body): Json<CreateThreadBody>,
 ) -> Response {
+    maybe_sleep_delay(&state, false).await;
     let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
@@ -1154,7 +1380,21 @@ async fn handle_post_message(
         .state
         .idempotency_receipts
         .insert(idem, (request_sig, val));
+    let drop_response = if guard.faults.drop_send_response_after_admit {
+        guard.faults.drop_send_response_after_admit = false;
+        true
+    } else {
+        false
+    };
     guard.flush();
+
+    if drop_response {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "response_dropped_after_admit",
+            "Transport dropped response after owner admitted the turn; retry with the same Idempotency-Key.",
+        );
+    }
 
     let mut resp = (StatusCode::CREATED, Json(response)).into_response();
     if let Ok(etag) = HeaderValue::from_str(&format!("\"{new_rev}\"")) {
@@ -1343,31 +1583,181 @@ async fn handle_run_command(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    maybe_sleep_delay(&state, true).await;
     let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
     }
-    let Some(run) = guard.state.runs.get_mut(&run_id) else {
+    if let Some((status, ref code, ref detail)) = guard.faults.reject_commands_with {
+        let code_str = code.clone();
+        let detail_str = detail.clone();
+        let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return problem(status_code, &code_str, &detail_str);
+    }
+    let Some(idem) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+    else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "Idempotency-Key header is required.",
+        );
+    };
+
+    let request_sig = format!(
+        "cmd:{run_id}:{}",
+        serde_json::to_string(&body).unwrap_or_default()
+    );
+    if let Some((prev_sig, cached_resp)) = guard.state.idempotency_receipts.get(&idem) {
+        if prev_sig == &request_sig {
+            return (StatusCode::OK, Json(cached_resp.clone())).into_response();
+        }
+        return problem(
+            StatusCode::CONFLICT,
+            "chat_idempotency_conflict",
+            "Idempotency-Key reused with different command payload.",
+        );
+    }
+
+    let Some(thread_id) = guard.state.runs.get(&run_id).map(|r| r.thread_id.clone()) else {
         return problem(
             StatusCode::NOT_FOUND,
             "chat_resource_not_found",
             "Run not found.",
         );
     };
-    run.last_sequence += 1;
-    let seq = run.last_sequence;
-    let ev = WireProjectedEvent {
-        schema: THEOREM_CHAT_SCHEMA.into(),
-        run_id,
-        seq,
-        kind: "run".into(),
-        source_event_type: "CHAT.APPROVAL.DECIDED".into(),
-        payload: body,
-        state_hash_after: None,
-        idempotency_key: None,
+
+    let command_kind = body
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("approval");
+    let source_event_type = if command_kind == "question" {
+        "CHAT.QUESTION.ANSWERED"
+    } else {
+        "CHAT.APPROVAL.DECIDED"
     };
-    run.events.push(ev.clone());
+
+    let (seq, ev) = {
+        let run = guard
+            .state
+            .runs
+            .get_mut(&run_id)
+            .expect("verified run exists");
+        run.last_sequence += 1;
+        let seq = run.last_sequence;
+        let ev = WireProjectedEvent {
+            schema: THEOREM_CHAT_SCHEMA.into(),
+            run_id: run_id.clone(),
+            seq,
+            kind: "run".into(),
+            source_event_type: source_event_type.into(),
+            payload: body.clone(),
+            state_hash_after: None,
+            idempotency_key: Some(idem.clone()),
+        };
+        run.events.push(ev.clone());
+        (seq, ev)
+    };
+
+    if command_kind == "question" {
+        let req_id = body
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or("question")
+            .to_string();
+        let answer = body
+            .get("answer")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        guard.state.admitted_questions.push(AdmittedDecisionRecord {
+            run_id: run_id.clone(),
+            request_id: req_id.clone(),
+            kind: "question".into(),
+            value: answer.clone(),
+            idempotency_key: idem.clone(),
+            seq,
+        });
+        if let Some(st) = guard.state.threads.get_mut(&thread_id) {
+            for msg in &mut st.messages {
+                for part in &mut msg.parts {
+                    if matches!(part.part_type.as_str(), "question" | "user_question")
+                        && part.payload.get("requestId").and_then(Value::as_str)
+                            == Some(req_id.as_str())
+                        && let Some(obj) = part.payload.as_object_mut()
+                    {
+                        obj.insert("answered".into(), Value::String(answer.clone()));
+                        obj.insert("receiptSeq".into(), Value::from(seq));
+                    }
+                }
+            }
+            st.thread.revision += 1;
+        }
+    } else {
+        let req_id = body
+            .get("approvalId")
+            .and_then(Value::as_str)
+            .unwrap_or("approval")
+            .to_string();
+        let decision = body
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("deny")
+            .to_string();
+        let resolved_status = if decision == "allow" {
+            "approved"
+        } else {
+            "denied"
+        };
+        guard.state.admitted_approvals.push(AdmittedDecisionRecord {
+            run_id: run_id.clone(),
+            request_id: req_id.clone(),
+            kind: "approval".into(),
+            value: decision,
+            idempotency_key: idem.clone(),
+            seq,
+        });
+        if let Some(st) = guard.state.threads.get_mut(&thread_id) {
+            for msg in &mut st.messages {
+                for part in &mut msg.parts {
+                    if part.part_type == "tool_approval"
+                        && part.payload.get("approvalId").and_then(Value::as_str)
+                            == Some(req_id.as_str())
+                        && let Some(obj) = part.payload.as_object_mut()
+                    {
+                        obj.insert("status".into(), Value::String(resolved_status.into()));
+                        obj.insert("receiptSeq".into(), Value::from(seq));
+                    }
+                }
+            }
+            st.thread.revision += 1;
+        }
+    }
+
+    let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
+    guard
+        .state
+        .idempotency_receipts
+        .insert(idem, (request_sig, val));
+    let drop_response = if guard.faults.drop_command_response_after_admit {
+        guard.faults.drop_command_response_after_admit = false;
+        true
+    } else {
+        false
+    };
     guard.flush();
+
+    if drop_response {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "response_dropped_after_admit",
+            "Transport dropped response after owner admitted the decision; retry with the same Idempotency-Key.",
+        );
+    }
+
     Json(ev).into_response()
 }
 

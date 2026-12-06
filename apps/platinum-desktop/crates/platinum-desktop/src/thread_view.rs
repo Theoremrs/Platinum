@@ -5,7 +5,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
@@ -14,7 +16,8 @@ use gpui_kit::{
 use platinum_core::ids::{EnvironmentId, RequestId, RunId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RunPhase, ThreadLifecycleState, ThreadMessage, UnknownRichPart,
+    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadLifecycleState, ThreadMessage,
+    UnknownRichPart,
 };
 use platinum_theorem::auth::AuthFlowState;
 
@@ -1400,25 +1403,133 @@ fn render_message_part(
             }))
             .into_any_element(),
 
-        // Interactive decision blocks: distinct elevation so they command attention
+        // Interactive decision blocks (`P4-01`, `P4-03`, `F03`, `P4-AT-05`):
+        // - Resolved (`Acknowledged` / `Expired` / `Cancelled`) collapses into a calm one-line
+        //   disclosure receipt with NO active submit controls; clicking Details expands full record.
+        // - Unresolved (`Pending` / `Submitting` / `RetryableFailure`) stays one calm surface with
+        //   a subtle leading indicator, clear delivery state, and explicit retry on failure.
         MessagePart::Question {
             request_id,
             prompt,
             options,
-            answered,
             ..
         } => {
+            let delivery = part
+                .effective_delivery()
+                .unwrap_or(RequestDeliveryState::Pending);
+            if delivery.is_resolved() {
+                let ctrl_toggle = controller.clone();
+                let toggle_key = part_key;
+                let summary_text = match &delivery {
+                    RequestDeliveryState::Acknowledged { outcome, .. } => {
+                        format!("Selected: {outcome}")
+                    }
+                    RequestDeliveryState::Expired { reason } => format!("Expired · {reason}"),
+                    RequestDeliveryState::Cancelled { reason } => format!("Cancelled · {reason}"),
+                    _ => "Resolved".to_string(),
+                };
+                let seq_detail = match &delivery {
+                    RequestDeliveryState::Acknowledged {
+                        receipt_seq: Some(seq),
+                        ..
+                    } => Some(format!("Owner receipt seq {seq}")),
+                    _ => None,
+                };
+                return v_flex()
+                    .id(SharedString::from(format!("q-receipt-{msg_ix}-{part_ix}")))
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .py_0p5()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(app_icon_name(AppIcon::Check))
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(summary_text),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "q-receipt-details-{msg_ix}-{part_ix}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label(if is_expanded { "Hide" } else { "Details" })
+                                .on_click(move |_, _, cx| {
+                                    let k = toggle_key.clone();
+                                    ctrl_toggle
+                                        .update(cx, |ctrl, cx| ctrl.toggle_part_expanded(&k, cx));
+                                }),
+                            ),
+                    )
+                    .when(is_expanded, |el| {
+                        el.child(
+                            v_flex()
+                                .ml_3()
+                                .pl_3()
+                                .py_1()
+                                .gap_0p5()
+                                .border_l_2()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Question: {prompt}"))
+                                .when_some(seq_detail, |col, s| col.child(s)),
+                        )
+                    })
+                    .into_any_element();
+            }
+
             let key_q = thread_key.clone();
             let req_q = request_id.clone();
             let ctrl_q = controller.clone();
+            let is_submitting = delivery.is_submitting();
+            let retry_info = match &delivery {
+                RequestDeliveryState::RetryableFailure {
+                    attempted_value,
+                    error,
+                    ..
+                } => Some((attempted_value.clone(), error.clone())),
+                _ => None,
+            };
+            let state_label = match &delivery {
+                RequestDeliveryState::Submitting { .. } => "Sending…",
+                RequestDeliveryState::RetryableFailure { .. } => "Delivery failed",
+                _ => "Input needed",
+            };
             v_flex()
+                .id(SharedString::from(format!("q-pending-{msg_ix}-{part_ix}")))
                 .my_1()
-                .p_3p5()
-                .gap_2p5()
+                .pl_3p5()
+                .pr_3()
+                .py_3()
+                .gap_2()
                 .rounded_lg()
-                .border_1()
-                .border_color(theme.border)
-                .border_l_4()
+                .border_l_2()
+                .border_color(if retry_info.is_some() {
+                    theme.danger
+                } else {
+                    theme.primary
+                })
                 .bg(theme.secondary)
                 .child(
                     h_flex()
@@ -1426,16 +1537,62 @@ fn render_message_part(
                         .items_center()
                         .gap_2()
                         .child(div().text_sm().font_semibold().child(prompt.clone()))
-                        .when(answered.is_none(), |row| {
-                            row.child(Tag::info().outline().xsmall().child("Input needed"))
-                        }),
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(if retry_info.is_some() {
+                                    theme.danger
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(state_label),
+                        ),
                 )
+                .when_some(retry_info, |el, (attempted, err)| {
+                    let k_retry = key_q.clone();
+                    let r_retry = req_q.clone();
+                    let c_retry = ctrl_q.clone();
+                    el.child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(err),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "q-retry-{msg_ix}-{part_ix}"
+                                )))
+                                .xsmall()
+                                .outline()
+                                .label("Retry")
+                                .on_click(move |_, _, cx| {
+                                    let (k, r, a) =
+                                        (k_retry.clone(), r_retry.clone(), attempted.clone());
+                                    c_retry.update(cx, |ctrl, cx| {
+                                        ctrl.answer_question(&k, &r, &a, cx)
+                                    });
+                                }),
+                            ),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_2()
                         .flex_wrap()
                         .children(options.iter().enumerate().map(|(opt_ix, opt)| {
-                            let is_chosen = answered.as_deref() == Some(opt.as_str());
+                            let is_inflight_choice = matches!(
+                                &delivery,
+                                RequestDeliveryState::Submitting { submitted_value, .. }
+                                    if submitted_value == opt
+                            );
                             let opt_str = opt.clone();
                             let k = key_q.clone();
                             let r = req_q.clone();
@@ -1444,58 +1601,223 @@ fn render_message_part(
                                 "q-opt-{msg_ix}-{part_ix}-{opt_ix}"
                             )))
                             .small()
-                            .when(is_chosen, |b| b.primary())
-                            .when(!is_chosen, |b| b.outline())
-                            .label(opt.clone())
+                            .when(is_inflight_choice, |b| b.primary())
+                            .when(!is_inflight_choice, |b| b.outline())
+                            .disabled(is_submitting)
+                            .label(if is_inflight_choice {
+                                format!("{opt} (Sending…)")
+                            } else {
+                                opt.clone()
+                            })
                             .on_click(move |_, _, cx| {
                                 let (k, r, o) = (k.clone(), r.clone(), opt_str.clone());
                                 c.update(cx, |ctrl, cx| ctrl.answer_question(&k, &r, &o, cx));
                             })
                         })),
                 )
-                .when_some(answered.as_ref(), |el, ans| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Selected: {ans}")),
-                    )
-                })
                 .into_any_element()
         }
 
         MessagePart::Approval {
             request_id,
+            run_id: part_run_id,
             action_summary,
-            status,
             ..
         } => {
+            let delivery = part
+                .effective_delivery()
+                .unwrap_or(RequestDeliveryState::Pending);
+            if delivery.is_resolved() {
+                let ctrl_toggle = controller.clone();
+                let toggle_key = part_key;
+                let summary_text = match &delivery {
+                    RequestDeliveryState::Acknowledged { outcome, .. } => {
+                        let label = if outcome == "approved" || outcome == "allow" {
+                            "Approved"
+                        } else if outcome == "denied" || outcome == "deny" {
+                            "Declined"
+                        } else {
+                            outcome.as_str()
+                        };
+                        format!("{label} · {action_summary}")
+                    }
+                    RequestDeliveryState::Expired { reason } => format!("Expired · {reason}"),
+                    RequestDeliveryState::Cancelled { reason } => format!("Cancelled · {reason}"),
+                    _ => format!("Resolved · {action_summary}"),
+                };
+                let seq_detail = match &delivery {
+                    RequestDeliveryState::Acknowledged {
+                        receipt_seq: Some(seq),
+                        ..
+                    } => Some(format!("Owner receipt seq {seq}")),
+                    _ => None,
+                };
+                return v_flex()
+                    .id(SharedString::from(format!(
+                        "approval-receipt-{msg_ix}-{part_ix}"
+                    )))
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .py_0p5()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(app_icon_name(AppIcon::Check))
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(summary_text),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "approval-receipt-details-{msg_ix}-{part_ix}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label(if is_expanded { "Hide" } else { "Details" })
+                                .on_click(move |_, _, cx| {
+                                    let k = toggle_key.clone();
+                                    ctrl_toggle
+                                        .update(cx, |ctrl, cx| ctrl.toggle_part_expanded(&k, cx));
+                                }),
+                            ),
+                    )
+                    .when(is_expanded, |el| {
+                        el.child(
+                            v_flex()
+                                .ml_3()
+                                .pl_3()
+                                .py_1()
+                                .gap_0p5()
+                                .border_l_2()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Action: {action_summary}"))
+                                .when_some(seq_detail, |col, s| col.child(s)),
+                        )
+                    })
+                    .into_any_element();
+            }
+
             let ctrl_allow = controller.clone();
             let ctrl_deny = controller.clone();
             let key_a = thread_key.clone();
             let key_d = thread_key.clone();
-            let run_a = active_run_id
-                .cloned()
-                .unwrap_or_else(|| RunId::new("run-unknown"));
+            let run_a = part_run_id
+                .clone()
+                .or_else(|| active_run_id.cloned())
+                .unwrap_or_else(|| RunId::new(""));
             let run_d = run_a.clone();
             let req_a: RequestId = request_id.clone();
             let req_d: RequestId = request_id.clone();
+            let is_submitting = delivery.is_submitting();
+            let retry_info = match &delivery {
+                RequestDeliveryState::RetryableFailure {
+                    attempted_value,
+                    error,
+                    ..
+                } => Some((attempted_value.clone(), error.clone())),
+                _ => None,
+            };
+            let state_label = match &delivery {
+                RequestDeliveryState::Submitting { .. } => "Sending…",
+                RequestDeliveryState::RetryableFailure { .. } => "Not confirmed",
+                _ => "Action required",
+            };
             v_flex()
+                .id(SharedString::from(format!(
+                    "approval-pending-{msg_ix}-{part_ix}"
+                )))
                 .my_1()
-                .p_3p5()
-                .gap_2p5()
+                .pl_3p5()
+                .pr_3()
+                .py_3()
+                .gap_2()
                 .rounded_lg()
-                .border_1()
-                .border_color(theme.warning)
+                .border_l_2()
+                .border_color(if retry_info.is_some() {
+                    theme.danger
+                } else {
+                    theme.warning
+                })
                 .bg(theme.secondary)
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
+                        .gap_2()
                         .child(div().text_sm().font_semibold().child("Approval requested"))
-                        .child(Tag::warning().outline().xsmall().child(status.clone())),
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(if retry_info.is_some() {
+                                    theme.danger
+                                } else {
+                                    theme.warning
+                                })
+                                .child(state_label),
+                        ),
                 )
                 .child(div().text_sm().child(action_summary.clone()))
+                .when_some(retry_info, |el, (attempted, err)| {
+                    let k_retry = key_a.clone();
+                    let r_retry = run_a.clone();
+                    let q_retry = req_a.clone();
+                    let c_retry = controller.clone();
+                    el.child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(err),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "approval-retry-{msg_ix}-{part_ix}"
+                                )))
+                                .xsmall()
+                                .outline()
+                                .label("Retry")
+                                .on_click(move |_, _, cx| {
+                                    let (k, r, q, dec) = (
+                                        k_retry.clone(),
+                                        r_retry.clone(),
+                                        q_retry.clone(),
+                                        attempted.clone(),
+                                    );
+                                    c_retry.update(cx, |ctrl, cx| {
+                                        let _ = ctrl.respond_to_approval(&k, &r, &q, &dec, cx);
+                                    });
+                                }),
+                            ),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -1503,7 +1825,12 @@ fn render_message_part(
                             Button::new(SharedString::from(format!("approve-{msg_ix}-{part_ix}")))
                                 .primary()
                                 .small()
-                                .label("Approve")
+                                .disabled(is_submitting)
+                                .label(if is_submitting {
+                                    "Sending…"
+                                } else {
+                                    "Approve"
+                                })
                                 .on_click(move |_, _, cx| {
                                     let (k, r, q) = (key_a.clone(), run_a.clone(), req_a.clone());
                                     ctrl_allow.update(cx, |ctrl, cx| {
@@ -1515,6 +1842,7 @@ fn render_message_part(
                             Button::new(SharedString::from(format!("deny-{msg_ix}-{part_ix}")))
                                 .outline()
                                 .small()
+                                .disabled(is_submitting)
                                 .label("Decline")
                                 .on_click(move |_, _, cx| {
                                     let (k, r, q) = (key_d.clone(), run_d.clone(), req_d.clone());

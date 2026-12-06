@@ -23,10 +23,12 @@ use platinum_core::ids::{
 };
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
-use platinum_core::stream::{MessagePart, MessageRole, ThreadMessage, UnknownRichPart};
+use platinum_core::stream::{
+    MessagePart, MessageRole, RequestDeliveryState, ThreadMessage, UnknownRichPart,
+};
 use platinum_core::topology::{
-    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RuntimeNode, RuntimeNodeKind,
-    ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
+    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState,
+    RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
 };
 use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
@@ -721,11 +723,13 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
             let key = ctrl
                 .create_thread(Some("Interactive Controls".to_string()), cx)
                 .expect("create thread");
+            server.seed_active_run(key.thread_id.as_str(), "run-rich-q1");
             if let Some(thread) = ctrl.catalog.thread_mut(&key) {
+                thread.active_run_id = Some(platinum_core::ids::RunId::new("run-rich-q1"));
                 thread.messages.push(ThreadMessage::new(
                     MessageId::new("msg-rich-1"),
                     MessageRole::Assistant,
-                    None,
+                    Some(platinum_core::ids::RunId::new("run-rich-q1")),
                     None,
                     1,
                     vec![
@@ -738,9 +742,11 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
                         MessagePart::Question {
                             part_id: PartId::new("q1"),
                             request_id: RequestId::new("req-q1"),
+                            run_id: Some(platinum_core::ids::RunId::new("run-rich-q1")),
                             prompt: "Which theme preset should we default to?".to_string(),
                             options: vec!["Asciinema".to_string(), "Tokyo Dusk".to_string()],
                             answered: None,
+                            delivery: RequestDeliveryState::Pending,
                         },
                     ],
                 ));
@@ -760,16 +766,35 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
 
         window.click("q-opt-0-1-1", cx);
         window.render_frame(cx);
-        let answered = controller
-            .read(cx)
-            .catalog
-            .thread(&thread_key)
-            .and_then(|t| t.messages.first())
-            .and_then(|m| match m.parts.get(1) {
-                Some(MessagePart::Question { answered, .. }) => answered.clone(),
-                _ => None,
-            });
-        assert_eq!(answered.as_deref(), Some("Tokyo Dusk"));
+    })
+    .unwrap();
+
+    // Pump async owner confirmation (`F07`, `P4-AT-01`).
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .catalog
+                .thread(&thread_key)
+                .and_then(|t| t.messages.first())
+                .and_then(|m| match m.parts.get(1) {
+                    Some(MessagePart::Question { answered, .. }) => answered.clone(),
+                    _ => None,
+                })
+                .as_deref()
+                == Some("Tokyo Dusk")
+        })
+    });
+    assert_eq!(
+        server
+            .read_owner_state(Some(thread_key.thread_id.as_str()))
+            .admitted_questions
+            .len(),
+        1
+    );
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
 
         // Directly select model & effort (picker backing actions), attach context, and click runtime pill.
         controller.update(cx, |ctrl, cx| {
@@ -891,6 +916,8 @@ fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_
                             status_label: "Initializing".to_string(),
                             observed_label: "30s ago".to_string(),
                         },
+                        desired_state_label: None,
+                        operation_state: ResourceOperationState::Idle,
                         routes: vec![],
                         attached_repos: vec![],
                         technical_details: vec![],
@@ -912,6 +939,8 @@ fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_
                             status_label: "Hibernating".to_string(),
                             observed_label: "2m ago".to_string(),
                         },
+                        desired_state_label: None,
+                        operation_state: ResourceOperationState::Idle,
                         routes: vec![],
                         attached_repos: vec![],
                         technical_details: vec![],
@@ -939,7 +968,8 @@ fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_
             TopologyScope::SupportingCurrentWork
         );
 
-        // Switch to All resources, inspect Fly Machine -> Start VM transitions service health cleanly.
+        // Without a configured cloud adapter (`P4-AT-07`), clicking Start VM or Inspect state
+        // MUST report Unavailable and MUST NOT mutate observed VM/Durable Object state!
         window.click("platinum-topo-scope-all", cx);
         window.render_frame(cx);
         controller.update(cx, |ctrl, cx| ctrl.select_topology_node(fly_id.clone(), cx));
@@ -947,7 +977,6 @@ fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_
         window.click("platinum-fly-start", cx);
         window.render_frame(cx);
 
-        // Inspect Hibernating Durable Object on demand -> wakes cleanly, never moves active_thread!
         controller.update(cx, |ctrl, cx| ctrl.select_topology_node(do_id.clone(), cx));
         window.render_frame(cx);
         window.click("cf-do-op-0", cx);
@@ -962,14 +991,34 @@ fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_
             Some(&thread_key),
             "inspecting nodes in Devices & Runtimes must never move or drop the active thread"
         );
-        let do_after = ctrl.topology.node(&do_id).expect("do node");
+        let fly_after = ctrl.topology.node(&fly_id).expect("fly node");
         assert!(matches!(
-            do_after.kind,
-            RuntimeNodeKind::CloudflareDurableObject {
-                activity_state: DurableObjectState::Awake,
+            fly_after.operation_state,
+            ResourceOperationState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            fly_after.kind,
+            RuntimeNodeKind::FlyMachine {
+                vm_state: FlyVmState::Started,
+                service_health: ServiceHealth::Initializing,
                 ..
             }
         ));
+        let do_after = ctrl.topology.node(&do_id).expect("do node");
+        assert!(matches!(
+            do_after.operation_state,
+            ResourceOperationState::Unavailable { .. }
+        ));
+        assert!(
+            matches!(
+                do_after.kind,
+                RuntimeNodeKind::CloudflareDurableObject {
+                    activity_state: DurableObjectState::Hibernating,
+                    ..
+                }
+            ),
+            "unavailable Cloudflare adapter must never fabricate Awake state"
+        );
     });
 
     server.shutdown();
@@ -1162,6 +1211,8 @@ fn pass3_checkpoint_b_interactive_spatial_map_edges_list_toggle_and_fresh_profil
                         raw_metadata: vec![("region".to_string(), "us-east".to_string())],
                     },
                     observation: ObservationState::ConfiguredOnly,
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec![],
                     technical_details: vec![],
@@ -1803,4 +1854,552 @@ fn pass3_checkpoint_d_and_e_voice_scm_restart_recovery_and_notifications(cx: &mu
     let _ = RepositoryId::new("check");
 
     server.shutdown();
+}
+
+fn pump_gpui_until(
+    cx: &mut TestAppContext,
+    timeout: Duration,
+    mut pred: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+        if pred(cx) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async condition after {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui_kit::test]
+fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_collapse(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::RunId;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok-p4-01", LocalProviderMode::default());
+
+    let (t1, t2) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p4-01".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let t1 = ctrl
+                .create_thread(Some("Decision Thread A".to_string()), cx)
+                .expect("t1");
+            let t2 = ctrl
+                .create_thread(Some("Other Thread B".to_string()), cx)
+                .expect("t2");
+            server.seed_active_run(t1.thread_id.as_str(), "run-p4-dec");
+            server.seed_active_run(t2.thread_id.as_str(), "run-p4-b");
+            if let Some(thread) = ctrl.catalog.thread_mut(&t1) {
+                thread.active_run_id = Some(RunId::new("run-p4-dec"));
+                thread.messages.push(ThreadMessage::new(
+                    MessageId::new("msg-p4-1"),
+                    MessageRole::Assistant,
+                    Some(RunId::new("run-p4-dec")),
+                    None,
+                    1,
+                    vec![
+                        MessagePart::Question {
+                            part_id: PartId::new("pq-1"),
+                            request_id: RequestId::new("req-q-p4"),
+                            run_id: Some(RunId::new("run-p4-dec")),
+                            prompt: "Deploy staging build?".to_string(),
+                            options: vec!["Deploy now".to_string(), "Hold".to_string()],
+                            answered: None,
+                            delivery: RequestDeliveryState::Pending,
+                        },
+                        MessagePart::Approval {
+                            part_id: PartId::new("pa-1"),
+                            request_id: RequestId::new("req-a-p4"),
+                            run_id: Some(RunId::new("run-p4-dec")),
+                            action_summary: "Run cargo test --workspace".to_string(),
+                            status: "requires_action".to_string(),
+                            delivery: RequestDeliveryState::Pending,
+                        },
+                    ],
+                ));
+            }
+            ctrl.select_thread(t1.clone(), cx);
+            (t1, t2)
+        })
+    });
+
+    // 1. P4-AT-02: Owner rejects command (HTTP 409) -> UI MUST NOT fabricate local success!
+    server.update_faults(|f| {
+        f.reject_commands_with = Some((
+            409,
+            "approval_conflict".to_string(),
+            "Run paused before decision".to_string(),
+        ));
+    });
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("q-opt-0-0-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                controller
+                    .read(cx)
+                    .catalog
+                    .thread(&t1)
+                    .and_then(|t| t.messages[0].parts.first()),
+                Some(MessagePart::Question {
+                    answered: None,
+                    delivery: RequestDeliveryState::RetryableFailure { .. },
+                    ..
+                })
+            )
+        })
+    });
+    let first_idem_key = cx.update(|cx| {
+        match &controller.read(cx).catalog.thread(&t1).unwrap().messages[0].parts[0] {
+            MessagePart::Question {
+                delivery:
+                    RequestDeliveryState::RetryableFailure {
+                        idempotency_key, ..
+                    },
+                ..
+            } => idempotency_key.clone(),
+            other => panic!("expected RetryableFailure, got {other:?}"),
+        }
+    });
+    assert_eq!(
+        server
+            .read_owner_state(Some(t1.thread_id.as_str()))
+            .admitted_questions
+            .len(),
+        0,
+        "rejected question must not be admitted on owner"
+    );
+
+    // 2. P4-AT-03: Clear reject, inject delay + drop-response-after-admit.
+    //    Retry reuses exact idempotency_key; double-click while Submitting is ignored;
+    //    second retry after dropped response deduplicates on owner -> admitted_questions == 1!
+    server.update_faults(|f| {
+        f.reject_commands_with = None;
+        f.command_delay_ms = Some(60);
+        f.drop_command_response_after_admit = true;
+    });
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("q-retry-0-0", cx);
+        window.render_frame(cx);
+        // Immediate second click while Submitting must be ignored (`P4-AT-03`).
+        controller.update(cx, |ctrl, cx| {
+            ctrl.answer_question(&t1, &RequestId::new("req-q-p4"), "Deploy now", cx);
+        });
+    })
+    .unwrap();
+
+    // Wait for dropped-response RetryableFailure (owner already admitted once!).
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                controller
+                    .read(cx)
+                    .catalog
+                    .thread(&t1)
+                    .and_then(|t| t.messages[0].parts.first()),
+                Some(MessagePart::Question {
+                    answered: None,
+                    delivery: RequestDeliveryState::RetryableFailure {
+                        attempt_count: 2,
+                        ..
+                    },
+                    ..
+                })
+            )
+        })
+    });
+    assert_eq!(
+        server
+            .read_owner_state(Some(t1.thread_id.as_str()))
+            .admitted_questions
+            .len(),
+        1
+    );
+
+    // Retry again -> exact same Idempotency-Key returns cached owner confirmation -> STILL count == 1!
+    server.update_faults(|f| {
+        f.command_delay_ms = None;
+    });
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("q-retry-0-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                controller
+                    .read(cx)
+                    .catalog
+                    .thread(&t1)
+                    .and_then(|t| t.messages[0].parts.first()),
+                Some(MessagePart::Question {
+                    answered: Some(ans),
+                    delivery: RequestDeliveryState::Acknowledged { .. },
+                    ..
+                }) if ans == "Deploy now"
+            )
+        })
+    });
+    let owner_after_q = server.read_owner_state(Some(t1.thread_id.as_str()));
+    assert_eq!(
+        owner_after_q.admitted_questions.len(),
+        1,
+        "idempotent retry after dropped response must execute exactly once on owner"
+    );
+    assert_eq!(
+        owner_after_q.admitted_questions[0].idempotency_key,
+        first_idem_key
+    );
+
+    // P4-AT-05: Resolved question collapses to receipt disclosure (no active submit controls, Details expands).
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("q-receipt-details-0-0", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).is_part_expanded("part-0-0"));
+    })
+    .unwrap();
+
+    // 3. P4-AT-04 + P4-AT-01: Submit approval on Thread A with delay, immediately switch active
+    //    thread to Thread B while in flight -> completion applies ONLY to Thread A, never Thread B!
+    server.update_faults(|f| {
+        f.command_delay_ms = Some(80);
+    });
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("approve-0-1", cx);
+        window.render_frame(cx);
+        // Switch away to Thread B while approval is still Submitting!
+        controller.update(cx, |ctrl, cx| {
+            ctrl.select_thread(t2.clone(), cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                controller
+                    .read(cx)
+                    .catalog
+                    .thread(&t1)
+                    .and_then(|t| t.messages[0].parts.get(1)),
+                Some(MessagePart::Approval {
+                    status,
+                    delivery: RequestDeliveryState::Acknowledged { .. },
+                    ..
+                }) if status == "approved"
+            )
+        })
+    });
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        assert_eq!(
+            ctrl.active_thread.as_ref(),
+            Some(&t2),
+            "switching away while approval was in flight must keep active thread on Thread B"
+        );
+        assert!(
+            ctrl.catalog.thread(&t2).unwrap().messages.is_empty(),
+            "originating Thread A approval completion must never mutate Thread B"
+        );
+    });
+    let owner_final = server.read_owner_state(Some(t1.thread_id.as_str()));
+    assert_eq!(owner_final.admitted_approvals.len(), 1);
+    assert_eq!(owner_final.admitted_approvals[0].value, "allow");
+
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass4_at_06_inline_queue_editor_and_active_draft_isolation(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok-p4-q", LocalProviderMode::default());
+
+    let (thread_key, qid) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p4-q".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let tk = ctrl
+                .create_thread(Some("Queue Edit Thread".to_string()), cx)
+                .expect("thread");
+            let qid = ctrl
+                .enqueue_active_draft(&tk, Some("original queued step".to_string()), cx)
+                .expect("enqueue");
+            // User now types an unsent active draft in the main composer!
+            ctrl.sync_draft_from_editor(&tk, "active unsent draft text".to_string(), 0..24, false);
+            cx.notify();
+            (tk, qid)
+        })
+    });
+
+    let composer = cx.update(|cx| view.read(cx).composer(cx));
+
+    // Open inline queue editor via real UI click, type custom text (NOT "(revised)"), click Save.
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("queue-edit-{qid}"), cx);
+        window.render_frame(cx);
+        assert_eq!(composer.read(cx).editing_queue_id(), Some(qid.as_str()));
+
+        let edit_input = composer.read(cx).queue_edit_input_state();
+        edit_input.update(cx, |inp, cx| {
+            inp.set_value("custom edited queued follow-up", window, cx);
+        });
+        window.render_frame(cx);
+        window.click(format!("queue-save-{qid}"), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        let q = ctrl.drafts.queued_prompts(&thread_key);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].text, "custom edited queued follow-up");
+        assert!(
+            !q[0].text.contains("(revised)"),
+            "queue editor must apply real user text, never hardcoded `(revised)` suffix"
+        );
+        assert_eq!(
+            ctrl.drafts.draft(&thread_key).expect("active draft").text,
+            "active unsent draft text",
+            "editing a queued prompt must never overwrite the active unsent composer draft"
+        );
+        assert_eq!(composer.read(cx).editing_queue_id(), None);
+    });
+
+    // Race test: open editor on queued prompt, then dequeue/start it while editor is open ->
+    // editor exits cleanly without corrupting active draft.
+    cx.update_window(window_handle, |_, window, cx| {
+        window.click(format!("queue-edit-{qid}"), cx);
+        window.render_frame(cx);
+        assert_eq!(composer.read(cx).editing_queue_id(), Some(qid.as_str()));
+        controller.update(cx, |ctrl, cx| {
+            ctrl.remove_queued_prompt(&thread_key, &qid, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert_eq!(composer.read(cx).editing_queue_id(), None);
+        assert_eq!(
+            controller
+                .read(cx)
+                .drafts
+                .draft(&thread_key)
+                .expect("draft")
+                .text,
+            "active unsent draft text"
+        );
+    });
+
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass4_at_07_08_honest_cloud_actions_and_staged_vm_health_probe(cx: &mut TestAppContext) {
+    use platinum_theorem::cloud::ControlledCloudAdapter;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+
+    let fly_id = ResourceNodeId::new("fly:p4-runner");
+    let do_id = ResourceNodeId::new("cf-do:p4-coord");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.register_topology_resources(
+                vec![
+                    RuntimeNode {
+                        id: fly_id.clone(),
+                        label: "p4-runner".to_string(),
+                        subtitle: "Fly Machine · iad".to_string(),
+                        environment_id: None,
+                        kind: RuntimeNodeKind::FlyMachine {
+                            app: "theorem-runners".to_string(),
+                            region: "iad".to_string(),
+                            size_label: "performance-2x".to_string(),
+                            vm_state: FlyVmState::Stopped,
+                            service_health: ServiceHealth::Unavailable,
+                            continues_when_window_closes: true,
+                        },
+                        observation: ObservationState::RecordedObservation {
+                            status_label: "VM stopped · Service unavailable".to_string(),
+                            observed_label: "5m ago".to_string(),
+                        },
+                        desired_state_label: None,
+                        operation_state: ResourceOperationState::Idle,
+                        routes: vec![],
+                        attached_repos: vec![],
+                        technical_details: vec![],
+                    },
+                    RuntimeNode {
+                        id: do_id.clone(),
+                        label: "P4Coord".to_string(),
+                        subtitle: "theorem-sync / coord".to_string(),
+                        environment_id: None,
+                        kind: RuntimeNodeKind::CloudflareDurableObject {
+                            worker_app: "theorem-sync".to_string(),
+                            namespace: "COORD".to_string(),
+                            object_name: "workspace-p4".to_string(),
+                            activity_state: DurableObjectState::Hibernating,
+                            app_operations: vec!["Inspect state".to_string()],
+                            recorded_activity: "Synced 5m ago".to_string(),
+                        },
+                        observation: ObservationState::RecordedObservation {
+                            status_label: "Hibernating".to_string(),
+                            observed_label: "5m ago".to_string(),
+                        },
+                        desired_state_label: None,
+                        operation_state: ResourceOperationState::Idle,
+                        routes: vec![],
+                        attached_repos: vec![],
+                        technical_details: vec![],
+                    },
+                ],
+                vec![],
+                cx,
+            );
+            ctrl.active_surface = ActiveSurface::Devices;
+            ctrl.set_topology_scope(TopologyScope::AllResources, cx);
+            ctrl.select_topology_node(fly_id.clone(), cx);
+        });
+    });
+
+    // P4-AT-07: Without adapter, Start VM & Inspect state MUST stay honest and preserve observations.
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-fly-start", cx);
+        window.render_frame(cx);
+        controller.update(cx, |ctrl, cx| ctrl.select_topology_node(do_id.clone(), cx));
+        window.render_frame(cx);
+        window.click("cf-do-op-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        let fly = ctrl.topology.node(&fly_id).expect("fly");
+        assert!(matches!(
+            fly.operation_state,
+            ResourceOperationState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            fly.kind,
+            RuntimeNodeKind::FlyMachine {
+                vm_state: FlyVmState::Stopped,
+                service_health: ServiceHealth::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(
+            fly.observation,
+            ObservationState::RecordedObservation {
+                status_label: "VM stopped · Service unavailable".to_string(),
+                observed_label: "5m ago".to_string(),
+            }
+        );
+
+        let d = ctrl.topology.node(&do_id).expect("do");
+        assert!(matches!(
+            d.operation_state,
+            ResourceOperationState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            d.kind,
+            RuntimeNodeKind::CloudflareDurableObject {
+                activity_state: DurableObjectState::Hibernating,
+                ..
+            }
+        ));
+    });
+
+    // P4-AT-08: Connect controlled cloud adapter with delayed service health probe!
+    let adapter = Arc::new(ControlledCloudAdapter::new(true));
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_cloud_adapter(Arc::clone(&adapter) as _, cx);
+            ctrl.select_topology_node(fly_id.clone(), cx);
+        });
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-fly-start", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Must reach VM Started + Service Initializing while health probe is still held!
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            let fly = controller.read(cx).topology.node(&fly_id).expect("fly");
+            fly.desired_state_label.as_deref() == Some("VM started")
+                && matches!(
+                    fly.kind,
+                    RuntimeNodeKind::FlyMachine {
+                        vm_state: FlyVmState::Started,
+                        service_health: ServiceHealth::Initializing,
+                        ..
+                    }
+                )
+        })
+    });
+
+    // Release the real health probe -> transitions to ServiceHealth::Healthy & Idle!
+    adapter.release_health_probe();
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            let fly = controller.read(cx).topology.node(&fly_id).expect("fly");
+            fly.operation_state == ResourceOperationState::Idle
+                && matches!(
+                    fly.kind,
+                    RuntimeNodeKind::FlyMachine {
+                        vm_state: FlyVmState::Started,
+                        service_health: ServiceHealth::Healthy,
+                        ..
+                    }
+                )
+        })
+    });
+    assert_eq!(adapter.recorded_calls().len(), 1);
 }

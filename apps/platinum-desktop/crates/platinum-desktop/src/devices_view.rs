@@ -10,8 +10,8 @@ use gpui_kit::{
 };
 use platinum_core::ids::EnvironmentId;
 use platinum_core::topology::{
-    DurableObjectState, FlyVmState, ResourceNodeId, RouteVerification, RuntimeNode,
-    RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
+    DurableObjectState, FlyVmState, ResourceNodeId, ResourceOperationState, RouteVerification,
+    RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
     TopologyViewMode,
 };
 
@@ -962,6 +962,9 @@ fn render_kind_section(
             let c_stop = controller.clone();
             let id_start = node_id.clone();
             let id_stop = node_id.clone();
+            let adapter_configured = controller.read(cx).cloud_adapter.is_configured();
+            let op_state = node.operation_state.clone();
+            let desired = node.desired_state_label.clone();
             v_flex()
                 .gap_2()
                 .child(
@@ -973,6 +976,7 @@ fn render_kind_section(
                 .child(
                     h_flex()
                         .gap_1p5()
+                        .flex_wrap()
                         .child(Tag::secondary().xsmall().child(vm_state.label()))
                         .child(
                             if *service_health == ServiceHealth::Healthy {
@@ -982,7 +986,15 @@ fn render_kind_section(
                             }
                             .xsmall()
                             .child(service_health.label()),
-                        ),
+                        )
+                        .when_some(desired, |row, d| {
+                            row.child(
+                                Tag::info()
+                                    .outline()
+                                    .xsmall()
+                                    .child(format!("Desired: {d}")),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -1012,6 +1024,20 @@ fn render_kind_section(
                                 }),
                         ),
                 )
+                .when(
+                    !adapter_configured && matches!(op_state, ResourceOperationState::Idle),
+                    |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Control unavailable: no Fly adapter configured."),
+                        )
+                    },
+                )
+                .when_some(render_operation_status(&op_state, cx), |col, el| {
+                    col.child(el)
+                })
                 .into_any_element()
         }
         RuntimeNodeKind::CloudflareDurableObject {
@@ -1024,6 +1050,8 @@ fn render_kind_section(
         } => {
             let c_op = controller.clone();
             let id_op = node_id.clone();
+            let adapter_configured = controller.read(cx).cloud_adapter.is_configured();
+            let op_state = node.operation_state.clone();
             v_flex()
                 .gap_2()
                 .child(
@@ -1065,6 +1093,20 @@ fn render_kind_section(
                             })
                     }),
                 ))
+                .when(
+                    !adapter_configured && matches!(op_state, ResourceOperationState::Idle),
+                    |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Inspection unavailable: no Cloudflare adapter configured."),
+                        )
+                    },
+                )
+                .when_some(render_operation_status(&op_state, cx), |col, el| {
+                    col.child(el)
+                })
                 .into_any_element()
         }
         RuntimeNodeKind::SpriteEnvironment {
@@ -1102,5 +1144,39 @@ fn render_kind_section(
                     .child(format!("{k}: {v}"))
             }))
             .into_any_element(),
+    }
+}
+
+fn render_operation_status(
+    state: &ResourceOperationState,
+    cx: &App,
+) -> Option<gpui_kit::AnyElement> {
+    let theme = cx.theme();
+    match state {
+        ResourceOperationState::Idle => None,
+        ResourceOperationState::Requested {
+            operation,
+            desired_label,
+        } => Some(
+            div()
+                .text_xs()
+                .text_color(theme.primary)
+                .child(format!("{operation} requested (desired: {desired_label})…"))
+                .into_any_element(),
+        ),
+        ResourceOperationState::Unavailable { operation, reason } => Some(
+            div()
+                .text_xs()
+                .text_color(theme.warning)
+                .child(format!("{operation} unavailable: {reason}"))
+                .into_any_element(),
+        ),
+        ResourceOperationState::Failed { operation, error } => Some(
+            div()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(format!("{operation} failed: {error}"))
+                .into_any_element(),
+        ),
     }
 }

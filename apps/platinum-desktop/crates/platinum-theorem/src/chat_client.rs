@@ -14,8 +14,8 @@ use platinum_core::ids::{
     ProjectId, RequestId, Revision, RunId, SequenceCursor, TenantId, ThreadId,
 };
 use platinum_core::stream::{
-    MessagePart, MessageRole, RunPhase, StreamChunkEvent, StreamEventKind, ThreadMessage,
-    ThreadRecord, UnknownRichPart,
+    MessagePart, MessageRole, RequestDeliveryState, RunPhase, StreamChunkEvent, StreamEventKind,
+    ThreadMessage, ThreadRecord, UnknownRichPart,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -207,27 +207,92 @@ impl WireStoredPart {
                     .unwrap_or_default()
                     .to_string(),
             },
-            "tool_approval" => MessagePart::Approval {
-                part_id: PartId::new(self.part_id),
-                request_id: RequestId::new(
-                    self.payload
-                        .get("approvalId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("approval"),
-                ),
-                action_summary: self
+            "question" | "user_question" => {
+                let answered = self
                     .payload
-                    .get("summary")
+                    .get("answered")
                     .and_then(Value::as_str)
-                    .unwrap_or("Tool approval requested")
-                    .to_string(),
-                status: self
+                    .map(ToString::to_string);
+                let delivery = if let Some(ref ans) = answered {
+                    RequestDeliveryState::Acknowledged {
+                        outcome: ans.clone(),
+                        receipt_seq: self.payload.get("receiptSeq").and_then(Value::as_u64),
+                    }
+                } else {
+                    RequestDeliveryState::Pending
+                };
+                MessagePart::Question {
+                    part_id: PartId::new(self.part_id),
+                    request_id: RequestId::new(
+                        self.payload
+                            .get("requestId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("question"),
+                    ),
+                    run_id: self
+                        .payload
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .map(RunId::new),
+                    prompt: self
+                        .payload
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Input requested")
+                        .to_string(),
+                    options: self
+                        .payload
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    answered,
+                    delivery,
+                }
+            }
+            "tool_approval" => {
+                let status = self
                     .payload
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("requires_action")
-                    .to_string(),
-            },
+                    .to_string();
+                let delivery = if matches!(status.as_str(), "approved" | "denied" | "allowed") {
+                    RequestDeliveryState::Acknowledged {
+                        outcome: status.clone(),
+                        receipt_seq: self.payload.get("receiptSeq").and_then(Value::as_u64),
+                    }
+                } else {
+                    RequestDeliveryState::Pending
+                };
+                MessagePart::Approval {
+                    part_id: PartId::new(self.part_id),
+                    request_id: RequestId::new(
+                        self.payload
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("approval"),
+                    ),
+                    run_id: self
+                        .payload
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .map(RunId::new),
+                    action_summary: self
+                        .payload
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Tool approval requested")
+                        .to_string(),
+                    status,
+                    delivery,
+                }
+            }
             "error" => MessagePart::ErrorNotice {
                 part_id: PartId::new(self.part_id),
                 code: self
@@ -372,6 +437,12 @@ pub struct WireBootstrapResponse {
     pub projects: WireChatPage<WireChatProject>,
     #[serde(default)]
     pub upload_limits: Value,
+    /// Authoritative model catalog projected by the owning Theorem environment (`P4-04`, `F10`).
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    /// Authoritative account catalog projected by the owning Theorem environment (`P4-04`, `F10`).
+    #[serde(default)]
+    pub available_accounts: Vec<String>,
 }
 
 /// Wire thread summary (`ChatThread`).
@@ -655,9 +726,19 @@ pub struct TheoremChatClient {
 impl TheoremChatClient {
     /// Create a new production Theorem chat client.
     pub fn new(config: TheoremChatConfig) -> Result<Self, TheoremChatError> {
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(TheoremChatError::Transport)?;
+        Self::with_timeout(config, None)
+    }
+
+    /// Create a new Theorem chat client with an optional per-request timeout (`P4-AT-02`).
+    pub fn with_timeout(
+        config: TheoremChatConfig,
+        request_timeout: Option<std::time::Duration>,
+    ) -> Result<Self, TheoremChatError> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(timeout) = request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        let http = builder.build().map_err(TheoremChatError::Transport)?;
         Ok(Self {
             http,
             config,
@@ -1107,6 +1188,33 @@ impl TheoremChatClient {
         if let Some(opt) = option_id {
             body["optionId"] = Value::String(opt.to_string());
         }
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send()
+            .await?;
+        Self::decode_or_problem(resp).await
+    }
+
+    /// Answer an interactive question request via `POST /v1/theorem/agent/stream/:run_id/commands` (`P4-01`, `F07`).
+    pub async fn answer_question(
+        &self,
+        run_id: &RunId,
+        request_id: &str,
+        answer: &str,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<WireProjectedEvent, TheoremChatError> {
+        let path = format!("/v1/theorem/agent/stream/{run_id}/commands");
+        self.record_path("/v1/theorem/agent/stream/:run_id/commands");
+        let headers = self.common_headers(Some(idempotency_key), None, true)?;
+        let body = serde_json::json!({
+            "command": "question",
+            "requestId": request_id,
+            "answer": answer,
+        });
         let resp = self
             .http
             .post(format!("{}{path}", self.config.base_url))

@@ -31,12 +31,13 @@ use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
-    MessagePart, MessageRole, ProjectRecord, RepositoryRoot, RunPhase, StreamProjector,
-    ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage, ThreadRecord,
+    MessagePart, MessageRole, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase,
+    StreamProjector, ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage,
+    ThreadRecord,
 };
 use platinum_core::topology::{
-    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
-    RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyGraph,
+    FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState, RouteKind,
+    RouteVerification, RuntimeNode, RuntimeNodeKind, TopologyEdge, TopologyEdgeKind, TopologyGraph,
     TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
 use platinum_theorem::auth::{
@@ -46,6 +47,7 @@ use platinum_theorem::chat_client::{
     TheoremChatClient, TheoremChatConfig, TheoremChatError, TransportAuditSnapshot,
     WireBootstrapResponse,
 };
+use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
 use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
@@ -322,6 +324,7 @@ pub struct DesktopController {
     pub selected_edge_id: Option<String>,
     pub topology_search: String,
     pub topology_show_technical: bool,
+    pub cloud_adapter: Arc<dyn CloudResourceAdapter>,
 
     pub terminals: Arc<TerminalRegistry>,
     pub active_terminal: Option<TerminalSessionId>,
@@ -462,6 +465,7 @@ impl DesktopController {
             selected_edge_id: None,
             topology_search: String::new(),
             topology_show_technical: false,
+            cloud_adapter: Arc::new(UnavailableCloudAdapter),
             terminals: Arc::new(TerminalRegistry::new()),
             active_terminal: None,
             terminal_placement: None,
@@ -1714,6 +1718,22 @@ impl DesktopController {
         Ok(())
     }
 
+    /// Replace the cloud control-plane adapter (for real Fly/Cloudflare providers or controlled tests, `P4-AT-08`).
+    pub fn set_cloud_adapter(
+        &mut self,
+        adapter: Arc<dyn CloudResourceAdapter>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cloud_adapter = adapter;
+        cx.notify();
+    }
+
+    /// Submit an interactive tool approval decision to the owning Theorem server off the UI thread (`P4-01`, `F06`).
+    ///
+    /// Never marks the approval as resolved locally until the owner confirms the decision.
+    /// Guards against double submission while in flight, preserves the exact `Idempotency-Key`
+    /// on retryable failures (`P4-AT-03`), and fences completion strictly to the originating
+    /// `(environment, account, thread, run, request_id)` (`P4-AT-04`).
     pub fn respond_to_approval(
         &mut self,
         target: &ScopedThreadKey,
@@ -1722,44 +1742,222 @@ impl DesktopController {
         decision: &str,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if let Some(env) = self.environments.get(&target.environment_id) {
-            let client = env.client.clone();
-            let idem = Self::fresh_idempotency_key(&target.environment_id);
-            let _ = self.runtime.block_on(client.decide_approval(
-                run_id,
-                request_id.as_str(),
-                decision,
-                None,
-                &idem,
-            ));
-        }
-        if let Some(thread) = self.catalog.thread_mut(target) {
+        let decision_owned = decision.to_string();
+        let resolved_label = if decision == "allow" {
+            "approved"
+        } else {
+            "denied"
+        };
+
+        let (origin_account, effective_run_id, idem_key, attempt_count) = {
+            let Some(thread) = self.catalog.thread_mut(target) else {
+                return Err(anyhow!("thread `{target:?}` not found"));
+            };
+            let origin_account = thread.selected_account_id.clone();
+            let thread_active_run = thread.active_run_id.clone();
+            let mut found = None;
             for msg in &mut thread.messages {
+                let msg_run = msg.run_id.clone();
                 for part in &mut msg.parts {
                     if let MessagePart::Approval {
                         request_id: rid,
-                        status,
+                        run_id: part_run,
+                        delivery,
                         ..
                     } = part
                         && rid == request_id
                     {
-                        *status = if decision == "allow" {
-                            "approved".to_string()
-                        } else {
-                            "denied".to_string()
-                        };
+                        if delivery.is_submitting() || delivery.is_resolved() {
+                            return Ok(());
+                        }
+                        let key = delivery
+                            .retry_idempotency_key_for(&decision_owned)
+                            .map(IdempotencyKey::new)
+                            .unwrap_or_else(|| Self::fresh_idempotency_key(&target.environment_id));
+                        let attempts = delivery.failure_count() + 1;
+                        let bound_run = part_run.clone().or(msg_run).or_else(|| {
+                            if run_id.as_str().is_empty() || run_id.as_str() == "run-unknown" {
+                                thread_active_run.clone()
+                            } else {
+                                Some(run_id.clone())
+                            }
+                        });
+                        found = Some((delivery, bound_run, key, attempts));
+                        break;
                     }
                 }
+                if found.is_some() {
+                    break;
+                }
             }
-        }
-        self.last_notice = Some(format!(
-            "Submitted `{decision}` for request {}",
-            request_id.as_str()
-        ));
+
+            let Some((delivery, bound_run, idem_key, attempts)) = found else {
+                return Err(anyhow!(
+                    "approval request `{}` not found",
+                    request_id.as_str()
+                ));
+            };
+
+            let Some(effective_run) = bound_run else {
+                let err_msg =
+                    "No active Theorem run is bound to this approval request.".to_string();
+                *delivery = RequestDeliveryState::RetryableFailure {
+                    attempted_value: decision_owned,
+                    error: err_msg.clone(),
+                    idempotency_key: idem_key.as_str().to_string(),
+                    attempt_count: attempts,
+                };
+                self.last_error = Some(err_msg.clone());
+                cx.notify();
+                return Err(anyhow!(err_msg));
+            };
+
+            let Some(env) = self.environments.get(&target.environment_id) else {
+                let err_msg = format!(
+                    "Environment `{}` is not connected; approval was not confirmed.",
+                    target.environment_id
+                );
+                *delivery = RequestDeliveryState::RetryableFailure {
+                    attempted_value: decision_owned,
+                    error: err_msg.clone(),
+                    idempotency_key: idem_key.as_str().to_string(),
+                    attempt_count: attempts,
+                };
+                self.last_error = Some(err_msg.clone());
+                cx.notify();
+                return Err(anyhow!(err_msg));
+            };
+            let origin_account = origin_account.or_else(|| Some(env.selected_account.clone()));
+
+            *delivery = RequestDeliveryState::Submitting {
+                submitted_value: decision_owned.clone(),
+                idempotency_key: idem_key.as_str().to_string(),
+            };
+            (origin_account, effective_run, idem_key, attempts)
+        };
+
+        let client = self
+            .environments
+            .get(&target.environment_id)
+            .expect("verified environment exists")
+            .client
+            .clone();
+        let req_id_wire = request_id.as_str().to_string();
+        let run_for_http = effective_run_id;
+        let decision_for_http = decision_owned.clone();
+        let idem_for_http = idem_key.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move {
+            let res = client
+                .decide_approval(
+                    &run_for_http,
+                    &req_id_wire,
+                    &decision_for_http,
+                    None,
+                    &idem_for_http,
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+
+        let origin_target = target.clone();
+        let origin_req_id = request_id.clone();
+        let origin_idem = idem_key.as_str().to_string();
+        let resolved_status = resolved_label.to_string();
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Ok(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                let Some(thread) = ctrl.catalog.thread_mut(&origin_target) else {
+                    return;
+                };
+                // Scope fence (`P4-AT-04`): if the thread's bound account changed away from
+                // the originating account, do not cross-apply completion.
+                if let (Some(bound), Some(expected)) =
+                    (&thread.selected_account_id, &origin_account)
+                    && bound != expected
+                {
+                    return;
+                }
+                for msg in &mut thread.messages {
+                    for part in &mut msg.parts {
+                        if let MessagePart::Approval {
+                            request_id: rid,
+                            status,
+                            delivery,
+                            ..
+                        } = part
+                            && rid == &origin_req_id
+                        {
+                            let matches_inflight = matches!(
+                                delivery,
+                                RequestDeliveryState::Submitting { idempotency_key, .. }
+                                    if idempotency_key == &origin_idem
+                            );
+                            if !matches_inflight {
+                                return;
+                            }
+                            match outcome {
+                                Ok(Ok(val)) => {
+                                    let seq = val.get("seq").and_then(Value::as_u64);
+                                    *status = resolved_status.clone();
+                                    *delivery = RequestDeliveryState::Acknowledged {
+                                        outcome: resolved_status.clone(),
+                                        receipt_seq: seq,
+                                    };
+                                    ctrl.last_error = None;
+                                    ctrl.last_notice = Some(format!(
+                                        "Owner confirmed `{resolved_status}` for {}",
+                                        origin_req_id.as_str()
+                                    ));
+                                }
+                                Ok(Err(err)) => {
+                                    let msg = err.to_string();
+                                    *delivery = RequestDeliveryState::RetryableFailure {
+                                        attempted_value: decision_owned.clone(),
+                                        error: msg.clone(),
+                                        idempotency_key: origin_idem.clone(),
+                                        attempt_count,
+                                    };
+                                    ctrl.last_error = Some(msg);
+                                }
+                                Err(_) => {
+                                    let msg = "Approval submission task cancelled before owner confirmation.".to_string();
+                                    *delivery = RequestDeliveryState::RetryableFailure {
+                                        attempted_value: decision_owned.clone(),
+                                        error: msg.clone(),
+                                        idempotency_key: origin_idem.clone(),
+                                        attempt_count,
+                                    };
+                                    ctrl.last_error = Some(msg);
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            });
+        });
+        self._active_stream_tasks.push(task);
         cx.notify();
         Ok(())
     }
 
+    /// Submit an interactive question answer to the owning Theorem server off the UI thread (`P4-01`, `F07`).
+    ///
+    /// Never marks the question as answered locally until the owner confirms receipt.
     pub fn answer_question(
         &mut self,
         target: &ScopedThreadKey,
@@ -1767,22 +1965,196 @@ impl DesktopController {
         option: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(thread) = self.catalog.thread_mut(target) {
+        let option_owned = option.to_string();
+        let (origin_account, effective_run_id, idem_key, attempt_count) = {
+            let Some(thread) = self.catalog.thread_mut(target) else {
+                return;
+            };
+            let origin_account = thread.selected_account_id.clone();
+            let thread_active_run = thread.active_run_id.clone();
+            let mut found = None;
             for msg in &mut thread.messages {
+                let msg_run = msg.run_id.clone();
                 for part in &mut msg.parts {
                     if let MessagePart::Question {
                         request_id: rid,
-                        answered,
+                        run_id: part_run,
+                        delivery,
                         ..
                     } = part
                         && rid == request_id
                     {
-                        *answered = Some(option.to_string());
+                        if delivery.is_submitting() || delivery.is_resolved() {
+                            return;
+                        }
+                        let key = delivery
+                            .retry_idempotency_key_for(&option_owned)
+                            .map(IdempotencyKey::new)
+                            .unwrap_or_else(|| Self::fresh_idempotency_key(&target.environment_id));
+                        let attempts = delivery.failure_count() + 1;
+                        let bound_run = part_run.clone().or(msg_run).or(thread_active_run.clone());
+                        found = Some((delivery, bound_run, key, attempts));
+                        break;
                     }
                 }
+                if found.is_some() {
+                    break;
+                }
             }
-        }
-        self.last_notice = Some(format!("Answered `{option}` for {}", request_id.as_str()));
+
+            let Some((delivery, bound_run, idem_key, attempts)) = found else {
+                return;
+            };
+
+            let Some(effective_run) = bound_run else {
+                let err_msg = "No active Theorem run is bound to this question.".to_string();
+                *delivery = RequestDeliveryState::RetryableFailure {
+                    attempted_value: option_owned,
+                    error: err_msg.clone(),
+                    idempotency_key: idem_key.as_str().to_string(),
+                    attempt_count: attempts,
+                };
+                self.last_error = Some(err_msg);
+                cx.notify();
+                return;
+            };
+
+            let Some(env) = self.environments.get(&target.environment_id) else {
+                let err_msg = format!(
+                    "Environment `{}` is not connected; answer was not confirmed.",
+                    target.environment_id
+                );
+                *delivery = RequestDeliveryState::RetryableFailure {
+                    attempted_value: option_owned,
+                    error: err_msg.clone(),
+                    idempotency_key: idem_key.as_str().to_string(),
+                    attempt_count: attempts,
+                };
+                self.last_error = Some(err_msg);
+                cx.notify();
+                return;
+            };
+            let origin_account = origin_account.or_else(|| Some(env.selected_account.clone()));
+
+            *delivery = RequestDeliveryState::Submitting {
+                submitted_value: option_owned.clone(),
+                idempotency_key: idem_key.as_str().to_string(),
+            };
+            (origin_account, effective_run, idem_key, attempts)
+        };
+
+        let client = self
+            .environments
+            .get(&target.environment_id)
+            .expect("verified environment exists")
+            .client
+            .clone();
+        let req_id_wire = request_id.as_str().to_string();
+        let run_for_http = effective_run_id;
+        let answer_for_http = option_owned.clone();
+        let idem_for_http = idem_key.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move {
+            let res = client
+                .answer_question(
+                    &run_for_http,
+                    &req_id_wire,
+                    &answer_for_http,
+                    &idem_for_http,
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+
+        let origin_target = target.clone();
+        let origin_req_id = request_id.clone();
+        let origin_idem = idem_key.as_str().to_string();
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Ok(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                let Some(thread) = ctrl.catalog.thread_mut(&origin_target) else {
+                    return;
+                };
+                if let (Some(bound), Some(expected)) =
+                    (&thread.selected_account_id, &origin_account)
+                    && bound != expected
+                {
+                    return;
+                }
+                for msg in &mut thread.messages {
+                    for part in &mut msg.parts {
+                        if let MessagePart::Question {
+                            request_id: rid,
+                            answered,
+                            delivery,
+                            ..
+                        } = part
+                            && rid == &origin_req_id
+                        {
+                            let matches_inflight = matches!(
+                                delivery,
+                                RequestDeliveryState::Submitting { idempotency_key, .. }
+                                    if idempotency_key == &origin_idem
+                            );
+                            if !matches_inflight {
+                                return;
+                            }
+                            match outcome {
+                                Ok(Ok(ev)) => {
+                                    *answered = Some(option_owned.clone());
+                                    *delivery = RequestDeliveryState::Acknowledged {
+                                        outcome: option_owned.clone(),
+                                        receipt_seq: Some(ev.seq),
+                                    };
+                                    ctrl.last_error = None;
+                                    ctrl.last_notice = Some(format!(
+                                        "Owner confirmed `{option_owned}` for {}",
+                                        origin_req_id.as_str()
+                                    ));
+                                }
+                                Ok(Err(err)) => {
+                                    let msg = err.to_string();
+                                    *delivery = RequestDeliveryState::RetryableFailure {
+                                        attempted_value: option_owned.clone(),
+                                        error: msg.clone(),
+                                        idempotency_key: origin_idem.clone(),
+                                        attempt_count,
+                                    };
+                                    ctrl.last_error = Some(msg);
+                                }
+                                Err(_) => {
+                                    let msg =
+                                        "Question submission cancelled before owner confirmation."
+                                            .to_string();
+                                    *delivery = RequestDeliveryState::RetryableFailure {
+                                        attempted_value: option_owned.clone(),
+                                        error: msg.clone(),
+                                        idempotency_key: origin_idem.clone(),
+                                        attempt_count,
+                                    };
+                                    ctrl.last_error = Some(msg);
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            });
+        });
+        self._active_stream_tasks.push(task);
         cx.notify();
     }
 
@@ -3107,6 +3479,8 @@ impl DesktopController {
             observation: ObservationState::LiveConnected {
                 detail: "Current device".to_string(),
             },
+            desired_state_label: None,
+            operation_state: ResourceOperationState::Idle,
             routes: vec![],
             attached_repos: repo_names.clone(),
             technical_details: vec![
@@ -3216,6 +3590,8 @@ impl DesktopController {
                     continues_when_window_closes: true,
                 },
                 observation,
+                desired_state_label: None,
+                operation_state: ResourceOperationState::Idle,
                 routes: routes.clone(),
                 attached_repos: if is_local_host {
                     repo_names.clone()
@@ -3409,51 +3785,283 @@ impl DesktopController {
         }
     }
 
-    /// Explicit VM lifecycle transition on a Fly Machine node (preserving VM vs service health separation).
+    /// Explicit VM lifecycle request on a Fly Machine node (`P4-01`, `F08`, `P4-AT-07`, `P4-AT-08`).
+    ///
+    /// Keeps desired state, operation status, VM lifecycle, and inner service health strictly
+    /// separate. When no Fly control-plane adapter is configured, records an honest `Unavailable`
+    /// status without mutating observed VM state, service health, or observation timestamp.
     pub fn set_fly_vm_state(
         &mut self,
         node_id: &ResourceNodeId,
         next_state: FlyVmState,
         cx: &mut Context<Self>,
     ) {
-        if let Some(node) = self.topology.node_mut(node_id)
-            && let RuntimeNodeKind::FlyMachine {
-                vm_state,
-                service_health,
-                ..
-            } = &mut node.kind
-        {
-            *vm_state = next_state;
-            *service_health = match next_state {
-                FlyVmState::Started => ServiceHealth::Healthy,
-                FlyVmState::Starting => ServiceHealth::Initializing,
-                FlyVmState::Stopped | FlyVmState::Suspended => ServiceHealth::Unavailable,
+        let app_name = {
+            let Some(node) = self.topology.node(node_id) else {
+                return;
             };
-            node.observation = ObservationState::RecordedObservation {
-                status_label: format!("{} · {}", vm_state.label(), service_health.label()),
-                observed_label: "just now".to_string(),
+            let RuntimeNodeKind::FlyMachine { app, .. } = &node.kind else {
+                return;
             };
+            app.clone()
+        };
+
+        let op_label = match next_state {
+            FlyVmState::Started | FlyVmState::Starting => "Start VM".to_string(),
+            FlyVmState::Stopped => "Stop VM".to_string(),
+            FlyVmState::Suspended => "Suspend VM".to_string(),
+        };
+
+        if !self.cloud_adapter.is_configured() {
+            let reason = self.cloud_adapter.unavailable_reason().unwrap_or_else(|| {
+                format!(
+                    "Cannot run `{op_label}` for Fly Machine `{app_name}`: no Fly adapter configured."
+                )
+            });
+            if let Some(node) = self.topology.node_mut(node_id) {
+                node.operation_state = ResourceOperationState::Unavailable {
+                    operation: op_label,
+                    reason: reason.clone(),
+                };
+            }
+            self.last_notice = Some(reason);
             cx.notify();
+            return;
         }
+
+        if let Some(node) = self.topology.node_mut(node_id) {
+            node.desired_state_label = Some(next_state.label().to_string());
+            node.operation_state = ResourceOperationState::Requested {
+                operation: op_label.clone(),
+                desired_label: next_state.label().to_string(),
+            };
+        }
+        cx.notify();
+
+        enum CloudFlyMsg {
+            Update(platinum_theorem::cloud::FlyTransitionUpdate),
+            Done(std::result::Result<(), platinum_theorem::cloud::CloudAdapterError>),
+        }
+
+        let adapter = Arc::clone(&self.cloud_adapter);
+        let target_node = node_id.clone();
+        let (bridge_tx, bridge_rx) = std::sync::mpsc::channel();
+        let node_for_adapter = target_node.clone();
+        self.runtime.spawn(async move {
+            let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(16);
+            let tx_for_fwd = bridge_tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(u) = update_rx.recv().await {
+                    let _ = tx_for_fwd.send(CloudFlyMsg::Update(u));
+                }
+            });
+            let res = adapter
+                .transition_fly_vm(node_for_adapter, app_name, next_state, update_tx)
+                .await;
+            let _ = fwd.await;
+            let _ = bridge_tx.send(CloudFlyMsg::Done(res));
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                let mut finished = false;
+                loop {
+                    match bridge_rx.try_recv() {
+                        Ok(CloudFlyMsg::Update(update)) => {
+                            let _ = weak.update(cx, |ctrl, cx| {
+                                if let Some(node) = ctrl.topology.node_mut(&target_node)
+                                    && let RuntimeNodeKind::FlyMachine {
+                                        vm_state,
+                                        service_health,
+                                        ..
+                                    } = &mut node.kind
+                                {
+                                    *vm_state = update.vm_state;
+                                    *service_health = update.service_health;
+                                    node.observation = ObservationState::RecordedObservation {
+                                        status_label: format!(
+                                            "{} · {}",
+                                            vm_state.label(),
+                                            service_health.label()
+                                        ),
+                                        observed_label: update.observed_label,
+                                    };
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        Ok(CloudFlyMsg::Done(final_res)) => {
+                            let _ =
+                                weak.update(cx, |ctrl, cx| {
+                                    if let Some(node) = ctrl.topology.node_mut(&target_node) {
+                                        match final_res {
+                                        Ok(()) => {
+                                            node.desired_state_label = None;
+                                            node.operation_state = ResourceOperationState::Idle;
+                                        }
+                                        Err(platinum_theorem::cloud::CloudAdapterError::Unavailable(
+                                            reason,
+                                        )) => {
+                                            node.desired_state_label = None;
+                                            node.operation_state =
+                                                ResourceOperationState::Unavailable {
+                                                    operation: op_label.clone(),
+                                                    reason: reason.clone(),
+                                                };
+                                            ctrl.last_notice = Some(reason);
+                                        }
+                                        Err(platinum_theorem::cloud::CloudAdapterError::Failed(
+                                            error,
+                                        )) => {
+                                            node.desired_state_label = None;
+                                            node.operation_state = ResourceOperationState::Failed {
+                                                operation: op_label.clone(),
+                                                error: error.clone(),
+                                            };
+                                            ctrl.last_error = Some(error);
+                                        }
+                                    }
+                                        cx.notify();
+                                    }
+                                });
+                            finished = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            finished = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+                if finished {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        });
+        self._active_stream_tasks.push(task);
     }
 
-    /// Explicitly inspect a Cloudflare Durable Object on demand (never polled passively).
+    /// Explicitly inspect a Cloudflare Durable Object on demand (`P4-01`, `F08`, `P4-AT-07`).
+    ///
+    /// Never polls passively and never fabricates `Awake` / `"just now"` without a configured adapter.
     pub fn inspect_durable_object(&mut self, node_id: &ResourceNodeId, cx: &mut Context<Self>) {
-        if let Some(node) = self.topology.node_mut(node_id)
-            && let RuntimeNodeKind::CloudflareDurableObject {
-                activity_state,
-                recorded_activity,
-                ..
-            } = &mut node.kind
-        {
-            *activity_state = DurableObjectState::Awake;
-            *recorded_activity = "Inspected live state · ready".to_string();
-            node.observation = ObservationState::RecordedObservation {
-                status_label: "Awake".to_string(),
-                observed_label: "just now".to_string(),
-            };
+        let Some((worker_app, namespace, object_name)) =
+            self.topology.node(node_id).and_then(|n| {
+                if let RuntimeNodeKind::CloudflareDurableObject {
+                    worker_app,
+                    namespace,
+                    object_name,
+                    ..
+                } = &n.kind
+                {
+                    Some((worker_app.clone(), namespace.clone(), object_name.clone()))
+                } else {
+                    None
+                }
+            })
+        else {
+            return;
+        };
+
+        if !self.cloud_adapter.is_configured() {
+            let reason = self.cloud_adapter.unavailable_reason().unwrap_or_else(|| {
+                format!(
+                    "Cannot inspect Durable Object `{worker_app}/{object_name}`: no Cloudflare adapter configured."
+                )
+            });
+            if let Some(node) = self.topology.node_mut(node_id) {
+                node.operation_state = ResourceOperationState::Unavailable {
+                    operation: "Inspect state".to_string(),
+                    reason: reason.clone(),
+                };
+            }
+            self.last_notice = Some(reason);
             cx.notify();
+            return;
         }
+
+        if let Some(node) = self.topology.node_mut(node_id) {
+            node.operation_state = ResourceOperationState::Requested {
+                operation: "Inspect state".to_string(),
+                desired_label: "Inspecting".to_string(),
+            };
+        }
+        cx.notify();
+
+        let adapter = Arc::clone(&self.cloud_adapter);
+        let target_node = node_id.clone();
+        let node_for_adapter = target_node.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move {
+            let res = adapter
+                .inspect_durable_object(node_for_adapter, worker_app, namespace, object_name)
+                .await;
+            let _ = tx.send(res);
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Ok(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                if let Some(node) = ctrl.topology.node_mut(&target_node) {
+                    match outcome {
+                        Ok(Ok(result)) => {
+                            if let RuntimeNodeKind::CloudflareDurableObject {
+                                activity_state,
+                                recorded_activity,
+                                ..
+                            } = &mut node.kind
+                            {
+                                *activity_state = result.activity_state;
+                                *recorded_activity = result.recorded_activity;
+                            }
+                            node.observation = ObservationState::RecordedObservation {
+                                status_label: result.activity_state.label().to_string(),
+                                observed_label: result.observed_label,
+                            };
+                            node.operation_state = ResourceOperationState::Idle;
+                        }
+                        Ok(Err(platinum_theorem::cloud::CloudAdapterError::Unavailable(
+                            reason,
+                        ))) => {
+                            node.operation_state = ResourceOperationState::Unavailable {
+                                operation: "Inspect state".to_string(),
+                                reason: reason.clone(),
+                            };
+                            ctrl.last_notice = Some(reason);
+                        }
+                        Ok(Err(platinum_theorem::cloud::CloudAdapterError::Failed(error))) => {
+                            node.operation_state = ResourceOperationState::Failed {
+                                operation: "Inspect state".to_string(),
+                                error: error.clone(),
+                            };
+                            ctrl.last_error = Some(error);
+                        }
+                        Err(_) => {
+                            node.operation_state = ResourceOperationState::Failed {
+                                operation: "Inspect state".to_string(),
+                                error: "Inspection task cancelled.".to_string(),
+                            };
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        self._active_stream_tasks.push(task);
     }
 
     // ---- Observations & Helpers ----

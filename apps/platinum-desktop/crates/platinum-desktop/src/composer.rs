@@ -1,9 +1,8 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::speech::{SpeechButton, SpeechEvent, SpeechState, SpeechWaveform};
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Window, div,
@@ -33,10 +32,12 @@ use crate::icons::{AppIcon, app_icon_name};
 pub struct ComposerView {
     controller: Entity<DesktopController>,
     textarea: Entity<TextareaState>,
+    queue_edit_input: Entity<InputState>,
     speech: Entity<SpeechState>,
     synced_thread: Option<ScopedThreadKey>,
     last_synced_text: String,
     editing_queue_id: Option<String>,
+    queue_edit_notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,6 +53,8 @@ impl ComposerView {
                 .auto_grow(2, 8)
                 .placeholder("Ask anything… (Enter to send, Shift+Enter for newline)")
         });
+        let queue_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Edit queued prompt…"));
         let speech = cx.new(SpeechState::new);
 
         let ctrl_for_speech = controller.clone();
@@ -143,11 +146,28 @@ impl ComposerView {
             },
         );
 
+        let queue_edit_sub = cx.subscribe_in(
+            &queue_edit_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    this.save_queue_edit(cx);
+                }
+            },
+        );
+
         let ctrl_sub = cx.observe_in(&controller, window, |this, ctrl, window, cx| {
             let active = ctrl.read(cx).active_thread.clone();
             if active != this.synced_thread {
                 this.synced_thread = active.clone();
                 this.editing_queue_id = None;
+                this.queue_edit_notice = None;
                 let next_text = active
                     .as_ref()
                     .and_then(|k| ctrl.read(cx).drafts.draft(k).map(|d| d.text.clone()))
@@ -159,6 +179,23 @@ impl ComposerView {
                     }
                 });
             } else if let Some(ref key) = active {
+                // If the queued prompt currently being edited started running or was removed,
+                // exit edit mode cleanly without mutating the active composer draft (`P4-AT-06`).
+                if let Some(ref editing_id) = this.editing_queue_id {
+                    let still_queued = ctrl
+                        .read(cx)
+                        .drafts
+                        .queued_prompts(key)
+                        .iter()
+                        .any(|q| &q.queue_id == editing_id);
+                    if !still_queued {
+                        this.editing_queue_id = None;
+                        this.queue_edit_notice = Some(
+                            "That queued prompt already started running; edit closed without altering the active turn."
+                                .to_string(),
+                        );
+                    }
+                }
                 let updated = ctrl
                     .read(cx)
                     .drafts
@@ -182,16 +219,78 @@ impl ComposerView {
         Self {
             controller,
             textarea,
+            queue_edit_input,
             speech,
             synced_thread: initial_thread,
             last_synced_text: String::new(),
             editing_queue_id: None,
-            _subscriptions: vec![speech_sub, input_sub, ctrl_sub],
+            queue_edit_notice: None,
+            _subscriptions: vec![speech_sub, input_sub, queue_edit_sub, ctrl_sub],
         }
     }
 
     pub fn textarea_state(&self) -> Entity<TextareaState> {
         self.textarea.clone()
+    }
+
+    pub fn queue_edit_input_state(&self) -> Entity<InputState> {
+        self.queue_edit_input.clone()
+    }
+
+    pub fn editing_queue_id(&self) -> Option<&str> {
+        self.editing_queue_id.as_deref()
+    }
+
+    pub fn begin_queue_edit(
+        &mut self,
+        queue_id: String,
+        initial_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_queue_id = Some(queue_id);
+        self.queue_edit_notice = None;
+        self.queue_edit_input.update(cx, |input, cx| {
+            input.set_value(initial_text, window, cx);
+        });
+        let handle = self.queue_edit_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_queue_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing_queue_id = None;
+        self.queue_edit_notice = None;
+        cx.notify();
+    }
+
+    pub fn save_queue_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(qid) = self.editing_queue_id.clone() else {
+            return false;
+        };
+        let Some(target) = self.controller.read(cx).active_thread.clone() else {
+            self.editing_queue_id = None;
+            cx.notify();
+            return false;
+        };
+        let next_text = self.queue_edit_input.read(cx).value().trim().to_string();
+        if next_text.is_empty() {
+            return false;
+        }
+        let saved = self.controller.update(cx, |ctrl, cx| {
+            ctrl.edit_queued_prompt(&target, &qid, next_text, cx)
+        });
+        self.editing_queue_id = None;
+        if !saved {
+            self.queue_edit_notice = Some(
+                "Queued prompt already started running; edit was not applied to the active turn."
+                    .to_string(),
+            );
+        } else {
+            self.queue_edit_notice = None;
+        }
+        cx.notify();
+        saved
     }
 
     pub fn speech_state(&self) -> Entity<SpeechState> {
@@ -403,96 +502,175 @@ impl Render for ComposerView {
                                 ),
                         )
                     })
+                    .when_some(self.queue_edit_notice.clone(), |el, note| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(note),
+                        )
+                    })
                     .when(!queued_prompts.is_empty(), |el| {
+                        let editing_id = self.editing_queue_id.clone();
+                        let this_view = cx.entity();
+                        let queue_input = self.queue_edit_input.clone();
+                        let ctrl_queue_rm = self.controller.clone();
                         el.child(
                             v_flex()
                                 .gap_1()
-                                .children(queued_prompts.into_iter().map(|qp| {
+                                .pb_1p5()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .children(queued_prompts.into_iter().map(move |qp| {
                                     let qid_rm = qp.queue_id.clone();
                                     let qid_edit = qp.queue_id.clone();
                                     let qtext_edit = qp.text.clone();
-                                    let c_rm = self.controller.clone();
-                                    let c_edit = self.controller.clone();
+                                    let is_editing = editing_id.as_deref() == Some(qp.queue_id.as_str());
+                                    let c_rm = ctrl_queue_rm.clone();
                                     let t_rm = thread_for_queue.clone();
-                                    let t_edit = thread_for_queue.clone();
-                                    h_flex()
-                                        .px_2p5()
-                                        .py_1()
-                                        .gap_2()
-                                        .rounded_md()
-                                        .bg(theme.background)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            h_flex()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    Tag::secondary()
+                                    let v_edit = this_view.clone();
+                                    let v_save = this_view.clone();
+                                    let v_cancel = this_view.clone();
+                                    let v_rm_clear = this_view.clone();
+
+                                    if is_editing {
+                                        h_flex()
+                                            .py_1()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .flex_shrink_0()
+                                                    .child("Queued"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(Input::new(&queue_input).xsmall()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "queue-save-{qid_edit}"
+                                                        )))
                                                         .xsmall()
-                                                        .child("Queued"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .truncate()
-                                                        .child(qp.text),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "· {}",
-                                                            qp.permission_mode.short_label()
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .flex_shrink_0()
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "queue-edit-{qid_edit}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Append edit")
-                                                    .tooltip("Edit queued prompt in place without replacing current draft")
-                                                    .on_click(move |_, _, cx| {
-                                                        if let Some(ref k) = t_edit {
-                                                            let key = k.clone();
-                                                            let next = format!("{qtext_edit} (revised)");
-                                                            c_edit.update(cx, |ctrl, cx| {
-                                                                ctrl.edit_queued_prompt(&key, &qid_edit, next, cx);
+                                                        .primary()
+                                                        .label("Save")
+                                                        .on_click(move |_, _, cx| {
+                                                            v_save.update(cx, |v, cx| {
+                                                                v.save_queue_edit(cx);
                                                             });
-                                                        }
-                                                    }),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "queue-remove-{qid_rm}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(app_icon_name(AppIcon::Close))
-                                                    .accessibility_label("Remove queued prompt")
-                                                    .tooltip("Remove queued prompt")
-                                                    .on_click(move |_, _, cx| {
-                                                        if let Some(ref k) = t_rm {
-                                                            let key = k.clone();
-                                                            c_rm.update(cx, |ctrl, cx| {
-                                                                ctrl.remove_queued_prompt(&key, &qid_rm, cx);
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "queue-cancel-{qid_edit}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Cancel")
+                                                        .on_click(move |_, _, cx| {
+                                                            v_cancel.update(cx, |v, cx| {
+                                                                v.cancel_queue_edit(cx);
                                                             });
-                                                        }
-                                                    }),
-                                                ),
-                                        )
+                                                        }),
+                                                    ),
+                                            )
+                                    } else {
+                                        h_flex()
+                                            .py_0p5()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.muted_foreground)
+                                                            .flex_shrink_0()
+                                                            .child("Queued ·"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(qp.text),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .flex_shrink_0()
+                                                            .child(format!(
+                                                                "· {}",
+                                                                qp.permission_mode.short_label()
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_0p5()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "queue-edit-{qid_edit}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Edit")
+                                                        .tooltip("Edit queued prompt in place without replacing current draft")
+                                                        .on_click(move |_, window, cx| {
+                                                            let qid = qid_edit.clone();
+                                                            let txt = qtext_edit.clone();
+                                                            v_edit.update(cx, |v, cx| {
+                                                                v.begin_queue_edit(
+                                                                    qid, txt, window, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "queue-remove-{qid_rm}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(app_icon_name(AppIcon::Close))
+                                                        .accessibility_label("Remove queued prompt")
+                                                        .tooltip("Remove queued prompt")
+                                                        .on_click(move |_, _, cx| {
+                                                            if let Some(ref k) = t_rm {
+                                                                let key = k.clone();
+                                                                c_rm.update(cx, |ctrl, cx| {
+                                                                    ctrl.remove_queued_prompt(
+                                                                        &key, &qid_rm, cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                            v_rm_clear.update(cx, |v, cx| {
+                                                                if v.editing_queue_id.as_deref()
+                                                                    == Some(qid_rm.as_str())
+                                                                {
+                                                                    v.editing_queue_id = None;
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        }),
+                                                    ),
+                                            )
+                                    }
                                 })),
                         )
                     })

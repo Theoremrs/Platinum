@@ -302,6 +302,27 @@ impl RuntimeNodeKind {
     }
 }
 
+/// Explicit operation status kept separate from recorded observations so clicking
+/// unavailable cloud controls never fabricates observed VM/Durable Object state (`P4-01`, `F08`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op_state", rename_all = "snake_case")]
+pub enum ResourceOperationState {
+    #[default]
+    Idle,
+    Requested {
+        operation: String,
+        desired_label: String,
+    },
+    Unavailable {
+        operation: String,
+        reason: String,
+    },
+    Failed {
+        operation: String,
+        error: String,
+    },
+}
+
 /// One node in the Devices & Runtimes topology map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeNode {
@@ -311,6 +332,12 @@ pub struct RuntimeNode {
     pub environment_id: Option<EnvironmentId>,
     pub kind: RuntimeNodeKind,
     pub observation: ObservationState,
+    /// Explicit desired state requested by the user while awaiting real provider confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state_label: Option<String>,
+    /// Honest control-plane operation status (`Idle`, `Requested`, `Unavailable`, `Failed`).
+    #[serde(default)]
+    pub operation_state: ResourceOperationState,
     pub routes: Vec<TransportRoute>,
     /// Repositories or files attached to this node for current work context.
     pub attached_repos: Vec<String>,
@@ -990,6 +1017,8 @@ mod tests {
                     observation: ObservationState::LiveConnected {
                         detail: "Local host".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec!["Theorem".to_string(), "Theorem-UI".to_string()],
                     technical_details: vec![],
@@ -1011,6 +1040,8 @@ mod tests {
                     observation: ObservationState::LiveConnected {
                         detail: "Loopback".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![
                         TransportRoute {
                             route_id: "r-local".to_string(),
@@ -1047,6 +1078,8 @@ mod tests {
                         status_label: "VM started · initializing".to_string(),
                         observed_label: "40s ago".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec![],
                     technical_details: vec![],
@@ -1071,6 +1104,8 @@ mod tests {
                         status_label: "Hibernating".to_string(),
                         observed_label: "4m ago".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec![],
                     technical_details: vec![],
@@ -1151,6 +1186,8 @@ mod tests {
                 raw_metadata: vec![("slots".to_string(), "4".to_string())],
             },
             observation: ObservationState::ConfiguredOnly,
+            desired_state_label: None,
+            operation_state: ResourceOperationState::Idle,
             routes: vec![],
             attached_repos: vec![],
             technical_details: vec![],
@@ -1257,6 +1294,8 @@ mod tests {
                     }
                 },
                 observation: ObservationState::ConfiguredOnly,
+                desired_state_label: None,
+                operation_state: ResourceOperationState::Idle,
                 routes: vec![],
                 attached_repos: vec![],
                 technical_details: vec![],

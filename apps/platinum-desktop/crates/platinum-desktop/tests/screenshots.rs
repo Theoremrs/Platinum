@@ -24,11 +24,13 @@ use platinum_core::file_context::{FileContextMode, FileRootDomain};
 use platinum_core::ids::{EnvironmentId, MessageId, PartId, RequestId, RunId};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
-use platinum_core::stream::{MessagePart, MessageRole, RunPhase, ThreadMessage, UnknownRichPart};
+use platinum_core::stream::{
+    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+};
 use platinum_core::topology::{
-    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
-    RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
-    TopologyViewMode, TransportRoute, WorldPoint,
+    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState,
+    RouteKind, RouteVerification, RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge,
+    TopologyEdgeKind, TopologyScope, TopologyViewMode, TransportRoute, WorldPoint,
 };
 use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
@@ -139,6 +141,8 @@ fn seed_rich_topology(controller: &gpui_kit::Entity<DesktopController>, cx: &mut
                     observation: ObservationState::LiveConnected {
                         detail: "Tailscale".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![
                         TransportRoute {
                             route_id: "mm-lan".to_string(),
@@ -187,6 +191,8 @@ fn seed_rich_topology(controller: &gpui_kit::Entity<DesktopController>, cx: &mut
                         status_label: "Initializing".to_string(),
                         observed_label: "40s ago".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec![],
                     technical_details: vec![
@@ -214,6 +220,8 @@ fn seed_rich_topology(controller: &gpui_kit::Entity<DesktopController>, cx: &mut
                         status_label: "Hibernating".to_string(),
                         observed_label: "4m ago".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec![],
                     technical_details: vec![
@@ -236,6 +244,8 @@ fn seed_rich_topology(controller: &gpui_kit::Entity<DesktopController>, cx: &mut
                         status_label: "Ready".to_string(),
                         observed_label: "1m ago".to_string(),
                     },
+                    desired_state_label: None,
+                    operation_state: ResourceOperationState::Idle,
                     routes: vec![],
                     attached_repos: vec!["Theorem".to_string()],
                     technical_details: vec![],
@@ -497,6 +507,7 @@ fn capture_all(out_dir: &Path) {
                             MessagePart::Question {
                                 part_id: PartId::new("p-q1"),
                                 request_id: RequestId::new("req-q-01"),
+                                run_id: None,
                                 prompt: "Which hunks in stream_projector.rs should be committed now?".to_string(),
                                 options: vec![
                                     "Commit reconnect fix only".to_string(),
@@ -504,12 +515,18 @@ fn capture_all(out_dir: &Path) {
                                     "Leave unstaged".to_string(),
                                 ],
                                 answered: Some("Commit reconnect fix only".to_string()),
+                                delivery: RequestDeliveryState::Acknowledged {
+                                    outcome: "Commit reconnect fix only".to_string(),
+                                    receipt_seq: Some(4),
+                                },
                             },
                             MessagePart::Approval {
                                 part_id: PartId::new("p-ap1"),
                                 request_id: RequestId::new("req-approve-01"),
+                                run_id: None,
                                 action_summary: "Commit 1 selected hunk to Theorem on branch main".to_string(),
                                 status: "Pending".to_string(),
+                                delivery: RequestDeliveryState::Pending,
                             },
                             MessagePart::Unknown(UnknownRichPart {
                                 kind: "future.unity.scene-viewport".to_string(),

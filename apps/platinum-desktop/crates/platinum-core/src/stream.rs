@@ -67,6 +67,74 @@ pub struct UnknownRichPart {
     pub extra: Map<String, Value>,
 }
 
+/// Explicit owner-confirmed delivery lifecycle for interactive approvals and questions (`P4-01`, `F06`, `F07`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "delivery_state", rename_all = "snake_case")]
+pub enum RequestDeliveryState {
+    /// Awaiting user action.
+    #[default]
+    Pending,
+    /// Submitted to the owning Theorem environment; awaiting owner acknowledgement.
+    Submitting {
+        submitted_value: String,
+        idempotency_key: String,
+    },
+    /// Submission failed, timed out, or disconnected before owner confirmation;
+    /// preserves the exact `idempotency_key` so retrying the same choice is deduplicated.
+    RetryableFailure {
+        attempted_value: String,
+        error: String,
+        idempotency_key: String,
+        attempt_count: u32,
+    },
+    /// Confirmed by the owning Theorem environment.
+    Acknowledged {
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt_seq: Option<u64>,
+    },
+    /// Request expired on the owner before it could be decided.
+    Expired { reason: String },
+    /// Request was cancelled on the owner.
+    Cancelled { reason: String },
+}
+
+impl RequestDeliveryState {
+    #[must_use]
+    pub const fn is_submitting(&self) -> bool {
+        matches!(self, Self::Submitting { .. })
+    }
+
+    #[must_use]
+    pub const fn is_resolved(&self) -> bool {
+        matches!(
+            self,
+            Self::Acknowledged { .. } | Self::Expired { .. } | Self::Cancelled { .. }
+        )
+    }
+
+    /// Return the preserved idempotency key when retrying the exact same value.
+    #[must_use]
+    pub fn retry_idempotency_key_for(&self, value: &str) -> Option<&str> {
+        match self {
+            Self::RetryableFailure {
+                attempted_value,
+                idempotency_key,
+                ..
+            } if attempted_value == value => Some(idempotency_key.as_str()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn failure_count(&self) -> u32 {
+        match self {
+            Self::RetryableFailure { attempt_count, .. } => *attempt_count,
+            _ => 0,
+        }
+    }
+}
+
 /// Typed message parts supporting both T3-derived workflows and forward-compatible Theorem parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -106,15 +174,23 @@ pub enum MessagePart {
     Question {
         part_id: PartId,
         request_id: RequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
         prompt: String,
         options: Vec<String>,
         answered: Option<String>,
+        #[serde(default)]
+        delivery: RequestDeliveryState,
     },
     Approval {
         part_id: PartId,
         request_id: RequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
         action_summary: String,
         status: String,
+        #[serde(default)]
+        delivery: RequestDeliveryState,
     },
     SubagentActivity {
         part_id: PartId,
@@ -151,6 +227,40 @@ impl MessagePart {
     pub fn as_unknown(&self) -> Option<&UnknownRichPart> {
         match self {
             Self::Unknown(part) => Some(part),
+            _ => None,
+        }
+    }
+
+    /// Return the effective delivery state for interactive `Question` / `Approval` parts,
+    /// upgrading legacy pre-Pass-4 answered/decided JSON payloads cleanly.
+    pub fn effective_delivery(&self) -> Option<RequestDeliveryState> {
+        match self {
+            Self::Question {
+                answered, delivery, ..
+            } => {
+                if matches!(delivery, RequestDeliveryState::Pending)
+                    && let Some(ans) = answered
+                {
+                    return Some(RequestDeliveryState::Acknowledged {
+                        outcome: ans.clone(),
+                        receipt_seq: None,
+                    });
+                }
+                Some(delivery.clone())
+            }
+            Self::Approval {
+                status, delivery, ..
+            } => {
+                if matches!(delivery, RequestDeliveryState::Pending)
+                    && matches!(status.as_str(), "approved" | "denied" | "allowed")
+                {
+                    return Some(RequestDeliveryState::Acknowledged {
+                        outcome: status.clone(),
+                        receipt_seq: None,
+                    });
+                }
+                Some(delivery.clone())
+            }
             _ => None,
         }
     }
