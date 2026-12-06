@@ -231,7 +231,7 @@ impl ThreadWorkspaceView {
                                     .label("New thread")
                                     .on_click(move |_, _, cx| {
                                         ctrl_new.update(cx, |ctrl, cx| {
-                                            if let Err(err) = ctrl.create_thread(None, cx) {
+                                            if let Err(err) = ctrl.create_thread_async(None, cx) {
                                                 ctrl.last_error = Some(err.to_string());
                                                 cx.notify();
                                             }
@@ -799,6 +799,8 @@ impl ThreadWorkspaceView {
         let messages = thread.messages.clone();
         let thread_key = thread.key.clone();
         let active_run_id = thread.active_run_id.clone();
+        let uncertain_pending_send = thread.run_phase == RunPhase::UnknownOutcome
+            && ctrl.connections.pending_send(&thread_key).is_some();
         let last_error = ctrl.last_error.clone();
         let last_notice = ctrl.last_notice.clone();
         let expanded_parts = ctrl.expanded_parts.clone();
@@ -827,6 +829,7 @@ impl ThreadWorkspaceView {
         let key_settle = thread_key.clone();
         let key_arch = thread_key.clone();
         let key_export = thread_key.clone();
+        let key_retry_send = thread_key.clone();
         let key_for_rows = thread_key;
 
         v_flex()
@@ -1032,6 +1035,45 @@ impl ThreadWorkspaceView {
                                 .on_click(move |_, _, cx| {
                                     ctrl_find_close
                                         .update(cx, |ctrl, cx| ctrl.toggle_thread_find(cx));
+                                }),
+                        ),
+                )
+            })
+            .when(uncertain_pending_send, |el| {
+                let ctrl_retry = self.controller.clone();
+                let key = key_retry_send.clone();
+                el.child(
+                    h_flex()
+                        .id("platinum-uncertain-send-bar")
+                        .px(px(d.page_inset_x_px))
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.warning)
+                        .bg(theme.sidebar)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child("Send outcome uncertain — previous request may already be running. Retrying reuses the same request key safely."),
+                        )
+                        .child(
+                            Button::new("platinum-retry-uncertain-send")
+                                .xsmall()
+                                .primary()
+                                .label("Retry safely")
+                                .on_click(move |_, _, cx| {
+                                    let k = key.clone();
+                                    ctrl_retry.update(cx, |ctrl, cx| {
+                                        if let Err(err) = ctrl.retry_pending_send_async(&k, cx) {
+                                            ctrl.last_error = Some(err.to_string());
+                                            cx.notify();
+                                        }
+                                    });
                                 }),
                         ),
                 )

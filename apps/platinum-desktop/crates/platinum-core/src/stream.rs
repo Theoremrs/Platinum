@@ -552,6 +552,30 @@ impl StreamProjector {
         }
     }
 
+    /// Resume projection from a previously applied contiguous cursor after disconnect or
+    /// app relaunch without duplicating earlier sequence chunks (`P4-AT-25`).
+    pub fn resume_from_cursor(
+        run_id: RunId,
+        applied_cursor: SequenceCursor,
+        prior_assistant_text: String,
+        generation: u64,
+    ) -> Self {
+        let mut seen_sequences = BTreeSet::new();
+        for s in 1..=applied_cursor.0 {
+            seen_sequences.insert(s);
+        }
+        Self {
+            expected_run_id: Some(run_id),
+            applied_cursor,
+            buffered: BTreeMap::new(),
+            seen_sequences,
+            assistant_text: prior_assistant_text,
+            reasoning_text: String::new(),
+            phase: RunPhase::ProviderActive,
+            generation,
+        }
+    }
+
     /// Return the highest contiguously applied sequence cursor.
     #[must_use]
     pub fn applied_cursor(&self) -> SequenceCursor {

@@ -232,7 +232,7 @@ impl Render for GitReviewView {
                                     .on_click(move |_, _, cx| {
                                         ctrl_refresh.update(cx, |ctrl, cx| {
                                             ctrl.last_git_error = None;
-                                            let _ = ctrl.refresh_repo_diffs(cx);
+                                            ctrl.refresh_repo_diffs_async(cx);
                                             ctrl.check_review_drafts_staleness(cx);
                                         });
                                     }),
@@ -289,7 +289,8 @@ impl Render for GitReviewView {
                                 let rid = rid.clone();
                                 ctrl_sel.update(cx, |ctrl, cx| {
                                     ctrl.selected_repo_id = Some(rid);
-                                    let _ = ctrl.refresh_repo_diffs(cx);
+                                    ctrl.refresh_repo_diffs_async(cx);
+                                    cx.notify();
                                 });
                             })
                         })),

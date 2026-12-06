@@ -118,6 +118,7 @@ impl Render for DevicesView {
         let label_in_oauth = self.add_env_label_input.clone();
         let add_open = self.add_env_open;
         let add_error = self.add_env_error.clone();
+        let connecting_count = ctrl.connecting_environments.len();
 
         v_flex()
             .id("platinum-devices-view")
@@ -240,6 +241,14 @@ impl Render for DevicesView {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .when(connecting_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Connecting ({connecting_count})…")),
+                                )
+                            })
                             .child(
                                 div()
                                     .w(rems(13.5))
@@ -325,25 +334,19 @@ impl Render for DevicesView {
                                                     })
                                                     .collect::<String>()
                                             ));
-                                            let res = ctrl_add_connect.update(cx, |ctrl, cx| {
-                                                ctrl.connect_environment(
+                                            ctrl_add_connect.update(cx, |ctrl, cx| {
+                                                ctrl.connect_environment_async(
                                                     env_id,
                                                     env_label,
                                                     url,
                                                     (!tok.is_empty()).then_some(tok),
+                                                    false,
                                                     cx,
-                                                )
+                                                );
                                             });
                                             this_add_submit.update(cx, |v, cx| {
-                                                match res {
-                                                    Ok(_) => {
-                                                        v.add_env_open = false;
-                                                        v.add_env_error = None;
-                                                    }
-                                                    Err(err) => {
-                                                        v.add_env_error = Some(err.to_string());
-                                                    }
-                                                }
+                                                v.add_env_open = false;
+                                                v.add_env_error = None;
                                                 cx.notify();
                                             });
                                         }),

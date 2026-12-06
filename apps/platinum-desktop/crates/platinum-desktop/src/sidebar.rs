@@ -186,7 +186,7 @@ impl Render for SidebarView {
                             .tooltip_with_action("New Thread", &NewThread, None)
                             .on_click(move |_, _window, cx| {
                                 controller_new.update(cx, |ctrl, cx| {
-                                    if let Err(err) = ctrl.create_thread(None, cx) {
+                                    if let Err(err) = ctrl.create_thread_async(None, cx) {
                                         ctrl.last_error = Some(err.to_string());
                                         cx.notify();
                                     }
@@ -334,7 +334,8 @@ impl Render for SidebarView {
                                                     ctrl_repo.update(cx, |ctrl, cx| {
                                                         ctrl.selected_repo_id = Some(rid);
                                                         ctrl.diff_panel_open = true;
-                                                        let _ = ctrl.refresh_repo_diffs(cx);
+                                                        ctrl.refresh_repo_diffs_async(cx);
+                                                        cx.notify();
                                                     });
                                                 })
                                             }),

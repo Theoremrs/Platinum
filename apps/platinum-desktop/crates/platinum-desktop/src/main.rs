@@ -79,13 +79,20 @@ fn main() {
 
             if let Some(url) = theorem_url.clone() {
                 controller.update(cx, |ctrl, cx| {
-                    let _ = ctrl.connect_environment(
+                    ctrl.connect_environment_async(
                         EnvironmentId::new("local"),
                         "Local Theorem",
                         url,
                         token.clone(),
+                        false,
                         cx,
                     );
+                });
+            } else {
+                // Normal launch workspace recovery (`F09`, `P4-AT-18`, `P4-AT-19`):
+                // restore persisted non-secret environments & credentials without CLI flags.
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.restore_saved_connections_async(cx);
                 });
             }
 
@@ -111,16 +118,29 @@ fn main() {
             cx.activate(true);
 
             if verify_window {
-                let obs = controller.read(cx).observe(cx);
-                println!(
-                    "{}",
-                    serde_json::to_string(&obs).expect("serialize window verification")
-                );
+                let ctrl_verify = controller.clone();
                 cx.spawn(async move |cx| {
+                    for _ in 0..80 {
+                        let still_connecting = cx
+                            .update(|cx| !ctrl_verify.read(cx).connecting_environments.is_empty());
+                        if !still_connecting {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(25))
+                            .await;
+                    }
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(250))
+                        .timer(std::time::Duration::from_millis(200))
                         .await;
-                    cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        let obs = ctrl_verify.read(cx).observe(cx);
+                        println!(
+                            "{}",
+                            serde_json::to_string(&obs).expect("serialize window verification")
+                        );
+                        cx.quit();
+                    });
                 })
                 .detach();
             }

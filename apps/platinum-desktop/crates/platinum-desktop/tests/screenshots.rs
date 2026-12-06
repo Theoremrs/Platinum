@@ -36,6 +36,7 @@ use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
     ActiveSurface, DesktopController, DesktopLaunchConfig, WorkbenchView, builtin_theme_presets,
 };
+use platinum_theorem::auth::MemoryCredentialStore;
 use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
 use serde_json::{Map, json};
 use tempfile::TempDir;
@@ -374,8 +375,12 @@ fn capture_all(out_dir: &Path) {
         workspace_roots: vec![repo_theorem.clone(), repo_ui.clone()],
     };
 
-    let controller =
-        cx.update(|cx| cx.new(|_| DesktopController::load(launch).expect("load controller")));
+    let controller = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopController::load_with_credentials(launch, Arc::new(MemoryCredentialStore::new()))
+                .expect("load controller")
+        })
+    });
     let rt = cx.update(|cx| controller.read(cx).runtime_handle());
 
     let mut local_server = rt

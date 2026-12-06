@@ -9,7 +9,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
-use platinum_core::ids::{AccountId, ModelId, ScopedThreadKey};
+use platinum_core::ids::{AccountId, ScopedThreadKey};
 
 use crate::controller::{DesktopController, ReasoningEffort};
 use crate::icons::{AppIcon, app_icon_name};
@@ -393,6 +393,7 @@ impl Render for ComposerView {
 
         let (
             model_label,
+            model_unavailable,
             available_models,
             effort,
             selected_account,
@@ -404,6 +405,7 @@ impl Render for ComposerView {
             .map(|env| {
                 (
                     env.selected_model.as_str().to_string(),
+                    env.selected_model_unavailable,
                     env.available_models.clone(),
                     env.reasoning_effort,
                     env.selected_account.clone(),
@@ -413,14 +415,30 @@ impl Render for ComposerView {
             })
             .unwrap_or_else(|| {
                 (
-                    "theorem-default".to_string(),
-                    vec![ModelId::new("theorem-default")],
+                    "unavailable".to_string(),
+                    true,
+                    Vec::new(),
                     ReasoningEffort::Medium,
                     AccountId::new("local"),
-                    vec![AccountId::new("local")],
-                    "This Mac".to_string(),
+                    Vec::new(),
+                    "Not connected".to_string(),
                 )
             });
+
+        let model_button_label = if model_unavailable {
+            if model_label == "unavailable" {
+                "No models advertised".to_string()
+            } else {
+                format!("{model_label} (unavailable)")
+            }
+        } else {
+            model_label.clone()
+        };
+        let model_tooltip = if model_unavailable {
+            "Saved model is not advertised by this environment — choose an available model"
+        } else {
+            "Choose model and provider account"
+        };
 
         let ctrl_model = self.controller.clone();
         let ctrl_effort = self.controller.clone();
@@ -447,7 +465,7 @@ impl Render for ComposerView {
             })
             .map(|r| r.label.clone());
 
-        let current_model_cmp = model_label.clone();
+        let current_model_cmp = model_label;
 
         div()
             .id("platinum-composer")
@@ -779,52 +797,81 @@ impl Render for ComposerView {
                                         Button::new("platinum-composer-model")
                                             .ghost()
                                             .xsmall()
-                                            .label(model_label)
+                                            .label(model_button_label)
                                             .icon(app_icon_name(AppIcon::ChevronDown))
-                                            .tooltip("Choose model and provider account")
+                                            .tooltip(model_tooltip)
                                             .dropdown_menu_with_anchor(
                                                 Anchor::BottomLeft,
                                                 move |mut menu, _, _| {
                                                     menu = menu.label("Model");
-                                                    for m in &available_models {
-                                                        let is_sel =
-                                                            m.as_str() == current_model_cmp;
-                                                        let chosen = m.clone();
-                                                        let c = ctrl_model.clone();
+                                                    if model_unavailable
+                                                        && current_model_cmp != "unavailable"
+                                                    {
                                                         menu = menu.item(
-                                                            PopupMenuItem::new(
-                                                                m.as_str().to_string(),
-                                                            )
-                                                            .checked(is_sel)
-                                                            .on_click(move |_, _, cx| {
-                                                                let chosen = chosen.clone();
-                                                                c.update(cx, |ctrl, cx| {
-                                                                    ctrl.select_active_model(
-                                                                        chosen, cx,
-                                                                    );
-                                                                });
-                                                            }),
+                                                            PopupMenuItem::new(format!(
+                                                                "{current_model_cmp} (unavailable)"
+                                                            ))
+                                                            .checked(true)
+                                                            .disabled(true),
                                                         );
                                                     }
-                                                    menu = menu.separator().label("Account");
-                                                    for acct in &available_accounts {
-                                                        let is_sel = acct == &selected_account;
-                                                        let chosen = acct.clone();
-                                                        let c = ctrl_model.clone();
+                                                    if available_models.is_empty() {
                                                         menu = menu.item(
                                                             PopupMenuItem::new(
-                                                                acct.as_str().to_string(),
+                                                                "No models advertised by server",
                                                             )
-                                                            .checked(is_sel)
-                                                            .on_click(move |_, _, cx| {
-                                                                let chosen = chosen.clone();
-                                                                c.update(cx, |ctrl, cx| {
-                                                                    ctrl.select_active_account(
-                                                                        chosen, cx,
-                                                                    );
-                                                                });
-                                                            }),
+                                                            .disabled(true),
                                                         );
+                                                    } else {
+                                                        for m in &available_models {
+                                                            let is_sel =
+                                                                m.as_str() == current_model_cmp;
+                                                            let chosen = m.clone();
+                                                            let c = ctrl_model.clone();
+                                                            menu = menu.item(
+                                                                PopupMenuItem::new(
+                                                                    m.as_str().to_string(),
+                                                                )
+                                                                .checked(is_sel)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let chosen = chosen.clone();
+                                                                    c.update(cx, |ctrl, cx| {
+                                                                        ctrl.select_active_model(
+                                                                            chosen, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                            );
+                                                        }
+                                                    }
+                                                    menu = menu.separator().label("Account");
+                                                    if available_accounts.is_empty() {
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(
+                                                                "No accounts advertised",
+                                                            )
+                                                            .disabled(true),
+                                                        );
+                                                    } else {
+                                                        for acct in &available_accounts {
+                                                            let is_sel = acct == &selected_account;
+                                                            let chosen = acct.clone();
+                                                            let c = ctrl_model.clone();
+                                                            menu = menu.item(
+                                                                PopupMenuItem::new(
+                                                                    acct.as_str().to_string(),
+                                                                )
+                                                                .checked(is_sel)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let chosen = chosen.clone();
+                                                                    c.update(cx, |ctrl, cx| {
+                                                                        ctrl.select_active_account(
+                                                                            chosen, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                            );
+                                                        }
                                                     }
                                                     menu
                                                 },

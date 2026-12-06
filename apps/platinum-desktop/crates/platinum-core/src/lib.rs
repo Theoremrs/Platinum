@@ -6,6 +6,7 @@
 //! migration, and the explicit Layer 1 parity ledger.
 
 pub mod appearance;
+pub mod connections;
 pub mod drafts;
 pub mod file_context;
 pub mod ids;

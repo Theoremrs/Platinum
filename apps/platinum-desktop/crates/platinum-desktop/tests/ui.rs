@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use platinum_core::ids::{
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, ThreadMessage, UnknownRichPart,
+    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
 };
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState,
@@ -34,6 +35,7 @@ use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
     ActiveSurface, DesktopController, DesktopLaunchConfig, ReasoningEffort, WorkbenchView,
 };
+use platinum_theorem::auth::{CredentialStore, MemoryCredentialStore};
 use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
 use platinum_theorem::terminal::process_is_alive;
 use serde_json::{Map, json};
@@ -43,6 +45,24 @@ fn mount_workbench(
     cx: &mut TestAppContext,
     profile_dir: &Path,
     workspace_roots: Vec<std::path::PathBuf>,
+) -> (
+    AnyWindowHandle,
+    Entity<WorkbenchView>,
+    Entity<DesktopController>,
+) {
+    mount_workbench_with_credentials(
+        cx,
+        profile_dir,
+        workspace_roots,
+        Arc::new(MemoryCredentialStore::new()),
+    )
+}
+
+fn mount_workbench_with_credentials(
+    cx: &mut TestAppContext,
+    profile_dir: &Path,
+    workspace_roots: Vec<std::path::PathBuf>,
+    credentials: Arc<dyn CredentialStore>,
 ) -> (
     AnyWindowHandle,
     Entity<WorkbenchView>,
@@ -60,7 +80,10 @@ fn mount_workbench(
     };
 
     let controller = cx.update(|cx| {
-        cx.new(|_| DesktopController::load(launch).expect("load platinum controller"))
+        cx.new(|_| {
+            DesktopController::load_with_credentials(launch, credentials)
+                .expect("load platinum controller")
+        })
     });
     let ctrl_clone = controller.clone();
 
@@ -153,13 +176,23 @@ fn workbench_home_new_thread_send_and_stream_over_real_theorem(cx: &mut TestAppC
         window.render_frame(cx);
         assert!(controller.read(cx).observe(cx).home_visible);
 
-        // Click real Home -> New thread button.
+        // Click real Home -> New thread button (now non-blocking async `F11`).
         window.click("platinum-home-new-thread", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| controller.read(cx).active_surface == ActiveSurface::Thread)
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
         assert_eq!(
             controller.read(cx).active_surface,
             ActiveSurface::Thread,
             "clicking New thread must transition to thread canvas"
         );
+        window.render_frame(cx);
 
         // Focus real composer Textarea, type message, and click real Send button.
         let composer = view.read(cx).composer(cx);
@@ -616,35 +649,60 @@ fn multi_repo_git_selected_hunk_commit_and_stale_head_refusal(cx: &mut TestAppCo
         window.click("platinum-tb-diff", cx);
         window.render_frame(cx);
         assert!(controller.read(cx).diff_panel_open);
+    })
+    .unwrap();
 
-        // Select ONLY hunk 0 inline and verify Expand toggle works cleanly.
-        controller.update(cx, |ctrl, cx| {
-            ctrl.toggle_hunk_selection(&repo_id, 0, cx);
-            ctrl.commit_message = "Commit hunk 0 only".to_string();
-        });
-        window.render_frame(cx);
-        window.click("platinum-git-expand", cx);
-        window.render_frame(cx);
-        assert!(controller.read(cx).diff_panel_expanded);
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| controller.read(cx).repo_diffs.contains_key(&repo_id))
+    });
 
-        // Externally advance HEAD before commit -> direct commit MUST refuse cleanly (`PTD-AT-11`)!
-        std::fs::write(repo_dir.join("external.txt"), "external commit\n").expect("ext");
-        run_git(&repo_dir, &["add", "external.txt"]);
-        run_git(&repo_dir, &["commit", "-m", "external head advance"]);
+    let new_head_sha = cx
+        .update_window(window_handle, |_, window, cx| {
+            // Select ONLY hunk 0 inline and verify Expand toggle works cleanly.
+            controller.update(cx, |ctrl, cx| {
+                ctrl.toggle_hunk_selection(&repo_id, 0, cx);
+                ctrl.commit_message = "Commit hunk 0 only".to_string();
+            });
+            window.render_frame(cx);
+            window.click("platinum-git-expand", cx);
+            window.render_frame(cx);
+            assert!(controller.read(cx).diff_panel_expanded);
 
-        window.click("platinum-git-commit-confirm", cx);
-        window.render_frame(cx);
-        assert!(
+            // Externally advance HEAD before commit -> direct commit MUST refuse cleanly (`PTD-AT-11`)!
+            std::fs::write(repo_dir.join("external.txt"), "external commit\n").expect("ext");
+            run_git(&repo_dir, &["add", "external.txt"]);
+            run_git(&repo_dir, &["commit", "-m", "external head advance"]);
+            let head_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+            window.click("platinum-git-commit-confirm", cx);
+            window.render_frame(cx);
+            assert!(
+                controller
+                    .read(cx)
+                    .last_git_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Stale HEAD")),
+                "committing after external HEAD move must fail with explicit stale-HEAD refusal"
+            );
+
+            // Refresh against the new HEAD asynchronously (`F11`) and then commit hunk 0.
+            window.click("platinum-git-refresh", cx);
+            window.render_frame(cx);
+            head_sha
+        })
+        .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
             controller
                 .read(cx)
-                .last_git_error
-                .as_deref()
-                .is_some_and(|e| e.contains("Stale HEAD")),
-            "committing after external HEAD move must fail with explicit stale-HEAD refusal"
-        );
+                .repo_diffs
+                .get(&repo_id)
+                .is_some_and(|g| g.head == new_head_sha)
+        })
+    });
 
-        // Refresh against the new HEAD and commit selected hunk 0 in one click.
-        window.click("platinum-git-refresh", cx);
+    cx.update_window(window_handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("platinum-git-commit-confirm", cx);
         window.render_frame(cx);
@@ -1678,7 +1736,15 @@ fn pass3_checkpoint_d_and_e_voice_scm_restart_recovery_and_notifications(cx: &mu
     cx.update_window(window_handle, |_, window, cx| {
         window.click("platinum-tb-diff", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
 
+    let rid_for_git = cx.update(|cx| controller.read(cx).workspace_repos[0].repository_id.clone());
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| controller.read(cx).repo_diffs.contains_key(&rid_for_git))
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
         // Select ONLY included.txt via controller file selection and commit through UI confirm button.
         let rid = controller.read(cx).workspace_repos[0].repository_id.clone();
         controller.update(cx, |ctrl, cx| {
@@ -1800,11 +1866,14 @@ fn pass3_checkpoint_d_and_e_voice_scm_restart_recovery_and_notifications(cx: &mu
     .unwrap();
 
     // 4. Full restart recovery (`P3-AT-25`): reload DesktopController from the same profile_dir!
-    let reloaded = DesktopController::load(DesktopLaunchConfig {
-        profile_dir: profile_dir.clone(),
-        legacy_profile_dir: None,
-        workspace_roots: vec![repo_dir],
-    })
+    let reloaded = DesktopController::load_with_credentials(
+        DesktopLaunchConfig {
+            profile_dir: profile_dir.clone(),
+            legacy_profile_dir: None,
+            workspace_roots: vec![repo_dir],
+        },
+        Arc::new(MemoryCredentialStore::new()),
+    )
     .expect("reload controller");
 
     assert_eq!(
@@ -2474,11 +2543,14 @@ fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
     });
     let controller = cx.update(|cx| {
         cx.new(|_| {
-            DesktopController::load(DesktopLaunchConfig {
-                profile_dir: tmp.path().join("profile"),
-                legacy_profile_dir: None,
-                workspace_roots: vec![repo_dir.clone()],
-            })
+            DesktopController::load_with_credentials(
+                DesktopLaunchConfig {
+                    profile_dir: tmp.path().join("profile"),
+                    legacy_profile_dir: None,
+                    workspace_roots: vec![repo_dir.clone()],
+                },
+                Arc::new(MemoryCredentialStore::new()),
+            )
             .expect("load controller")
         })
     });
@@ -2608,4 +2680,610 @@ fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
     .unwrap();
 
     server.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass4_at_18_19_normal_launch_workspace_recovery_offline_and_expired_auth(
+    cx: &mut TestAppContext,
+) {
+    use platinum_theorem::connection::{AuthState, TransportHealth};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let profile_dir = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+
+    // Launch #1: connect 3 distinct Theorem servers (live, offline-later, revoked-later).
+    let (win1, _view1, ctrl1) =
+        mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let mut srv_live = start_local_server(
+        &rt,
+        "live-secret-token",
+        LocalProviderMode::FixedReply("Live OK".into()),
+    );
+    let mut srv_offline = start_local_server(
+        &rt,
+        "offline-secret-token",
+        LocalProviderMode::FixedReply("Offline OK".into()),
+    );
+    let mut srv_revoked = start_local_server(
+        &rt,
+        "revoked-secret-token",
+        LocalProviderMode::FixedReply("Revoked OK".into()),
+    );
+
+    let env_live = EnvironmentId::new("env-live");
+    let env_offline = EnvironmentId::new("env-offline");
+    let env_revoked = EnvironmentId::new("env-revoked");
+
+    let live_thread = cx.update(|cx| {
+        ctrl1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env_live.clone(),
+                "Live Mac",
+                srv_live.base_url(),
+                Some("live-secret-token".into()),
+                cx,
+            )
+            .expect("connect live");
+            ctrl.connect_environment(
+                env_offline.clone(),
+                "Offline Box",
+                srv_offline.base_url(),
+                Some("offline-secret-token".into()),
+                cx,
+            )
+            .expect("connect offline");
+            ctrl.connect_environment(
+                env_revoked.clone(),
+                "Revoked Node",
+                srv_revoked.base_url(),
+                Some("revoked-secret-token".into()),
+                cx,
+            )
+            .expect("connect revoked");
+
+            ctrl.select_environment(env_live.clone(), cx)
+                .expect("select live");
+            let _ = ctrl.create_project("Live Project", cx).expect("proj live");
+            let key = ctrl
+                .create_thread(Some("Recovered Thread".into()), cx)
+                .expect("thread live");
+            ctrl.sync_draft_from_editor(
+                &key,
+                "Local draft survives offline startup!".into(),
+                0..37,
+                false,
+            );
+            ctrl.select_thread(key.clone(), cx);
+            key
+        })
+    });
+    cx.update_window(win1, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    // Verify connections.json persisted non-secret descriptors and ZERO bearer tokens!
+    let raw_connections =
+        std::fs::read_to_string(profile_dir.join("connections.json")).expect("connections.json");
+    assert!(
+        !raw_connections.contains("live-secret-token")
+            && !raw_connections.contains("offline-secret-token")
+            && !raw_connections.contains("revoked-secret-token"),
+        "connections.json must NEVER persist secret bearer tokens"
+    );
+
+    // Simulate real world failures before relaunch: shut down srv_offline and revoke srv_revoked.
+    srv_offline.shutdown();
+    srv_revoked.update_faults(|f| f.revoked = true);
+
+    // Launch #2 (normal Finder/double-click launch: NO --theorem-url, NO connect_environment!).
+    let (win2, _view2, ctrl2) =
+        mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
+
+    // P4-AT-19: Local unsent draft is IMMEDIATELY available before network recovery finishes.
+    cx.update(|cx| {
+        assert_eq!(
+            ctrl2
+                .read(cx)
+                .drafts
+                .draft(&live_thread)
+                .map(|d| d.text.as_str()),
+            Some("Local draft survives offline startup!"),
+            "local drafts must be available immediately on startup even while offline"
+        );
+        let restored_count = ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+        assert_eq!(restored_count, 3);
+    });
+
+    pump_gpui_until(cx, Duration::from_secs(5), |cx| {
+        cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
+    });
+
+    cx.update_window(win2, |_, window, cx| {
+        window.render_frame(cx);
+        let ctrl = ctrl2.read(cx);
+
+        // P4-AT-18: Live environment reconnected & restored projects, threads, and active selection!
+        let live_conn = ctrl.supervisor.get(&env_live).expect("live conn");
+        assert_eq!(live_conn.transport, TransportHealth::Connected);
+        assert!(matches!(live_conn.auth, AuthState::Authenticated { .. }));
+        assert!(
+            ctrl.catalog.thread(&live_thread).is_some(),
+            "recovered live thread must be present in catalog"
+        );
+        assert_eq!(
+            ctrl.active_thread.as_ref(),
+            Some(&live_thread),
+            "last active thread must be restored by stable identity"
+        );
+        assert_eq!(ctrl.active_surface, ActiveSurface::Thread);
+
+        // P4-AT-19: Offline & expired environments fail honestly without blocking live work or drafts!
+        let off_conn = ctrl.supervisor.get(&env_offline).expect("offline conn");
+        assert_ne!(off_conn.transport, TransportHealth::Connected);
+        let rev_conn = ctrl.supervisor.get(&env_revoked).expect("revoked conn");
+        assert!(
+            matches!(rev_conn.auth, AuthState::Unauthorized { .. }),
+            "revoked environment must surface Unauthorized, got {:?}",
+            rev_conn.auth
+        );
+        assert_eq!(
+            ctrl.drafts.draft(&live_thread).map(|d| d.text.as_str()),
+            Some("Local draft survives offline startup!")
+        );
+    })
+    .unwrap();
+
+    srv_live.shutdown();
+    srv_revoked.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile_dir = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+
+    let (win1, _view1, ctrl1) =
+        mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "cap-token",
+        LocalProviderMode::FixedReply("Cap OK".into()),
+    );
+    server.set_capabilities(
+        vec!["owner-model-alpha".into(), "owner-model-beta".into()],
+        vec!["acct-work".into(), "acct-personal".into()],
+    );
+
+    let env_id = EnvironmentId::new("local");
+    cx.update(|cx| {
+        ctrl1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env_id.clone(),
+                "Owner Server",
+                server.base_url(),
+                Some("cap-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let env = ctrl.environments.get(&env_id).expect("env");
+            assert_eq!(
+                env.available_models,
+                vec![
+                    ModelId::new("owner-model-alpha"),
+                    ModelId::new("owner-model-beta")
+                ],
+                "model catalog must project strictly from owner capabilities (zero hardcoded models)"
+            );
+            assert!(
+                !env.available_models
+                    .iter()
+                    .any(|m| m.as_str() == "gpt-5" || m.as_str() == "gemini-2.5-pro"),
+                "fabricated hardcoded models must never appear"
+            );
+            assert!(!env.selected_model_unavailable);
+            // User saves owner-model-beta.
+            ctrl.select_active_model(ModelId::new("owner-model-beta"), cx);
+            assert!(!ctrl.environments[&env_id].selected_model_unavailable);
+            let _ = ctrl.create_project("Cap Proj", cx).expect("proj");
+            let _ = ctrl.create_thread(Some("Cap Thread".into()), cx).expect("thr");
+        });
+    });
+    cx.update_window(win1, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    // Owner server drops `owner-model-beta` from advertised capabilities.
+    server.set_capabilities(
+        vec!["owner-model-alpha".into()],
+        vec!["acct-work".into(), "acct-personal".into()],
+    );
+
+    // Relaunch and recover via saved workspace connections.
+    let (win2, _view2, ctrl2) =
+        mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
+    cx.update(|cx| {
+        ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+    });
+    pump_gpui_until(cx, Duration::from_secs(5), |cx| {
+        cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
+    });
+
+    cx.update_window(win2, |_, window, cx| {
+        window.render_frame(cx);
+        let env = ctrl2
+            .read(cx)
+            .environments
+            .get(&env_id)
+            .expect("reconnected env");
+        assert_eq!(
+            env.available_models,
+            vec![ModelId::new("owner-model-alpha")]
+        );
+        assert_eq!(
+            env.selected_model,
+            ModelId::new("owner-model-beta"),
+            "unavailable saved model must be preserved visibly rather than silently substituted"
+        );
+        assert!(
+            env.selected_model_unavailable,
+            "unavailable saved model must be flagged explicitly"
+        );
+        assert!(
+            window.try_find("platinum-composer-model").is_some(),
+            "composer model picker must remain mounted and interactive"
+        );
+    })
+    .unwrap();
+
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass4_at_21_non_blocking_3s_delayed_ops_and_stale_result_fencing(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (window_handle, view, controller) =
+        mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+
+    let mut fast_srv = start_local_server(
+        &rt,
+        "fast-token",
+        LocalProviderMode::FixedReply("Fast".into()),
+    );
+    let mut slow_srv = start_local_server(
+        &rt,
+        "slow-token",
+        LocalProviderMode::FixedReply("Slow".into()),
+    );
+    slow_srv.update_faults(|f| f.global_delay_ms = Some(3000));
+
+    let (t1, t2) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("fast"),
+                "Fast Local",
+                fast_srv.base_url(),
+                Some("fast-token".into()),
+                cx,
+            )
+            .expect("connect fast");
+            let _ = ctrl.create_project("Work", cx).expect("proj");
+            let t1 = ctrl.create_thread(Some("Thread 1".into()), cx).expect("t1");
+            let t2 = ctrl.create_thread(Some("Thread 2".into()), cx).expect("t2");
+            ctrl.select_thread(t1.clone(), cx);
+            (t1, t2)
+        })
+    });
+
+    // Inject a 1500ms delay on fast_srv before calling async thread creation too.
+    fast_srv.update_faults(|f| f.global_delay_ms = Some(1500));
+
+    let start = Instant::now();
+    cx.update_window(window_handle, |_, window, cx| {
+        // Trigger BOTH a 3s delayed environment connect and a 1.5s delayed thread create on UI thread!
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment_async(
+                EnvironmentId::new("slow"),
+                "Slow Remote 3s",
+                slow_srv.base_url(),
+                Some("slow-token".into()),
+                false,
+                cx,
+            );
+            ctrl.create_thread_async(Some("Delayed Thread".into()), cx)
+                .expect("start delayed create_thread");
+        });
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "async connect & thread create must return immediately without blocking UI thread, took {:?}",
+            start.elapsed()
+        );
+
+        // While BOTH slow network requests are in flight, user switches threads & types freely!
+        controller.update(cx, |ctrl, cx| ctrl.select_thread(t2.clone(), cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        let composer = view.read(cx).composer(cx);
+        let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.input("Typing smoothly during 3s slow connect!", cx);
+        window.render_frame(cx);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "UI interaction during 3s delayed network op must stay responsive, elapsed {:?}",
+            start.elapsed()
+        );
+    })
+    .unwrap();
+
+    // Wait for both 1.5s thread creation and 3.0s slow environment connect to complete in background.
+    pump_gpui_until(cx, Duration::from_secs(7), |cx| {
+        cx.update(|cx| {
+            let ctrl = controller.read(cx);
+            ctrl.connecting_environments.is_empty()
+                && ctrl.environments.contains_key(&EnvironmentId::new("slow"))
+                && ctrl
+                    .catalog
+                    .all_threads()
+                    .any(|t| t.title == "Delayed Thread")
+        })
+    });
+
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        assert_eq!(
+            ctrl.active_thread.as_ref(),
+            Some(&t2),
+            "stale delayed thread creation must NOT steal focus away from user's newer thread selection (`t2`, was `t1`: {t1:?})"
+        );
+        assert_eq!(
+            ctrl.drafts.draft(&t2).map(|d| d.text.as_str()),
+            Some("Typing smoothly during 3s slow connect!"),
+            "user's draft typed during slow background ops must stay intact"
+        );
+    });
+
+    fast_srv.shutdown();
+    slow_srv.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass4_at_25_26_active_run_cursor_reattach_and_uncertain_send_dedup(cx: &mut TestAppContext) {
+    // Part A (`P4-AT-26`): Uncertain send admission (HTTP response dropped after owner admitted)
+    // persists the exact Idempotency-Key across relaunch and retries without starting a second run!
+    let tmp_a = TempDir::new().expect("tempdir a");
+    let profile_a = tmp_a.path().join("profile");
+    let creds_a: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+
+    let (win_a1, _v_a1, ctrl_a1) =
+        mount_workbench_with_credentials(cx, &profile_a, Vec::new(), Arc::clone(&creds_a));
+    let rt_a = cx.update(|cx| ctrl_a1.read(cx).runtime_handle());
+    let mut srv_a = start_local_server(
+        &rt_a,
+        "idem-token",
+        LocalProviderMode::FixedReply("Verified idempotent reply.".into()),
+    );
+    srv_a.update_faults(|f| f.drop_send_response_after_admit = true);
+
+    let key_a = cx.update(|cx| {
+        ctrl_a1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Idem Server",
+                srv_a.base_url(),
+                Some("idem-token".into()),
+                cx,
+            )
+            .expect("connect a");
+            let _ = ctrl.create_project("Idem Proj", cx).expect("proj a");
+            let k = ctrl
+                .create_thread(Some("Uncertain Send".into()), cx)
+                .expect("thr a");
+            ctrl.send_prompt_async(k.clone(), Some("Ship release once".into()), cx)
+                .expect("start send");
+            k
+        })
+    });
+
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl_a1, &key_a, cx) == Some(RunPhase::UnknownOutcome))
+    });
+    cx.update_window(win_a1, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            ctrl_a1.read(cx).connections.pending_send(&key_a).is_some(),
+            "uncertain send must persist PendingSendAdmission with exact Idempotency-Key"
+        );
+        assert!(
+            window.try_find("platinum-retry-uncertain-send").is_some(),
+            "UI must expose Retry safely button for uncertain send outcome"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        srv_a
+            .read_owner_state(Some(key_a.thread_id.as_str()))
+            .provider_invocations,
+        1
+    );
+
+    // Relaunch workbench #2 on the same profile & click Retry safely!
+    let (win_a2, _v_a2, ctrl_a2) =
+        mount_workbench_with_credentials(cx, &profile_a, Vec::new(), Arc::clone(&creds_a));
+    cx.update(|cx| {
+        ctrl_a2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| ctrl_a2.read(cx).connecting_environments.is_empty())
+    });
+    cx.update_window(win_a2, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            controller_phase(&ctrl_a2, &key_a, cx),
+            Some(RunPhase::UnknownOutcome)
+        );
+        window.click("platinum-retry-uncertain-send", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            controller_phase(&ctrl_a2, &key_a, cx) == Some(RunPhase::Completed)
+                && ctrl_a2.read(cx).connections.pending_send(&key_a).is_none()
+        })
+    });
+
+    let owner_a = srv_a.read_owner_state(Some(key_a.thread_id.as_str()));
+    assert_eq!(
+        owner_a.provider_invocations, 1,
+        "retrying uncertain send with persisted Idempotency-Key must NEVER invoke provider a second time"
+    );
+    assert_eq!(
+        owner_a.user_messages.len(),
+        1,
+        "owner must retain exactly 1 user message"
+    );
+    cx.update(|cx| {
+        let thr = ctrl_a2
+            .read(cx)
+            .catalog
+            .thread(&key_a)
+            .expect("converged thread");
+        let assistant_texts: Vec<String> = thr
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .map(message_text)
+            .collect();
+        assert_eq!(assistant_texts, vec!["Verified idempotent reply."]);
+    });
+    srv_a.shutdown();
+
+    // Part B (`P4-AT-25`): Active-run stream cursor persistence & relaunch reattach without duplication!
+    let tmp_b = TempDir::new().expect("tempdir b");
+    let profile_b = tmp_b.path().join("profile");
+    let creds_b: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+
+    let (_win_b1, _v_b1, ctrl_b1) =
+        mount_workbench_with_credentials(cx, &profile_b, Vec::new(), Arc::clone(&creds_b));
+    let rt_b = cx.update(|cx| ctrl_b1.read(cx).runtime_handle());
+    let mut srv_b = start_local_server(
+        &rt_b,
+        "cursor-token",
+        LocalProviderMode::HeldActiveRun {
+            partial_text: "Part 1 ".into(),
+        },
+    );
+
+    let key_b = cx.update(|cx| {
+        ctrl_b1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Cursor Server",
+                srv_b.base_url(),
+                Some("cursor-token".into()),
+                cx,
+            )
+            .expect("connect b");
+            let _ = ctrl.create_project("Cursor Proj", cx).expect("proj b");
+            let k = ctrl
+                .create_thread(Some("Held Stream".into()), cx)
+                .expect("thr b");
+            ctrl.send_prompt_async(k.clone(), Some("Long task".into()), cx)
+                .expect("send held");
+            k
+        })
+    });
+
+    // Wait until partial seq 1 is applied and persisted to connections.json!
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            ctrl_b1
+                .read(cx)
+                .connections
+                .active_run(&key_b)
+                .is_some_and(|r| r.applied_cursor >= 1 && r.partial_assistant_text == "Part 1 ")
+        })
+    });
+    let active_run_id = cx.update(|cx| {
+        ctrl_b1
+            .read(cx)
+            .connections
+            .active_run(&key_b)
+            .expect("persisted active run")
+            .run_id
+            .clone()
+    });
+
+    // While client is closed, owner continues streaming Part 2 + Part 3 and finishes!
+    srv_b.advance_held_run(active_run_id.as_str(), &["Part 2 ", "Part 3."], true);
+
+    // Relaunch workbench #2 on the same profile -> restore_saved_connections_async reattaches from cursor 1!
+    let (win_b2, _v_b2, ctrl_b2) =
+        mount_workbench_with_credentials(cx, &profile_b, Vec::new(), Arc::clone(&creds_b));
+    cx.update(|cx| {
+        ctrl_b2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            controller_phase(&ctrl_b2, &key_b, cx) == Some(RunPhase::Completed)
+                && ctrl_b2.read(cx).connections.active_run(&key_b).is_none()
+        })
+    });
+
+    cx.update_window(win_b2, |_, window, cx| {
+        window.render_frame(cx);
+        let thr = ctrl_b2
+            .read(cx)
+            .catalog
+            .thread(&key_b)
+            .expect("reattached thread");
+        assert!(
+            thr.applied_cursor.0 >= 3,
+            "cursor must advance across remaining events, got {}",
+            thr.applied_cursor.0
+        );
+        let assistant_texts: Vec<String> = thr
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .map(message_text)
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec!["Part 1 Part 2 Part 3."],
+            "cursor resume must converge without duplicating Part 1"
+        );
+    })
+    .unwrap();
+
+    srv_b.shutdown();
+}
+
+fn controller_phase(
+    ctrl: &Entity<DesktopController>,
+    key: &platinum_core::ids::ScopedThreadKey,
+    cx: &gpui_kit::App,
+) -> Option<RunPhase> {
+    ctrl.read(cx).catalog.thread(key).map(|t| t.run_phase)
+}
+
+fn message_text(m: &ThreadMessage) -> String {
+    m.parts
+        .iter()
+        .filter_map(|p| match p {
+            MessagePart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>()
 }

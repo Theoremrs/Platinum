@@ -124,7 +124,7 @@ impl WorkbenchView {
     fn on_new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
         let created = self
             .controller
-            .update(cx, |ctrl, cx| ctrl.create_thread(None, cx));
+            .update(cx, |ctrl, cx| ctrl.create_thread_async(None, cx));
         if created.is_ok() {
             let handle = self.composer(cx).read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -221,7 +221,8 @@ impl WorkbenchView {
         self.controller.update(cx, |ctrl, cx| {
             ctrl.diff_panel_open = !ctrl.diff_panel_open;
             if ctrl.diff_panel_open {
-                let _ = ctrl.refresh_repo_diffs(cx);
+                ctrl.refresh_repo_diffs_async(cx);
+                cx.notify();
             } else {
                 ctrl.diff_panel_expanded = false;
                 cx.notify();
@@ -682,7 +683,8 @@ impl Render for WorkbenchView {
                                             ctrl_diff.update(cx, |ctrl, cx| {
                                                 ctrl.diff_panel_open = !ctrl.diff_panel_open;
                                                 if ctrl.diff_panel_open {
-                                                    let _ = ctrl.refresh_repo_diffs(cx);
+                                                    ctrl.refresh_repo_diffs_async(cx);
+                                                    cx.notify();
                                                 } else {
                                                     ctrl.diff_panel_expanded = false;
                                                     cx.notify();

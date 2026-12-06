@@ -9,6 +9,10 @@ use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
     ThemeImportOutcome,
 };
+use platinum_core::connections::{
+    ActiveRunAttachment, PendingSendAdmission, SavedEnvironmentDescriptor,
+    WorkspaceConnectionsStore,
+};
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
     VoiceDeliveryOutcome,
@@ -41,7 +45,7 @@ use platinum_core::topology::{
     TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
 use platinum_theorem::auth::{
-    AuthCancellationToken, AuthFlowState, AuthenticatedSession, TheoremAuthClient,
+    AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, TheoremAuthClient,
 };
 use platinum_theorem::chat_client::{
     TheoremChatClient, TheoremChatConfig, TheoremChatError, TransportAuditSnapshot,
@@ -135,6 +139,8 @@ pub struct EnvironmentClientEntry {
     pub active_streams: BTreeMap<RunId, StreamProjector>,
     pub available_models: Vec<ModelId>,
     pub selected_model: ModelId,
+    /// True when the saved/selected model is no longer in the owner's advertised catalog (`P4-AT-20`).
+    pub selected_model_unavailable: bool,
     pub available_accounts: Vec<AccountId>,
     pub selected_account: AccountId,
     pub selected_provider: ProviderDriverId,
@@ -212,6 +218,10 @@ pub struct DesktopController {
     active_auth_cancel: Option<AuthCancellationToken>,
     active_auth_attempt: Option<(EnvironmentId, String)>,
     pub authenticated_sessions: BTreeMap<EnvironmentId, AuthenticatedSession>,
+    pub connections: WorkspaceConnectionsStore,
+    pub connecting_environments: BTreeSet<EnvironmentId>,
+    connect_request_gens: BTreeMap<EnvironmentId, u64>,
+    git_refresh_gen: u64,
 
     pub environments: BTreeMap<EnvironmentId, EnvironmentClientEntry>,
     pub active_environment: Option<EnvironmentId>,
@@ -286,6 +296,22 @@ impl DesktopController {
     /// Load durable stores from `config.profile_dir` (running idempotent legacy
     /// migration if a legacy browser profile directory is provided).
     pub fn load(config: DesktopLaunchConfig) -> Result<Self> {
+        Self::load_with_auth_client(config, TheoremAuthClient::with_macos_keychain())
+    }
+
+    /// Load durable stores with an explicit [`CredentialStore`] (used by tests to avoid
+    /// modifying the host macOS login Keychain while exercising real token persistence/recovery).
+    pub fn load_with_credentials(
+        config: DesktopLaunchConfig,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Result<Self> {
+        Self::load_with_auth_client(config, TheoremAuthClient::new(credentials))
+    }
+
+    fn load_with_auth_client(
+        config: DesktopLaunchConfig,
+        auth_client: TheoremAuthClient,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&config.profile_dir).with_context(|| {
             format!(
                 "create platinum desktop profile dir {}",
@@ -315,6 +341,8 @@ impl DesktopController {
             .map(|r| r.root_id.clone());
         let topology_layout =
             TopologyLayoutStore::open(config.profile_dir.join("topology_layout.json"));
+        let connections =
+            WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let profile_dir_for_scm = config.profile_dir.join("review_drafts.json");
 
@@ -351,11 +379,15 @@ impl DesktopController {
             catalog: ThreadCatalog::new(),
             supervisor: ConnectionSupervisor::new(),
             migration_outcome,
-            auth_client: TheoremAuthClient::with_macos_keychain(),
+            auth_client,
             auth_state: AuthFlowState::Idle,
             active_auth_cancel: None,
             active_auth_attempt: None,
             authenticated_sessions: BTreeMap::new(),
+            connections,
+            connecting_environments: BTreeSet::new(),
+            connect_request_gens: BTreeMap::new(),
+            git_refresh_gen: 0,
             environments: BTreeMap::new(),
             active_environment: None,
             active_project: None,
@@ -451,12 +483,49 @@ impl DesktopController {
         self.expanded_parts.contains(part_key)
     }
 
-    /// Directly select a model by ID from the composer picker (`PTD-011`).
+    /// Persist non-secret descriptor for a connected environment (`F09`, `P4-AT-18`).
+    fn persist_environment_descriptor(&mut self, env_id: &EnvironmentId) {
+        if let Some(env) = self.environments.get(env_id) {
+            let conn = self.supervisor.get(env_id);
+            let (tenant, principal_id) = match conn.map(|c| &c.auth) {
+                Some(platinum_theorem::connection::AuthState::Authenticated {
+                    tenant_id,
+                    principal_id,
+                }) => (
+                    Some(tenant_id.as_str().to_string()),
+                    Some(principal_id.as_str().to_string()),
+                ),
+                _ => (None, None),
+            };
+            self.connections
+                .upsert_environment(SavedEnvironmentDescriptor {
+                    environment_id: env.environment_id.clone(),
+                    label: env.label.clone(),
+                    base_url: env.base_url.clone(),
+                    selected_account: env.selected_account.clone(),
+                    selected_model: env.selected_model.clone(),
+                    tenant,
+                    principal_id,
+                });
+        }
+    }
+
+    fn persist_active_selection(&mut self) {
+        self.connections.set_active_selection(
+            self.active_environment.clone(),
+            self.active_project.clone(),
+            self.active_thread.clone(),
+        );
+    }
+
+    /// Directly select a model by ID from the composer picker (`PTD-011`, `P4-AT-20`).
     pub fn select_active_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        if let Some(ref env_id) = self.active_environment
-            && let Some(env) = self.environments.get_mut(env_id)
+        if let Some(env_id) = self.active_environment.clone()
+            && let Some(env) = self.environments.get_mut(&env_id)
         {
+            env.selected_model_unavailable = !env.available_models.contains(&model);
             env.selected_model = model;
+            self.persist_environment_descriptor(&env_id);
             cx.notify();
         }
     }
@@ -473,10 +542,11 @@ impl DesktopController {
 
     /// Directly select an account by ID for the active environment (`PTD-014`).
     pub fn select_active_account(&mut self, account: AccountId, cx: &mut Context<Self>) {
-        if let Some(ref env_id) = self.active_environment
-            && let Some(env) = self.environments.get_mut(env_id)
+        if let Some(env_id) = self.active_environment.clone()
+            && let Some(env) = self.environments.get_mut(&env_id)
         {
             env.selected_account = account;
+            self.persist_environment_descriptor(&env_id);
             cx.notify();
         }
     }
@@ -533,8 +603,390 @@ impl DesktopController {
         }
     }
 
+    /// Apply a bootstrapped owner response & fetched threads cleanly to controller state (`F09`, `F10`, `P4-AT-18`, `P4-AT-20`).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bootstrap_result(
+        &mut self,
+        environment_id: EnvironmentId,
+        label: String,
+        base_url: String,
+        token_str: String,
+        client: TheoremChatClient,
+        resources: TheoremResourcesClient,
+        resp: WireBootstrapResponse,
+        fetched_threads: Vec<ThreadRecord>,
+        restore_saved_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let tenant = TenantId::new(resp.tenant_id.clone());
+        let principal = PrincipalId::new(resp.principal_id.clone());
+        let default_account = AccountId::new(resp.principal_id.clone());
+        let driver = ProviderDriverId::new("theorem");
+
+        self.supervisor
+            .mark_authenticated(&environment_id, tenant, principal);
+
+        // Real owner-projected capability catalog (`F10`, `P4-AT-20`): zero hardcoded fallback models!
+        let available_models: Vec<ModelId> = resp
+            .available_models
+            .iter()
+            .filter(|m| !m.trim().is_empty())
+            .cloned()
+            .map(ModelId::new)
+            .collect();
+        let mut available_accounts: Vec<AccountId> = resp
+            .available_accounts
+            .iter()
+            .filter(|a| !a.trim().is_empty())
+            .cloned()
+            .map(AccountId::new)
+            .collect();
+        if available_accounts.is_empty() {
+            available_accounts.push(default_account.clone());
+        }
+
+        let saved_desc = self
+            .connections
+            .state()
+            .environments
+            .get(&environment_id)
+            .cloned();
+        let prev_entry = self.environments.get(&environment_id);
+        let preferred_model = prev_entry
+            .map(|e| e.selected_model.clone())
+            .or_else(|| saved_desc.as_ref().map(|d| d.selected_model.clone()));
+        let (selected_model, selected_model_unavailable) = match preferred_model {
+            Some(saved) => {
+                let is_avail = available_models.contains(&saved);
+                (saved, !is_avail)
+            }
+            None => match available_models.first() {
+                Some(first) => (first.clone(), false),
+                None => (ModelId::new("unavailable"), true),
+            },
+        };
+        let selected_account = prev_entry
+            .map(|e| e.selected_account.clone())
+            .or_else(|| saved_desc.as_ref().map(|d| d.selected_account.clone()))
+            .filter(|a| available_accounts.contains(a))
+            .unwrap_or(default_account);
+
+        if !token_str.is_empty() {
+            let _ = self
+                .auth_client
+                .save_raw_token(&environment_id, &selected_account, &token_str);
+        }
+
+        let entry = EnvironmentClientEntry {
+            environment_id: environment_id.clone(),
+            label,
+            base_url,
+            client,
+            resources,
+            active_streams: BTreeMap::new(),
+            available_models,
+            selected_model,
+            selected_model_unavailable,
+            available_accounts,
+            selected_account,
+            selected_provider: driver,
+            reasoning_effort: ReasoningEffort::Medium,
+        };
+        self.environments.insert(environment_id.clone(), entry);
+        self.persist_environment_descriptor(&environment_id);
+
+        if self.active_environment.is_none() {
+            self.active_environment = Some(environment_id.clone());
+            self.supervisor.select(&environment_id);
+        }
+
+        for project in &resp.projects.items {
+            let pid = ProjectId::new(project.project_id.clone());
+            self.catalog.upsert_project(ProjectRecord {
+                project_id: pid.clone(),
+                environment_id: environment_id.clone(),
+                title: project.title.clone(),
+                repositories: if environment_id.as_str() == "local" {
+                    self.workspace_repos.clone()
+                } else {
+                    Vec::new()
+                },
+            });
+            if self.active_project.is_none() {
+                self.active_project = Some(pid);
+            }
+        }
+        if !fetched_threads.is_empty() {
+            self.catalog.apply_partial_snapshot(fetched_threads);
+        }
+
+        // On normal startup recovery, restore the last selected project/thread by stable identity
+        // if the user hasn't already navigated somewhere else (`P4-AT-18`).
+        if restore_saved_selection {
+            let saved_env = self.connections.state().active_environment.clone();
+            let saved_proj = self.connections.state().active_project.clone();
+            let saved_thr = self.connections.state().active_thread.clone();
+            if saved_env.as_ref() == Some(&environment_id) {
+                self.active_environment = Some(environment_id.clone());
+                self.supervisor.select(&environment_id);
+                if let Some(pid) = saved_proj
+                    && self.catalog.project(&pid).is_some()
+                {
+                    self.active_project = Some(pid);
+                }
+            }
+            if self.active_thread.is_none()
+                && let Some(tk) = saved_thr
+                && tk.environment_id == environment_id
+                && self.catalog.thread(&tk).is_some()
+            {
+                self.active_thread = Some(tk.clone());
+                self.drafts.set_active_thread(tk);
+                self.active_surface = ActiveSurface::Thread;
+            }
+        }
+
+        // Reconcile any persisted active-run cursor attachments for this environment (`P4-AT-25`).
+        let attachments_to_resume: Vec<ActiveRunAttachment> = self
+            .connections
+            .state()
+            .active_runs
+            .values()
+            .filter(|a| a.thread_key.environment_id == environment_id)
+            .cloned()
+            .collect();
+        for att in attachments_to_resume {
+            self.reattach_active_run_async(
+                att.thread_key,
+                att.run_id,
+                att.applied_cursor,
+                att.partial_assistant_text,
+                cx,
+            );
+        }
+
+        // Mark any persisted uncertain send admissions visibly so retry reuses the exact Idempotency-Key (`P4-AT-26`).
+        let pending_keys: Vec<ScopedThreadKey> = self
+            .connections
+            .state()
+            .pending_sends
+            .values()
+            .filter(|p| p.thread_key.environment_id == environment_id)
+            .map(|p| p.thread_key.clone())
+            .collect();
+        for tk in pending_keys {
+            if let Some(thread) = self.catalog.thread_mut(&tk) {
+                thread.run_phase = RunPhase::UnknownOutcome;
+            }
+        }
+
+        self.last_error = None;
+        self.rebuild_live_topology();
+        cx.notify();
+    }
+
+    /// Connect and bootstrap a Theorem environment asynchronously off the GPUI UI thread (`F11`, `P4-AT-21`).
+    ///
+    /// Stale completions from superseded connection attempts for the same `environment_id`
+    /// are fenced by a monotonic generation counter so they cannot clobber newer state.
+    pub fn connect_environment_async(
+        &mut self,
+        environment_id: EnvironmentId,
+        label: impl Into<String>,
+        base_url: impl Into<String>,
+        bearer_token: Option<String>,
+        restore_saved_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let base_url = base_url.into();
+        let label = label.into();
+        let token_str = bearer_token.unwrap_or_default();
+        let cfg =
+            TheoremChatConfig::new(environment_id.clone(), base_url.clone(), token_str.clone());
+        let Ok(client) = TheoremChatClient::new(cfg) else {
+            self.last_error = Some(format!(
+                "Failed to build HTTP client for `{}`.",
+                environment_id.as_str()
+            ));
+            cx.notify();
+            return;
+        };
+        let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
+
+        self.supervisor.register(EnvironmentConnection::new(
+            environment_id.clone(),
+            label.clone(),
+            base_url.clone(),
+        ));
+        let gen_entry = self
+            .connect_request_gens
+            .entry(environment_id.clone())
+            .or_insert(0);
+        *gen_entry += 1;
+        let expected_gen = *gen_entry;
+        self.connecting_environments.insert(environment_id.clone());
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let env_bg = environment_id.clone();
+        let client_bg = client.clone();
+        self.runtime.spawn(async move {
+            let boot = client_bg.bootstrap().await;
+            match boot {
+                Ok(resp) => {
+                    let mut fetched_threads = Vec::new();
+                    for proj in &resp.projects.items {
+                        let pid = ProjectId::new(proj.project_id.clone());
+                        if let Ok(page) = client_bg.list_threads(&pid, None).await {
+                            for summary in page.items {
+                                let tid = ThreadId::new(summary.thread_id.clone());
+                                let rec = match client_bg.get_thread(&tid).await {
+                                    Ok(detail) => detail.into_domain_thread(env_bg.clone()),
+                                    Err(_) => {
+                                        let mut fallback = ThreadRecord::new(
+                                            env_bg.clone(),
+                                            pid.clone(),
+                                            tid,
+                                            summary.title.clone(),
+                                        );
+                                        fallback.revision = Revision(summary.revision);
+                                        fallback.archived = summary.lifecycle == "archived";
+                                        fallback
+                                    }
+                                };
+                                fetched_threads.push(rec);
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok((resp, fetched_threads)));
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                }
+            }
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                ctrl.connecting_environments.remove(&environment_id);
+                if ctrl.connect_request_gens.get(&environment_id).copied() != Some(expected_gen) {
+                    // Superseded by a newer connect attempt: drop stale result cleanly!
+                    return;
+                }
+                match outcome {
+                    Some(Ok((resp, fetched_threads))) => {
+                        ctrl.apply_bootstrap_result(
+                            environment_id,
+                            label,
+                            base_url,
+                            token_str,
+                            client,
+                            resources,
+                            resp,
+                            fetched_threads,
+                            restore_saved_selection,
+                            cx,
+                        );
+                    }
+                    Some(Err(err)) => {
+                        ctrl.handle_chat_error(&environment_id, &err);
+                        let saved_desc = ctrl
+                            .connections
+                            .state()
+                            .environments
+                            .get(&environment_id)
+                            .cloned();
+                        let entry = EnvironmentClientEntry {
+                            environment_id: environment_id.clone(),
+                            label,
+                            base_url,
+                            client,
+                            resources,
+                            active_streams: BTreeMap::new(),
+                            available_models: Vec::new(),
+                            selected_model: saved_desc
+                                .as_ref()
+                                .map(|d| d.selected_model.clone())
+                                .unwrap_or_else(|| ModelId::new("unavailable")),
+                            selected_model_unavailable: true,
+                            available_accounts: Vec::new(),
+                            selected_account: saved_desc
+                                .map(|d| d.selected_account)
+                                .unwrap_or_else(|| AccountId::new("unauthenticated")),
+                            selected_provider: ProviderDriverId::new("theorem"),
+                            reasoning_effort: ReasoningEffort::Medium,
+                        };
+                        ctrl.environments.insert(environment_id.clone(), entry);
+                        ctrl.last_error = Some(err.to_string());
+                        ctrl.rebuild_live_topology();
+                        cx.notify();
+                    }
+                    None => {
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self._active_stream_tasks.push(task);
+    }
+
+    /// Normal app launch workspace recovery (`F09`, `P4-AT-18`, `P4-AT-19`):
+    /// restores all non-secret saved environment descriptors from `<profile_dir>/connections.json`,
+    /// reads credentials from `TheoremAuthClient::load_session_token`, and reconnects asynchronously
+    /// without blocking local drafts or requiring CLI `--theorem-url`.
+    pub fn restore_saved_connections_async(&mut self, cx: &mut Context<Self>) -> usize {
+        let descriptors: Vec<SavedEnvironmentDescriptor> = self
+            .connections
+            .state()
+            .environments
+            .values()
+            .cloned()
+            .collect();
+        let count = descriptors.len();
+        for desc in descriptors {
+            let token = match self
+                .auth_client
+                .load_session_token(&desc.environment_id, &desc.selected_account)
+            {
+                Ok(tok) => tok,
+                Err(err) => {
+                    self.supervisor.register(EnvironmentConnection::new(
+                        desc.environment_id.clone(),
+                        desc.label.clone(),
+                        desc.base_url.clone(),
+                    ));
+                    self.supervisor
+                        .mark_unauthorized(&desc.environment_id, err.to_string());
+                    self.last_error = Some(err.to_string());
+                    continue;
+                }
+            };
+            self.connect_environment_async(
+                desc.environment_id,
+                desc.label,
+                desc.base_url,
+                token,
+                true,
+                cx,
+            );
+        }
+        cx.notify();
+        count
+    }
+
     /// Connect and bootstrap a Theorem environment using the real typed HTTP
-    /// `GET /api/chat/v1/bootstrap` endpoint.
+    /// `GET /api/chat/v1/bootstrap` endpoint (synchronous helper for deterministic test setup).
     pub fn connect_environment(
         &mut self,
         environment_id: EnvironmentId,
@@ -550,7 +1002,7 @@ impl DesktopController {
             TheoremChatConfig::new(environment_id.clone(), base_url.clone(), token_str.clone());
 
         let client = TheoremChatClient::new(cfg)?;
-        let resources = TheoremResourcesClient::new(base_url.clone(), token_str);
+        let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
 
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
@@ -561,60 +1013,42 @@ impl DesktopController {
         let bootstrap = self.runtime.block_on(client.bootstrap());
         match bootstrap {
             Ok(resp) => {
-                let tenant = TenantId::new(resp.tenant_id.clone());
-                let principal = PrincipalId::new(resp.principal_id.clone());
-                let account_id = AccountId::new(resp.principal_id.clone());
-                let driver = ProviderDriverId::new("theorem");
-
-                self.supervisor
-                    .mark_authenticated(&environment_id, tenant, principal);
-
-                let available_models = vec![
-                    ModelId::new("theorem-default"),
-                    ModelId::new("claude-sonnet-4"),
-                    ModelId::new("gpt-5"),
-                    ModelId::new("gemini-2.5-pro"),
-                ];
-                let entry = EnvironmentClientEntry {
-                    environment_id: environment_id.clone(),
-                    label,
-                    base_url,
-                    client,
-                    resources,
-                    active_streams: BTreeMap::new(),
-                    available_models,
-                    selected_model: ModelId::new("theorem-default"),
-                    available_accounts: vec![account_id.clone()],
-                    selected_account: account_id,
-                    selected_provider: driver,
-                    reasoning_effort: ReasoningEffort::Medium,
-                };
-                self.environments.insert(environment_id.clone(), entry);
-                if self.active_environment.is_none() {
-                    self.active_environment = Some(environment_id.clone());
-                    self.supervisor.select(&environment_id);
-                }
-
+                let mut fetched_threads = Vec::new();
                 for project in &resp.projects.items {
                     let pid = ProjectId::new(project.project_id.clone());
-                    self.catalog.upsert_project(ProjectRecord {
-                        project_id: pid.clone(),
-                        environment_id: environment_id.clone(),
-                        title: project.title.clone(),
-                        repositories: if environment_id.as_str() == "local" {
-                            self.workspace_repos.clone()
-                        } else {
-                            Vec::new()
-                        },
-                    });
-                    if self.active_project.is_none() {
-                        self.active_project = Some(pid.clone());
+                    if let Ok(page) = self.runtime.block_on(client.list_threads(&pid, None)) {
+                        for summary in page.items {
+                            let tid = ThreadId::new(summary.thread_id.clone());
+                            let rec = match self.runtime.block_on(client.get_thread(&tid)) {
+                                Ok(detail) => detail.into_domain_thread(environment_id.clone()),
+                                Err(_) => {
+                                    let mut fallback = ThreadRecord::new(
+                                        environment_id.clone(),
+                                        pid.clone(),
+                                        tid,
+                                        summary.title.clone(),
+                                    );
+                                    fallback.revision = Revision(summary.revision);
+                                    fallback.archived = summary.lifecycle == "archived";
+                                    fallback
+                                }
+                            };
+                            fetched_threads.push(rec);
+                        }
                     }
-                    let _ = self.refresh_project_threads(&environment_id, &pid);
                 }
-                self.last_error = None;
-                self.rebuild_live_topology();
-                cx.notify();
+                self.apply_bootstrap_result(
+                    environment_id,
+                    label,
+                    base_url,
+                    token_str,
+                    client,
+                    resources,
+                    resp.clone(),
+                    fetched_threads,
+                    false,
+                    cx,
+                );
                 Ok(resp)
             }
             Err(err) => {
@@ -626,8 +1060,9 @@ impl DesktopController {
                     client,
                     resources,
                     active_streams: BTreeMap::new(),
-                    available_models: vec![ModelId::new("theorem-default")],
-                    selected_model: ModelId::new("theorem-default"),
+                    available_models: Vec::new(),
+                    selected_model: ModelId::new("unavailable"),
+                    selected_model_unavailable: true,
                     available_accounts: vec![AccountId::new("unauthenticated")],
                     selected_account: AccountId::new("unauthenticated"),
                     selected_provider: ProviderDriverId::new("theorem"),
@@ -738,7 +1173,73 @@ impl DesktopController {
                 self.active_surface = ActiveSurface::Home;
             }
         }
+        self.persist_active_selection();
         cx.notify();
+        Ok(())
+    }
+
+    /// Create a project asynchronously off the GPUI UI thread (`F11`, `P4-AT-21`).
+    pub fn create_project_async(
+        &mut self,
+        title: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let env_id = self
+            .active_environment
+            .clone()
+            .ok_or_else(|| anyhow!("no active environment"))?;
+        self.supervisor
+            .verify_authorized(&env_id)
+            .map_err(|e| anyhow!(e))?;
+        let client = self
+            .environments
+            .get(&env_id)
+            .ok_or_else(|| anyhow!("missing environment `{env_id}`"))?
+            .client
+            .clone();
+        let title = title.into();
+        let key = Self::fresh_idempotency_key(&env_id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move {
+            let res = client.create_project(&title, &key).await;
+            let _ = tx.send(res);
+        });
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| match outcome {
+                Some(Ok(created)) => {
+                    let project_id = ProjectId::new(created.record.project_id);
+                    ctrl.catalog.upsert_project(ProjectRecord {
+                        project_id: project_id.clone(),
+                        environment_id: env_id.clone(),
+                        title: created.record.title,
+                        repositories: ctrl.workspace_repos.clone(),
+                    });
+                    if ctrl.active_environment.as_ref() == Some(&env_id) {
+                        ctrl.active_project = Some(project_id);
+                        ctrl.persist_active_selection();
+                    }
+                    cx.notify();
+                }
+                Some(Err(err)) => {
+                    ctrl.handle_chat_error(&env_id, &err);
+                    ctrl.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+                None => {}
+            });
+        });
+        self._active_stream_tasks.push(task);
         Ok(())
     }
 
@@ -825,8 +1326,118 @@ impl DesktopController {
         self.drafts.set_active_thread(key.clone());
         self.active_surface = ActiveSurface::Thread;
         self.last_error = None;
+        self.persist_active_selection();
         cx.notify();
         Ok(key)
+    }
+
+    /// Create a new thread asynchronously off the GPUI UI thread (`F11`, `P4-AT-21`).
+    ///
+    /// Captures the originating `(environment_id, project_id)` and only activates the new
+    /// thread if the user did not explicitly navigate to a different thread while waiting.
+    pub fn create_thread_async(
+        &mut self,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let env_id = self
+            .active_environment
+            .clone()
+            .ok_or_else(|| anyhow!("no active environment"))?;
+        if let Err(reason) = self.supervisor.verify_authorized(&env_id) {
+            self.last_error = Some(reason.clone());
+            cx.notify();
+            return Err(anyhow!(reason));
+        }
+        let client = self
+            .environments
+            .get(&env_id)
+            .ok_or_else(|| anyhow!("missing environment `{env_id}`"))?
+            .client
+            .clone();
+        let initial_project = self.active_project.clone();
+        let initial_thread = self.active_thread.clone();
+        let thread_title = title.unwrap_or_else(|| "New thread".to_string());
+        let proj_idem = Self::fresh_idempotency_key(&env_id);
+        let thr_idem = Self::fresh_idempotency_key(&env_id);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move {
+            let (project_id, created_project_title) = match initial_project {
+                Some(pid) => (pid, None),
+                None => match client.create_project("Default Workspace", &proj_idem).await {
+                    Ok(p) => (ProjectId::new(p.record.project_id), Some(p.record.title)),
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                },
+            };
+            let res = client
+                .create_thread(&project_id, &thread_title, &thr_idem)
+                .await
+                .map(|m| (project_id, created_project_title, m));
+            let _ = tx.send(res);
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| match outcome {
+                Some(Ok((project_id, created_proj_title, created))) => {
+                    if let Some(pt) = created_proj_title {
+                        ctrl.catalog.upsert_project(ProjectRecord {
+                            project_id: project_id.clone(),
+                            environment_id: env_id.clone(),
+                            title: pt,
+                            repositories: ctrl.workspace_repos.clone(),
+                        });
+                    }
+                    let thread_id = ThreadId::new(created.record.thread_id);
+                    let key = ScopedThreadKey::new(env_id.clone(), thread_id.clone());
+                    let mut record = ThreadRecord::new(
+                        env_id.clone(),
+                        project_id.clone(),
+                        thread_id,
+                        created.record.title,
+                    );
+                    record.revision = Revision(created.record.revision);
+                    record.archived = created.record.lifecycle == "archived";
+                    ctrl.catalog.upsert_thread(record);
+
+                    // Stale-selection guard (`P4-AT-21`): if user switched to another thread while
+                    // waiting on a slow server, keep the created thread in sidebar without stealing focus!
+                    if ctrl.active_thread == initial_thread
+                        && ctrl.active_environment.as_ref() == Some(&env_id)
+                    {
+                        ctrl.active_project = Some(project_id);
+                        ctrl.active_thread = Some(key.clone());
+                        ctrl.drafts.set_active_thread(key);
+                        ctrl.active_surface = ActiveSurface::Thread;
+                        ctrl.persist_active_selection();
+                    }
+                    ctrl.last_error = None;
+                    cx.notify();
+                }
+                Some(Err(err)) => {
+                    ctrl.handle_chat_error(&env_id, &err);
+                    ctrl.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+                None => {}
+            });
+        });
+        self._active_stream_tasks.push(task);
+        Ok(())
     }
 
     pub fn select_thread(&mut self, key: ScopedThreadKey, cx: &mut Context<Self>) {
@@ -840,6 +1451,7 @@ impl DesktopController {
         self.notifications.mark_thread_read(&key);
         self.thread_scroll_locked = false;
         self.active_surface = ActiveSurface::Thread;
+        self.persist_active_selection();
         cx.notify();
     }
 
@@ -1174,7 +1786,81 @@ impl DesktopController {
         scope.thread_id = Some(target.thread_id.clone());
         scope.expected_revision = Some(thread_snapshot.revision);
 
-        let client = env.client.clone();
+        // Persist pending send admission BEFORE posting so uncertain/dropped responses
+        // safely retry with the exact same `Idempotency-Key` (`P4-AT-26`).
+        self.connections.record_pending_send(PendingSendAdmission {
+            thread_key: target.clone(),
+            idempotency_key: scope.idempotency_key.as_str().to_string(),
+            prompt_text: text.clone(),
+            expected_revision: thread_snapshot.revision.0,
+            account_id: env.selected_account.clone(),
+            model_id: env.selected_model.clone(),
+        });
+
+        self.spawn_turn_send_and_stream(target, scope, text, admitted_mode, context_receipts, cx)
+    }
+
+    /// Safely retry a send whose HTTP response was dropped/uncertain using the EXACT persisted
+    /// `Idempotency-Key` and `expected_revision` so Theorem never starts a second run (`P4-AT-26`).
+    pub fn retry_pending_send_async(
+        &mut self,
+        target: &ScopedThreadKey,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let pending = self
+            .connections
+            .pending_send(target)
+            .cloned()
+            .ok_or_else(|| anyhow!("no uncertain pending send for `{target:?}`"))?;
+        let thread_snapshot = self
+            .catalog
+            .thread(target)
+            .cloned()
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        let env = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
+
+        let mut scope = IntentScope::capture(target.environment_id.clone())
+            .with_project(thread_snapshot.project_id.clone(), None)
+            .with_provider(
+                pending.account_id.clone(),
+                env.selected_provider.clone(),
+                pending.model_id.clone(),
+            );
+        scope.thread_id = Some(target.thread_id.clone());
+        scope.expected_revision = Some(Revision(pending.expected_revision));
+        scope.idempotency_key = IdempotencyKey::new(pending.idempotency_key);
+
+        let admitted_mode = thread_snapshot
+            .permission_mode
+            .clamp_to_ceiling(self.permission_mode_ceiling);
+        self.spawn_turn_send_and_stream(
+            target.clone(),
+            scope,
+            pending.prompt_text,
+            admitted_mode,
+            Vec::new(),
+            cx,
+        )
+    }
+
+    fn spawn_turn_send_and_stream(
+        &mut self,
+        target: ScopedThreadKey,
+        scope: IntentScope,
+        text: String,
+        admitted_mode: ExecutionPermissionMode,
+        context_receipts: Vec<AdmittedContextReceipt>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let client = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?
+            .client
+            .clone();
         let rt = Arc::clone(&self.runtime);
 
         if let Some(thread) = self.catalog.thread_mut(&target) {
@@ -1186,7 +1872,7 @@ impl DesktopController {
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel::<StreamUpdateMsg>();
-        let target_bg = target.clone();
+        let target_bg = target;
         rt.spawn(async move {
             let turn = match client
                 .send_turn_with_options(
@@ -1292,12 +1978,119 @@ impl DesktopController {
                 cx.background_executor().timer(delay).await;
             }
         });
-        // Keep bounded handle list (drop completed handles before pushing).
         if self._active_stream_tasks.len() > 8 {
             self._active_stream_tasks.drain(..4);
         }
         self._active_stream_tasks.push(task);
         Ok(())
+    }
+
+    /// Reattach to an active Theorem run from its last contiguously applied cursor after
+    /// transport disconnect or normal app relaunch without duplicating messages (`P4-AT-25`).
+    pub fn reattach_active_run_async(
+        &mut self,
+        target: ScopedThreadKey,
+        run_id: RunId,
+        applied_cursor: u64,
+        prior_assistant_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self
+            .environments
+            .get(&target.environment_id)
+            .map(|e| e.client.clone())
+        else {
+            return;
+        };
+        let rt = Arc::clone(&self.runtime);
+        let (tx, rx) = std::sync::mpsc::channel::<StreamUpdateMsg>();
+        let target_bg = target.clone();
+        let run_bg = run_id.clone();
+
+        if let Some(thread) = self.catalog.thread_mut(&target) {
+            thread.active_run_id = Some(run_id);
+            thread.run_phase = RunPhase::ProviderActive;
+            thread.applied_cursor = platinum_core::ids::SequenceCursor(applied_cursor);
+        }
+        cx.notify();
+
+        rt.spawn(async move {
+            let mut projector = StreamProjector::resume_from_cursor(
+                run_bg.clone(),
+                platinum_core::ids::SequenceCursor(applied_cursor),
+                prior_assistant_text,
+                1,
+            );
+            for attempt in 1..=4u64 {
+                let after_seq = projector.resume_after_seq();
+                match client.stream_run_events(&run_bg, after_seq).await {
+                    Ok(mut sse_rx) => {
+                        while let Some(chunk) = sse_rx.recv().await {
+                            projector.ingest(1, chunk);
+                            let _ = tx.send(StreamUpdateMsg::Progress {
+                                target: target_bg.clone(),
+                                run_id: run_bg.clone(),
+                                assistant_text: projector.assistant_text().to_string(),
+                                phase: projector.phase(),
+                                cursor: projector.applied_cursor(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(StreamUpdateMsg::Error {
+                            target: target_bg.clone(),
+                            err,
+                        });
+                        return;
+                    }
+                }
+                if !projector.phase().is_active()
+                    && projector.phase() != RunPhase::Idle
+                    && !projector.has_gap()
+                {
+                    break;
+                }
+                if attempt == 4 {
+                    break;
+                }
+            }
+            let final_detail = client
+                .get_thread(&target_bg.thread_id)
+                .await
+                .ok()
+                .map(Box::new);
+            let _ = tx.send(StreamUpdateMsg::Finished {
+                target: target_bg,
+                run_id: run_bg,
+                projector: Box::new(projector),
+                authoritative_detail: final_detail,
+            });
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let mut finished = false;
+                while let Ok(msg) = rx.try_recv() {
+                    let is_terminal = matches!(
+                        msg,
+                        StreamUpdateMsg::Finished { .. } | StreamUpdateMsg::Error { .. }
+                    );
+                    let _ = this.update(cx, |ctrl, cx| {
+                        ctrl.apply_stream_update(msg, cx);
+                    });
+                    if is_terminal {
+                        finished = true;
+                    }
+                }
+                if finished {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        });
+        self._active_stream_tasks.push(task);
     }
 
     fn apply_stream_update(&mut self, msg: StreamUpdateMsg, cx: &mut Context<Self>) {
@@ -1308,9 +2101,22 @@ impl DesktopController {
                 run_id,
                 thread_revision,
             } => {
+                self.connections.clear_pending_send(&target);
+                self.connections.record_active_run(ActiveRunAttachment {
+                    thread_key: target.clone(),
+                    run_id: run_id.clone(),
+                    applied_cursor: 0,
+                    partial_assistant_text: String::new(),
+                });
                 let _ = self.drafts.take_for_send(&target);
                 if let Some(thread) = self.catalog.thread_mut(&target) {
-                    thread.messages.push(user_msg);
+                    if !thread
+                        .messages
+                        .iter()
+                        .any(|m| m.message_id == user_msg.message_id)
+                    {
+                        thread.messages.push(user_msg);
+                    }
                     thread.active_run_id = Some(run_id);
                     thread.run_phase = RunPhase::ProviderActive;
                     thread.revision = thread_revision;
@@ -1324,6 +2130,12 @@ impl DesktopController {
                 phase,
                 cursor,
             } => {
+                self.connections.update_active_run_cursor(
+                    &target,
+                    &run_id,
+                    cursor.0,
+                    &assistant_text,
+                );
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     thread.run_phase = phase;
                     thread.applied_cursor = cursor;
@@ -1362,21 +2174,50 @@ impl DesktopController {
                 authoritative_detail,
             } => {
                 let projector = *projector;
+                let is_terminal =
+                    !projector.phase().is_active() && projector.phase() != RunPhase::Idle;
+                if is_terminal {
+                    self.connections.clear_active_run(&target);
+                } else {
+                    self.connections.update_active_run_cursor(
+                        &target,
+                        &run_id,
+                        projector.applied_cursor().0,
+                        projector.assistant_text(),
+                    );
+                }
                 if let Some(detail) = authoritative_detail {
                     let mut updated = (*detail).into_domain_thread(target.environment_id.clone());
                     if let Some(prev) = self.catalog.thread(&target) {
                         updated.pinned = prev.pinned;
                     }
                     updated.applied_cursor = projector.applied_cursor();
-                    if !projector.phase().is_active() && projector.phase() != RunPhase::Idle {
+                    if is_terminal {
                         updated.run_phase = projector.phase();
                         updated.active_run_id = None;
+                    } else {
+                        // Preserve live partial stream message and active run state across non-terminal disconnect (`P4-AT-25`).
+                        updated.run_phase = RunPhase::ProviderActive;
+                        updated.active_run_id = Some(run_id.clone());
+                        if !projector.assistant_text().is_empty() {
+                            updated.messages.push(ThreadMessage::new(
+                                MessageId::new(format!("stream-{}", run_id.as_str())),
+                                MessageRole::Assistant,
+                                Some(run_id.clone()),
+                                None,
+                                0,
+                                vec![MessagePart::Text {
+                                    part_id: PartId::new("stream-text"),
+                                    text: projector.assistant_text().to_string(),
+                                }],
+                            ));
+                        }
                     }
                     self.catalog.upsert_thread(updated);
                 } else if let Some(thread) = self.catalog.thread_mut(&target) {
                     thread.applied_cursor = projector.applied_cursor();
                     thread.run_phase = projector.phase();
-                    if !projector.phase().is_active() {
+                    if is_terminal {
                         thread.active_run_id = None;
                     }
                 }
@@ -1447,9 +2288,25 @@ impl DesktopController {
             }
             StreamUpdateMsg::Error { target, err } => {
                 self.handle_chat_error(&target.environment_id, &err);
+                let is_uncertain_admission = self.connections.pending_send(&target).is_some()
+                    && matches!(
+                        &err,
+                        TheoremChatError::Transport(_)
+                            | TheoremChatError::Problem {
+                                status: 502..=504,
+                                ..
+                            }
+                    );
                 if let Some(thread) = self.catalog.thread_mut(&target) {
-                    thread.run_phase = RunPhase::Failed;
-                    thread.active_run_id = None;
+                    if is_uncertain_admission {
+                        // Uncertain send admission (`P4-AT-26`): preserve PendingSendAdmission & exact
+                        // Idempotency-Key and show UnknownOutcome instead of pretending clean failure.
+                        thread.run_phase = RunPhase::UnknownOutcome;
+                    } else {
+                        self.connections.clear_pending_send(&target);
+                        thread.run_phase = RunPhase::Failed;
+                        thread.active_run_id = None;
+                    }
                 }
                 self.last_error = Some(err.to_string());
                 cx.notify();
@@ -2975,6 +3832,66 @@ impl DesktopController {
                 .map(|r| r.repository_id.clone());
         }
         cx.notify();
+    }
+
+    /// Refresh Git diffs, statuses, and branches asynchronously off the GPUI UI thread (`F11`, `P4-AT-21`).
+    ///
+    /// Uses a monotonic `git_refresh_gen` fence so slow stale refreshes cannot overwrite newer state.
+    pub fn refresh_repo_diffs_async(&mut self, cx: &mut Context<Self>) {
+        self.git_refresh_gen += 1;
+        let expected_gen = self.git_refresh_gen;
+        let specs: Vec<(RepositoryId, String, PathBuf)> = self
+            .workspace_repos
+            .iter()
+            .map(|r| (r.repository_id.clone(), r.label.clone(), r.path.clone()))
+            .collect();
+        let review_drafts_path = self.profile_dir.join("review_drafts.json");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn_blocking(move || {
+            let scm = ScmService::open(review_drafts_path);
+            let groups = scm.multi_repo_diffs(&specs);
+            let mut statuses = BTreeMap::new();
+            let mut branches = BTreeMap::new();
+            for (rid, _, path) in &specs {
+                if let Ok(st) = scm.status(path) {
+                    statuses.insert(rid.clone(), st);
+                }
+                if let Ok(br) = scm.list_branches(path) {
+                    branches.insert(rid.clone(), br);
+                }
+            }
+            let _ = tx.send((groups, statuses, branches));
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.git_refresh_gen != expected_gen {
+                    return;
+                }
+                if let Some((Ok(groups), statuses, branches)) = outcome {
+                    let mut map = BTreeMap::new();
+                    for group in groups {
+                        map.insert(group.repository_id.clone(), group);
+                    }
+                    ctrl.repo_diffs = map;
+                    ctrl.repo_statuses = statuses;
+                    ctrl.repo_branches = branches;
+                    cx.notify();
+                }
+            });
+        });
+        self._active_stream_tasks.push(task);
     }
 
     pub fn refresh_repo_diffs(&mut self, cx: &mut Context<Self>) -> Result<()> {

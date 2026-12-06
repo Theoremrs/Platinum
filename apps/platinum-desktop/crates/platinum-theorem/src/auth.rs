@@ -361,7 +361,11 @@ impl TheoremAuthClient {
     }
 
     pub fn with_macos_keychain() -> Self {
-        Self::new(Arc::new(MacOsKeychainStore::default()))
+        let service = std::env::var("PLATINUM_KEYCHAIN_SERVICE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| PLATINUM_KEYCHAIN_SERVICE.to_string());
+        Self::new(Arc::new(MacOsKeychainStore::new(service)))
     }
 
     /// Build a deterministic keyring key scoped strictly to `(environment_id, account_id)`.
@@ -372,6 +376,17 @@ impl TheoremAuthClient {
     pub fn store_session_token(&self, session: &AuthenticatedSession) -> Result<(), AuthError> {
         let key = Self::credential_key(&session.environment_id, &session.account_id);
         self.credentials.save_token(&key, &session.access_token)
+    }
+
+    /// Persist a raw bearer token scoped strictly to `(environment_id, account_id)` (`P4-04`, `F09`).
+    pub fn save_raw_token(
+        &self,
+        env_id: &EnvironmentId,
+        account_id: &AccountId,
+        token: &str,
+    ) -> Result<(), AuthError> {
+        let key = Self::credential_key(env_id, account_id);
+        self.credentials.save_token(&key, token)
     }
 
     pub fn load_session_token(
