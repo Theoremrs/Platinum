@@ -8,6 +8,7 @@
 //! `X-Theorem-Expected-Principal` fences, combined message+run admission, and real
 //! SSE `after_seq` / `Last-Event-ID` streaming.
 
+use crate::auth::DeviceCodeChallenge;
 use crate::chat_client::{
     THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch, WireChatMessage, WireChatMutation,
     WireChatPage, WireChatProject, WireChatThread, WireLiveRun, WireMutationReceipt,
@@ -22,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream;
+use platinum_core::file_context::AdmittedContextReceipt;
 use platinum_core::settings::atomic_write;
 use platinum_core::stream::UnknownRichPart;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,23 @@ impl Default for LocalProviderMode {
     }
 }
 
+/// Controlled OAuth device-flow mode for deterministic onboarding/auth tests (`P3-AT-07`, `P3-AT-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalDeviceAuthMode {
+    /// Approve automatically after `pending_polls` authorization_pending responses.
+    ApproveAfterPolls(usize),
+    /// Return `expired_token` on token poll.
+    Expire,
+    /// Return `access_denied` on token poll.
+    Deny,
+}
+
+impl Default for LocalDeviceAuthMode {
+    fn default() -> Self {
+        Self::ApproveAfterPolls(0)
+    }
+}
+
 /// Active boundary faults injected at the server/transport seam (`PTD-AT-06/07/09`).
 #[derive(Debug, Clone, Default)]
 pub struct LocalServerFaults {
@@ -64,6 +83,8 @@ pub struct LocalServerFaults {
     pub hold_sends: bool,
     /// Revoke bearer authentication (`401 unauthorized`, `PTD-AT-09`).
     pub revoked: bool,
+    /// Controlled OAuth device-code approval/expiry behavior (`P3-AT-07`, `P3-AT-08`).
+    pub device_auth_mode: LocalDeviceAuthMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +114,10 @@ struct PersistedOwnerState {
     delete_count: u64,
     send_count: u64,
     idempotency_receipts: BTreeMap<String, (String, Value)>,
+    #[serde(default)]
+    admitted_permission_modes: Vec<(String, String)>,
+    #[serde(default)]
+    admitted_context_receipts: Vec<AdmittedContextReceipt>,
 }
 
 struct ServerInner {
@@ -105,6 +130,7 @@ struct ServerInner {
     faults: LocalServerFaults,
     state: PersistedOwnerState,
     send_unhold: Arc<Notify>,
+    device_code_polls: BTreeMap<String, usize>,
 }
 
 impl ServerInner {
@@ -132,6 +158,10 @@ pub struct OwnerConversationReadback {
     pub thread_titles: Vec<String>,
     pub delete_count: u64,
     pub unknown_parts: Vec<UnknownRichPart>,
+    #[serde(default)]
+    pub admitted_permission_modes: Vec<(String, String)>,
+    #[serde(default)]
+    pub admitted_context_receipts: Vec<AdmittedContextReceipt>,
 }
 
 /// Handle to a live loopback Theorem HTTP/SSE server.
@@ -179,9 +209,12 @@ impl LocalTheoremServer {
             faults: LocalServerFaults::default(),
             state: persisted,
             send_unhold: Arc::new(Notify::new()),
+            device_code_polls: BTreeMap::new(),
         }));
 
         let router = Router::new()
+            .route("/oauth/device/code", post(handle_oauth_device_code))
+            .route("/oauth/device/token", post(handle_oauth_device_token))
             .route("/api/chat/v1/bootstrap", get(handle_bootstrap))
             .route(
                 "/api/chat/v1/projects",
@@ -425,6 +458,8 @@ impl LocalTheoremServer {
             thread_titles,
             delete_count: guard.state.delete_count,
             unknown_parts,
+            admitted_permission_modes: guard.state.admitted_permission_modes.clone(),
+            admitted_context_receipts: guard.state.admitted_context_receipts.clone(),
         }
     }
 
@@ -935,6 +970,16 @@ async fn handle_post_message(
         .and_then(|v| v.get("accountId"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let permission_mode_from_surface = body
+        .get("clientSurface")
+        .and_then(|v| v.get("permissionMode"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let context_receipts_from_surface: Vec<AdmittedContextReceipt> = body
+        .get("clientSurface")
+        .and_then(|v| v.get("admittedContextReceipts"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     let model_opt = body
         .get("model")
         .and_then(Value::as_str)
@@ -1029,6 +1074,16 @@ async fn handle_post_message(
     let last_seq = events.last().map_or(0, |e| e.seq);
     guard.state.provider_invocations += 1;
     guard.state.send_count += 1;
+    if let Some(mode) = permission_mode_from_surface {
+        guard
+            .state
+            .admitted_permission_modes
+            .push((run_id.clone(), mode));
+    }
+    guard
+        .state
+        .admitted_context_receipts
+        .extend(context_receipts_from_surface);
     guard.state.runs.insert(
         run_id.clone(),
         StoredRun {
@@ -1366,6 +1421,71 @@ async fn handle_resolve_resource(
     .into_response()
 }
 
+async fn handle_oauth_device_code(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Json(_body): Json<Value>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    let device_code = format!("dev-{}", uuid::Uuid::new_v4().simple());
+    guard.device_code_polls.insert(device_code.clone(), 0);
+    Json(DeviceCodeChallenge {
+        device_code,
+        user_code: "PLAT-2026".to_string(),
+        verification_uri: "https://theorem.local/device".to_string(),
+        verification_uri_complete: Some(
+            "https://theorem.local/device?user_code=PLAT-2026".to_string(),
+        ),
+        expires_in: 60,
+        interval: 0,
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DeviceTokenBody {
+    device_code: String,
+}
+
+async fn handle_oauth_device_token(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Json(body): Json<DeviceTokenBody>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    let Some(polls) = guard.device_code_polls.get_mut(&body.device_code) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "expired_token" })),
+        )
+            .into_response();
+    };
+    let count = *polls;
+    *polls += 1;
+
+    match guard.faults.device_auth_mode {
+        LocalDeviceAuthMode::Expire => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "expired_token" })),
+        )
+            .into_response(),
+        LocalDeviceAuthMode::Deny => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "access_denied" })),
+        )
+            .into_response(),
+        LocalDeviceAuthMode::ApproveAfterPolls(required) if count < required => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "authorization_pending" })),
+        )
+            .into_response(),
+        LocalDeviceAuthMode::ApproveAfterPolls(_) => Json(json!({
+            "access_token": guard.bearer_token,
+            "tenant": guard.tenant_id,
+            "principal_id": guard.principal_id,
+        }))
+        .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,5 +1594,88 @@ mod tests {
         assert_eq!(audit.mcp_chat_calls, 0);
         assert_eq!(audit.retired_runtime_calls, 0);
         assert!(!audit.source_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn real_http_device_auth_flow_handles_pending_cancel_expiry_and_success() {
+        use crate::auth::{
+            AuthCancellationToken, AuthError, MemoryCredentialStore, TheoremAuthClient,
+        };
+
+        let server = LocalTheoremServer::start(
+            "tenant-auth",
+            "travis-acct",
+            "tok-live-secret",
+            None,
+            LocalProviderMode::default(),
+        )
+        .await
+        .expect("start auth server");
+
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let auth = TheoremAuthClient::new(creds);
+        let env_id = EnvironmentId::new("local");
+
+        // 1. Expired flow produces explicit Expired error.
+        server.update_faults(|f| f.device_auth_mode = LocalDeviceAuthMode::Expire);
+        let challenge_exp = auth
+            .start_device_flow(&server.base_url())
+            .await
+            .expect("code");
+        let err = auth
+            .poll_device_token(
+                env_id.clone(),
+                &server.base_url(),
+                "att-exp".into(),
+                &challenge_exp,
+                &AuthCancellationToken::new(),
+            )
+            .await
+            .expect_err("expired flow must error");
+        assert_eq!(err, AuthError::Expired);
+
+        // 2. Cancelled flow aborts cleanly without storing credentials.
+        server.update_faults(|f| f.device_auth_mode = LocalDeviceAuthMode::ApproveAfterPolls(50));
+        let challenge_cancel = auth
+            .start_device_flow(&server.base_url())
+            .await
+            .expect("code");
+        let cancel = AuthCancellationToken::new();
+        cancel.cancel();
+        let err_c = auth
+            .poll_device_token(
+                env_id.clone(),
+                &server.base_url(),
+                "att-cancel".into(),
+                &challenge_cancel,
+                &cancel,
+            )
+            .await
+            .expect_err("cancelled flow must abort");
+        assert_eq!(err_c, AuthError::Cancelled);
+
+        // 3. Valid pending -> approved flow persists scoped token and enables real bootstrap.
+        server.update_faults(|f| f.device_auth_mode = LocalDeviceAuthMode::ApproveAfterPolls(2));
+        let challenge_ok = auth
+            .start_device_flow(&server.base_url())
+            .await
+            .expect("code");
+        let session = auth
+            .poll_device_token(
+                env_id.clone(),
+                &server.base_url(),
+                "att-ok".into(),
+                &challenge_ok,
+                &AuthCancellationToken::new(),
+            )
+            .await
+            .expect("valid auth succeeds");
+        assert_eq!(session.tenant, "tenant-auth");
+        assert_eq!(session.account_id.as_str(), "travis-acct");
+        assert_eq!(
+            auth.load_session_token(&env_id, &session.account_id)
+                .expect("load"),
+            Some("tok-live-secret".to_string())
+        );
     }
 }

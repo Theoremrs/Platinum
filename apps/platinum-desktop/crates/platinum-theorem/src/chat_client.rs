@@ -11,7 +11,7 @@
 use futures::StreamExt as _;
 use platinum_core::ids::{
     AccountId, EnvironmentId, IdempotencyKey, IntentScope, MessageId, ModelId, PartId, PrincipalId,
-    ProjectId, ProviderDriverId, RequestId, Revision, RunId, SequenceCursor, TenantId, ThreadId,
+    ProjectId, RequestId, Revision, RunId, SequenceCursor, TenantId, ThreadId,
 };
 use platinum_core::stream::{
     MessagePart, MessageRole, RunPhase, StreamChunkEvent, StreamEventKind, ThreadMessage,
@@ -915,6 +915,21 @@ impl TheoremChatClient {
         text: &str,
         upload_ids: &[String],
     ) -> Result<WireTurnResponse, TheoremChatError> {
+        self.send_turn_with_options(scope, branch_id, text, upload_ids, None, &[])
+            .await
+    }
+
+    /// Combined message + run send admission carrying explicit execution permission mode
+    /// and admitted file context receipts (`P3-05 #10`, `P3-08 #6`, `P3-AT-12`, `P3-AT-18`).
+    pub async fn send_turn_with_options(
+        &self,
+        scope: &IntentScope,
+        branch_id: &str,
+        text: &str,
+        upload_ids: &[String],
+        permission_mode: Option<platinum_core::drafts::ExecutionPermissionMode>,
+        context_receipts: &[platinum_core::file_context::AdmittedContextReceipt],
+    ) -> Result<WireTurnResponse, TheoremChatError> {
         let thread_id = scope
             .thread_id
             .as_ref()
@@ -935,16 +950,30 @@ impl TheoremChatClient {
         if let Some(model) = &scope.model_id {
             body.insert("model".into(), Value::String(model.to_string()));
         }
+        let mut surface = Map::new();
+        surface.insert("kind".into(), Value::String("platinum-desktop".into()));
         if let Some(account) = &scope.account_id {
-            body.insert(
-                "clientSurface".into(),
-                serde_json::json!({
-                    "kind": "platinum-desktop",
-                    "accountId": account.as_str(),
-                    "providerDriver": scope.provider_driver.as_ref().map(ProviderDriverId::as_str),
-                }),
+            surface.insert("accountId".into(), Value::String(account.as_str().into()));
+        }
+        if let Some(driver) = &scope.provider_driver {
+            surface.insert(
+                "providerDriver".into(),
+                Value::String(driver.as_str().into()),
             );
         }
+        if let Some(mode) = permission_mode {
+            surface.insert(
+                "permissionMode".into(),
+                serde_json::to_value(mode).unwrap_or(Value::String("supervised".into())),
+            );
+        }
+        if !context_receipts.is_empty() {
+            surface.insert(
+                "admittedContextReceipts".into(),
+                serde_json::to_value(context_receipts).unwrap_or(Value::Array(Vec::new())),
+            );
+        }
+        body.insert("clientSurface".into(), Value::Object(surface));
         let resp = self
             .http
             .post(format!("{}{path}", self.config.base_url))

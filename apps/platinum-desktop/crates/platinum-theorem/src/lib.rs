@@ -3,6 +3,7 @@
 //! terminal registry, real scoped Git/hunk/review service, and loopback Theorem
 //! contract server.
 
+pub mod auth;
 pub mod chat_client;
 pub mod connection;
 #[cfg(feature = "local-server")]

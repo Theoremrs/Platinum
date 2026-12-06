@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
@@ -10,12 +11,16 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, Window, div, prelude::FluentBuilder as _, rems,
 };
-use platinum_core::ids::{RequestId, RunId, ScopedThreadKey};
+use platinum_core::ids::{EnvironmentId, RequestId, RunId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
-use platinum_core::stream::{MessagePart, MessageRole, RunPhase, ThreadMessage, UnknownRichPart};
+use platinum_core::stream::{
+    MessagePart, MessageRole, RunPhase, ThreadLifecycleState, ThreadMessage, UnknownRichPart,
+};
+use platinum_theorem::auth::AuthFlowState;
 
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::icons::{AppIcon, app_icon_name};
 
 /// Center workspace view switching cleanly between Home, Onboarding, and the
 /// active Thread transcript + Composer (`MessageScroller` + `TextView`).
@@ -30,8 +35,10 @@ pub struct ThreadWorkspaceView {
     controller: Entity<DesktopController>,
     composer: Entity<ComposerView>,
     scroller: Entity<MessageScrollerState>,
+    find_input: Entity<InputState>,
+    onboard_url_input: Entity<InputState>,
     last_message_count: usize,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ThreadWorkspaceView {
@@ -42,17 +49,34 @@ impl ThreadWorkspaceView {
     ) -> Self {
         let composer = cx.new(|cx| ComposerView::new(controller.clone(), window, cx));
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread…"));
+        let onboard_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.theorem.rs or http://127.0.0.1:8390")
+                .default_value("http://127.0.0.1:8390")
+        });
+
+        let ctrl_find = controller.clone();
+        let find_sub = cx.subscribe(&find_input, move |_, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = input.read(cx).value().to_string();
+                ctrl_find.update(cx, |ctrl, cx| ctrl.set_thread_find_query(q, cx));
+            }
+        });
 
         let subscription = cx.observe(&controller, |this, ctrl, cx| {
             let count = ctrl
                 .read(cx)
                 .active_thread_record()
                 .map_or(0, |t| t.messages.len());
+            let scroll_locked = ctrl.read(cx).thread_scroll_locked;
             if count != this.last_message_count {
                 this.last_message_count = count;
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                });
+                if !scroll_locked {
+                    this.scroller.update(cx, |state, cx| {
+                        state.reset(count, cx);
+                    });
+                }
             }
             cx.notify();
         });
@@ -61,8 +85,10 @@ impl ThreadWorkspaceView {
             controller,
             composer,
             scroller,
+            find_input,
+            onboard_url_input,
             last_message_count: 0,
-            _subscription: subscription,
+            _subscriptions: vec![find_sub, subscription],
         }
     }
 
@@ -163,7 +189,6 @@ impl ThreadWorkspaceView {
 
         let ctrl_new = self.controller.clone();
         let ctrl_devices = self.controller.clone();
-        let ctrl_settings = self.controller.clone();
         let ctrl_onboard = self.controller.clone();
 
         v_flex()
@@ -183,59 +208,31 @@ impl ThreadWorkspaceView {
                     .py_8()
                     .gap_6()
                     .child(
-                        // Calm work-first header: no engineering copy or protocol badges
+                        // Calm work-first header: no redundant Settings trigger or helper prose
                         h_flex()
                             .items_center()
                             .justify_between()
                             .gap_4()
                             .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_2xl()
-                                            .font_semibold()
-                                            .child("Welcome back"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Resume an ongoing conversation or start something new."),
-                                    ),
+                                div()
+                                    .text_2xl()
+                                    .font_semibold()
+                                    .child("Welcome back"),
                             )
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        Button::new("platinum-home-new-thread")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label("New thread")
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_new.update(cx, |ctrl, cx| {
-                                                    if let Err(err) = ctrl.create_thread(None, cx) {
-                                                        ctrl.last_error = Some(err.to_string());
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("platinum-home-open-settings")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Settings)
-                                            .label("Settings")
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_settings.update(cx, |ctrl, cx| {
-                                                    ctrl.active_surface = ActiveSurface::Settings;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
+                                Button::new("platinum-home-new-thread")
+                                    .primary()
+                                    .small()
+                                    .icon(app_icon_name(AppIcon::NewThread))
+                                    .label("New thread")
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_new.update(cx, |ctrl, cx| {
+                                            if let Err(err) = ctrl.create_thread(None, cx) {
+                                                ctrl.last_error = Some(err.to_string());
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
                             ),
                     )
                     .when_some(last_error, |el, err| {
@@ -614,7 +611,10 @@ impl ThreadWorkspaceView {
         let ctrl = self.controller.read(cx);
         let rec = ctrl.onboarding.record();
         let step = rec.current_step;
-        let ownership = rec.server_ownership;
+        let auth_state = ctrl.auth_state.clone();
+        let url_input = self.onboard_url_input.clone();
+        let ctrl_signin = self.controller.clone();
+        let ctrl_cancel = self.controller.clone();
         let ctrl_ready = self.controller.clone();
         let ctrl_finish = self.controller.clone();
 
@@ -635,19 +635,115 @@ impl ThreadWorkspaceView {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .child(div().text_xl().font_semibold().child("Set up Platinum"))
+                    .child(div().text_xl().font_semibold().child("Connect Theorem"))
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Step: {step:?} · Runtime mode: {ownership:?}")),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Theorem server URL"),
+                            )
+                            .child(Input::new(&self.onboard_url_input).small()),
                     )
+                    .child(match auth_state {
+                        AuthFlowState::Idle => div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Step: {step:?}"))
+                            .into_any_element(),
+                        AuthFlowState::RequestingCode { origin, .. } => div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Requesting sign-in code from {origin}…"))
+                            .into_any_element(),
+                        AuthFlowState::AwaitingApproval {
+                            user_code,
+                            verification_uri,
+                            ..
+                        } => v_flex()
+                            .p_3()
+                            .gap_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.primary)
+                            .bg(theme.background)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(format!("Verification code: {user_code}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("Approve at {verification_uri}")),
+                            )
+                            .into_any_element(),
+                        AuthFlowState::Completed {
+                            account_id, tenant, ..
+                        } => Alert::success(
+                            "platinum-onboard-auth-ok",
+                            format!("Signed in as {} ({tenant})", account_id.as_str()),
+                        )
+                        .into_any_element(),
+                        AuthFlowState::Cancelled { .. } => {
+                            Alert::warning("platinum-onboard-auth-cancel", "Sign-in cancelled.")
+                                .into_any_element()
+                        }
+                        AuthFlowState::Expired { .. } => Alert::warning(
+                            "platinum-onboard-auth-expired",
+                            "Sign-in code expired. Start a fresh sign-in.",
+                        )
+                        .into_any_element(),
+                        AuthFlowState::Failed { message, .. } => {
+                            Alert::error("platinum-onboard-auth-err", message).into_any_element()
+                        }
+                    })
                     .child(
                         h_flex()
                             .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("platinum-onboard-device-signin")
+                                    .primary()
+                                    .small()
+                                    .label("Sign in with Theorem")
+                                    .on_click(move |_, _, cx| {
+                                        let url = url_input.read(cx).value().trim().to_string();
+                                        let origin = if url.is_empty() {
+                                            "http://127.0.0.1:8390".to_string()
+                                        } else {
+                                            url
+                                        };
+                                        ctrl_signin.update(cx, |ctrl, cx| {
+                                            ctrl.start_device_auth_flow(
+                                                EnvironmentId::new("local"),
+                                                "Local Theorem",
+                                                origin,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("platinum-onboard-cancel-signin")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel sign-in")
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_cancel.update(cx, |ctrl, cx| {
+                                            ctrl.cancel_device_auth_flow(cx);
+                                        });
+                                    }),
+                            )
                             .child(
                                 Button::new("platinum-onboard-provider-ready")
                                     .outline()
+                                    .small()
                                     .label("Verify connection")
                                     .on_click(move |_, _, cx| {
                                         ctrl_ready.update(cx, |ctrl, cx| {
@@ -658,8 +754,9 @@ impl ThreadWorkspaceView {
                             )
                             .child(
                                 Button::new("platinum-onboard-complete")
-                                    .primary()
-                                    .icon(IconName::Check)
+                                    .outline()
+                                    .small()
+                                    .icon(app_icon_name(AppIcon::Check))
                                     .label("Complete setup")
                                     .on_click(move |_, _, cx| {
                                         ctrl_finish.update(cx, |ctrl, cx| {
@@ -687,32 +784,35 @@ impl ThreadWorkspaceView {
                 .into_any_element();
         };
 
-        let env_id = thread.key.environment_id.clone();
-        let env_label = ctrl
-            .environments
-            .get(&env_id)
-            .map(|e| e.label.clone())
-            .unwrap_or_else(|| env_id.as_str().to_string());
-        let project_label = ctrl
-            .catalog
-            .project(&thread.project_id)
-            .map(|p| p.title.clone())
-            .unwrap_or_else(|| thread.project_id.as_str().to_string());
-
         let messages = thread.messages.clone();
         let thread_key = thread.key.clone();
         let active_run_id = thread.active_run_id.clone();
         let last_error = ctrl.last_error.clone();
         let last_notice = ctrl.last_notice.clone();
         let expanded_parts = ctrl.expanded_parts.clone();
+        let find_open = ctrl.thread_find_open;
+        let find_matches = if find_open {
+            ctrl.active_thread_find_matches()
+        } else {
+            Vec::new()
+        };
+        let find_ix = ctrl.thread_find_match_ix;
+        let scroll_locked = ctrl.thread_scroll_locked;
+        let is_settled = thread.lifecycle == ThreadLifecycleState::Settled;
 
-        let ctrl_env_map = self.controller.clone();
         let ctrl_pin = self.controller.clone();
+        let ctrl_settle = self.controller.clone();
         let ctrl_arch = self.controller.clone();
         let ctrl_export = self.controller.clone();
         let ctrl_rows = self.controller.clone();
-        let env_for_map = env_id;
+        let ctrl_find_prev = self.controller.clone();
+        let ctrl_find_next = self.controller.clone();
+        let ctrl_find_close = self.controller.clone();
+        let ctrl_jump_latest = self.controller.clone();
+        let scroller_latest = self.scroller.clone();
+        let msg_count_latest = messages.len();
         let key_pin = thread_key.clone();
+        let key_settle = thread_key.clone();
         let key_arch = thread_key.clone();
         let key_export = thread_key.clone();
         let key_for_rows = thread_key;
@@ -725,10 +825,10 @@ impl ThreadWorkspaceView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                // Calm thread breadcrumb & contextual actions (no yellow workspace banner!)
+                // Compact contextual action strip (title/breadcrumb now live once in TitleBar)
                 h_flex()
                     .px_4()
-                    .py_2()
+                    .py_1()
                     .gap_2()
                     .items_center()
                     .justify_between()
@@ -736,55 +836,57 @@ impl ThreadWorkspaceView {
                     .border_color(theme.border)
                     .child(
                         h_flex()
-                            .min_w_0()
                             .gap_1p5()
                             .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(project_label),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("/"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .truncate()
-                                    .child(thread.title.clone()),
-                            )
                             .when_some(active_phase_tag(thread.run_phase), |row, tag| {
                                 row.child(tag)
+                            })
+                            .when(is_settled, |row| {
+                                row.child(Tag::secondary().xsmall().child("Settled"))
+                            })
+                            .when(thread.archived, |row| {
+                                row.child(Tag::warning().outline().xsmall().child("Archived"))
                             }),
                     )
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .gap_1()
+                            .gap_0p5()
                             .items_center()
                             .child(
-                                Button::new("platinum-thread-runtime-link")
+                                Button::new("platinum-thread-settle")
                                     .xsmall()
                                     .ghost()
-                                    .icon(IconName::Server)
-                                    .label(env_label)
+                                    .label(if is_settled { "Reactivate" } else { "Settle" })
+                                    .tooltip(if is_settled {
+                                        "Move back to active threads"
+                                    } else {
+                                        "Settle completed thread (stays searchable)"
+                                    })
                                     .on_click(move |_, _, cx| {
-                                        let eid = env_for_map.clone();
-                                        ctrl_env_map.update(cx, |ctrl, cx| {
-                                            ctrl.open_devices_for_environment(Some(&eid), cx);
+                                        let key = key_settle.clone();
+                                        let next = !is_settled;
+                                        ctrl_settle.update(cx, |ctrl, cx| {
+                                            let _ = ctrl.set_thread_settled(&key, next, cx);
                                         });
                                     }),
                             )
                             .child(
                                 Button::new("platinum-thread-pin")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Pin)
+                                    .small()
+                                    .when(thread.pinned, |b| b.secondary())
+                                    .when(!thread.pinned, |b| b.ghost())
+                                    .icon(app_icon_name(AppIcon::Pin))
+                                    .accessibility_label(if thread.pinned {
+                                        "Unpin thread"
+                                    } else {
+                                        "Pin thread"
+                                    })
+                                    .tooltip(if thread.pinned {
+                                        "Unpin thread"
+                                    } else {
+                                        "Pin thread"
+                                    })
                                     .on_click(move |_, _, cx| {
                                         let key = key_pin.clone();
                                         ctrl_pin.update(cx, |ctrl, cx| {
@@ -794,9 +896,20 @@ impl ThreadWorkspaceView {
                             )
                             .child(
                                 Button::new("platinum-thread-archive")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Archive)
+                                    .small()
+                                    .when(thread.archived, |b| b.secondary())
+                                    .when(!thread.archived, |b| b.ghost())
+                                    .icon(app_icon_name(AppIcon::Archive))
+                                    .accessibility_label(if thread.archived {
+                                        "Restore thread"
+                                    } else {
+                                        "Archive thread"
+                                    })
+                                    .tooltip(if thread.archived {
+                                        "Restore thread"
+                                    } else {
+                                        "Archive thread"
+                                    })
                                     .on_click(move |_, _, cx| {
                                         let key = key_arch.clone();
                                         let next = !thread.archived;
@@ -807,9 +920,11 @@ impl ThreadWorkspaceView {
                             )
                             .child(
                                 Button::new("platinum-thread-export")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Download)
+                                    .accessibility_label("Export thread JSON")
+                                    .tooltip("Export lossless thread JSON")
                                     .on_click(move |_, _, cx| {
                                         let key = key_export.clone();
                                         ctrl_export.update(cx, |ctrl, cx| {
@@ -831,6 +946,84 @@ impl ThreadWorkspaceView {
                             ),
                     ),
             )
+            .when(find_open, |el| {
+                let match_summary = if find_matches.is_empty() {
+                    "0 matches".to_string()
+                } else {
+                    format!(
+                        "{} / {}",
+                        find_ix.min(find_matches.len() - 1) + 1,
+                        find_matches.len()
+                    )
+                };
+                let current_excerpt = find_matches
+                    .get(find_ix)
+                    .map(|m| format!("Message #{}: {}", m.message_ix + 1, m.excerpt));
+                el.child(
+                    h_flex()
+                        .id("platinum-thread-find-bar")
+                        .px_4()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .w(rems(16.0))
+                                .child(Input::new(&self.find_input).small()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(match_summary),
+                        )
+                        .child(
+                            Button::new("platinum-find-prev")
+                                .xsmall()
+                                .ghost()
+                                .label("Prev")
+                                .on_click(move |_, _, cx| {
+                                    ctrl_find_prev
+                                        .update(cx, |ctrl, cx| ctrl.step_thread_find(-1, cx));
+                                }),
+                        )
+                        .child(
+                            Button::new("platinum-find-next")
+                                .xsmall()
+                                .ghost()
+                                .label("Next")
+                                .on_click(move |_, _, cx| {
+                                    ctrl_find_next
+                                        .update(cx, |ctrl, cx| ctrl.step_thread_find(1, cx));
+                                }),
+                        )
+                        .when_some(current_excerpt, |row, ex| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(ex),
+                            )
+                        })
+                        .child(
+                            Button::new("platinum-find-close")
+                                .xsmall()
+                                .ghost()
+                                .icon(app_icon_name(AppIcon::Close))
+                                .accessibility_label("Close find bar")
+                                .on_click(move |_, _, cx| {
+                                    ctrl_find_close
+                                        .update(cx, |ctrl, cx| ctrl.toggle_thread_find(cx));
+                                }),
+                        ),
+                )
+            })
             .when_some(last_error, |el, err| {
                 el.child(
                     div()
@@ -848,8 +1041,9 @@ impl ThreadWorkspaceView {
                 )
             })
             .child(
-                // Centered editorial transcript (`MessageScroller`)
+                // Centered editorial transcript (`MessageScroller`) + scroll-lock "Jump to latest"
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .px_4()
@@ -871,7 +1065,26 @@ impl ThreadWorkspaceView {
                                 cx,
                             )
                         },
-                    )),
+                    ))
+                    .when(scroll_locked, |wrap| {
+                        wrap.child(
+                            div().absolute().bottom_3().right_6().child(
+                                Button::new("platinum-jump-latest")
+                                    .secondary()
+                                    .xsmall()
+                                    .label("Jump to latest")
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_jump_latest.update(cx, |ctrl, cx| {
+                                            ctrl.thread_scroll_locked = false;
+                                            cx.notify();
+                                        });
+                                        scroller_latest.update(cx, |s, cx| {
+                                            s.reset(msg_count_latest, cx);
+                                        });
+                                    }),
+                            ),
+                        )
+                    }),
             )
             .child(self.composer.clone())
             .into_any_element()

@@ -9,24 +9,36 @@ use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
     ThemeImportOutcome,
 };
-use platinum_core::drafts::{DraftAttachment, DraftStore, TextSelection, VoiceDeliveryOutcome};
+use platinum_core::drafts::{
+    DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
+    VoiceDeliveryOutcome,
+};
+use platinum_core::file_context::FileRootCatalog;
 use platinum_core::ids::{
     AccountId, EnvironmentId, IdempotencyKey, IntentScope, MessageId, ModelId, PartId, PlacementId,
     PrincipalId, ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision,
     RunId, ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
+use platinum_core::keybindings::{BindingContext, KeybindingStore};
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
+use platinum_core::notifications::{
+    NotificationCategory, NotificationCenter, NotificationDispatch, NotificationEventKey,
+    NotificationTarget,
+};
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
     MessagePart, MessageRole, ProjectRecord, RepositoryRoot, RunPhase, StreamProjector,
-    ThreadCatalog, ThreadMessage, ThreadRecord,
+    ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage, ThreadRecord,
 };
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
     RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyGraph,
     TopologyScope, TransportRoute,
+};
+use platinum_theorem::auth::{
+    AuthCancellationToken, AuthFlowState, AuthenticatedSession, TheoremAuthClient,
 };
 use platinum_theorem::chat_client::{
     TheoremChatClient, TheoremChatConfig, TheoremChatError, TransportAuditSnapshot,
@@ -42,6 +54,8 @@ use platinum_theorem::terminal::{TerminalRegistry, TerminalSessionSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::actions::bind_keys_from_store;
+use crate::icons::IconRegistry;
 use crate::theme_bridge::apply_appearance_to_theme;
 
 /// Which top-level center surface is active in the workbench.
@@ -239,9 +253,19 @@ pub struct DesktopController {
     pub onboarding: OnboardingStore,
     pub drafts: DraftStore,
     pub panels: PanelLayoutStore,
+    pub keybindings: KeybindingStore,
+    pub notifications: NotificationCenter,
+    pub file_roots: FileRootCatalog,
+    pub icons: IconRegistry,
     pub catalog: ThreadCatalog,
     pub supervisor: ConnectionSupervisor,
     pub migration_outcome: Option<MigrationOutcome>,
+
+    pub auth_client: TheoremAuthClient,
+    pub auth_state: AuthFlowState,
+    active_auth_cancel: Option<AuthCancellationToken>,
+    active_auth_attempt: Option<(EnvironmentId, String)>,
+    pub authenticated_sessions: BTreeMap<EnvironmentId, AuthenticatedSession>,
 
     pub environments: BTreeMap<EnvironmentId, EnvironmentClientEntry>,
     pub active_environment: Option<EnvironmentId>,
@@ -252,7 +276,16 @@ pub struct DesktopController {
     pub sidebar_visible: bool,
     pub sidebar_search: String,
     pub show_archived: bool,
+    pub show_settled: bool,
     pub pinned_projects: BTreeSet<ProjectId>,
+    pub files_panel_open: bool,
+    pub notifications_open: bool,
+    pub thread_find_open: bool,
+    pub thread_find_query: String,
+    pub thread_find_match_ix: usize,
+    pub thread_scroll_locked: bool,
+    pub window_focused: bool,
+    pub permission_mode_ceiling: ExecutionPermissionMode,
     pub terminal_drawer_open: bool,
     pub terminal_details_open: bool,
     pub terminal_cwd_label: String,
@@ -314,6 +347,12 @@ impl DesktopController {
         let appearance = AppearanceStore::open(config.profile_dir.join("appearance.json"))?;
         let onboarding = OnboardingStore::open(config.profile_dir.join("onboarding.json"))?;
         let panels = PanelLayoutStore::open(config.profile_dir.join("panels.json"))?;
+        let drafts = DraftStore::open(config.profile_dir.join("drafts.json"));
+        let keybindings = KeybindingStore::open(config.profile_dir.join("keybindings.json"))
+            .unwrap_or_else(|_| KeybindingStore::new_in_memory());
+        let notifications = NotificationCenter::open(config.profile_dir.join("notifications.json"));
+        let file_roots = FileRootCatalog::open(config.profile_dir.join("roots.json"));
+        let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
 
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -330,11 +369,20 @@ impl DesktopController {
             settings,
             appearance,
             onboarding,
-            drafts: DraftStore::new(),
+            drafts,
             panels,
+            keybindings,
+            notifications,
+            file_roots,
+            icons,
             catalog: ThreadCatalog::new(),
             supervisor: ConnectionSupervisor::new(),
             migration_outcome,
+            auth_client: TheoremAuthClient::with_macos_keychain(),
+            auth_state: AuthFlowState::Idle,
+            active_auth_cancel: None,
+            active_auth_attempt: None,
+            authenticated_sessions: BTreeMap::new(),
             environments: BTreeMap::new(),
             active_environment: None,
             active_project: None,
@@ -343,7 +391,16 @@ impl DesktopController {
             sidebar_visible: true,
             sidebar_search: String::new(),
             show_archived: false,
+            show_settled: false,
             pinned_projects: BTreeSet::new(),
+            files_panel_open: false,
+            notifications_open: false,
+            thread_find_open: false,
+            thread_find_query: String::new(),
+            thread_find_match_ix: 0,
+            thread_scroll_locked: false,
+            window_focused: true,
+            permission_mode_ceiling: ExecutionPermissionMode::FullAccess,
             terminal_drawer_open: false,
             terminal_details_open: false,
             terminal_cwd_label: "workspace".to_string(),
@@ -796,7 +853,9 @@ impl DesktopController {
             self.active_project = Some(thread.project_id.clone());
         }
         self.active_thread = Some(key.clone());
-        self.drafts.set_active_thread(key);
+        self.drafts.set_active_thread(key.clone());
+        self.notifications.mark_thread_read(&key);
+        self.thread_scroll_locked = false;
         self.active_surface = ActiveSurface::Thread;
         cx.notify();
     }
@@ -812,6 +871,220 @@ impl DesktopController {
         }
         cx.notify();
         Ok(())
+    }
+
+    pub fn set_thread_settled(
+        &mut self,
+        key: &ScopedThreadKey,
+        settled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.catalog.set_settled(key, settled) {
+            return Err(anyhow!("thread `{key:?}` not found or currently archived"));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn rename_thread(
+        &mut self,
+        key: &ScopedThreadKey,
+        title: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.catalog.rename_thread(key, title) {
+            return Err(anyhow!("could not rename thread `{key:?}`"));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn rename_project(
+        &mut self,
+        project_id: &ProjectId,
+        title: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.catalog.rename_project(project_id, title) {
+            return Err(anyhow!("could not rename project `{project_id}`"));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Set execution/permission mode for a specific thread, clamped to policy ceiling (`P3-05 #10`).
+    pub fn set_thread_permission_mode(
+        &mut self,
+        key: &ScopedThreadKey,
+        requested: ExecutionPermissionMode,
+        cx: &mut Context<Self>,
+    ) -> ExecutionPermissionMode {
+        let effective = requested.clamp_to_ceiling(self.permission_mode_ceiling);
+        if let Some(thread) = self.catalog.thread_mut(key) {
+            thread.permission_mode = effective;
+        }
+        cx.notify();
+        effective
+    }
+
+    /// Cycle active thread permission mode cleanly (`⇧⌘A`).
+    pub fn cycle_active_permission_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.active_thread.clone() {
+            let current = self
+                .catalog
+                .thread(&key)
+                .map(|t| t.permission_mode)
+                .unwrap_or_default();
+            let mut next = current.next();
+            if next > self.permission_mode_ceiling {
+                next = ExecutionPermissionMode::Supervised;
+            }
+            self.set_thread_permission_mode(&key, next, cx);
+        }
+    }
+
+    /// Return current in-thread search matches for `thread_find_query` (`P3-AT-10`).
+    pub fn active_thread_find_matches(&self) -> Vec<ThreadFindMatch> {
+        let Some(ref key) = self.active_thread else {
+            return Vec::new();
+        };
+        let Some(thread) = self.catalog.thread(key) else {
+            return Vec::new();
+        };
+        thread.find_matches(&self.thread_find_query)
+    }
+
+    pub fn toggle_thread_find(&mut self, cx: &mut Context<Self>) {
+        self.thread_find_open = !self.thread_find_open;
+        if !self.thread_find_open {
+            self.thread_find_query.clear();
+            self.thread_find_match_ix = 0;
+        }
+        cx.notify();
+    }
+
+    pub fn set_thread_find_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.thread_find_query = query;
+        self.thread_find_match_ix = 0;
+        cx.notify();
+    }
+
+    pub fn step_thread_find(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.active_thread_find_matches().len();
+        if len == 0 {
+            self.thread_find_match_ix = 0;
+        } else {
+            let cur = self.thread_find_match_ix as isize;
+            self.thread_find_match_ix = ((cur + delta).rem_euclid(len as isize)) as usize;
+        }
+        cx.notify();
+    }
+
+    /// Enqueue current draft as a follow-up prompt preserving captured target/model/account/mode (`P3-05 #9`).
+    pub fn enqueue_active_draft(
+        &mut self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<String> {
+        let text = explicit_text
+            .or_else(|| self.drafts.draft(target).map(|d| d.text.clone()))
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return Err(anyhow!("queued prompt cannot be empty"));
+        }
+        let thread = self
+            .catalog
+            .thread(target)
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread.accepts_new_sends() {
+            return Err(anyhow!(
+                "thread is archived; restore it before queueing new prompts"
+            ));
+        }
+        let env = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
+        let attachments = self
+            .drafts
+            .draft(target)
+            .map(|d| d.attachments.clone())
+            .unwrap_or_default();
+        let queue_id = format!(
+            "q-{}",
+            Self::fresh_idempotency_key(&target.environment_id).as_str()
+        );
+        let queued = QueuedPrompt {
+            queue_id: queue_id.clone(),
+            text,
+            attachments,
+            target_environment: target.environment_id.clone(),
+            model_id: env.selected_model.clone(),
+            account_id: env.selected_account.clone(),
+            permission_mode: thread.permission_mode,
+            created_at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        };
+        self.drafts.enqueue_prompt(target, queued);
+        let _ = self.drafts.take_for_send(target);
+        cx.notify();
+        Ok(queue_id)
+    }
+
+    pub fn edit_queued_prompt(
+        &mut self,
+        target: &ScopedThreadKey,
+        queue_id: &str,
+        new_text: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ok = self.drafts.edit_queued_prompt(target, queue_id, new_text);
+        if ok {
+            cx.notify();
+        }
+        ok
+    }
+
+    pub fn remove_queued_prompt(
+        &mut self,
+        target: &ScopedThreadKey,
+        queue_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ok = self.drafts.remove_queued_prompt(target, queue_id).is_some();
+        if ok {
+            cx.notify();
+        }
+        ok
+    }
+
+    /// Remove an attachment chip without modifying source files (`P3-05 #2`, `P3-08 #5`).
+    pub fn remove_draft_attachment(
+        &mut self,
+        target: &ScopedThreadKey,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let removed = self.drafts.remove_attachment(target, attachment_id);
+        if removed {
+            cx.notify();
+        }
+        removed
+    }
+
+    /// Recall previous prompt text when the composer is empty (`P3-05 #9`).
+    pub fn recall_previous_prompt(
+        &mut self,
+        target: &ScopedThreadKey,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let recalled = self.drafts.recall_previous_prompt(target);
+        if recalled.is_some() {
+            cx.notify();
+        }
+        recalled
     }
 
     pub fn toggle_thread_pinned(&mut self, key: &ScopedThreadKey, cx: &mut Context<Self>) {
@@ -851,7 +1124,7 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if let Some(draft) = self.drafts.draft(&target)
-            && !draft.allows_enter_send()
+            && draft.ime_preedit.is_some()
         {
             return Err(anyhow!(
                 "cannot send while IME composition preedit is active"
@@ -875,6 +1148,12 @@ impl DesktopController {
             .thread(&target)
             .cloned()
             .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread_snapshot.accepts_new_sends() {
+            let msg = "Thread is archived. Restore it before sending new messages.";
+            self.last_error = Some(msg.to_string());
+            cx.notify();
+            return Err(anyhow!(msg));
+        }
 
         if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
             self.last_error = Some(reason.clone());
@@ -886,6 +1165,10 @@ impl DesktopController {
             .environments
             .get(&target.environment_id)
             .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
+
+        let admitted_mode = thread_snapshot
+            .permission_mode
+            .clamp_to_ceiling(self.permission_mode_ceiling);
 
         let mut scope = IntentScope::capture(target.environment_id.clone())
             .with_project(thread_snapshot.project_id.clone(), None)
@@ -902,13 +1185,19 @@ impl DesktopController {
 
         if let Some(thread) = self.catalog.thread_mut(&target) {
             thread.run_phase = RunPhase::Accepted;
+            if thread.lifecycle == ThreadLifecycleState::Settled {
+                thread.lifecycle = ThreadLifecycleState::Active;
+            }
         }
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel::<StreamUpdateMsg>();
         let target_bg = target.clone();
         rt.spawn(async move {
-            let turn = match client.send_turn(&scope, "main", &text, &[]).await {
+            let turn = match client
+                .send_turn_with_options(&scope, "main", &text, &[], Some(admitted_mode), &[])
+                .await
+            {
                 Ok(t) => t,
                 Err(err) => {
                     let _ = tx.send(StreamUpdateMsg::Error {
@@ -1090,8 +1379,68 @@ impl DesktopController {
                         thread.active_run_id = None;
                     }
                 }
+                let final_phase = projector.phase();
+                let final_title = self
+                    .catalog
+                    .thread(&target)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "Thread".to_string());
+                let acct = self
+                    .environments
+                    .get(&target.environment_id)
+                    .map(|e| e.selected_account.clone())
+                    .unwrap_or_else(|| AccountId::new("local"));
                 if let Some(env_mut) = self.environments.get_mut(&target.environment_id) {
-                    env_mut.active_streams.insert(run_id, projector);
+                    env_mut.active_streams.insert(run_id.clone(), projector);
+                }
+
+                // Derive notifications strictly from settled owner events (`P3-11`, `P3-AT-28`).
+                let notif_category = match final_phase {
+                    RunPhase::Completed => Some(NotificationCategory::RunCompleted),
+                    RunPhase::WaitingForUser => Some(NotificationCategory::NeedsInput),
+                    RunPhase::Failed => Some(NotificationCategory::RunFailed),
+                    _ => None,
+                };
+                if let Some(cat) = notif_category {
+                    let event_key = NotificationEventKey {
+                        environment_id: target.environment_id.clone(),
+                        run_id: Some(run_id.clone()),
+                        request_id: None,
+                        event_id: format!("run:{}:{cat:?}", run_id.as_str()),
+                    };
+                    let dispatch = self.notifications.ingest_owner_event(
+                        event_key,
+                        cat,
+                        NotificationTarget {
+                            account_id: acct,
+                            thread_key: target.clone(),
+                            request_id: None,
+                        },
+                        final_title,
+                        format!("{} on {}", cat.label(), target.environment_id.as_str()),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as i64),
+                        self.active_thread.as_ref(),
+                        self.window_focused,
+                    );
+                    if let NotificationDispatch::DeliverOs {
+                        os_title, os_body, ..
+                    } = dispatch
+                    {
+                        self.dispatch_macos_notification(&os_title, &os_body);
+                    }
+                }
+
+                // If a follow-up prompt was queued while this run executed, dispatch the next one.
+                if final_phase == RunPhase::Completed
+                    && let Some(next_q) = self.drafts.pop_next_queued(&target)
+                {
+                    if let Some(thread) = self.catalog.thread_mut(&target) {
+                        thread.permission_mode = next_q.permission_mode;
+                    }
+                    let _ = self.send_prompt_async(target, Some(next_q.text), cx);
+                    return;
                 }
                 cx.notify();
             }
@@ -1115,7 +1464,7 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) -> Result<RunId> {
         if let Some(draft) = self.drafts.draft(target)
-            && !draft.allows_enter_send()
+            && draft.ime_preedit.is_some()
         {
             return Err(anyhow!(
                 "cannot send while IME composition preedit is active"
@@ -1139,6 +1488,12 @@ impl DesktopController {
             .thread(target)
             .cloned()
             .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread_snapshot.accepts_new_sends() {
+            let msg = "Thread is archived. Restore it before sending new messages.";
+            self.last_error = Some(msg.to_string());
+            cx.notify();
+            return Err(anyhow!(msg));
+        }
 
         if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
             self.last_error = Some(reason.clone());
@@ -1150,6 +1505,9 @@ impl DesktopController {
             .environments
             .get(&target.environment_id)
             .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
+        let admitted_mode = thread_snapshot
+            .permission_mode
+            .clamp_to_ceiling(self.permission_mode_ceiling);
 
         let mut scope = IntentScope::capture(target.environment_id.clone())
             .with_project(thread_snapshot.project_id.clone(), None)
@@ -1162,10 +1520,14 @@ impl DesktopController {
         scope.expected_revision = Some(thread_snapshot.revision);
 
         let client = env.client.clone();
-        let resp = match self
-            .runtime
-            .block_on(client.send_turn(&scope, "main", &text, &[]))
-        {
+        let resp = match self.runtime.block_on(client.send_turn_with_options(
+            &scope,
+            "main",
+            &text,
+            &[],
+            Some(admitted_mode),
+            &[],
+        )) {
             Ok(resp) => resp,
             Err(err) => {
                 self.handle_chat_error(&target.environment_id, &err);
@@ -1578,6 +1940,322 @@ impl DesktopController {
         apply_appearance_to_theme(&next, window, cx);
         cx.notify();
         Ok(())
+    }
+
+    pub fn set_code_font_size(
+        &mut self,
+        mono_font_size_px: f32,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut next = self.appearance.active().clone();
+        next.mono_font_size_px = mono_font_size_px;
+        self.appearance.commit(next.clone())?;
+        apply_appearance_to_theme(&next, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn set_terminal_font_size(
+        &mut self,
+        terminal_font_size_px: f32,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut next = self.appearance.active().clone();
+        next.terminal_font_size_px = terminal_font_size_px;
+        self.appearance.commit(next.clone())?;
+        apply_appearance_to_theme(&next, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    // ---- Editable Keybindings (`P3-06 #7`) ----
+
+    pub fn set_keybinding(
+        &mut self,
+        action_id: &str,
+        chord: &str,
+        context: Option<BindingContext>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.keybindings
+            .set_binding(action_id, chord, context)
+            .map_err(|e| anyhow!(e))?;
+        bind_keys_from_store(cx, &self.keybindings);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn unassign_keybinding(&mut self, action_id: &str, cx: &mut Context<Self>) -> Result<()> {
+        self.keybindings
+            .unassign(action_id)
+            .map_err(|e| anyhow!(e))?;
+        bind_keys_from_store(cx, &self.keybindings);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn reset_keybinding(&mut self, action_id: &str, cx: &mut Context<Self>) -> Result<()> {
+        self.keybindings
+            .reset_action(action_id)
+            .map_err(|e| anyhow!(e))?;
+        bind_keys_from_store(cx, &self.keybindings);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.keybindings.reset_all().map_err(|e| anyhow!(e))?;
+        bind_keys_from_store(cx, &self.keybindings);
+        cx.notify();
+        Ok(())
+    }
+
+    // ---- Native Theorem Auth & Account Isolation (`P3-03`, `P3-AT-07`, `P3-AT-08`) ----
+
+    /// Start a cancellable off-UI-thread Theorem OAuth device sign-in flow scoped
+    /// strictly to `(environment_id, origin)`.
+    pub fn start_device_auth_flow(
+        &mut self,
+        environment_id: EnvironmentId,
+        label: impl Into<String>,
+        origin: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev_cancel) = self.active_auth_cancel.take() {
+            prev_cancel.cancel();
+        }
+        let origin = origin.into();
+        let label = label.into();
+        let attempt_id = format!(
+            "auth-{}",
+            Self::fresh_idempotency_key(&environment_id).as_str()
+        );
+        let cancel = AuthCancellationToken::new();
+        self.active_auth_cancel = Some(cancel.clone());
+        self.active_auth_attempt = Some((environment_id.clone(), attempt_id.clone()));
+        self.auth_state = AuthFlowState::RequestingCode {
+            environment_id: environment_id.clone(),
+            origin: origin.clone(),
+            attempt_id: attempt_id.clone(),
+        };
+        cx.notify();
+
+        let auth_client = self.auth_client.clone();
+        let rt = Arc::clone(&self.runtime);
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<AuthFlowEvent, (EnvironmentId, String, platinum_theorem::auth::AuthError)>,
+        >();
+        let env_bg = environment_id;
+        let origin_bg = origin;
+        let attempt_bg = attempt_id;
+
+        rt.spawn(async move {
+            let challenge = match auth_client.start_device_flow(&origin_bg).await {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(Err((env_bg, attempt_bg, err)));
+                    return;
+                }
+            };
+            let _ = tx.send(Ok(AuthFlowEvent::CodeIssued {
+                environment_id: env_bg.clone(),
+                origin: origin_bg.clone(),
+                attempt_id: attempt_bg.clone(),
+                user_code: challenge.user_code.clone(),
+                verification_uri: challenge.verification_uri.clone(),
+            }));
+            match auth_client
+                .poll_device_token(
+                    env_bg.clone(),
+                    &origin_bg,
+                    attempt_bg.clone(),
+                    &challenge,
+                    &cancel,
+                )
+                .await
+            {
+                Ok(session) => {
+                    let _ = tx.send(Ok(AuthFlowEvent::Completed { label, session }));
+                }
+                Err(err) => {
+                    let _ = tx.send(Err((env_bg, attempt_bg, err)));
+                }
+            }
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let mut done = false;
+                while let Ok(ev) = rx.try_recv() {
+                    let is_final = matches!(ev, Ok(AuthFlowEvent::Completed { .. }) | Err(_));
+                    let _ = this.update(cx, |ctrl, cx| ctrl.apply_auth_event(ev, cx));
+                    if is_final {
+                        done = true;
+                    }
+                }
+                if done {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+        });
+        self._active_stream_tasks.push(task);
+    }
+
+    pub fn cancel_device_auth_flow(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.active_auth_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some((env_id, _)) = self.active_auth_attempt.take() {
+            self.auth_state = AuthFlowState::Cancelled {
+                environment_id: env_id,
+            };
+        }
+        cx.notify();
+    }
+
+    fn apply_auth_event(
+        &mut self,
+        event: Result<AuthFlowEvent, (EnvironmentId, String, platinum_theorem::auth::AuthError)>,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            Ok(AuthFlowEvent::CodeIssued {
+                environment_id,
+                origin,
+                attempt_id,
+                user_code,
+                verification_uri,
+            }) => {
+                if self.active_auth_attempt.as_ref()
+                    == Some(&(environment_id.clone(), attempt_id.clone()))
+                {
+                    self.auth_state = AuthFlowState::AwaitingApproval {
+                        environment_id,
+                        origin,
+                        attempt_id,
+                        user_code,
+                        verification_uri,
+                    };
+                    cx.notify();
+                }
+            }
+            Ok(AuthFlowEvent::Completed { label, session }) => {
+                // Scope isolation (`P3-AT-08`): always store under the session's OWN environment_id;
+                // never clobber a different active environment or switch the user away if they moved to B.
+                let env_id = session.environment_id.clone();
+                let acct_id = session.account_id.clone();
+                let tenant = session.tenant.clone();
+                let origin = session.origin.clone();
+                let token = session.access_token.clone();
+                let attempt_matches = self.active_auth_attempt.as_ref()
+                    == Some(&(env_id.clone(), session.attempt_id.clone()));
+
+                let prev_active_env = self.active_environment.clone();
+                self.authenticated_sessions.insert(env_id.clone(), session);
+                let _ = self.onboarding.choose_theorem(env_id.as_str(), &origin);
+                let _ = self.onboarding.mark_provider_ready();
+                let _ = self.connect_environment(env_id.clone(), label, origin, Some(token), cx);
+                // If the user already switched to a different environment B while A was authenticating,
+                // keep B selected and leave A cleanly authenticated in its own slot!
+                if let Some(prev) = prev_active_env
+                    && prev != env_id
+                    && self.environments.contains_key(&prev)
+                {
+                    self.active_environment = Some(prev.clone());
+                    self.supervisor.select(&prev);
+                }
+                if attempt_matches {
+                    self.active_auth_attempt = None;
+                    self.active_auth_cancel = None;
+                    self.auth_state = AuthFlowState::Completed {
+                        environment_id: env_id,
+                        account_id: acct_id,
+                        tenant,
+                    };
+                }
+                cx.notify();
+            }
+            Err((env_id, attempt_id, err)) => {
+                if self.active_auth_attempt.as_ref() == Some(&(env_id.clone(), attempt_id)) {
+                    self.active_auth_attempt = None;
+                    self.active_auth_cancel = None;
+                    self.auth_state = match err {
+                        platinum_theorem::auth::AuthError::Cancelled => AuthFlowState::Cancelled {
+                            environment_id: env_id,
+                        },
+                        platinum_theorem::auth::AuthError::Expired => AuthFlowState::Expired {
+                            environment_id: env_id,
+                        },
+                        other => AuthFlowState::Failed {
+                            environment_id: env_id,
+                            message: other.to_string(),
+                        },
+                    };
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn revoke_account_session(
+        &mut self,
+        env_id: &EnvironmentId,
+        account_id: &AccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.auth_client.revoke_session_token(env_id, account_id);
+        self.authenticated_sessions.remove(env_id);
+        self.notifications.clear_account(account_id);
+        if let Some(env) = self.environments.get_mut(env_id) {
+            env.available_accounts.retain(|a| a != account_id);
+        }
+        cx.notify();
+    }
+
+    // ---- Notifications & Native macOS Delivery (`P3-11`, `P3-AT-28`) ----
+
+    pub fn active_account_id(&self) -> Option<AccountId> {
+        self.active_environment
+            .as_ref()
+            .and_then(|eid| self.environments.get(eid))
+            .map(|e| e.selected_account.clone())
+    }
+
+    pub fn activate_notification(&mut self, item_id: &str, cx: &mut Context<Self>) -> bool {
+        let active_acct = self.active_account_id();
+        let Some(target) = self
+            .notifications
+            .activate_item(item_id, active_acct.as_ref())
+        else {
+            return false;
+        };
+        self.notifications_open = false;
+        self.select_thread(target.thread_key, cx);
+        true
+    }
+
+    fn dispatch_macos_notification(&mut self, title: &str, body: &str) {
+        // Non-blocking best-effort native macOS notification delivery when running outside unit tests.
+        // Never fails an active run if notification permission is denied (`P3-11 #2`, `P3-AT-28`).
+        if cfg!(test) || std::env::var_os("PLATINUM_DISABLE_OS_NOTIFICATIONS").is_some() {
+            return;
+        }
+        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let script =
+            format!("display notification \"{escaped_body}\" with title \"{escaped_title}\"");
+        self.runtime.spawn_blocking(move || {
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
     }
 
     pub fn set_density(
@@ -2554,5 +3232,19 @@ enum StreamUpdateMsg {
     Error {
         target: ScopedThreadKey,
         err: TheoremChatError,
+    },
+}
+
+enum AuthFlowEvent {
+    CodeIssued {
+        environment_id: EnvironmentId,
+        origin: String,
+        attempt_id: String,
+        user_code: String,
+        verification_uri: String,
+    },
+    Completed {
+        label: String,
+        session: AuthenticatedSession,
     },
 }

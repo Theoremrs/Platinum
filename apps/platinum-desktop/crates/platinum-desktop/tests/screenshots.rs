@@ -560,12 +560,7 @@ fn capture_all(out_dir: &Path) {
 
             ctrl.add_draft_attachment(
                 &t1,
-                DraftAttachment {
-                    attachment_id: "att-1".to_string(),
-                    file_name: "stream_projector.rs".to_string(),
-                    mime_type: "text/x-rust".to_string(),
-                    size_bytes: 1842,
-                },
+                DraftAttachment::simple("att-1", "stream_projector.rs", "text/x-rust", 1842),
                 cx,
             );
             ctrl.drafts.set_text(

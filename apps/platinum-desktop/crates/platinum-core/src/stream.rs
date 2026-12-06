@@ -2,6 +2,7 @@
 //! multi-repository projects, and lossless unknown-part preservation
 //! (`PTD-009`, `PTD-010`, `PTD-017`, `PTD-035`, `PTD-AT-06`, `PTD-AT-07`, `PTD-AT-15`).
 
+use crate::drafts::ExecutionPermissionMode;
 use crate::ids::{
     AccountId, AttemptId, EnvironmentId, MessageId, ModelId, PartId, ProjectId, ProviderDriverId,
     RepositoryId, RequestId, ResourceRef, Revision, RunId, ScopedThreadKey, SequenceCursor,
@@ -223,6 +224,28 @@ pub struct ProjectRecord {
     pub repositories: Vec<RepositoryRoot>,
 }
 
+/// Lifecycle state of a thread distinct from live run execution (`P3-04 #7`).
+///
+/// - `Active`: visible in the main project tree and ready for sends.
+/// - `Settled`: completed/folded work that remains searchable and can be reactivated.
+/// - `Archived`: hidden from active shelves and blocks new sends until explicitly restored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadLifecycleState {
+    #[default]
+    Active,
+    Settled,
+    Archived,
+}
+
+/// One in-thread text match returned by [`ThreadRecord::find_matches`] (`P3-04`, `P3-AT-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadFindMatch {
+    pub message_ix: usize,
+    pub part_ix: usize,
+    pub excerpt: String,
+}
+
 /// Summary and live state of a conversation thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -232,6 +255,10 @@ pub struct ThreadRecord {
     pub title: String,
     pub pinned: bool,
     pub archived: bool,
+    #[serde(default)]
+    pub lifecycle: ThreadLifecycleState,
+    #[serde(default)]
+    pub permission_mode: ExecutionPermissionMode,
     pub unread: bool,
     pub revision: Revision,
     pub run_phase: RunPhase,
@@ -257,6 +284,8 @@ impl ThreadRecord {
             title: title.into(),
             pinned: false,
             archived: false,
+            lifecycle: ThreadLifecycleState::Active,
+            permission_mode: ExecutionPermissionMode::Supervised,
             unread: false,
             revision: Revision(0),
             run_phase: RunPhase::Idle,
@@ -267,6 +296,12 @@ impl ThreadRecord {
             applied_cursor: SequenceCursor(0),
             messages: Vec::new(),
         }
+    }
+
+    /// Whether this thread accepts new user sends (archived threads must be restored first).
+    #[must_use]
+    pub const fn accepts_new_sends(&self) -> bool {
+        !self.archived && !matches!(self.lifecycle, ThreadLifecycleState::Archived)
     }
 
     /// Return all preserved unknown parts across this thread's messages.
@@ -286,6 +321,59 @@ impl ThreadRecord {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    /// Search inside all messages (including off-viewport / older messages) with
+    /// case- and basic-accent-tolerant matching (`P3-AT-10`).
+    pub fn find_matches(&self, query: &str) -> Vec<ThreadFindMatch> {
+        let needle = fold_search_text(query);
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        for (message_ix, msg) in self.messages.iter().enumerate() {
+            for (part_ix, part) in msg.parts.iter().enumerate() {
+                let text = match part {
+                    MessagePart::Text { text, .. } => text.as_str(),
+                    MessagePart::Reasoning { text, .. } => text.as_str(),
+                    MessagePart::ToolActivity { detail, .. } => detail.as_str(),
+                    MessagePart::CommandActivity { output_preview, .. } => output_preview.as_str(),
+                    MessagePart::FileActivity { path, .. } => path.as_str(),
+                    MessagePart::Question { prompt, .. } => prompt.as_str(),
+                    MessagePart::Approval { action_summary, .. } => action_summary.as_str(),
+                    _ => "",
+                };
+                if !text.is_empty() && fold_search_text(text).contains(&needle) {
+                    let excerpt = text.chars().take(120).collect::<String>();
+                    matches.push(ThreadFindMatch {
+                        message_ix,
+                        part_ix,
+                        excerpt,
+                    });
+                }
+            }
+        }
+        matches
+    }
+}
+
+/// Case- and common-diacritic-folding helper so accented history searches work reliably (`P3-AT-10`).
+pub fn fold_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.trim().chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
 }
 
 /// One ordered event delivered on a run stream (`PTD-010`, `PTD-AT-07`).
@@ -512,10 +600,71 @@ impl ThreadCatalog {
         self.threads.remove(key)
     }
 
-    /// Archive or unarchive a thread without stopping active work or deleting it (`PTD-017`).
+    /// Archive or unarchive a thread without stopping active work or deleting it (`PTD-017`, `P3-04 #7`).
     pub fn set_archived(&mut self, key: &ScopedThreadKey, archived: bool) -> bool {
         if let Some(thread) = self.threads.get_mut(key) {
             thread.archived = archived;
+            thread.lifecycle = if archived {
+                ThreadLifecycleState::Archived
+            } else {
+                ThreadLifecycleState::Active
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Settle or reactivate a thread distinct from archiving (`P3-04 #7`).
+    /// Settled history stays searchable; reactivating brings it back to Active.
+    pub fn set_settled(&mut self, key: &ScopedThreadKey, settled: bool) -> bool {
+        if let Some(thread) = self.threads.get_mut(key) {
+            if thread.archived {
+                return false;
+            }
+            thread.lifecycle = if settled {
+                ThreadLifecycleState::Settled
+            } else {
+                ThreadLifecycleState::Active
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rename a thread in place while preserving its stable [`ScopedThreadKey`].
+    pub fn rename_thread(&mut self, key: &ScopedThreadKey, title: impl Into<String>) -> bool {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return false;
+        }
+        if let Some(thread) = self.threads.get_mut(key) {
+            thread.title = title;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pin or unpin a thread.
+    pub fn set_pinned(&mut self, key: &ScopedThreadKey, pinned: bool) -> bool {
+        if let Some(thread) = self.threads.get_mut(key) {
+            thread.pinned = pinned;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update a project's display title without changing its stable [`ProjectId`].
+    pub fn rename_project(&mut self, project_id: &ProjectId, title: impl Into<String>) -> bool {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return false;
+        }
+        if let Some(project) = self.projects.get_mut(project_id) {
+            project.title = title;
             true
         } else {
             false
@@ -540,19 +689,17 @@ impl ThreadCatalog {
             .collect()
     }
 
-    /// Search across all known threads (including those omitted from a partial snapshot).
+    /// Search across all known threads (including settled/omitted history AND message content,
+    /// with case- and diacritic-tolerant matching, `P3-04 #4`, `P3-AT-10`).
     pub fn search_threads(&self, query: &str) -> Vec<&ThreadRecord> {
-        let needle = query.trim().to_ascii_lowercase();
+        let needle = fold_search_text(query);
         self.threads
             .values()
             .filter(|t| {
                 needle.is_empty()
-                    || t.title.to_ascii_lowercase().contains(&needle)
-                    || t.key
-                        .thread_id
-                        .as_str()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
+                    || fold_search_text(&t.title).contains(&needle)
+                    || fold_search_text(t.key.thread_id.as_str()).contains(&needle)
+                    || !t.find_matches(query).is_empty()
             })
             .collect()
     }

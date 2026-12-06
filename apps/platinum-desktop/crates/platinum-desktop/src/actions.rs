@@ -1,4 +1,6 @@
-use gpui_kit::{App, KeyBinding, Menu, MenuItem, actions};
+use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, actions};
+use platinum_core::keybindings::KeybindingStore;
+use std::rc::Rc;
 
 actions!(
     platinum_desktop,
@@ -8,7 +10,10 @@ actions!(
         FocusComposer,
         OpenCommandPalette,
         StopActiveRun,
+        FindInThread,
+        CyclePermissionMode,
         ToggleSidebar,
+        ToggleFilesPanel,
         ToggleTerminalPanel,
         ToggleDiffPanel,
         OpenSettings,
@@ -17,29 +22,61 @@ actions!(
         ToggleThemeMode,
         RefreshWorkspace,
         CloseActivePanel,
+        SaveActiveFile,
     ]
 );
 
-/// Register application keybindings first, then macOS native menus (`gpui-kit`
-/// coding guide: always bind keys before setting menus so shortcuts appear).
+/// Register application keybindings from [`KeybindingStore`] (falling back to defaults)
+/// and then macOS native menus (`gpui-kit` coding guide: always bind keys before setting
+/// menus so shortcuts appear accurately in the menu bar).
 pub fn bind_keys_and_menus(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-k", OpenCommandPalette, None),
-        KeyBinding::new("cmd-n", NewThread, None),
-        KeyBinding::new("cmd-l", FocusComposer, None),
-        KeyBinding::new("escape", StopActiveRun, Some("PlatinumWorkbench")),
-        KeyBinding::new("cmd-b", ToggleSidebar, None),
-        KeyBinding::new("cmd-j", ToggleTerminalPanel, None),
-        KeyBinding::new("cmd-d", ToggleDiffPanel, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-h", OpenHome, None),
-        KeyBinding::new("cmd-shift-e", OpenDevices, None),
-        KeyBinding::new("cmd-shift-t", ToggleThemeMode, None),
-        KeyBinding::new("cmd-r", RefreshWorkspace, None),
-        KeyBinding::new("cmd-w", CloseActivePanel, Some("PlatinumWorkbench")),
-    ]);
+    bind_keys_from_store(cx, &KeybindingStore::new_in_memory());
+    install_native_menus(cx);
+}
 
+/// Rebind shortcuts dynamically whenever the user edits or resets keybindings in Settings.
+pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
+    let mut bindings = Vec::new();
+    for entry in store.effective_bindings() {
+        let Some(ref chord) = entry.chord else {
+            continue;
+        };
+        let predicate: Option<Rc<KeyBindingContextPredicate>> = entry
+            .context
+            .as_gpui_context()
+            .and_then(|ctx| KeyBindingContextPredicate::parse(ctx).ok())
+            .map(Rc::new);
+        let action: Option<Box<dyn Action>> = match entry.action_id.as_str() {
+            "app.quit" => Some(Box::new(Quit)),
+            "app.command_palette" => Some(Box::new(OpenCommandPalette)),
+            "app.settings" => Some(Box::new(OpenSettings)),
+            "thread.new" => Some(Box::new(NewThread)),
+            "thread.focus_composer" => Some(Box::new(FocusComposer)),
+            "thread.find" => Some(Box::new(FindInThread)),
+            "thread.stop" => Some(Box::new(StopActiveRun)),
+            "thread.cycle_permission_mode" => Some(Box::new(CyclePermissionMode)),
+            "nav.home" => Some(Box::new(OpenHome)),
+            "nav.devices" => Some(Box::new(OpenDevices)),
+            "view.sidebar" => Some(Box::new(ToggleSidebar)),
+            "view.files" => Some(Box::new(ToggleFilesPanel)),
+            "view.terminal" => Some(Box::new(ToggleTerminalPanel)),
+            "view.review" => Some(Box::new(ToggleDiffPanel)),
+            "view.theme_mode" => Some(Box::new(ToggleThemeMode)),
+            "view.refresh" => Some(Box::new(RefreshWorkspace)),
+            "view.close_panel" => Some(Box::new(CloseActivePanel)),
+            "editor.save" => Some(Box::new(SaveActiveFile)),
+            _ => None,
+        };
+        if let Some(action) = action
+            && let Ok(binding) = KeyBinding::load(chord, action, predicate, false, None, cx)
+        {
+            bindings.push(binding);
+        }
+    }
+    cx.bind_keys(bindings);
+}
+
+fn install_native_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "Platinum".into(),
@@ -52,10 +89,22 @@ pub fn bind_keys_and_menus(cx: &mut App) {
             disabled: false,
         },
         Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("Toggle Files & Editor", ToggleFilesPanel),
+                MenuItem::action("Save Active File", SaveActiveFile),
+                MenuItem::separator(),
+                MenuItem::action("Close Active Panel", CloseActivePanel),
+            ],
+            disabled: false,
+        },
+        Menu {
             name: "Threads".into(),
             items: vec![
                 MenuItem::action("New Thread", NewThread),
                 MenuItem::action("Focus Composer", FocusComposer),
+                MenuItem::action("Find in Thread…", FindInThread),
+                MenuItem::action("Cycle Permission Mode", CyclePermissionMode),
                 MenuItem::action("Stop Active Run", StopActiveRun),
                 MenuItem::separator(),
                 MenuItem::action("Home", OpenHome),
@@ -67,12 +116,12 @@ pub fn bind_keys_and_menus(cx: &mut App) {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Files & Editor", ToggleFilesPanel),
                 MenuItem::action("Toggle Terminal", ToggleTerminalPanel),
-                MenuItem::action("Toggle Git & Review", ToggleDiffPanel),
+                MenuItem::action("Toggle Code Review", ToggleDiffPanel),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Light / Dark", ToggleThemeMode),
                 MenuItem::action("Refresh Workspace", RefreshWorkspace),
-                MenuItem::action("Close Active Panel", CloseActivePanel),
             ],
             disabled: false,
         },

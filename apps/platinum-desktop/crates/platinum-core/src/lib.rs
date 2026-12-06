@@ -7,8 +7,11 @@
 
 pub mod appearance;
 pub mod drafts;
+pub mod file_context;
 pub mod ids;
+pub mod keybindings;
 pub mod migration;
+pub mod notifications;
 pub mod onboarding;
 pub mod panels;
 pub mod parity;

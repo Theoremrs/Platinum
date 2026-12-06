@@ -66,6 +66,14 @@ pub struct SemanticTokenOverrides {
     pub radius_px: Option<u16>,
 }
 
+fn default_terminal_font_family() -> String {
+    "Menlo".to_string()
+}
+
+fn default_terminal_font_size_px() -> f32 {
+    12.5
+}
+
 /// Durable appearance configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -77,6 +85,10 @@ pub struct AppearanceConfig {
     pub font_size_px: f32,
     pub mono_font_family: String,
     pub mono_font_size_px: f32,
+    #[serde(default = "default_terminal_font_family")]
+    pub terminal_font_family: String,
+    #[serde(default = "default_terminal_font_size_px")]
+    pub terminal_font_size_px: f32,
     pub density: DensityTier,
     pub reduced_motion: bool,
     #[serde(default)]
@@ -96,6 +108,8 @@ impl Default for AppearanceConfig {
             font_size_px: 14.0,
             mono_font_family: "Menlo".to_string(),
             mono_font_size_px: 13.0,
+            terminal_font_family: default_terminal_font_family(),
+            terminal_font_size_px: default_terminal_font_size_px(),
             density: DensityTier::Standard,
             reduced_motion: false,
             semantic_overrides: SemanticTokenOverrides::default(),
@@ -374,6 +388,11 @@ fn validate_config(cfg: &AppearanceConfig) -> Result<(), AppearanceError> {
     if !(10.0..=32.0).contains(&cfg.mono_font_size_px) {
         return Err(AppearanceError::InvalidFontSize(
             cfg.mono_font_size_px.to_string(),
+        ));
+    }
+    if !(10.0..=32.0).contains(&cfg.terminal_font_size_px) {
+        return Err(AppearanceError::InvalidFontSize(
+            cfg.terminal_font_size_px.to_string(),
         ));
     }
     Ok(())

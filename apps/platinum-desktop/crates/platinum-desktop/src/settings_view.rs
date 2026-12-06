@@ -1,7 +1,8 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::setting::{
     SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
@@ -15,13 +16,16 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::appearance::{AppearanceMode, DensityTier};
+use platinum_core::ids::EnvironmentId;
+use platinum_core::keybindings::format_chord_macos;
 use platinum_core::parity::layer1_parity_inventory;
 use platinum_core::settings::SettingScope;
 use serde_json::json;
 
 use crate::controller::{
-    ActiveSurface, DesktopController, ThemePresetSpec, builtin_theme_presets, setting_display_name,
+    DesktopController, ThemePresetSpec, builtin_theme_presets, setting_display_name,
 };
+use crate::icons::{AppIcon, app_icon_name};
 
 /// Focused Settings & Appearance surface built with GPUI Kit `Settings`.
 ///
@@ -38,6 +42,11 @@ pub struct SettingsView {
     controller: Entity<DesktopController>,
     settings_state: Entity<SettingsState>,
     theme_json_input: Entity<TextareaState>,
+    kb_search_input: Entity<InputState>,
+    kb_chord_input: Entity<InputState>,
+    kb_editing_action: Option<String>,
+    kb_error: Option<String>,
+    conn_url_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -53,14 +62,30 @@ impl SettingsView {
                 .auto_grow(3, 6)
                 .placeholder("Paste theme JSON to import…")
         });
+        let kb_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter commands or shortcuts…"));
+        let kb_chord_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter chord (e.g. cmd-shift-p)"));
+        let conn_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.theorem.rs or http://127.0.0.1:8390")
+        });
         let ctrl_sub = cx.observe(&controller, |_, _, cx| cx.notify());
         let json_sub = cx.subscribe(&theme_json_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let kb_search_sub = cx.subscribe(&kb_search_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let kb_chord_sub = cx.subscribe(&kb_chord_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let state_sub = cx.observe(&settings_state, |_, _, cx| cx.notify());
 
         Self {
             controller,
             settings_state,
             theme_json_input,
-            _subscriptions: vec![ctrl_sub, json_sub],
+            kb_search_input,
+            kb_chord_input,
+            kb_editing_action: None,
+            kb_error: None,
+            conn_url_input,
+            _subscriptions: vec![ctrl_sub, json_sub, kb_search_sub, kb_chord_sub, state_sub],
         }
     }
 
@@ -132,8 +157,20 @@ impl SettingsView {
                 f.error_message
             )
         } else {
-            "Enter sends when not composing IME input; Shift+Enter inserts a newline.".to_string()
+            String::new()
         };
+        let icon_family_label = ctrl_read.icons.active_family_label();
+        let icon_attribution = ctrl_read.icons.attribution().to_string();
+        let kb_query = self.kb_search_input.read(cx).value().to_string();
+        let kb_entries = ctrl_read.keybindings.search(&kb_query);
+        let kb_conflicts = ctrl_read.keybindings.conflicts();
+        let kb_editing_action = self.kb_editing_action.clone();
+        let kb_error = self.kb_error.clone();
+        let kb_search_state = self.kb_search_input.clone();
+        let kb_chord_state = self.kb_chord_input.clone();
+        let conn_url_state = self.conn_url_input.clone();
+        let this_view = cx.entity();
+        let auth_state_label = format!("{:?}", ctrl_read.auth_state);
 
         vec![
             SettingPage::new("General")
@@ -385,10 +422,7 @@ impl SettingsView {
                                 }
                             }),
                         )
-                        .layout(Axis::Vertical)
-                        .description(
-                            "Click any swatch to preview live without disturbing drafts or running sessions, then Apply or Cancel.",
-                        ),
+                        .layout(Axis::Vertical),
                         SettingItem::new(
                             "Mode",
                             SettingField::dropdown(
@@ -416,8 +450,7 @@ impl SettingsView {
                                     }
                                 },
                             ),
-                        )
-                        .description("Follow macOS appearance or choose Light or Dark directly."),
+                        ),
                     ]),
                     SettingGroup::new().title("Typography & Spacing").items(vec![
                         SettingItem::new(
@@ -450,10 +483,9 @@ impl SettingsView {
                                     }
                                 },
                             ),
-                        )
-                        .description("Control spacing and corner radius."),
+                        ),
                         SettingItem::new(
-                            "Text Size",
+                            "Interface Font Size",
                             SettingField::dropdown(
                                 vec![
                                     ("13".into(), "13 px".into()),
@@ -482,8 +514,84 @@ impl SettingsView {
                                     }
                                 },
                             ),
-                        )
-                        .description("Base interface text scale."),
+                        ),
+                        SettingItem::new(
+                            "Code Font Size",
+                            SettingField::dropdown(
+                                vec![
+                                    ("12".into(), "12 px".into()),
+                                    ("13".into(), "13 px".into()),
+                                    ("14".into(), "14 px".into()),
+                                    ("15".into(), "15 px".into()),
+                                    ("16".into(), "16 px".into()),
+                                ],
+                                {
+                                    let c = ctrl_ref.clone();
+                                    move |cx: &App| {
+                                        SharedString::from(format!(
+                                            "{}",
+                                            c.read(cx).appearance.active().mono_font_size_px as i32
+                                        ))
+                                    }
+                                },
+                                {
+                                    let c = ctrl_ref.clone();
+                                    move |val: SharedString, cx: &mut App| {
+                                        if let Ok(size) = val.as_str().parse::<f32>() {
+                                            c.update(cx, |ctrl, cx| {
+                                                let _ = ctrl.set_code_font_size(size, None, cx);
+                                            });
+                                        }
+                                    }
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            "Terminal Font Size",
+                            SettingField::dropdown(
+                                vec![
+                                    ("11".into(), "11 px".into()),
+                                    ("12".into(), "12 px".into()),
+                                    ("13".into(), "13 px".into()),
+                                    ("14".into(), "14 px".into()),
+                                    ("15".into(), "15 px".into()),
+                                ],
+                                {
+                                    let c = ctrl_ref.clone();
+                                    move |cx: &App| {
+                                        SharedString::from(format!(
+                                            "{}",
+                                            c.read(cx).appearance.active().terminal_font_size_px
+                                                as i32
+                                        ))
+                                    }
+                                },
+                                {
+                                    let c = ctrl_ref.clone();
+                                    move |val: SharedString, cx: &mut App| {
+                                        if let Ok(size) = val.as_str().parse::<f32>() {
+                                            c.update(cx, |ctrl, cx| {
+                                                let _ = ctrl.set_terminal_font_size(size, None, cx);
+                                            });
+                                        }
+                                    }
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            "Icon Family",
+                            SettingField::render(move |_, _, cx| {
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(div().text_xs().font_medium().child(icon_family_label.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(icon_attribution.clone()),
+                                    )
+                            }),
+                        ),
                     ]),
                     SettingGroup::new().title("Custom Theme JSON").items(vec![
                         SettingItem::new(
@@ -570,6 +678,81 @@ impl SettingsView {
                 .icon(IconName::Server)
                 .groups(vec![
                     SettingGroup::new()
+                        .title("Sign In / Add Connection")
+                        .items(vec![
+                            SettingItem::new(
+                                "Connect Theorem Host",
+                                SettingField::render({
+                                    let c = ctrl_ref.clone();
+                                    let url_s = conn_url_state;
+                                    let auth_lbl = auth_state_label;
+                                    move |_, _, cx| {
+                                        let c_sign = c.clone();
+                                        let c_cancel = c.clone();
+                                        let url_click = url_s.clone();
+                                        v_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .child(Input::new(&url_s).small()),
+                                                    )
+                                                    .child(
+                                                        Button::new("platinum-settings-signin")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Sign in")
+                                                            .on_click(move |_, _, cx| {
+                                                                let origin = url_click
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if !origin.is_empty() {
+                                                                    let ts = std::time::SystemTime::now()
+                                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                                        .map_or(0, |d| d.as_millis());
+                                                                    let id = format!("remote-{ts}");
+                                                                    c_sign.update(cx, |ctrl, cx| {
+                                                                        ctrl.start_device_auth_flow(
+                                                                            EnvironmentId::new(id),
+                                                                            "Theorem Host",
+                                                                            origin,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("platinum-settings-signin-cancel")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(move |_, _, cx| {
+                                                                c_cancel.update(cx, |ctrl, cx| {
+                                                                    ctrl.cancel_device_auth_flow(cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("Auth status: {auth_lbl}")),
+                                            )
+                                    }
+                                }),
+                            )
+                            .layout(Axis::Vertical),
+                        ]),
+                    SettingGroup::new()
                         .title("Connected Environments")
                         .items(vec![
                             SettingItem::new(
@@ -637,7 +820,7 @@ impl SettingsView {
                             SettingItem::new(
                                 "Tracked Roots",
                                 SettingField::render({
-                                    let c = ctrl_ref;
+                                    let c = ctrl_ref.clone();
                                     move |_, _, cx| {
                                         let theme = cx.theme();
                                         v_flex()
@@ -721,43 +904,377 @@ impl SettingsView {
                         ]),
                 ]),
             SettingPage::new("Keybindings")
-                .icon(IconName::Keyboard)
+                .icon(app_icon_name(AppIcon::Keyboard))
                 .groups(vec![
                     SettingGroup::new()
                         .title("Shortcuts")
                         .items(vec![
                             SettingItem::new(
-                                "Keyboard Reference",
-                                SettingField::render(move |_, _, cx| {
-                                    let theme = cx.theme();
-                                    let bindings = [
-                                        ("⌘K", "Command Palette"),
-                                        ("⌘N", "New Thread"),
-                                        ("⌘L", "Focus Composer"),
-                                        ("⌘B", "Toggle Sidebar"),
-                                        ("⌘J", "Toggle Terminal"),
-                                        ("⌘D", "Toggle Code Review"),
-                                        ("⇧⌘E", "Devices & Runtimes"),
-                                        ("⌘,", "Settings"),
-                                        ("⇧⌘H", "Home"),
-                                        ("⇧⌘T", "Switch Light / Dark"),
-                                        ("Esc", "Close Overlay / Stop Run"),
-                                    ];
-                                    v_flex().w_full().gap_1().children(bindings.into_iter().map(
-                                        |(key, desc)| {
-                                            h_flex()
-                                                .py_1()
-                                                .justify_between()
-                                                .items_center()
-                                                .border_b_1()
-                                                .border_color(theme.border)
-                                                .child(div().text_xs().child(desc))
-                                                .child(Kbd::label(key))
-                                        },
-                                    ))
+                                "Editable Shortcuts",
+                                SettingField::render({
+                                    let c_kb = ctrl_ref.clone();
+                                    let v_kb = this_view;
+                                    move |_, _, cx| {
+                                        let theme = cx.theme();
+                                        let c_reset_all = c_kb.clone();
+                                        let v_reset_all = v_kb.clone();
+                                        v_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .child(Input::new(&kb_search_state).small()),
+                                                    )
+                                                    .child(
+                                                        Button::new("platinum-kb-reset-all")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Reset all")
+                                                            .on_click(move |_, _, cx| {
+                                                                c_reset_all.update(cx, |ctrl, cx| {
+                                                                    let _ = ctrl.reset_all_keybindings(cx);
+                                                                });
+                                                                v_reset_all.update(cx, |v, cx| {
+                                                                    v.kb_editing_action = None;
+                                                                    v.kb_error = None;
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(!kb_conflicts.is_empty(), |box_el| {
+                                                let summary = kb_conflicts
+                                                    .iter()
+                                                    .map(|cf| {
+                                                        format!(
+                                                            "{} ({})",
+                                                            format_chord_macos(&cf.chord),
+                                                            cf.action_ids.join(", ")
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · ");
+                                                box_el.child(Alert::warning(
+                                                    "platinum-kb-conflict-alert",
+                                                    format!("Shortcut conflict: {summary}"),
+                                                ))
+                                            })
+                                            .when_some(kb_error.clone(), |box_el, err| {
+                                                box_el.child(Alert::error("platinum-kb-err", err))
+                                            })
+                                            .children(kb_entries.iter().map(|entry| {
+                                                let is_editing = kb_editing_action.as_deref()
+                                                    == Some(entry.action_id.as_str());
+                                                let aid_edit = entry.action_id.clone();
+                                                let aid_save = entry.action_id.clone();
+                                                let aid_clear = entry.action_id.clone();
+                                                let aid_reset = entry.action_id.clone();
+                                                let current_chord_raw =
+                                                    entry.chord.clone().unwrap_or_default();
+                                                let v_start = v_kb.clone();
+                                                let v_save = v_kb.clone();
+                                                let c_save = c_kb.clone();
+                                                let c_clear = c_kb.clone();
+                                                let c_reset = c_kb.clone();
+                                                let chord_state_start = kb_chord_state.clone();
+                                                let chord_state_save = kb_chord_state.clone();
+                                                h_flex()
+                                                    .py_1p5()
+                                                    .gap_2()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_b_1()
+                                                    .border_color(theme.border)
+                                                    .child(
+                                                        v_flex()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_medium()
+                                                                    .child(entry.label.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(format!(
+                                                                        "{} · {}",
+                                                                        entry.category,
+                                                                        entry.context.label()
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(if is_editing {
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .w(rems(10.0))
+                                                                    .child(
+                                                                        Input::new(&kb_chord_state)
+                                                                            .small(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("kb-save-{aid_save}"),
+                                                                ))
+                                                                .primary()
+                                                                .xsmall()
+                                                                .label("Apply")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let raw = chord_state_save
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                    let res = c_save.update(
+                                                                        cx,
+                                                                        |ctrl, cx| {
+                                                                            ctrl.set_keybinding(
+                                                                                &aid_save,
+                                                                                &raw,
+                                                                                None,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    v_save.update(cx, |v, cx| {
+                                                                        match res {
+                                                                            Ok(()) => {
+                                                                                v.kb_editing_action =
+                                                                                    None;
+                                                                                v.kb_error = None;
+                                                                            }
+                                                                            Err(err) => {
+                                                                                v.kb_error = Some(
+                                                                                    err.to_string(),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .into_any_element()
+                                                    } else {
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(match entry.chord.as_deref() {
+                                                                Some(c) => Kbd::label(
+                                                                    format_chord_macos(c),
+                                                                )
+                                                                .into_any_element(),
+                                                                None => div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child("Unassigned")
+                                                                    .into_any_element(),
+                                                            })
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("kb-edit-{aid_edit}"),
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Edit")
+                                                                .on_click(move |_, window, cx| {
+                                                                    let val =
+                                                                        current_chord_raw.clone();
+                                                                    chord_state_start.update(
+                                                                        cx,
+                                                                        |st, cx| {
+                                                                            st.set_value(
+                                                                                val, window, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    let act = aid_edit.clone();
+                                                                    v_start.update(cx, |v, cx| {
+                                                                        v.kb_editing_action =
+                                                                            Some(act);
+                                                                        v.kb_error = None;
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("kb-clear-{aid_clear}"),
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Clear")
+                                                                .on_click(move |_, _, cx| {
+                                                                    c_clear.update(
+                                                                        cx,
+                                                                        |ctrl, cx| {
+                                                                            let _ = ctrl
+                                                                                .unassign_keybinding(
+                                                                                    &aid_clear, cx,
+                                                                                );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .when(entry.customized, |row| {
+                                                                row.child(
+                                                                    Button::new(
+                                                                        SharedString::from(
+                                                                            format!(
+                                                                                "kb-reset-{aid_reset}"
+                                                                            ),
+                                                                        ),
+                                                                    )
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("Reset")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        c_reset.update(
+                                                                            cx,
+                                                                            |ctrl, cx| {
+                                                                                let _ = ctrl
+                                                                                    .reset_keybinding(
+                                                                                        &aid_reset,
+                                                                                        cx,
+                                                                                    );
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                                )
+                                                            })
+                                                            .into_any_element()
+                                                    })
+                                            }))
+                                    }
                                 }),
                             )
                             .layout(Axis::Vertical),
+                        ]),
+                ]),
+            SettingPage::new("Notifications")
+                .icon(app_icon_name(AppIcon::Notifications))
+                .groups(vec![
+                    SettingGroup::new()
+                        .title("Desktop Notifications")
+                        .items(vec![
+                            SettingItem::new(
+                                "Enable native notifications",
+                                SettingField::switch(
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |cx: &App| {
+                                            c.read(cx)
+                                                .notifications
+                                                .preferences()
+                                                .os_notifications_enabled
+                                        }
+                                    },
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |val: bool, cx: &mut App| {
+                                            c.update(cx, |ctrl, cx| {
+                                                let mut prefs =
+                                                    ctrl.notifications.preferences().clone();
+                                                prefs.os_notifications_enabled = val;
+                                                ctrl.notifications.set_preferences(prefs);
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                )
+                                .default_value(true),
+                            ),
+                            SettingItem::new(
+                                "Completed background runs",
+                                SettingField::switch(
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |cx: &App| {
+                                            c.read(cx).notifications.preferences().notify_completed
+                                        }
+                                    },
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |val: bool, cx: &mut App| {
+                                            c.update(cx, |ctrl, cx| {
+                                                let mut prefs =
+                                                    ctrl.notifications.preferences().clone();
+                                                prefs.notify_completed = val;
+                                                ctrl.notifications.set_preferences(prefs);
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                )
+                                .default_value(true),
+                            ),
+                            SettingItem::new(
+                                "Questions & approval requests",
+                                SettingField::switch(
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |cx: &App| {
+                                            c.read(cx)
+                                                .notifications
+                                                .preferences()
+                                                .notify_needs_input
+                                        }
+                                    },
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |val: bool, cx: &mut App| {
+                                            c.update(cx, |ctrl, cx| {
+                                                let mut prefs =
+                                                    ctrl.notifications.preferences().clone();
+                                                prefs.notify_needs_input = val;
+                                                ctrl.notifications.set_preferences(prefs);
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                )
+                                .default_value(true),
+                            ),
+                            SettingItem::new(
+                                "Private notification text",
+                                SettingField::switch(
+                                    {
+                                        let c = ctrl_ref.clone();
+                                        move |cx: &App| {
+                                            c.read(cx).notifications.preferences().private_text
+                                        }
+                                    },
+                                    {
+                                        let c = ctrl_ref;
+                                        move |val: bool, cx: &mut App| {
+                                            c.update(cx, |ctrl, cx| {
+                                                let mut prefs =
+                                                    ctrl.notifications.preferences().clone();
+                                                prefs.private_text = val;
+                                                ctrl.notifications.set_preferences(prefs);
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                )
+                                .default_value(false),
+                            )
+                            .description(
+                                "Hide thread titles and message previews from macOS alert banners.",
+                            ),
                         ]),
                 ]),
             SettingPage::new("Diagnostics")
@@ -935,8 +1452,11 @@ impl Render for SettingsView {
         let active_env = ctrl.active_environment.clone();
         let active_project = ctrl.active_project.clone();
         let failed_writes: Vec<_> = ctrl.settings.failed_writes().values().cloned().collect();
+        // Scope switcher appears ONLY on scoped pages (`General` = page 0, `P3-06 #4`).
+        let current_page_ix = self.settings_state.read(cx).selected_index().page_ix;
+        let page_supports_scope = current_page_ix == 0;
+        let show_sub_strip = page_supports_scope || !failed_writes.is_empty();
 
-        let ctrl_back = self.controller.clone();
         let ctrl_scope_dev = self.controller.clone();
         let ctrl_scope_env = self.controller.clone();
         let ctrl_scope_proj = self.controller.clone();
@@ -951,47 +1471,26 @@ impl Render for SettingsView {
             .min_h_0()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(
-                // Focused Settings header: Back button + Scope selector + quiet unsaved-change pill
-                h_flex()
-                    .px_4()
-                    .py_2p5()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("platinum-settings-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::ArrowLeft)
-                                    .label("Back")
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_back.update(cx, |ctrl, cx| {
-                                            ctrl.active_surface = if ctrl.active_thread.is_some() {
-                                                ActiveSurface::Thread
-                                            } else {
-                                                ActiveSurface::Home
-                                            };
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(div().text_sm().font_semibold().child("Settings"))
-                            .when_some(failed_writes.first().cloned(), |row, failed| {
-                                // Compact localized unsaved-change pill instead of giant red banner!
+            .when(show_sub_strip, |el| {
+                // Contextual scope & unsaved-write sub-strip (Back + Settings live once in TitleBar)
+                el.child(
+                    h_flex()
+                        .px_4()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(h_flex().gap_2().items_center().when_some(
+                            failed_writes.first().cloned(),
+                            |row, failed| {
                                 let ctrl_retry = self.controller.clone();
                                 let target_scope = failed.scope.clone();
                                 let friendly_name = setting_display_name(&failed.key).to_string();
                                 row.child(
                                     h_flex()
                                         .id("platinum-settings-failed-banner-0")
-                                        .ml_2()
                                         .px_2p5()
                                         .py_1()
                                         .gap_2()
@@ -1020,82 +1519,92 @@ impl Render for SettingsView {
                                                 }),
                                         ),
                                 )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .mr_1()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Saving to:"),
-                            )
-                            .child(
-                                Button::new("platinum-scope-device")
-                                    .xsmall()
-                                    .label("This device")
-                                    .when(matches!(scope, SettingScope::Device), |b| b.primary())
-                                    .when(!matches!(scope, SettingScope::Device), |b| b.outline())
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_scope_dev.update(cx, |ctrl, cx| {
-                                            ctrl.set_settings_scope(SettingScope::Device, cx);
-                                        });
-                                    }),
-                            )
-                            .when_some(env_for_btn, |el, env_id| {
-                                let is_env_scope =
-                                    matches!(scope, SettingScope::Environment { .. });
-                                el.child(
-                                    Button::new("platinum-scope-environment")
-                                        .xsmall()
-                                        .label("Environment")
-                                        .when(is_env_scope, |b| b.primary())
-                                        .when(!is_env_scope, |b| b.outline())
-                                        .on_click(move |_, _, cx| {
-                                            let eid = env_id.clone();
-                                            ctrl_scope_env.update(cx, |ctrl, cx| {
-                                                ctrl.set_settings_scope(
-                                                    SettingScope::Environment {
-                                                        environment_id: eid,
-                                                    },
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                            })
-                            .when_some(
-                                env_for_proj_btn.zip(proj_for_btn),
-                                |el, (env_id, project_id)| {
-                                    let is_proj_scope =
-                                        matches!(scope, SettingScope::Project { .. });
-                                    el.child(
-                                        Button::new("platinum-scope-project")
+                            },
+                        ))
+                        .when(page_supports_scope, |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .mr_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Scope:"),
+                                    )
+                                    .child(
+                                        Button::new("platinum-scope-device")
                                             .xsmall()
-                                            .label("Project")
-                                            .when(is_proj_scope, |b| b.primary())
-                                            .when(!is_proj_scope, |b| b.outline())
+                                            .label("This device")
+                                            .when(matches!(scope, SettingScope::Device), |b| {
+                                                b.primary()
+                                            })
+                                            .when(!matches!(scope, SettingScope::Device), |b| {
+                                                b.outline()
+                                            })
                                             .on_click(move |_, _, cx| {
-                                                let (eid, pid) =
-                                                    (env_id.clone(), project_id.clone());
-                                                ctrl_scope_proj.update(cx, |ctrl, cx| {
+                                                ctrl_scope_dev.update(cx, |ctrl, cx| {
                                                     ctrl.set_settings_scope(
-                                                        SettingScope::Project {
-                                                            environment_id: eid,
-                                                            project_id: pid,
-                                                        },
+                                                        SettingScope::Device,
                                                         cx,
                                                     );
                                                 });
                                             }),
                                     )
-                                },
-                            ),
-                    ),
-            )
+                                    .when_some(env_for_btn, |el, env_id| {
+                                        let is_env_scope =
+                                            matches!(scope, SettingScope::Environment { .. });
+                                        el.child(
+                                            Button::new("platinum-scope-environment")
+                                                .xsmall()
+                                                .label("Environment")
+                                                .when(is_env_scope, |b| b.primary())
+                                                .when(!is_env_scope, |b| b.outline())
+                                                .on_click(move |_, _, cx| {
+                                                    let eid = env_id.clone();
+                                                    ctrl_scope_env.update(cx, |ctrl, cx| {
+                                                        ctrl.set_settings_scope(
+                                                            SettingScope::Environment {
+                                                                environment_id: eid,
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .when_some(
+                                        env_for_proj_btn.zip(proj_for_btn),
+                                        |el, (env_id, project_id)| {
+                                            let is_proj_scope =
+                                                matches!(scope, SettingScope::Project { .. });
+                                            el.child(
+                                                Button::new("platinum-scope-project")
+                                                    .xsmall()
+                                                    .label("Project")
+                                                    .when(is_proj_scope, |b| b.primary())
+                                                    .when(!is_proj_scope, |b| b.outline())
+                                                    .on_click(move |_, _, cx| {
+                                                        let (eid, pid) =
+                                                            (env_id.clone(), project_id.clone());
+                                                        ctrl_scope_proj.update(cx, |ctrl, cx| {
+                                                            ctrl.set_settings_scope(
+                                                                SettingScope::Project {
+                                                                    environment_id: eid,
+                                                                    project_id: pid,
+                                                                },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        },
+                                    ),
+                            )
+                        }),
+                )
+            })
             .child(
                 div().flex_1().min_h_0().child(
                     Settings::new("platinum-settings-shell")

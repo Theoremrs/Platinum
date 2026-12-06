@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use platinum_core::ids::EnvironmentId;
-use platinum_desktop::actions::bind_keys_and_menus;
+use platinum_desktop::actions::{bind_keys_and_menus, bind_keys_from_store};
 use platinum_desktop::{DesktopController, DesktopLaunchConfig, WorkbenchView};
 use tracing_subscriber::EnvFilter;
 
@@ -73,6 +74,8 @@ fn main() {
             let controller = cx.new(|_| {
                 DesktopController::load(launch.clone()).expect("load platinum desktop stores")
             });
+            let kb_store = controller.read(cx).keybindings.clone();
+            bind_keys_from_store(cx, &kb_store);
 
             if let Some(url) = theorem_url.clone() {
                 controller.update(cx, |ctrl, cx| {
@@ -86,10 +89,17 @@ fn main() {
                 });
             }
 
-            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            // Integrate native macOS traffic lights, dragging, double-click zoom, and
+            // fullscreen directly into the single contextual GPUI Kit TitleBar (`P3-01`, `GP-TITLE`)
+            // while keeping the OS window title "Platinum" for Mission Control & VoiceOver.
+            let mut titlebar = TitleBar::title_bar_options();
+            titlebar.title = Some("Platinum".into());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..WindowOptions::default()
+                window_min_size: Some(size(px(880.0), px(560.0))),
+                titlebar: Some(titlebar),
+                ..TitleBar::window_options()
             };
 
             let ctrl_for_window = controller.clone();

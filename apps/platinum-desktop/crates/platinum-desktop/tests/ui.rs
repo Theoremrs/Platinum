@@ -287,7 +287,8 @@ fn scoped_settings_failure_retains_target_scope_across_switch_and_retries_origin
 
     cx.update_window(window_handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("platinum-home-open-settings", cx);
+        // Pass 3 P3-01 §1.1: redundant Settings button removed from Home; open via quiet toolbar icon.
+        window.click("platinum-tb-settings", cx);
         assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
 
         controller.update(cx, |ctrl, cx| {
@@ -969,6 +970,131 @@ fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_
                 ..
             }
         ));
+    });
+
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn pass3_checkpoint_a_permission_mode_lifecycle_find_and_queued_draft_isolation(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::drafts::ExecutionPermissionMode;
+    use platinum_core::stream::ThreadLifecycleState;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "tok-p3a",
+        LocalProviderMode::FixedReply("Réponse vérifiée avec café.".to_string()),
+    );
+
+    let (t1, t2) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p3a".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let t1 = ctrl
+                .create_thread(Some("Mode & History Thread".to_string()), cx)
+                .expect("t1");
+            let t2 = ctrl
+                .create_thread(Some("Isolated Second Thread".to_string()), cx)
+                .expect("t2");
+            ctrl.select_thread(t1.clone(), cx);
+            ctrl.set_thread_permission_mode(&t1, ExecutionPermissionMode::AutoAcceptEdits, cx);
+            (t1, t2)
+        })
+    });
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.send_prompt_for_thread(&t1, Some("Inspect café metrics".to_string()), cx)
+                .expect("send t1");
+        });
+    });
+
+    let owner_t1 = server.read_owner_state(Some(t1.thread_id.as_str()));
+    assert_eq!(
+        owner_t1
+            .admitted_permission_modes
+            .last()
+            .map(|(_, m)| m.as_str()),
+        Some("auto_accept_edits"),
+        "Theorem owner must observe admitted permission mode for t1"
+    );
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        controller.update(cx, |ctrl, cx| {
+            assert_eq!(
+                ctrl.catalog.thread(&t2).expect("t2").permission_mode,
+                ExecutionPermissionMode::Supervised
+            );
+            ctrl.set_thread_settled(&t1, true, cx).expect("settle");
+            assert_eq!(
+                ctrl.catalog.thread(&t1).expect("t1").lifecycle,
+                ThreadLifecycleState::Settled
+            );
+            assert_eq!(ctrl.catalog.search_threads("cafe").len(), 1);
+            ctrl.set_thread_settled(&t1, false, cx).expect("reactivate");
+
+            ctrl.toggle_thread_find(cx);
+            ctrl.set_thread_find_query("reponse verifiee".to_string(), cx);
+            assert_eq!(ctrl.active_thread_find_matches().len(), 1);
+
+            ctrl.drafts.set_text(&t1, "draft kept intact");
+            let qid = ctrl
+                .enqueue_active_draft(&t1, Some("queued step".to_string()), cx)
+                .expect("enqueue");
+            ctrl.drafts.set_text(&t1, "new active draft");
+            assert!(ctrl.edit_queued_prompt(&t1, &qid, "queued step edited", cx));
+            assert_eq!(
+                ctrl.drafts.draft(&t1).expect("draft").text,
+                "new active draft"
+            );
+            assert_eq!(
+                ctrl.drafts.queued_prompts(&t1)[0].text,
+                "queued step edited"
+            );
+            assert!(ctrl.remove_queued_prompt(&t1, &qid, cx));
+            assert_eq!(
+                ctrl.drafts.draft(&t1).expect("draft").text,
+                "new active draft"
+            );
+
+            ctrl.set_thread_archived(&t1, true, cx).expect("archive");
+            let err = ctrl
+                .send_prompt_for_thread(&t1, Some("blocked while archived".to_string()), cx)
+                .expect_err("archived thread must reject send");
+            assert!(err.to_string().contains("archived"));
+            ctrl.set_thread_archived(&t1, false, cx).expect("restore");
+        });
+        window.render_frame(cx);
+
+        window.click("platinum-tb-devices", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
+        window.click("platinum-tb-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
+        window.click("platinum-tb-back", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Thread);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.send_prompt_for_thread(&t1, Some("restored send works".to_string()), cx)
+                .expect("restored send succeeds");
+        });
     });
 
     server.shutdown();

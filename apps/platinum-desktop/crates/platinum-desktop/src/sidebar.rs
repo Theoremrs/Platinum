@@ -1,24 +1,26 @@
 use std::collections::BTreeMap;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use platinum_core::stream::{RunPhase, ThreadRecord};
+use platinum_core::stream::{RunPhase, ThreadLifecycleState, ThreadRecord, fold_search_text};
 
+use crate::actions::{NewThread, OpenDevices, OpenHome, OpenSettings, ToggleFilesPanel};
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::icons::{AppIcon, app_icon, app_icon_name};
 
-/// Work-first resizable left sidebar organized around the work the user recognizes:
-/// - Cross-project "Needs Attention / Working" shelf
-/// - Projects containing their multi-repository roots and associated threads
-/// - Quiet execution-location metadata on threads (instead of an environment inventory wall)
-/// - Focused bottom rail: Home, Devices & Runtimes, Settings (Terminal & Git live in TitleBar)
+/// Work-first resizable left sidebar (`P3-01`, `P3-04`):
+/// - No redundant brand strip (window identity belongs to the native app/titlebar).
+/// - Single primary active-thread highlight in the project tree (Attention shelf renders
+///   compact alias pills without creating a competing second selected row).
+/// - Settled history remains searchable and toggleable distinctly from Archived threads.
+/// - Compact consistent icon utility footer with tooltips, shortcuts, and accessible labels.
 pub struct SidebarView {
     controller: Entity<DesktopController>,
     search_input: Entity<InputState>,
@@ -58,9 +60,12 @@ impl Render for SidebarView {
         let ctrl = self.controller.read(cx);
         let active_thread = ctrl.active_thread.clone();
         let active_surface = ctrl.active_surface;
-        let query = ctrl.sidebar_search.to_lowercase();
+        let query = ctrl.sidebar_search.trim().to_string();
+        let folded_query = fold_search_text(&query);
         let show_archived = ctrl.show_archived;
+        let show_settled = ctrl.show_settled;
         let diff_open = ctrl.diff_panel_open;
+        let files_open = ctrl.files_panel_open;
         let multi_env = ctrl.environments.len() > 1;
 
         let env_labels: BTreeMap<String, String> = ctrl
@@ -82,16 +87,26 @@ impl Render for SidebarView {
             .collect();
 
         let mut attention_threads = Vec::new();
+        let mut settled_threads = Vec::new();
         let mut archived_threads = Vec::new();
         let mut project_threads: BTreeMap<String, Vec<ThreadRecord>> = BTreeMap::new();
         let mut ungrouped_threads = Vec::new();
 
         for thread in ctrl.catalog.all_threads() {
-            if !query.is_empty() && !thread.title.to_lowercase().contains(&query) {
+            // Search includes older/settled history and message body text with diacritic folding (`P3-AT-10`).
+            if !folded_query.is_empty() {
+                let title_hit = fold_search_text(&thread.title).contains(&folded_query);
+                let msg_hit = !thread.find_matches(&query).is_empty();
+                if !title_hit && !msg_hit {
+                    continue;
+                }
+            }
+            if thread.archived || thread.lifecycle == ThreadLifecycleState::Archived {
+                archived_threads.push(thread.clone());
                 continue;
             }
-            if thread.archived {
-                archived_threads.push(thread.clone());
+            if thread.lifecycle == ThreadLifecycleState::Settled && folded_query.is_empty() {
+                settled_threads.push(thread.clone());
                 continue;
             }
             if thread.run_phase.is_active() || thread.run_phase == RunPhase::WaitingForUser {
@@ -114,8 +129,10 @@ impl Render for SidebarView {
         let controller_new = self.controller.clone();
         let controller_home = self.controller.clone();
         let controller_devices = self.controller.clone();
+        let controller_files = self.controller.clone();
         let controller_settings = self.controller.clone();
         let controller_arch_toggle = self.controller.clone();
+        let controller_settled_toggle = self.controller.clone();
 
         v_flex()
             .id("platinum-sidebar")
@@ -127,61 +144,55 @@ impl Render for SidebarView {
             .border_color(theme.sidebar_border)
             .text_color(theme.sidebar_foreground)
             .child(
-                // Clean brand header with single primary "+ New" thread trigger
+                // Compact top filter + icon-only New Thread / Archive controls (no duplicate brand bar)
                 h_flex()
-                    .px_3()
-                    .py_2p5()
-                    .gap_2()
+                    .px_2p5()
+                    .py_2()
+                    .gap_1p5()
                     .items_center()
-                    .justify_between()
                     .border_b_1()
                     .border_color(theme.sidebar_border)
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::Sparkles).small())
-                            .child(div().text_sm().font_semibold().child("Platinum")),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.search_input).small().cleanable(true)),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                Button::new("platinum-toggle-archived")
-                                    .xsmall()
-                                    .icon(IconName::Archive)
-                                    .when(show_archived, |b| b.secondary())
-                                    .when(!show_archived, |b| b.ghost())
-                                    .on_click(move |_, _, cx| {
-                                        controller_arch_toggle.update(cx, |ctrl, cx| {
-                                            ctrl.show_archived = !ctrl.show_archived;
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("platinum-new-thread")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .label("New")
-                                    .on_click(move |_, _window, cx| {
-                                        controller_new.update(cx, |ctrl, cx| {
-                                            if let Err(err) = ctrl.create_thread(None, cx) {
-                                                ctrl.last_error = Some(err.to_string());
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            ),
+                        Button::new("platinum-toggle-archived")
+                            .small()
+                            .icon(app_icon_name(AppIcon::Archive))
+                            .when(show_archived, |b| b.secondary())
+                            .when(!show_archived, |b| b.ghost())
+                            .accessibility_label("Toggle archived threads")
+                            .tooltip(if show_archived {
+                                "Hide archived threads"
+                            } else {
+                                "Show archived threads"
+                            })
+                            .on_click(move |_, _, cx| {
+                                controller_arch_toggle.update(cx, |ctrl, cx| {
+                                    ctrl.show_archived = !ctrl.show_archived;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("platinum-new-thread")
+                            .primary()
+                            .small()
+                            .icon(app_icon_name(AppIcon::NewThread))
+                            .accessibility_label("New Thread")
+                            .tooltip_with_action("New Thread", &NewThread, None)
+                            .on_click(move |_, _window, cx| {
+                                controller_new.update(cx, |ctrl, cx| {
+                                    if let Err(err) = ctrl.create_thread(None, cx) {
+                                        ctrl.last_error = Some(err.to_string());
+                                        cx.notify();
+                                    }
+                                });
+                            }),
                     ),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .child(Input::new(&self.search_input).small().cleanable(true)),
             )
             .child(
                 v_flex()
@@ -190,18 +201,67 @@ impl Render for SidebarView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_2()
-                    .py_1()
-                    .gap_3p5()
+                    .py_2()
+                    .gap_3()
                     .when(!attention_threads.is_empty(), |el| {
-                        el.child(render_thread_shelf(
-                            "WORKING & ATTENTION",
-                            &attention_threads,
-                            active_thread.as_ref(),
-                            &env_labels,
-                            multi_env,
-                            &self.controller,
-                            cx,
-                        ))
+                        // Compact alias shelf: never duplicates the primary `list_active` highlight
+                        // so only one row in the sidebar reads as selected (`P3-01 #6`, `P3-04 #3`).
+                        el.child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.muted_foreground)
+                                        .child("ACTIVE"),
+                                )
+                                .child(h_flex().px_1().gap_1().flex_wrap().children(
+                                    attention_threads.into_iter().map(|thread| {
+                                        let ctrl_sel = self.controller.clone();
+                                        let key = thread.key.clone();
+                                        let waiting = thread.run_phase == RunPhase::WaitingForUser;
+                                        let dot_color =
+                                            if waiting { theme.warning } else { theme.info };
+                                        Button::new(SharedString::from(format!(
+                                            "attention-alias-{}",
+                                            thread.key.thread_id.as_str()
+                                        )))
+                                        .xsmall()
+                                        .outline()
+                                        .tooltip(format!(
+                                            "{} — {}",
+                                            thread.title,
+                                            if waiting { "Needs input" } else { "Working" }
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            let k = key.clone();
+                                            ctrl_sel.update(cx, |ctrl, cx| {
+                                                ctrl.select_thread(k, cx);
+                                            });
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .max_w(px(140.0))
+                                                        .truncate()
+                                                        .child(thread.title),
+                                                ),
+                                        )
+                                    }),
+                                )),
+                        )
                     })
                     .when(has_projects, |el| {
                         el.children(projects.into_iter().map(|proj| {
@@ -235,7 +295,7 @@ impl Render for SidebarView {
                                             .min_w_0()
                                             .gap_1p5()
                                             .items_center()
-                                            .child(Icon::new(IconName::Folder).xsmall())
+                                            .child(app_icon(AppIcon::Folder).xsmall())
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -265,7 +325,7 @@ impl Render for SidebarView {
                                                     repo.repository_id.as_str()
                                                 )))
                                                 .xsmall()
-                                                .icon(IconName::GitBranch)
+                                                .icon(app_icon_name(AppIcon::GitBranch))
                                                 .label(label)
                                                 .when(is_sel, |b| b.secondary())
                                                 .when(!is_sel, |b| b.ghost())
@@ -304,6 +364,43 @@ impl Render for SidebarView {
                             cx,
                         ))
                     })
+                    .when(!settled_threads.is_empty(), |el| {
+                        el.child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("platinum-toggle-settled")
+                                        .w_full()
+                                        .justify_start()
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(app_icon_name(if show_settled {
+                                            AppIcon::ChevronDown
+                                        } else {
+                                            AppIcon::ChevronRight
+                                        }))
+                                        .label(format!("Settled ({})", settled_threads.len()))
+                                        .on_click(move |_, _, cx| {
+                                            controller_settled_toggle.update(cx, |ctrl, cx| {
+                                                ctrl.show_settled = !ctrl.show_settled;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .when(show_settled, |sec| {
+                                    sec.children(settled_threads.iter().map(|thread| {
+                                        render_thread_row(
+                                            thread,
+                                            active_thread.as_ref(),
+                                            &env_labels,
+                                            multi_env,
+                                            &self.controller,
+                                            cx,
+                                        )
+                                    }))
+                                }),
+                        )
+                    })
                     .when(!has_projects && ungrouped_threads.is_empty(), |el| {
                         el.child(
                             div()
@@ -311,7 +408,7 @@ impl Render for SidebarView {
                                 .py_2()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("No threads yet. Start one with New."),
+                                .child("No threads yet."),
                         )
                     })
                     .when(show_archived && !archived_threads.is_empty(), |el| {
@@ -327,19 +424,21 @@ impl Render for SidebarView {
                     }),
             )
             .child(
-                // Focused bottom navigation: Home, Devices & Runtimes, Settings
-                v_flex()
-                    .p_2()
-                    .gap_0p5()
+                // Compact consistent icon utility footer row (`P3-01 #3`)
+                h_flex()
+                    .px_2()
+                    .py_1p5()
+                    .gap_1()
+                    .items_center()
+                    .justify_around()
                     .border_t_1()
                     .border_color(theme.sidebar_border)
                     .child(
                         Button::new("platinum-nav-home")
-                            .w_full()
-                            .justify_start()
-                            .xsmall()
-                            .icon(IconName::House)
-                            .label("Home")
+                            .small()
+                            .icon(app_icon_name(AppIcon::Home))
+                            .accessibility_label("Home")
+                            .tooltip_with_action("Home", &OpenHome, None)
                             .when(active_surface == ActiveSurface::Home, |b| b.secondary())
                             .when(active_surface != ActiveSurface::Home, |b| b.ghost())
                             .on_click(move |_, _, cx| {
@@ -350,16 +449,34 @@ impl Render for SidebarView {
                             }),
                     )
                     .child(
+                        Button::new("platinum-nav-files")
+                            .small()
+                            .icon(app_icon_name(AppIcon::Files))
+                            .accessibility_label("Files & Editor")
+                            .tooltip_with_action("Files & Editor", &ToggleFilesPanel, None)
+                            .when(files_open, |b| b.secondary())
+                            .when(!files_open, |b| b.ghost())
+                            .on_click(move |_, _, cx| {
+                                controller_files.update(cx, |ctrl, cx| {
+                                    ctrl.files_panel_open = !ctrl.files_panel_open;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
                         Button::new("platinum-nav-devices")
-                            .w_full()
-                            .justify_start()
-                            .xsmall()
-                            .icon(IconName::Server)
-                            .label(if device_count > 0 {
-                                format!("Devices & Runtimes ({device_count})")
-                            } else {
-                                "Devices & Runtimes".to_string()
-                            })
+                            .small()
+                            .icon(app_icon_name(AppIcon::Devices))
+                            .accessibility_label("Devices & Runtimes")
+                            .tooltip_with_action(
+                                if device_count > 0 {
+                                    format!("Devices & Runtimes ({device_count})")
+                                } else {
+                                    "Devices & Runtimes".to_string()
+                                },
+                                &OpenDevices,
+                                None,
+                            )
                             .when(active_surface == ActiveSurface::Devices, |b| b.secondary())
                             .when(active_surface != ActiveSurface::Devices, |b| b.ghost())
                             .on_click(move |_, _, cx| {
@@ -370,11 +487,10 @@ impl Render for SidebarView {
                     )
                     .child(
                         Button::new("platinum-nav-settings")
-                            .w_full()
-                            .justify_start()
-                            .xsmall()
-                            .icon(IconName::Settings)
-                            .label("Settings")
+                            .small()
+                            .icon(app_icon_name(AppIcon::Settings))
+                            .accessibility_label("Settings")
+                            .tooltip_with_action("Settings", &OpenSettings, None)
                             .when(active_surface == ActiveSurface::Settings, |b| b.secondary())
                             .when(active_surface != ActiveSurface::Settings, |b| b.ghost())
                             .on_click(move |_, _, cx| {
@@ -475,14 +591,9 @@ fn render_thread_row(
                         .min_w_0()
                         .gap_1p5()
                         .items_center()
-                        .child(
-                            Icon::new(if thread.pinned {
-                                IconName::Pin
-                            } else {
-                                IconName::MessageSquare
-                            })
-                            .xsmall(),
-                        )
+                        .when(thread.pinned, |row| {
+                            row.child(app_icon(AppIcon::Pin).xsmall())
+                        })
                         .child(
                             div()
                                 .text_xs()
@@ -494,7 +605,6 @@ fn render_thread_row(
                 .when(show_env_meta, |col| {
                     col.child(
                         div()
-                            .pl_4()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .truncate()
