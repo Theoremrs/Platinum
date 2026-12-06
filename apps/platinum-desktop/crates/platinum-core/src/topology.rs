@@ -586,9 +586,8 @@ pub fn compute_spatial_layout(
     layout: &TopologyLayoutState,
 ) -> BTreeMap<ResourceNodeId, NodeGeometry> {
     let mut tier0_client = Vec::new();
-    let mut tier1_hosts = Vec::new();
-    let mut tier2_runtimes = Vec::new();
-    let mut tier3_state = Vec::new();
+    let mut tier1_envs = Vec::new();
+    let mut tier2_cloud = Vec::new();
 
     for node in &graph.nodes {
         match &node.kind {
@@ -599,32 +598,27 @@ pub fn compute_spatial_layout(
             RuntimeNodeKind::PersonalComputer {
                 is_this_device: false,
                 ..
-            } => tier1_hosts.push(node),
-            RuntimeNodeKind::AgentEdge { .. }
-            | RuntimeNodeKind::FlyMachine { .. }
-            | RuntimeNodeKind::SpriteEnvironment { .. } => tier2_runtimes.push(node),
-            RuntimeNodeKind::CloudflareDurableObject { .. } | RuntimeNodeKind::Unknown { .. } => {
-                tier3_state.push(node)
             }
+            | RuntimeNodeKind::AgentEdge { .. } => tier1_envs.push(node),
+            RuntimeNodeKind::FlyMachine { .. }
+            | RuntimeNodeKind::SpriteEnvironment { .. }
+            | RuntimeNodeKind::CloudflareDurableObject { .. }
+            | RuntimeNodeKind::Unknown { .. } => tier2_cloud.push(node),
         }
     }
 
-    // If there are no paired personal computers, promote AgentEdge / FlyMachines cleanly into column 1
-    // so the graph stays compact like T3's Environments Map.
-    let col_x = if tier1_hosts.is_empty() {
-        [44.0_f32, 390.0, 390.0, 690.0]
-    } else {
-        [44.0_f32, 390.0, 690.0, 980.0]
-    };
+    // 3 spacious columns matching T3's Environments Map so curved bezier route pills sit
+    // cleanly in open dot-grid corridors with legible ~75-95% auto-fit scale.
+    let col_x = [36.0_f32, 370.0, 745.0];
 
     let mut boxes = BTreeMap::new();
     let max_rows_per_subcol: usize = 8;
-    let row_pitch = 96.0_f32;
+    let row_pitch = 108.0_f32;
     let subcol_pitch = 260.0_f32;
 
     let mut place_tier = |nodes: &[&RuntimeNode], base_x: f32, is_pill: bool| {
-        let w = if is_pill { 156.0 } else { 224.0 };
-        let h = if is_pill { 48.0 } else { 68.0 };
+        let w = if is_pill { 156.0 } else { 220.0 };
+        let h = if is_pill { 48.0 } else { 70.0 };
         for (ix, node) in nodes.iter().enumerate() {
             let subcol = ix / max_rows_per_subcol;
             let row = ix % max_rows_per_subcol;
@@ -650,9 +644,8 @@ pub fn compute_spatial_layout(
         }
     };
 
-    place_tier(&tier1_hosts, col_x[1], false);
-    place_tier(&tier2_runtimes, col_x[2], false);
-    place_tier(&tier3_state, col_x[3], false);
+    place_tier(&tier1_envs, col_x[1], false);
+    place_tier(&tier2_cloud, col_x[2], false);
 
     // Vertically center `This device` pill against the bounding span of placed right-hand nodes.
     let (min_y, max_y) = boxes

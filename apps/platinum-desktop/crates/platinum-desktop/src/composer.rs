@@ -770,33 +770,35 @@ impl Render for ComposerView {
                                                 .show_when_unsupported(true),
                                         )
                                     })
-                                    .child(
-                                        Button::new("platinum-voice-btn")
-                                            .small()
-                                            .icon(app_icon_name(AppIcon::Microphone))
-                                            .accessibility_label(if voice_active {
-                                                "Cancel voice capture"
-                                            } else {
-                                                "Start voice capture"
-                                            })
-                                            .tooltip(if voice_active {
-                                                "Cancel voice capture"
-                                            } else {
-                                                "Dictate into this draft"
-                                            })
-                                            .when(voice_active, |b| b.danger())
-                                            .when(!voice_active, |b| b.ghost())
-                                            .on_click(move |_, _, cx| {
-                                                let target = thread_for_voice.clone();
-                                                ctrl_voice.update(cx, |ctrl, cx| {
-                                                    if ctrl.active_voice_capture_id.is_some() {
-                                                        ctrl.cancel_voice_capture(cx);
-                                                    } else if let Some(key) = target {
-                                                        ctrl.start_voice_capture(&key, cx);
-                                                    }
-                                                });
-                                            }),
-                                    )
+                                    .when(!self.speech.read(cx).has_recognizer(), |el| {
+                                        el.child(
+                                            Button::new("platinum-voice-btn")
+                                                .small()
+                                                .icon(app_icon_name(AppIcon::Microphone))
+                                                .accessibility_label(if voice_active {
+                                                    "Cancel voice capture"
+                                                } else {
+                                                    "Start voice capture"
+                                                })
+                                                .tooltip(if voice_active {
+                                                    "Cancel voice capture"
+                                                } else {
+                                                    "Dictate into this draft"
+                                                })
+                                                .when(voice_active, |b| b.danger())
+                                                .when(!voice_active, |b| b.ghost())
+                                                .on_click(move |_, _, cx| {
+                                                    let target = thread_for_voice.clone();
+                                                    ctrl_voice.update(cx, |ctrl, cx| {
+                                                        if ctrl.active_voice_capture_id.is_some() {
+                                                            ctrl.cancel_voice_capture(cx);
+                                                        } else if let Some(key) = target {
+                                                            ctrl.start_voice_capture(&key, cx);
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                    })
                                     .when(is_streaming && has_draft_text && !is_archived, |el| {
                                         el.child(
                                             Button::new("platinum-queue-btn")

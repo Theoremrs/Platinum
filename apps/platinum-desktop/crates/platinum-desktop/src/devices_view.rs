@@ -507,22 +507,50 @@ fn render_accessible_list(
                 let is_sel = selected_edge_id == Some(edge.id.as_str());
                 let eid = edge.id.clone();
                 let c = controller.clone();
-                Button::new(SharedString::from(format!("topo-list-edge-{}", edge.id)))
+                let from_label = nodes
+                    .iter()
+                    .find(|n| n.id == edge.from)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| edge.from.as_str().to_string());
+                let to_label = nodes
+                    .iter()
+                    .find(|n| n.id == edge.to)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| edge.to.as_str().to_string());
+                h_flex()
+                    .id(SharedString::from(format!("topo-list-edge-{}", edge.id)))
                     .w_full()
-                    .justify_start()
-                    .xsmall()
-                    .when(is_sel, |b| b.secondary())
-                    .when(!is_sel, |b| b.ghost())
-                    .label(format!(
-                        "{} → {} ({})",
-                        edge.from.as_str(),
-                        edge.to.as_str(),
-                        edge.kind.short_label()
-                    ))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if is_sel { theme.primary } else { theme.border })
+                    .bg(if is_sel {
+                        theme.list_active
+                    } else {
+                        theme.background
+                    })
+                    .hover(|s| s.bg(theme.list_hover))
+                    .cursor_pointer()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .on_click(move |_, _, cx| {
                         let id = eid.clone();
                         c.update(cx, |ctrl, cx| ctrl.select_topology_edge(Some(id), cx));
                     })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .child(format!("{from_label} → {to_label}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(edge.kind.short_label()),
+                    )
             }))
         })
 }

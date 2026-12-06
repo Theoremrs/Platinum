@@ -19,7 +19,8 @@ use gpui_kit::{
     AppContext as _, Bounds, HeadlessAppContext, WindowBounds, WindowOptions, px, size,
 };
 use platinum_core::appearance::AppearanceMode;
-use platinum_core::drafts::DraftAttachment;
+use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
+use platinum_core::file_context::{FileContextMode, FileRootDomain};
 use platinum_core::ids::{EnvironmentId, MessageId, PartId, RequestId, RunId};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
@@ -27,7 +28,7 @@ use platinum_core::stream::{MessagePart, MessageRole, RunPhase, ThreadMessage, U
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
     RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
-    TransportRoute,
+    TopologyViewMode, TransportRoute, WorldPoint,
 };
 use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
@@ -45,7 +46,7 @@ fn main() {
 
     capture_all(&out_dir);
     println!(
-        "Captured all Platinum Desktop Pass-2 Metal screenshots to {}",
+        "Captured all Platinum Desktop Pass-3 Metal screenshots to {}",
         out_dir.display()
     );
 }
@@ -563,6 +564,12 @@ fn capture_all(out_dir: &Path) {
                 DraftAttachment::simple("att-1", "stream_projector.rs", "text/x-rust", 1842),
                 cx,
             );
+            ctrl.set_thread_permission_mode(&t1, ExecutionPermissionMode::AutoAcceptEdits, cx);
+            let _ = ctrl.enqueue_active_draft(
+                &t1,
+                Some("Run cargo clippy --workspace --locked after committing.".to_string()),
+                cx,
+            );
             ctrl.drafts.set_text(
                 &t1,
                 "Looks clean — commit the reconnect fix and run the build on Mac mini.",
@@ -577,30 +584,84 @@ fn capture_all(out_dir: &Path) {
 
     cx.update(|cx| seed_rich_topology(&controller, cx));
 
-    // -------------------------------------------------------------------------
-    // Shot 1: Calm Work-First Home (Dark)
-    // -------------------------------------------------------------------------
-    save_shot(&mut cx, handle, out_dir, "01-home-calm-dark.png");
+    // Also add a realistic PersonalFolder root so FilesView shows multi-domain roots cleanly.
+    let notes_dir = tmp.path().join("Architecture-Notes");
+    std::fs::create_dir_all(&notes_dir).expect("mkdir notes");
+    std::fs::write(
+        notes_dir.join("pass3-checklist.md"),
+        "# Platinum Desktop Pass 3\n\n- Single integrated macOS TitleBar\n- Spatial Devices & Runtimes canvas\n- Guarded atomic disk publication\n- Styled ANSI/256/RGB PTY terminal\n",
+    )
+    .expect("write checklist");
+    let notes_root = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            let rid = ctrl.admit_file_root(
+                EnvironmentId::new("local"),
+                FileRootDomain::PersonalFolder,
+                "Notes",
+                notes_dir.clone(),
+                false,
+                cx,
+            );
+            ctrl.files_panel_open = false;
+            rid
+        })
+    });
 
     // -------------------------------------------------------------------------
-    // Shot 2: Calm Active Thread (Editorial Prose + Compact Activity + Elevated Decisions)
+    // Shot 1: Integrated Header Calm Home (Dark)
+    // -------------------------------------------------------------------------
+    save_shot(&mut cx, handle, out_dir, "01-home-integrated-dark.png");
+
+    // -------------------------------------------------------------------------
+    // Shot 2: Integrated Thread (Permission Mode + Queued Follow-Up + File Chip + Speech)
     // -------------------------------------------------------------------------
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
             ctrl.select_thread(main_thread_key.clone(), cx);
+            let _ = ctrl.attach_file_to_active_thread(
+                &notes_root,
+                "pass3-checklist.md",
+                FileContextMode::PinnedSnapshot,
+                None,
+                cx,
+            );
         });
     });
-    save_shot(&mut cx, handle, out_dir, "02-thread-calm-dark.png");
+    save_shot(&mut cx, handle, out_dir, "02-thread-integrated-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 3: Direct-Input Resizable Persistent OS PTY Terminal
+    // Shot 3: Native Multi-Root Files & Syntax-Highlighted GPUI Kit Editor (`P3-07`, `P3-08`)
     // -------------------------------------------------------------------------
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
+            let proj_root = ctrl
+                .files
+                .catalog
+                .active_roots()
+                .into_iter()
+                .find(|r| r.domain == FileRootDomain::ProjectCheckout)
+                .map(|r| r.root_id.clone());
+            if let Some(rid) = proj_root {
+                let _ = ctrl.open_file_in_editor(&rid, "stream_projector.rs", cx);
+            }
+        });
+    });
+    save_shot(&mut cx, handle, out_dir, "03-files-editor-context-dark.png");
+
+    // -------------------------------------------------------------------------
+    // Shot 4: Complete Styled ANSI/256/RGB Multi-Session Terminal + Tasks Drawer (`P3-09`)
+    // -------------------------------------------------------------------------
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.files_panel_open = false;
             ctrl.open_terminal(repo_theorem.clone(), 20, 100, cx)
                 .expect("spawn OS PTY");
-            ctrl.send_terminal_command("uname -sm && git status -sb", cx)
-                .expect("send command to PTY");
+            ctrl.send_terminal_command(
+                "printf '\\033[1;32m✓ PASS\\033[0m \\033[38;2;97;175;239mplatinum-desktop\\033[0m \\033[1;33m57/57 tests\\033[0m · 日本語🚀\\n' && git status -sb",
+                cx,
+            )
+            .expect("send ANSI command to PTY");
+            ctrl.terminal_processes_open = true;
         });
     });
     let pty_deadline = Instant::now() + Duration::from_secs(3);
@@ -619,28 +680,24 @@ fn capture_all(out_dir: &Path) {
     cx.update(|cx| {
         controller.update(cx, |_, cx| cx.notify());
     });
-    save_shot(
-        &mut cx,
-        handle,
-        out_dir,
-        "03-thread-direct-terminal-dark.png",
-    );
+    save_shot(&mut cx, handle, out_dir, "04-terminal-styled-ansi-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 4: Expanded Multi-Repo Code Review with Inline Hunk Selection
+    // Shot 5: Expanded Multi-Repo Code Review (Branch Switcher + Files + Inline Hunks)
     // -------------------------------------------------------------------------
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
+            ctrl.terminal_processes_open = false;
             let _ = ctrl.detach_terminal_pane(cx);
             ctrl.diff_panel_open = true;
             ctrl.diff_panel_expanded = true;
             let _ = ctrl.refresh_repo_diffs(cx);
         });
     });
-    save_shot(&mut cx, handle, out_dir, "04-review-expanded-dark.png");
+    save_shot(&mut cx, handle, out_dir, "05-review-expanded-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 5: First-Class Devices & Runtimes Map + Node Inspector
+    // Shot 6: Interactive Spatial Devices & Runtimes Map (Before Drag, `P3-02`)
     // -------------------------------------------------------------------------
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
@@ -648,13 +705,49 @@ fn capture_all(out_dir: &Path) {
             ctrl.diff_panel_expanded = false;
             ctrl.open_devices_for_environment(None, cx);
             ctrl.set_topology_scope(TopologyScope::AllResources, cx);
+            ctrl.set_topology_view_mode(TopologyViewMode::Map, cx);
             ctrl.select_topology_node(ResourceNodeId::new("device:mac-mini"), cx);
         });
     });
-    save_shot(&mut cx, handle, out_dir, "05-devices-runtimes-map-dark.png");
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "06-devices-map-before-drag-dark.png",
+    );
 
     // -------------------------------------------------------------------------
-    // Shot 6: Focused Single-Sidebar Settings + Visual Swatches + Localized Unsaved Pill
+    // Shot 7: Interactive Spatial Map AFTER Dragging Node (Attached Bezier Edges Moved!)
+    // -------------------------------------------------------------------------
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.topology_layout.pin_node(
+                ResourceNodeId::new("device:mac-mini"),
+                WorldPoint::new(410.0, 420.0),
+            );
+            ctrl.select_topology_edge(Some("edge-client-mac-mini".to_string()), cx);
+        });
+    });
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "07-devices-map-after-drag-dark.png",
+    );
+
+    // -------------------------------------------------------------------------
+    // Shot 8: Devices & Runtimes List View (Same Projection, `P3-02 #4`)
+    // -------------------------------------------------------------------------
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.select_topology_edge(None, cx);
+            ctrl.set_topology_view_mode(TopologyViewMode::List, cx);
+        });
+    });
+    save_shot(&mut cx, handle, out_dir, "08-devices-list-view-dark.png");
+
+    // -------------------------------------------------------------------------
+    // Shot 9: Focused Single-Sidebar Settings — Clean Appearance (Zero Helper Prose)
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
@@ -680,11 +773,21 @@ fn capture_all(out_dir: &Path) {
         &mut cx,
         handle,
         out_dir,
-        "06-settings-focused-appearance.png",
+        "09-settings-appearance-clean-dark.png",
     );
 
     // -------------------------------------------------------------------------
-    // Shot 7: Refined Light Theme Composition (GitHub Sharp Light)
+    // Shot 10: Editable Searchable Keybindings Settings Page (`P3-06 #7`)
+    // -------------------------------------------------------------------------
+    cx.update_window(handle, |_, _, cx| {
+        let settings_view = view.read(cx).settings_view();
+        settings_view.update(cx, |sv, cx| sv.select_page(4, cx));
+    })
+    .unwrap();
+    save_shot(&mut cx, handle, out_dir, "10-settings-keybindings-dark.png");
+
+    // -------------------------------------------------------------------------
+    // Shot 11: Integrated Light Theme Composition (GitHub Sharp Light)
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
@@ -697,10 +800,10 @@ fn capture_all(out_dir: &Path) {
         });
     })
     .unwrap();
-    save_shot(&mut cx, handle, out_dir, "07-thread-light-refined.png");
+    save_shot(&mut cx, handle, out_dir, "11-thread-light-refined.png");
 
     // -------------------------------------------------------------------------
-    // Shot 8: Compact Laptop Window (1024x700) with Enlarged 15px Text
+    // Shot 12: Compact Laptop Window (1024x700) with Enlarged 15px Text
     // -------------------------------------------------------------------------
     let ctrl_compact = controller.clone();
     let (compact_handle, _) = cx.update(|cx| {
@@ -739,7 +842,7 @@ fn capture_all(out_dir: &Path) {
         &mut cx,
         compact_handle,
         out_dir,
-        "08-compact-window-1024x700.png",
+        "12-compact-window-1024x700.png",
     );
 
     // Clean shutdown of OS PTY and loopback servers.

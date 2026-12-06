@@ -430,8 +430,8 @@ impl Render for FilesView {
 
         v_flex()
             .id("platinum-files-panel")
-            .w(px(640.0))
-            .min_w(px(460.0))
+            .w(px(690.0))
+            .min_w(px(480.0))
             .h_full()
             .min_h_0()
             .border_l_1()
@@ -654,7 +654,7 @@ impl Render for FilesView {
                     // Left tree or search results column
                     .child(
                         v_flex()
-                            .w(px(210.0))
+                            .w(px(168.0))
                             .flex_shrink_0()
                             .h_full()
                             .min_h_0()
