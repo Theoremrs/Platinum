@@ -53,8 +53,8 @@ use platinum_theorem::files::{
 };
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
-    AnchoredReviewDraft, PreparedHunkCommit, RepositoryDiffGroup, ReviewSide, ScmError, ScmHunk,
-    ScmService,
+    AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
+    ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
 };
 use platinum_theorem::terminal::{
     DEFAULT_PASTE_CHUNK_BYTES, TerminalRegistry, TerminalSessionSnapshot,
@@ -333,7 +333,10 @@ pub struct DesktopController {
     pub workspace_repos: Vec<RepositoryRoot>,
     pub selected_repo_id: Option<RepositoryId>,
     pub repo_diffs: BTreeMap<RepositoryId, RepositoryDiffGroup>,
+    pub repo_statuses: BTreeMap<RepositoryId, ScmStatus>,
+    pub repo_branches: BTreeMap<RepositoryId, Vec<BranchInfo>>,
     pub selected_hunk_keys: BTreeSet<String>,
+    pub selected_file_keys: BTreeSet<String>,
     pub prepared_commit: Option<PreparedHunkCommit>,
     pub commit_message: String,
     pub last_git_error: Option<String>,
@@ -383,6 +386,7 @@ impl DesktopController {
         let topology_layout =
             TopologyLayoutStore::open(config.profile_dir.join("topology_layout.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
+        let profile_dir_for_scm = config.profile_dir.join("review_drafts.json");
 
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -463,11 +467,14 @@ impl DesktopController {
             terminal_placement: None,
             _terminal_poll_task: None,
             _active_stream_tasks: Vec::new(),
-            scm: ScmService::new(),
+            scm: ScmService::open(profile_dir_for_scm),
             workspace_repos: Vec::new(),
             selected_repo_id: None,
             repo_diffs: BTreeMap::new(),
+            repo_statuses: BTreeMap::new(),
+            repo_branches: BTreeMap::new(),
             selected_hunk_keys: BTreeSet::new(),
+            selected_file_keys: BTreeSet::new(),
             prepared_commit: None,
             commit_message: String::new(),
             last_git_error: None,
@@ -2684,7 +2691,154 @@ impl DesktopController {
             map.insert(group.repository_id.clone(), group);
         }
         self.repo_diffs = map;
+
+        let mut statuses = BTreeMap::new();
+        let mut branches = BTreeMap::new();
+        for (rid, _, path) in &specs {
+            if let Ok(st) = self.scm.status(path) {
+                statuses.insert(rid.clone(), st);
+            }
+            if let Ok(br) = self.scm.list_branches(path) {
+                branches.insert(rid.clone(), br);
+            }
+        }
+        self.repo_statuses = statuses;
+        self.repo_branches = branches;
         Ok(())
+    }
+
+    pub fn toggle_file_selection(
+        &mut self,
+        repo_id: &RepositoryId,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{}::{rel_path}", repo_id.as_str());
+        if !self.selected_file_keys.remove(&key) {
+            self.selected_file_keys.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Commit ONLY selected whole files inside one repository while preserving
+    /// excluded files' staged index patches AND unstaged worktree edits (`P3-AT-24`).
+    pub fn commit_selected_files_direct(
+        &mut self,
+        repo_id: &RepositoryId,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<String> {
+        let repo = self
+            .workspace_repos
+            .iter()
+            .find(|r| &r.repository_id == repo_id)
+            .ok_or_else(|| anyhow!("repository `{repo_id}` not registered"))?
+            .clone();
+        let prefix = format!("{}::", repo_id.as_str());
+        let selected_paths: Vec<String> = self
+            .selected_file_keys
+            .iter()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+            .collect();
+        if selected_paths.is_empty() {
+            let msg = "Select at least one file to commit.".to_string();
+            self.last_git_error = Some(msg.clone());
+            cx.notify();
+            return Err(anyhow!(msg));
+        }
+        let expected_head = self
+            .repo_statuses
+            .get(repo_id)
+            .map(|s| s.head.clone())
+            .or_else(|| self.repo_diffs.get(repo_id).map(|g| g.head.clone()))
+            .unwrap_or_default();
+        let msg_str = message.into();
+        let prepared = PreparedFileCommit {
+            repository_root: repo.path,
+            expected_head,
+            selected_paths,
+            message: msg_str.clone(),
+        };
+        match self.scm.confirm_file_commit(&prepared) {
+            Ok(commit_oid) => {
+                self.selected_file_keys.retain(|k| !k.starts_with(&prefix));
+                self.last_git_error = None;
+                self.last_git_status = Some(format!(
+                    "Committed {} ({msg_str})",
+                    &commit_oid[..8.min(commit_oid.len())]
+                ));
+                let _ = self.refresh_repo_diffs_sync();
+                cx.notify();
+                Ok(commit_oid)
+            }
+            Err(err) => {
+                self.last_git_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn checkout_repo_branch(
+        &mut self,
+        repo_id: &RepositoryId,
+        branch_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let repo = self
+            .workspace_repos
+            .iter()
+            .find(|r| &r.repository_id == repo_id)
+            .ok_or_else(|| anyhow!("repository `{repo_id}` not registered"))?
+            .clone();
+        match self.scm.checkout_branch(&repo.path, branch_name) {
+            Ok(()) => {
+                self.last_git_error = None;
+                self.last_git_status = Some(format!("Switched {} to `{branch_name}`", repo.label));
+                let _ = self.refresh_repo_diffs_sync();
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                self.last_git_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Jump directly from a Git diff file/hunk into `FilesView` (`P3-10`).
+    pub fn open_repo_file_in_files_view(
+        &mut self,
+        repo_id: &RepositoryId,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let repo = self
+            .workspace_repos
+            .iter()
+            .find(|r| &r.repository_id == repo_id)
+            .ok_or_else(|| anyhow!("repository `{repo_id}` not registered"))?
+            .clone();
+        let canon = std::fs::canonicalize(&repo.path).unwrap_or_else(|_| repo.path.clone());
+        let root_id = self
+            .files
+            .catalog
+            .active_roots()
+            .into_iter()
+            .find(|r| r.root_path == canon)
+            .map(|r| r.root_id.clone())
+            .unwrap_or_else(|| {
+                self.admit_file_root(
+                    EnvironmentId::new("local"),
+                    FileRootDomain::ProjectCheckout,
+                    repo.label.clone(),
+                    repo.path.clone(),
+                    false,
+                    cx,
+                )
+            });
+        self.open_file_in_editor(&root_id, rel_path, cx)
     }
 
     pub fn toggle_hunk_selection(

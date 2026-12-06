@@ -1471,3 +1471,336 @@ fn pass3_checkpoint_c_files_editor_context_admission_and_styled_terminal(cx: &mu
     });
     server.shutdown();
 }
+
+#[gpui_kit::test]
+fn pass3_checkpoint_d_and_e_voice_scm_restart_recovery_and_notifications(cx: &mut TestAppContext) {
+    use gpui_kit::component::speech::SpeechEvent;
+    use platinum_core::file_context::FileRootDomain;
+    use platinum_core::ids::{AccountId, RepositoryId, RunId};
+    use platinum_core::keybindings::BindingContext;
+    use platinum_core::notifications::{
+        NotificationCategory, NotificationEventKey, NotificationTarget,
+    };
+    use platinum_core::topology::{ResourceNodeId, WorldPoint};
+    use platinum_theorem::scm::{read_head_file, read_index_file};
+
+    let tmp = TempDir::new().expect("temp dir");
+    let profile_dir = tmp.path().join("profile");
+    let repo_dir = tmp.path().join("repo");
+    let personal_dir = tmp.path().join("personal");
+    std::fs::create_dir_all(&profile_dir).expect("profile");
+    std::fs::create_dir_all(&repo_dir).expect("repo");
+    std::fs::create_dir_all(&personal_dir).expect("personal");
+    std::fs::write(personal_dir.join("journal.md"), "initial note\n").expect("journal");
+
+    // Initialize real Git repo with included.txt + excluded.txt (staged A + unstaged B).
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Platinum UI"]);
+    run_git(&["config", "user.email", "ui@platinum.local"]);
+    std::fs::write(repo_dir.join("included.txt"), "base-inc\n").expect("inc");
+    std::fs::write(repo_dir.join("excluded.txt"), "base-exc\n").expect("exc");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    std::fs::write(repo_dir.join("excluded.txt"), "staged-A\n").expect("staged A");
+    run_git(&["add", "excluded.txt"]);
+    std::fs::write(repo_dir.join("excluded.txt"), "worktree-B\n").expect("wt B");
+    std::fs::write(repo_dir.join("included.txt"), "ui-file-commit\n").expect("inc edit");
+
+    let (window_handle, workbench, controller) =
+        mount_workbench(cx, &profile_dir, vec![repo_dir.clone()]);
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server =
+        start_local_server(&rt, "tok-p3de", LocalProviderMode::FixedReply("ok".into()));
+
+    let (t_a, t_b, personal_root) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p3de".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let ta = ctrl
+                .create_thread(Some("Voice Target A".to_string()), cx)
+                .expect("ta");
+            let tb = ctrl
+                .create_thread(Some("Switched Target B".to_string()), cx)
+                .expect("tb");
+            ctrl.select_thread(ta.clone(), cx);
+            let p_root = ctrl.admit_file_root(
+                EnvironmentId::new("local"),
+                FileRootDomain::PersonalFolder,
+                "Personal",
+                personal_dir.clone(),
+                false,
+                cx,
+            );
+            ctrl.open_file_in_editor(&p_root, "journal.md", cx)
+                .expect("open journal");
+            ctrl.edit_active_document("unsaved journal buffer surviving restart\n".into(), cx);
+            let rid = ctrl.workspace_repos[0].repository_id.clone();
+            ctrl.add_review_draft(rid, "included.txt", 1, "Durable review note", cx)
+                .expect("review draft");
+            ctrl.set_keybinding("view.files", "alt-cmd-e", Some(BindingContext::Global), cx)
+                .expect("rebind");
+            ctrl.topology_layout.pin_node(
+                ResourceNodeId::new("device:this-mac"),
+                WorldPoint::new(140.0, 210.0),
+            );
+            (ta, tb, p_root)
+        })
+    });
+
+    // 1. Deterministic SpeechState voice capture (`P3-AT-11`):
+    // Start recording on Thread A -> switch to Thread B -> Final lands ONLY in Thread A, never auto-sends!
+    let speech = cx
+        .update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let composer = workbench.read(cx).composer(cx);
+            composer.read(cx).speech_state()
+        })
+        .unwrap();
+
+    cx.update(|cx| speech.update(cx, |_, cx| cx.emit(SpeechEvent::Started)));
+    cx.update(|cx| controller.update(cx, |ctrl, cx| ctrl.select_thread(t_b.clone(), cx)));
+    cx.update(|cx| {
+        speech.update(cx, |_, cx| {
+            cx.emit(SpeechEvent::Final("dictated strictly for thread A".into()));
+        });
+    });
+
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        assert_eq!(
+            ctrl.drafts.draft(&t_a).expect("draft A").text,
+            "dictated strictly for thread A",
+            "voice completion must land ONLY in originating Thread A draft"
+        );
+        assert_eq!(
+            ctrl.drafts
+                .draft(&t_b)
+                .map(|d| d.text.as_str())
+                .unwrap_or(""),
+            "",
+            "switched Thread B draft must stay untouched"
+        );
+        assert_eq!(
+            ctrl.catalog.thread(&t_a).expect("ta").messages.len(),
+            0,
+            "voice completion must NEVER auto-send"
+        );
+    });
+
+    // Cancelled dictation discards late completion.
+    cx.update(|cx| controller.update(cx, |ctrl, cx| ctrl.select_thread(t_b.clone(), cx)));
+    cx.update(|cx| speech.update(cx, |_, cx| cx.emit(SpeechEvent::Started)));
+    cx.update(|cx| speech.update(cx, |_, cx| cx.emit(SpeechEvent::Cancelled)));
+    cx.update(|cx| {
+        speech.update(cx, |_, cx| {
+            cx.emit(SpeechEvent::Final("stale cancelled text".into()));
+        });
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            controller
+                .read(cx)
+                .drafts
+                .draft(&t_b)
+                .map(|d| d.text.as_str())
+                .unwrap_or(""),
+            ""
+        );
+    });
+
+    // 2. Whole-file Git commit via GitReviewView (`P3-AT-24`) + honest PR refusal (`P3-AT-26`).
+    cx.update_window(window_handle, |_, window, cx| {
+        window.click("platinum-tb-diff", cx);
+        window.render_frame(cx);
+
+        // Select ONLY included.txt via controller file selection and commit through UI confirm button.
+        let rid = controller.read(cx).workspace_repos[0].repository_id.clone();
+        controller.update(cx, |ctrl, cx| {
+            ctrl.commit_message = "UI whole-file commit".to_string();
+            ctrl.toggle_file_selection(&rid, "included.txt", cx);
+        });
+        window.render_frame(cx);
+        window.click("platinum-git-commit-confirm", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            read_head_file(&repo_dir, "included.txt").expect("head inc"),
+            "ui-file-commit\n"
+        );
+        assert_eq!(
+            read_index_file(&repo_dir, "excluded.txt").expect("index exc"),
+            "staged-A\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("excluded.txt")).expect("wt exc"),
+            "worktree-B\n"
+        );
+
+        // Clicking PR surfaces honest unavailable message without pretending success.
+        window.click("platinum-git-pr", cx);
+        window.render_frame(cx);
+        assert!(
+            controller
+                .read(cx)
+                .last_git_error
+                .as_deref()
+                .is_some_and(|e| e.contains("credentials"))
+        );
+
+        // 3. Notifications deduplication, account isolation, & deep-link navigation (`P3-AT-28`).
+        controller.update(cx, |ctrl, cx| {
+            let active_acct = ctrl
+                .active_account_id()
+                .unwrap_or_else(|| AccountId::new("acct-default"));
+            let other_acct = AccountId::new("acct-other-isolated");
+            let key1 = NotificationEventKey {
+                environment_id: EnvironmentId::new("local"),
+                run_id: Some(RunId::new("run-n1")),
+                request_id: None,
+                event_id: "done-1".to_string(),
+            };
+            ctrl.notifications.ingest_owner_event(
+                key1.clone(),
+                NotificationCategory::RunCompleted,
+                NotificationTarget {
+                    account_id: active_acct.clone(),
+                    thread_key: t_a.clone(),
+                    request_id: None,
+                },
+                "Run finished on A",
+                "Ready to inspect",
+                1000,
+                Some(&t_b),
+                false,
+            );
+            // Duplicate replay is deduplicated.
+            ctrl.notifications.ingest_owner_event(
+                key1,
+                NotificationCategory::RunCompleted,
+                NotificationTarget {
+                    account_id: active_acct,
+                    thread_key: t_a.clone(),
+                    request_id: None,
+                },
+                "Run finished on A",
+                "Ready to inspect",
+                1001,
+                Some(&t_b),
+                false,
+            );
+            // Other account notification stays isolated.
+            ctrl.notifications.ingest_owner_event(
+                NotificationEventKey {
+                    environment_id: EnvironmentId::new("local"),
+                    run_id: Some(RunId::new("run-other")),
+                    request_id: None,
+                    event_id: "done-other".to_string(),
+                },
+                NotificationCategory::NeedsInput,
+                NotificationTarget {
+                    account_id: other_acct,
+                    thread_key: t_b.clone(),
+                    request_id: None,
+                },
+                "Secret other account",
+                "Must stay hidden",
+                1002,
+                Some(&t_b),
+                false,
+            );
+            cx.notify();
+        });
+        window.click("platinum-tb-notifications", cx);
+        window.render_frame(cx);
+        let acct = controller.read(cx).active_account_id();
+        let visible_notifs = controller
+            .read(cx)
+            .notifications
+            .items_for_account(acct.as_ref());
+        assert_eq!(
+            visible_notifs.len(),
+            1,
+            "dedup + account isolation must show exactly 1 item"
+        );
+        let notif_id = visible_notifs[0].id.clone();
+        controller.update(cx, |ctrl, cx| {
+            assert!(ctrl.activate_notification(&notif_id, cx));
+        });
+        assert_eq!(
+            controller.read(cx).active_thread.as_ref(),
+            Some(&t_a),
+            "clicking notification must deep-link to exact target thread"
+        );
+    })
+    .unwrap();
+
+    // 4. Full restart recovery (`P3-AT-25`): reload DesktopController from the same profile_dir!
+    let reloaded = DesktopController::load(DesktopLaunchConfig {
+        profile_dir: profile_dir.clone(),
+        legacy_profile_dir: None,
+        workspace_roots: vec![repo_dir],
+    })
+    .expect("reload controller");
+
+    assert_eq!(
+        reloaded.drafts.draft(&t_a).expect("persisted draft").text,
+        "dictated strictly for thread A"
+    );
+    assert!(
+        reloaded.files.catalog.root(&personal_root).is_some(),
+        "admitted personal folder must survive restart"
+    );
+    let recovered_doc = reloaded
+        .files
+        .document(&platinum_theorem::files::DocumentKey::new(
+            personal_root,
+            "journal.md",
+        ))
+        .expect("unsaved editor buffer must recover across restart");
+    assert!(recovered_doc.dirty);
+    assert!(
+        recovered_doc
+            .working_text
+            .contains("unsaved journal buffer")
+    );
+    assert_eq!(
+        reloaded.scm.review_drafts().count(),
+        1,
+        "anchored review draft must survive restart"
+    );
+    assert_eq!(
+        reloaded
+            .keybindings
+            .effective_bindings()
+            .into_iter()
+            .find(|b| b.action_id == "view.files")
+            .and_then(|b| b.chord)
+            .as_deref(),
+        Some("alt-cmd-e")
+    );
+    assert!(
+        reloaded
+            .topology_layout
+            .state()
+            .pinned_positions
+            .contains_key(&ResourceNodeId::new("device:this-mac"))
+    );
+    let _ = RepositoryId::new("check");
+
+    server.shutdown();
+}

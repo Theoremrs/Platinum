@@ -8,6 +8,7 @@
 //! unselected edits in the worktree (`PTD-AT-11`).
 
 use platinum_core::ids::{RepositoryId, RunId};
+use platinum_core::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -88,6 +89,47 @@ pub struct PreparedHunkCommit {
     pub message: String,
 }
 
+/// Prepared whole-file selective commit bound to exact HEAD (`P3-10`, `P3-AT-24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedFileCommit {
+    pub repository_root: PathBuf,
+    pub expected_head: String,
+    pub selected_paths: Vec<String>,
+    pub message: String,
+}
+
+/// Local branch entry (`P3-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub is_current: bool,
+}
+
+/// Linked worktree entry (`P3-10`, `PTD-020`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub head: String,
+    pub branch: Option<String>,
+    pub held_by_run: Option<RunId>,
+}
+
+/// Bounded output from a project script executed inside an explicit repository root (`P3-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRunOutcome {
+    pub repository_root: PathBuf,
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedReviewDrafts {
+    schema_version: u32,
+    drafts: Vec<AnchoredReviewDraft>,
+}
+
 /// Errors produced by real Git / SCM operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScmError {
@@ -99,6 +141,8 @@ pub enum ScmError {
     },
     #[error("no hunks selected for commit")]
     NoHunksSelected,
+    #[error("no files selected for commit")]
+    NoFilesSelected,
     #[error("cannot remove worktree `{path}` while held by active run `{run_id}`")]
     WorktreeHeldByActiveRun { path: String, run_id: String },
     #[error("path `{path}` escapes repository root `{root}`")]
@@ -112,16 +156,48 @@ pub enum ScmError {
 /// Real Git plumbing engine for single- and multi-repository workspaces.
 #[derive(Debug, Clone, Default)]
 pub struct ScmService {
+    storage_path: Option<PathBuf>,
     /// Linked worktree paths currently held by active (including archived) runs (`PTD-020`).
     active_worktree_holders: BTreeMap<PathBuf, RunId>,
-    /// Anchored review drafts keyed by draft ID (`PTD-021`).
+    /// Anchored review drafts keyed by draft ID (`PTD-021`, `P3-10`).
     review_drafts: BTreeMap<String, AnchoredReviewDraft>,
 }
 
 impl ScmService {
-    /// Create a new SCM service.
+    /// Create a new in-memory SCM service.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Open a durable SCM service persisting anchored review drafts across restarts (`P3-10`, `P3-AT-25`).
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref().to_path_buf();
+        let mut svc = Self {
+            storage_path: Some(path.clone()),
+            active_worktree_holders: BTreeMap::new(),
+            review_drafts: BTreeMap::new(),
+        };
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(parsed) = serde_json::from_slice::<PersistedReviewDrafts>(&bytes)
+        {
+            for d in parsed.drafts {
+                svc.review_drafts.insert(d.draft_id.clone(), d);
+            }
+        }
+        svc
+    }
+
+    fn flush_review_drafts(&self) {
+        let Some(ref path) = self.storage_path else {
+            return;
+        };
+        let persisted = PersistedReviewDrafts {
+            schema_version: 1,
+            drafts: self.review_drafts.values().cloned().collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&persisted) {
+            let _ = atomic_write(path, &bytes);
+        }
     }
 
     /// Record that an active run holds a worktree so removal is refused (`PTD-020`).
@@ -362,6 +438,243 @@ impl ScmService {
         Ok(new_commit)
     }
 
+    /// Stage one file into the repository's real Git index (`P3-10`).
+    pub fn stage_file(&self, repo_root: &Path, rel_path: &str) -> Result<(), ScmError> {
+        run_git_stdout(repo_root, &["add", "--", rel_path])?;
+        Ok(())
+    }
+
+    /// Unstage one file from the repository's real Git index without modifying worktree (`P3-10`).
+    pub fn unstage_file(&self, repo_root: &Path, rel_path: &str) -> Result<(), ScmError> {
+        run_git_stdout(repo_root, &["reset", "HEAD", "--", rel_path])?;
+        Ok(())
+    }
+
+    /// Prepare a whole-file selective commit bound to exact current `HEAD` (`P3-AT-24`).
+    pub fn prepare_file_commit(
+        &self,
+        repo_root: &Path,
+        selected_paths: Vec<String>,
+        message: impl Into<String>,
+    ) -> Result<PreparedFileCommit, ScmError> {
+        if selected_paths.is_empty() {
+            return Err(ScmError::NoFilesSelected);
+        }
+        let head = run_git_stdout(repo_root, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_string();
+        Ok(PreparedFileCommit {
+            repository_root: repo_root.to_path_buf(),
+            expected_head: head,
+            selected_paths,
+            message: message.into(),
+        })
+    }
+
+    /// Commit ONLY the selected whole files from the working tree using an isolated
+    /// temporary index seeded from `expected_head` + atomic `update-ref` CAS (`P3-AT-24`).
+    ///
+    /// Excluded files retain BOTH their staged index blob (version A) AND their unstaged
+    /// working-tree contents (version B) completely untouched!
+    pub fn confirm_file_commit(&self, prepared: &PreparedFileCommit) -> Result<String, ScmError> {
+        if prepared.selected_paths.is_empty() {
+            return Err(ScmError::NoFilesSelected);
+        }
+        let repo = &prepared.repository_root;
+        let current_head = run_git_stdout(repo, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_string();
+        if current_head != prepared.expected_head {
+            return Err(ScmError::StaleHead {
+                repo: repo.display().to_string(),
+                expected: prepared.expected_head.clone(),
+                actual: current_head,
+            });
+        }
+
+        let tmp_dir = tempfile::tempdir().map_err(|err| ScmError::Io(err.to_string()))?;
+        let tmp_index = tmp_dir.path().join("tmp-file-index");
+        let tmp_index_str = tmp_index.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
+
+        run_git_env(repo, &["read-tree", &prepared.expected_head], &env)?;
+        for path in &prepared.selected_paths {
+            let full = repo.join(path);
+            if full.exists() {
+                run_git_env(repo, &["add", "--", path], &env)?;
+            } else {
+                run_git_env(
+                    repo,
+                    &["rm", "--cached", "--ignore-unmatch", "--", path],
+                    &env,
+                )?;
+            }
+        }
+
+        let new_tree = run_git_env(repo, &["write-tree"], &env)?.trim().to_string();
+        let new_commit = run_git_with_stdin(
+            repo,
+            &["commit-tree", &new_tree, "-p", &prepared.expected_head],
+            prepared.message.as_bytes(),
+            &env,
+        )?
+        .trim()
+        .to_string();
+
+        let head_ref = run_git_stdout(repo, &["symbolic-ref", "-q", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+        run_git_stdout(
+            repo,
+            &[
+                "update-ref",
+                &head_ref,
+                &new_commit,
+                &prepared.expected_head,
+            ],
+        )
+        .map_err(|_| {
+            let actual = run_git_stdout(repo, &["rev-parse", "HEAD"])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            ScmError::StaleHead {
+                repo: repo.display().to_string(),
+                expected: prepared.expected_head.clone(),
+                actual,
+            }
+        })?;
+
+        // Sync ONLY the committed paths into the real index so excluded files keep
+        // their exact prior staged index blobs AND unstaged worktree edits!
+        for path in &prepared.selected_paths {
+            let ls_entry = run_git_stdout(repo, &["ls-tree", &new_commit, "--", path])?;
+            if let Some(line) = ls_entry.lines().next() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    let mode = parts[0];
+                    let blob = parts[2];
+                    let cacheinfo = format!("{mode},{blob},{path}");
+                    run_git_stdout(repo, &["update-index", "--add", "--cacheinfo", &cacheinfo])?;
+                }
+            } else {
+                let _ = run_git_stdout(repo, &["update-index", "--force-remove", "--", path]);
+            }
+        }
+        Ok(new_commit)
+    }
+
+    /// List local branches inside one repository (`P3-10`).
+    pub fn list_branches(&self, repo_root: &Path) -> Result<Vec<BranchInfo>, ScmError> {
+        let out = run_git_stdout(
+            repo_root,
+            &[
+                "for-each-ref",
+                "--format=%(HEAD)%(refname:short)",
+                "refs/heads",
+            ],
+        )?;
+        Ok(out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let is_current = line.starts_with('*');
+                let name = line.trim_start_matches(['*', ' ']).trim().to_string();
+                BranchInfo { name, is_current }
+            })
+            .collect())
+    }
+
+    /// Create and check out a new branch inside one repository (`P3-10`).
+    pub fn create_and_checkout_branch(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+    ) -> Result<(), ScmError> {
+        run_git_stdout(repo_root, &["checkout", "-b", branch_name])?;
+        Ok(())
+    }
+
+    /// Check out an existing branch inside one repository (`P3-10`).
+    pub fn checkout_branch(&self, repo_root: &Path, branch_name: &str) -> Result<(), ScmError> {
+        run_git_stdout(repo_root, &["checkout", branch_name])?;
+        Ok(())
+    }
+
+    /// List linked worktrees for a repository (`P3-10`).
+    pub fn list_worktrees(&self, repo_root: &Path) -> Result<Vec<WorktreeInfo>, ScmError> {
+        let raw = run_git_stdout(repo_root, &["worktree", "list", "--porcelain"])?;
+        let mut items = Vec::new();
+        let mut cur_path: Option<PathBuf> = None;
+        let mut cur_head = String::new();
+        let mut cur_branch: Option<String> = None;
+        for line in raw.lines().chain(std::iter::once("")) {
+            if line.is_empty() {
+                if let Some(p) = cur_path.take() {
+                    let held = self.active_worktree_holders.get(&p).cloned();
+                    items.push(WorktreeInfo {
+                        path: p,
+                        head: std::mem::take(&mut cur_head),
+                        branch: cur_branch.take(),
+                        held_by_run: held,
+                    });
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                cur_path = Some(PathBuf::from(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("HEAD ") {
+                cur_head = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
+                cur_branch = Some(rest.trim().to_string());
+            }
+        }
+        Ok(items)
+    }
+
+    /// Create a linked worktree on a new branch (`P3-10`).
+    pub fn create_worktree(
+        &self,
+        repo_root: &Path,
+        dest_path: &Path,
+        branch_name: &str,
+    ) -> Result<PathBuf, ScmError> {
+        run_git_stdout(
+            repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch_name,
+                &dest_path.to_string_lossy(),
+            ],
+        )?;
+        Ok(dest_path.to_path_buf())
+    }
+
+    /// Execute a repository-scoped project script explicitly inside `repo_root` (`P3-10`).
+    pub fn run_project_script(
+        &self,
+        repo_root: &Path,
+        command: &str,
+    ) -> Result<ScriptRunOutcome, ScmError> {
+        let output = Command::new("/bin/sh")
+            .arg("-lc")
+            .arg(command)
+            .current_dir(repo_root)
+            .output()
+            .map_err(|e| ScmError::Io(e.to_string()))?;
+        Ok(ScriptRunOutcome {
+            repository_root: repo_root.to_path_buf(),
+            command: command.to_string(),
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
     /// Stage all changes in one explicitly targeted repository and commit them (`PTD-AT-14`).
     pub fn commit_repository_all(
         &self,
@@ -393,15 +706,33 @@ impl ScmService {
     /// Create or update an anchored review draft bound to exact `(repo, base, head, path, side, line)`.
     pub fn upsert_review_draft(&mut self, draft: AnchoredReviewDraft) {
         self.review_drafts.insert(draft.draft_id.clone(), draft);
+        self.flush_review_drafts();
+    }
+
+    /// Remove an anchored review draft by ID.
+    pub fn remove_review_draft(&mut self, draft_id: &str) -> bool {
+        let removed = self.review_drafts.remove(draft_id).is_some();
+        if removed {
+            self.flush_review_drafts();
+        }
+        removed
     }
 
     /// Validate all review drafts against a repository's current HEAD; stale drafts are preserved
     /// and marked `stale = true` rather than dropped or submitted silently (`PTD-021`).
     pub fn reconcile_review_head(&mut self, repository_id: &RepositoryId, current_head: &str) {
+        let mut changed = false;
         for draft in self.review_drafts.values_mut() {
             if &draft.repository_id == repository_id {
-                draft.stale = draft.head_sha != current_head;
+                let next_stale = draft.head_sha != current_head;
+                if draft.stale != next_stale {
+                    draft.stale = next_stale;
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            self.flush_review_drafts();
         }
     }
 
@@ -410,6 +741,7 @@ impl ScmService {
         if let Some(draft) = self.review_drafts.get_mut(draft_id) {
             draft.head_sha = new_head.into();
             draft.stale = false;
+            self.flush_review_drafts();
             true
         } else {
             false
@@ -513,6 +845,11 @@ pub fn read_index_patch(repo_root: &Path) -> Result<String, ScmError> {
 /// Read a committed file's contents at `HEAD` via `git show HEAD:<path>`.
 pub fn read_head_file(repo_root: &Path, path: &str) -> Result<String, ScmError> {
     run_git_stdout(repo_root, &["show", &format!("HEAD:{path}")])
+}
+
+/// Read the staged index blob for a path via `git show :<path>` (`P3-AT-24`).
+pub fn read_index_file(repo_root: &Path, path: &str) -> Result<String, ScmError> {
+    run_git_stdout(repo_root, &["show", &format!(":{path}")])
 }
 
 /// Run an external empty commit while preserving the existing index and worktree
@@ -688,5 +1025,154 @@ mod tests {
             final_worktree.contains("new-last"),
             "unselected second hunk must remain in worktree"
         );
+    }
+
+    #[test]
+    fn p3_at_24_whole_file_and_hunk_partial_commit_preserves_excluded_staged_a_and_worktree_b() {
+        let dir = tempdir().expect("tempdir");
+        init_repo(dir.path());
+
+        let base_multi = format!("top-old\n{}bot-old\n", "keep\n".repeat(10));
+        fs::write(dir.path().join("included.txt"), "init\n").expect("write inc");
+        fs::write(dir.path().join("excluded.txt"), "base\n").expect("write exc");
+        fs::write(dir.path().join("multi.txt"), &base_multi).expect("write multi");
+        run_git_stdout(dir.path(), &["add", "."]).expect("add");
+        run_git_stdout(dir.path(), &["commit", "-m", "init"]).expect("commit");
+
+        // Excluded file has BOTH staged version A in index AND unstaged version B in worktree!
+        fs::write(dir.path().join("excluded.txt"), "staged-version-A\n").expect("write A");
+        run_git_stdout(dir.path(), &["add", "excluded.txt"]).expect("stage A");
+        fs::write(dir.path().join("excluded.txt"), "worktree-version-B\n").expect("write B");
+
+        // Modify included.txt and make two separate hunks in multi.txt.
+        fs::write(dir.path().join("included.txt"), "committed-whole-file\n").expect("edit inc");
+        let multi_both = base_multi
+            .replace("top-old", "top-new")
+            .replace("bot-old", "bot-new");
+        fs::write(dir.path().join("multi.txt"), &multi_both).expect("edit multi");
+
+        let scm = ScmService::new();
+
+        // Part A: Whole-file selective commit of ONLY `included.txt`.
+        let prep_file = scm
+            .prepare_file_commit(
+                dir.path(),
+                vec!["included.txt".to_string()],
+                "commit included file only",
+            )
+            .expect("prepare file");
+        let _c1 = scm.confirm_file_commit(&prep_file).expect("commit file");
+
+        assert_eq!(
+            read_head_file(dir.path(), "included.txt").expect("head inc"),
+            "committed-whole-file\n"
+        );
+        assert_eq!(
+            read_head_file(dir.path(), "excluded.txt").expect("head exc"),
+            "base\n",
+            "excluded.txt must NOT enter the whole-file commit"
+        );
+        assert_eq!(
+            read_index_file(dir.path(), "excluded.txt").expect("index exc"),
+            "staged-version-A\n",
+            "excluded.txt staged version A in real index must survive untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("excluded.txt")).expect("wt exc"),
+            "worktree-version-B\n",
+            "excluded.txt unstaged version B in worktree must survive untouched"
+        );
+
+        // Part B: Same-file partial hunk commit of ONLY hunk 1 in `multi.txt`.
+        let (_raw, hunks) = scm.diff_hunks(dir.path(), false).expect("hunks");
+        let hunk1 = hunks
+            .into_iter()
+            .find(|h| h.path == "multi.txt" && h.new_start == 1)
+            .expect("hunk 1");
+        let prep_hunk = scm
+            .prepare_hunk_commit(dir.path(), vec![hunk1], "commit hunk 1 only")
+            .expect("prep hunk");
+        let _c2 = scm.confirm_hunk_commit(&prep_hunk).expect("commit hunk 1");
+
+        let head_multi = read_head_file(dir.path(), "multi.txt").expect("head multi");
+        assert!(head_multi.contains("top-new"));
+        assert!(head_multi.contains("bot-old"));
+        assert!(
+            fs::read_to_string(dir.path().join("multi.txt"))
+                .expect("wt multi")
+                .contains("bot-new")
+        );
+        assert_eq!(
+            read_index_file(dir.path(), "excluded.txt").expect("index exc after hunk"),
+            "staged-version-A\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("excluded.txt")).expect("wt exc after hunk"),
+            "worktree-version-B\n"
+        );
+    }
+
+    #[test]
+    fn p3_at_26_branches_worktrees_scripts_and_durable_review_drafts() {
+        let dir = tempdir().expect("repo");
+        let wt_parent = tempdir().expect("wt_parent");
+        let store_dir = tempdir().expect("store");
+        init_repo(dir.path());
+        fs::write(dir.path().join("a.txt"), "one\n").expect("write");
+        run_git_stdout(dir.path(), &["add", "."]).expect("add");
+        run_git_stdout(dir.path(), &["commit", "-m", "init"]).expect("commit");
+
+        let drafts_file = store_dir.path().join("review_drafts.json");
+        let mut scm = ScmService::open(&drafts_file);
+        let head = scm.status(dir.path()).expect("status").head;
+
+        // Branch creation & listing.
+        scm.create_and_checkout_branch(dir.path(), "feat/pass3-check")
+            .expect("create branch");
+        let branches = scm.list_branches(dir.path()).expect("branches");
+        assert!(
+            branches
+                .iter()
+                .any(|b| b.name == "feat/pass3-check" && b.is_current)
+        );
+
+        // Linked worktree creation + held-worktree refusal + release + removal.
+        let wt_path = wt_parent.path().join("linked-wt");
+        scm.create_worktree(dir.path(), &wt_path, "wt/active-run")
+            .expect("create wt");
+        scm.hold_worktree(wt_path.clone(), RunId::new("run-hold"));
+        let held_err = scm
+            .remove_worktree(dir.path(), &wt_path)
+            .expect_err("held worktree must not be removed");
+        assert!(matches!(held_err, ScmError::WorktreeHeldByActiveRun { .. }));
+        scm.release_worktree(&wt_path);
+        scm.remove_worktree(dir.path(), &wt_path)
+            .expect("released worktree removes cleanly");
+
+        // Project script scoped explicitly to repo root.
+        let script = scm
+            .run_project_script(dir.path(), "pwd && cat a.txt")
+            .expect("script");
+        assert_eq!(script.exit_code, 0);
+        assert!(script.stdout.contains("one"));
+
+        // Durable review drafts survive restart.
+        scm.upsert_review_draft(AnchoredReviewDraft {
+            draft_id: "rev-1".to_string(),
+            repository_id: RepositoryId::new("r1"),
+            base_head: head.clone(),
+            head_sha: head,
+            path: "a.txt".to_string(),
+            side: ReviewSide::New,
+            line: 1,
+            body: "Check edge case".to_string(),
+            stale: false,
+        });
+        drop(scm);
+
+        let reloaded = ScmService::open(&drafts_file);
+        let drafts: Vec<_> = reloaded.review_drafts().collect();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].body, "Check edge case");
     }
 }

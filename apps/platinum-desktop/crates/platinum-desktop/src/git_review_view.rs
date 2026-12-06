@@ -3,27 +3,21 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, rems,
+    Anchor, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, rems,
 };
 
 use crate::controller::DesktopController;
 
-/// Multi-repository Code Review & Selective Hunk Commit surface (`PTD-017`, `PTD-020`, `PTD-021`, `PTD-AT-11`, `PTD-AT-14`).
-///
-/// Key UX upgrades:
-/// - Inline per-hunk selection checkboxes sit directly beside each diff hunk
-///   header rather than duplicating raw coordinates in a separate list above.
-/// - Expand / collapse toggle gives code review primary screen real estate
-///   without losing active drafts or review state.
-/// - Single clear `"Commit N hunks"` workflow handles HEAD verification under
-///   the hood and surfaces a calm refresh action only if HEAD moved since review.
+/// Multi-repository Code Review, Changed Files, Branch Switcher & Selective
+/// File/Hunk Commit surface (`PTD-017`, `PTD-020`, `PTD-021`, `P3-10`, `P3-AT-24`, `P3-AT-26`).
 pub struct GitReviewView {
     controller: Entity<DesktopController>,
     commit_input: Entity<InputState>,
@@ -37,7 +31,7 @@ impl GitReviewView {
         cx: &mut Context<Self>,
     ) -> Self {
         let commit_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Commit message for selected hunks…")
+            InputState::new(window, cx).placeholder("Commit message for selected changes…")
         });
         let ctrl_for_commit = controller.clone();
         let commit_sub = cx.subscribe(&commit_input, move |_, state, event: &InputEvent, cx| {
@@ -69,18 +63,45 @@ impl Render for GitReviewView {
             .as_ref()
             .and_then(|rid| ctrl.repo_diffs.get(rid))
             .cloned();
+        let active_status = selected_repo
+            .as_ref()
+            .and_then(|rid| ctrl.repo_statuses.get(rid))
+            .cloned();
+        let active_branches = selected_repo
+            .as_ref()
+            .and_then(|rid| ctrl.repo_branches.get(rid))
+            .cloned()
+            .unwrap_or_default();
+        let current_branch = active_status
+            .as_ref()
+            .and_then(|s| s.branch.clone())
+            .unwrap_or_else(|| "detached".to_string());
+        let changed_files = active_status
+            .as_ref()
+            .map(|s| s.changes.clone())
+            .unwrap_or_default();
         let hunks = active_group
             .as_ref()
             .map(|g| g.hunks.clone())
             .unwrap_or_default();
         let selected_hunks = ctrl.selected_hunk_keys.clone();
-        let selected_count = selected_repo
+        let selected_files = ctrl.selected_file_keys.clone();
+        let selected_hunk_count = selected_repo
             .as_ref()
             .map(|rid| {
                 hunks
                     .iter()
                     .enumerate()
                     .filter(|(ix, _)| selected_hunks.contains(&format!("{}::{ix}", rid.as_str())))
+                    .count()
+            })
+            .unwrap_or(0);
+        let selected_file_count = selected_repo
+            .as_ref()
+            .map(|rid| {
+                changed_files
+                    .iter()
+                    .filter(|f| selected_files.contains(&format!("{}::{}", rid.as_str(), f.path)))
                     .count()
             })
             .unwrap_or(0);
@@ -91,8 +112,11 @@ impl Render for GitReviewView {
         let ctrl_expand = self.controller.clone();
         let ctrl_refresh = self.controller.clone();
         let ctrl_commit = self.controller.clone();
+        let ctrl_pr = self.controller.clone();
         let ctrl_close = self.controller.clone();
+        let ctrl_branch = self.controller.clone();
         let selected_repo_for_commit = selected_repo.clone();
+        let selected_repo_for_branch = selected_repo.clone();
 
         let panel_width = if expanded { rems(56.0) } else { rems(32.0) };
 
@@ -106,8 +130,8 @@ impl Render for GitReviewView {
             .border_color(theme.border)
             .bg(theme.background)
             .text_color(theme.foreground)
+            // Review header with branch switcher, honest PR action, expand/refresh/close
             .child(
-                // Clean Review header with Expand / Collapse toggle
                 h_flex()
                     .px_3()
                     .py_2()
@@ -118,24 +142,72 @@ impl Render for GitReviewView {
                     .border_color(theme.border)
                     .child(
                         h_flex()
-                            .gap_2()
+                            .min_w_0()
+                            .gap_1p5()
                             .items_center()
                             .child(Icon::new(IconName::FileDiff).xsmall())
                             .child(div().text_xs().font_semibold().child("Code Review"))
-                            .when(!hunks.is_empty(), |row| {
-                                row.child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    format!(
-                                        "{} {}",
-                                        hunks.len(),
-                                        if hunks.len() == 1 { "hunk" } else { "hunks" }
-                                    ),
-                                ))
+                            .when(!active_branches.is_empty(), |row| {
+                                let branches_menu = active_branches.clone();
+                                let rid_br = selected_repo_for_branch.clone();
+                                row.child(
+                                    Button::new("platinum-git-branch-picker")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::GitBranch)
+                                        .label(current_branch)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopLeft,
+                                            move |mut menu, _, _| {
+                                                for b in &branches_menu {
+                                                    let bname = b.name.clone();
+                                                    let c = ctrl_branch.clone();
+                                                    let rid_b = rid_br.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(if b.is_current {
+                                                            format!("✓ {}", b.name)
+                                                        } else {
+                                                            b.name.clone()
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            if let Some(ref rid) = rid_b {
+                                                                c.update(cx, |ctrl, cx| {
+                                                                    let _ = ctrl
+                                                                        .checkout_repo_branch(
+                                                                            rid, &bname, cx,
+                                                                        );
+                                                                });
+                                                            }
+                                                        }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
+                                )
                             }),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .items_center()
+                            .child(
+                                Button::new("platinum-git-pr")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("PR")
+                                    .tooltip("Publish pull request (requires host credentials)")
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_pr.update(cx, |ctrl, cx| {
+                                            ctrl.last_git_error = Some(
+                                                "Pull request publishing requires configured Git host credentials (not authorized in this environment)."
+                                                    .to_string(),
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
                             .child(
                                 Button::new("platinum-git-expand")
                                     .xsmall()
@@ -145,7 +217,11 @@ impl Render for GitReviewView {
                                     } else {
                                         IconName::Maximize2
                                     })
-                                    .label(if expanded { "Compact" } else { "Expand" })
+                                    .accessibility_label(if expanded {
+                                        "Compact review"
+                                    } else {
+                                        "Expand review"
+                                    })
                                     .on_click(move |_, _, cx| {
                                         ctrl_expand.update(cx, |ctrl, cx| {
                                             ctrl.diff_panel_expanded = !ctrl.diff_panel_expanded;
@@ -158,6 +234,7 @@ impl Render for GitReviewView {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::RefreshCw)
+                                    .accessibility_label("Refresh diffs")
                                     .on_click(move |_, _, cx| {
                                         ctrl_refresh.update(cx, |ctrl, cx| {
                                             ctrl.last_git_error = None;
@@ -171,6 +248,7 @@ impl Render for GitReviewView {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::X)
+                                    .accessibility_label("Close review")
                                     .on_click(move |_, _, cx| {
                                         ctrl_close.update(cx, |ctrl, cx| {
                                             ctrl.diff_panel_open = false;
@@ -181,8 +259,8 @@ impl Render for GitReviewView {
                             ),
                     ),
             )
+            // Multi-repo switcher strip
             .when(!repos.is_empty(), |el| {
-                // Multi-repo switcher strip
                 el.child(
                     h_flex()
                         .px_3()
@@ -194,10 +272,10 @@ impl Render for GitReviewView {
                         .bg(theme.sidebar)
                         .children(repos.into_iter().map(|repo| {
                             let is_selected = selected_repo.as_ref() == Some(&repo.repository_id);
-                            let repo_hunks = ctrl
-                                .repo_diffs
+                            let repo_changes = ctrl
+                                .repo_statuses
                                 .get(&repo.repository_id)
-                                .map_or(0, |g| g.hunks.len());
+                                .map_or(0, |s| s.changes.len());
                             let ctrl_sel = self.controller.clone();
                             let rid = repo.repository_id.clone();
                             Button::new(SharedString::from(format!(
@@ -206,8 +284,8 @@ impl Render for GitReviewView {
                             )))
                             .xsmall()
                             .icon(IconName::GitBranch)
-                            .label(if repo_hunks > 0 {
-                                format!("{} ({repo_hunks})", repo.label)
+                            .label(if repo_changes > 0 {
+                                format!("{} ({repo_changes})", repo.label)
                             } else {
                                 repo.label
                             })
@@ -223,10 +301,100 @@ impl Render for GitReviewView {
                         })),
                 )
             })
+            // Per-file status strip (whole-file selection + Open in Files)
+            .when(!changed_files.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar.opacity(0.6))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Changed files ({})", changed_files.len())),
+                        )
+                        .children(changed_files.iter().enumerate().map(|(ix, f)| {
+                            let rid_opt = selected_repo.clone();
+                            let fkey = rid_opt
+                                .as_ref()
+                                .map(|r| format!("{}::{}", r.as_str(), f.path))
+                                .unwrap_or_default();
+                            let checked = selected_files.contains(&fkey);
+                            let c_toggle = self.controller.clone();
+                            let c_open = self.controller.clone();
+                            let rid_t = rid_opt.clone();
+                            let rid_o = rid_opt;
+                            let path_t = f.path.clone();
+                            let path_o = f.path.clone();
+                            let status_badge = match (f.index_status, f.worktree_status) {
+                                ('?', '?') => "Untracked",
+                                (idx, ' ') if idx != ' ' => "Staged",
+                                (' ', wt) if wt != ' ' => "Modified",
+                                _ => "Staged + Modified",
+                            };
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    Checkbox::new(SharedString::from(format!("git-file-cb-{ix}")))
+                                        .xsmall()
+                                        .checked(checked)
+                                        .label(f.path.clone())
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(ref r) = rid_t {
+                                                let r = r.clone();
+                                                let p = path_t.clone();
+                                                c_toggle.update(cx, |ctrl, cx| {
+                                                    ctrl.toggle_file_selection(&r, &p, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(status_badge),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "git-open-file-{ix}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Open")
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(ref r) = rid_o {
+                                                    let r = r.clone();
+                                                    let p = path_o.clone();
+                                                    c_open.update(cx, |ctrl, cx| {
+                                                        let _ = ctrl
+                                                            .open_repo_file_in_files_view(
+                                                                &r, &p, cx,
+                                                            );
+                                                    });
+                                                }
+                                            }),
+                                        ),
+                                )
+                        })),
+                )
+            })
             .when_some(git_error, |el, err| {
                 el.child(
                     div().px_3().pt_2().child(
-                        Alert::error("platinum-git-error", err).title("Changes need refresh"),
+                        Alert::error("platinum-git-error", err).title("Changes need attention"),
                     ),
                 )
             })
@@ -238,8 +406,8 @@ impl Render for GitReviewView {
                         .child(Alert::success("platinum-git-status", status)),
                 )
             })
+            // Inline hunk-selectable diff list
             .child(
-                // Inline hunk-selectable diff list: checkbox lives directly beside each hunk's code!
                 v_flex()
                     .id("platinum-git-diff-scroll")
                     .flex_1()
@@ -266,6 +434,9 @@ impl Render for GitReviewView {
                             .unwrap_or_default();
                         let checked = selected_hunks.contains(&key);
                         let ctrl_toggle = self.controller.clone();
+                        let ctrl_open_h = self.controller.clone();
+                        let rid_open = rid.clone();
+                        let path_open = hunk.path.clone();
                         let (adds, dels) = count_hunk_lines(&hunk.patch);
                         let code_lines: Vec<String> = hunk
                             .patch
@@ -281,7 +452,6 @@ impl Render for GitReviewView {
                             .border_color(if checked { theme.primary } else { theme.border })
                             .overflow_hidden()
                             .child(
-                                // Hunk header bar with direct inline selection checkbox
                                 h_flex()
                                     .px_3()
                                     .py_2()
@@ -328,6 +498,7 @@ impl Render for GitReviewView {
                                         h_flex()
                                             .flex_shrink_0()
                                             .gap_1p5()
+                                            .items_center()
                                             .text_xs()
                                             .font_family(theme.mono_font_family.clone())
                                             .child(
@@ -339,11 +510,30 @@ impl Render for GitReviewView {
                                                 div()
                                                     .text_color(theme.danger)
                                                     .child(format!("-{dels}")),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "hunk-open-{hunk_idx}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Open")
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(ref r) = rid_open {
+                                                        let r = r.clone();
+                                                        let p = path_open.clone();
+                                                        ctrl_open_h.update(cx, |ctrl, cx| {
+                                                            let _ = ctrl
+                                                                .open_repo_file_in_files_view(
+                                                                    &r, &p, cx,
+                                                                );
+                                                        });
+                                                    }
+                                                }),
                                             ),
                                     ),
                             )
                             .child(
-                                // Clean syntax-colored unified diff body
                                 v_flex()
                                     .py_1()
                                     .bg(theme.background)
@@ -371,8 +561,8 @@ impl Render for GitReviewView {
                             )
                     })),
             )
+            // Single clear Commit bar supporting BOTH selected hunks AND selected whole files (`P3-AT-24`)
             .child(
-                // Single clear Commit bar at bottom of diff
                 h_flex()
                     .px_3()
                     .py_2()
@@ -382,31 +572,46 @@ impl Render for GitReviewView {
                     .border_color(theme.border)
                     .bg(theme.sidebar)
                     .child(div().flex_1().child(Input::new(&self.commit_input).small()))
-                    .child(
+                    .child({
+                        let has_files = selected_file_count > 0;
+                        let has_hunks = selected_hunk_count > 0;
+                        let label = if has_files && !has_hunks {
+                            if selected_file_count == 1 {
+                                "Commit 1 file".to_string()
+                            } else {
+                                format!("Commit {selected_file_count} files")
+                            }
+                        } else if selected_hunk_count == 1 {
+                            "Commit 1 hunk".to_string()
+                        } else {
+                            format!("Commit {selected_hunk_count} hunks")
+                        };
                         Button::new("platinum-git-commit-confirm")
                             .primary()
                             .xsmall()
                             .icon(IconName::GitCommitHorizontal)
-                            .disabled(selected_count == 0)
-                            .label(if selected_count == 1 {
-                                "Commit 1 hunk".to_string()
-                            } else {
-                                format!("Commit {selected_count} hunks")
-                            })
+                            .disabled(!has_files && !has_hunks)
+                            .label(label)
                             .on_click(move |_, _, cx| {
                                 if let Some(ref rid) = selected_repo_for_commit {
                                     let rid = rid.clone();
                                     ctrl_commit.update(cx, |ctrl, cx| {
                                         let msg = if ctrl.commit_message.trim().is_empty() {
-                                            "Selected hunk commit".to_string()
+                                            "Selected changes commit".to_string()
                                         } else {
                                             ctrl.commit_message.clone()
                                         };
-                                        let _ = ctrl.commit_selected_hunks_direct(&rid, msg, cx);
+                                        if has_files && !has_hunks {
+                                            let _ =
+                                                ctrl.commit_selected_files_direct(&rid, msg, cx);
+                                        } else {
+                                            let _ =
+                                                ctrl.commit_selected_hunks_direct(&rid, msg, cx);
+                                        }
                                     });
                                 }
-                            }),
-                    ),
+                            })
+                    }),
             )
             .when(!reviews.is_empty(), |el| {
                 el.child(
