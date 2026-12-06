@@ -17,6 +17,7 @@ local-server = ["dep:axum"]
 anyhow.workspace = true
 axum = { workspace = true, optional = true }
 futures.workspace = true
+notify.workspace = true
 platinum-core.workspace = true
 portable-pty.workspace = true
 reqwest.workspace = true

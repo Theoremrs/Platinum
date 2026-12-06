@@ -21,6 +21,7 @@ use crate::command_palette::CommandPaletteView;
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::devices_view::DevicesView;
+use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
 use crate::settings_view::SettingsView;
@@ -46,6 +47,7 @@ pub struct WorkbenchView {
     devices_view: Entity<DevicesView>,
     settings_view: Entity<SettingsView>,
     terminal_view: Entity<TerminalView>,
+    files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
     command_palette: Entity<CommandPaletteView>,
     _subscription: Subscription,
@@ -66,6 +68,7 @@ impl WorkbenchView {
         let devices_view = cx.new(|cx| DevicesView::new(controller.clone(), window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
+        let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
         let subscription = cx.observe(&controller, |_, _, cx| cx.notify());
@@ -78,6 +81,7 @@ impl WorkbenchView {
             devices_view,
             settings_view,
             terminal_view,
+            files_view,
             git_review_view,
             command_palette,
             _subscription: subscription,
@@ -277,8 +281,12 @@ impl WorkbenchView {
 
     fn on_save_active_file(&mut self, _: &SaveActiveFile, _: &mut Window, cx: &mut Context<Self>) {
         self.controller.update(cx, |ctrl, cx| {
-            ctrl.last_notice = Some("All workspace state synced.".to_string());
-            cx.notify();
+            if ctrl.active_document_key.is_some() {
+                let _ = ctrl.save_active_document(cx);
+            } else {
+                ctrl.last_notice = Some("All workspace state synced.".to_string());
+                cx.notify();
+            }
         });
     }
 
@@ -822,6 +830,7 @@ impl Render for WorkbenchView {
                     } else {
                         center_pane
                     })
+                    .when(files_open, |el| el.child(self.files_view.clone()))
                     .when(diff_open, |el| el.child(self.git_review_view.clone())),
             )
             .when(notifications_open, |el| {

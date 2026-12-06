@@ -13,7 +13,9 @@ use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
     VoiceDeliveryOutcome,
 };
-use platinum_core::file_context::FileRootCatalog;
+use platinum_core::file_context::{
+    AdmittedContextReceipt, AdmittedRoot, FileContextMode, FileLineRange, FileRootDomain, RootId,
+};
 use platinum_core::ids::{
     AccountId, EnvironmentId, IdempotencyKey, IntentScope, MessageId, ModelId, PartId, PlacementId,
     PrincipalId, ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision,
@@ -45,12 +47,18 @@ use platinum_theorem::chat_client::{
     WireBootstrapResponse,
 };
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
+use platinum_theorem::files::{
+    ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
+    WorkspaceFileOwner,
+};
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
     AnchoredReviewDraft, PreparedHunkCommit, RepositoryDiffGroup, ReviewSide, ScmError, ScmHunk,
     ScmService,
 };
-use platinum_theorem::terminal::{TerminalRegistry, TerminalSessionSnapshot};
+use platinum_theorem::terminal::{
+    DEFAULT_PASTE_CHUNK_BYTES, TerminalRegistry, TerminalSessionSnapshot,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -255,7 +263,16 @@ pub struct DesktopController {
     pub panels: PanelLayoutStore,
     pub keybindings: KeybindingStore,
     pub notifications: NotificationCenter,
-    pub file_roots: FileRootCatalog,
+    pub files: WorkspaceFileOwner,
+    pub active_file_root: Option<RootId>,
+    pub active_document_key: Option<DocumentKey>,
+    pub active_file_preview: Option<(DocumentKey, FileContentKind)>,
+    pub expanded_file_dirs: BTreeSet<(RootId, String)>,
+    pub files_show_hidden: bool,
+    pub files_search_query: String,
+    pub files_search_content_mode: bool,
+    pub files_search_outcome: SearchOutcome,
+    pub files_last_error: Option<String>,
     pub icons: IconRegistry,
     pub catalog: ThreadCatalog,
     pub supervisor: ConnectionSupervisor,
@@ -288,6 +305,10 @@ pub struct DesktopController {
     pub permission_mode_ceiling: ExecutionPermissionMode,
     pub terminal_drawer_open: bool,
     pub terminal_details_open: bool,
+    pub terminal_processes_open: bool,
+    pub terminal_search_open: bool,
+    pub terminal_search_query: String,
+    pub terminal_search_matches: Vec<String>,
     pub terminal_cwd_label: String,
     pub diff_panel_open: bool,
     pub diff_panel_expanded: bool,
@@ -353,7 +374,12 @@ impl DesktopController {
         let keybindings = KeybindingStore::open(config.profile_dir.join("keybindings.json"))
             .unwrap_or_else(|_| KeybindingStore::new_in_memory());
         let notifications = NotificationCenter::open(config.profile_dir.join("notifications.json"));
-        let file_roots = FileRootCatalog::open(config.profile_dir.join("roots.json"));
+        let files = WorkspaceFileOwner::open(&config.profile_dir);
+        let initial_file_root = files
+            .catalog
+            .active_roots()
+            .first()
+            .map(|r| r.root_id.clone());
         let topology_layout =
             TopologyLayoutStore::open(config.profile_dir.join("topology_layout.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
@@ -377,7 +403,16 @@ impl DesktopController {
             panels,
             keybindings,
             notifications,
-            file_roots,
+            files,
+            active_file_root: initial_file_root,
+            active_document_key: None,
+            active_file_preview: None,
+            expanded_file_dirs: BTreeSet::new(),
+            files_show_hidden: false,
+            files_search_query: String::new(),
+            files_search_content_mode: false,
+            files_search_outcome: SearchOutcome::default(),
+            files_last_error: None,
             icons,
             catalog: ThreadCatalog::new(),
             supervisor: ConnectionSupervisor::new(),
@@ -407,6 +442,10 @@ impl DesktopController {
             permission_mode_ceiling: ExecutionPermissionMode::FullAccess,
             terminal_drawer_open: false,
             terminal_details_open: false,
+            terminal_processes_open: false,
+            terminal_search_open: false,
+            terminal_search_query: String::new(),
+            terminal_search_matches: Vec::new(),
             terminal_cwd_label: "workspace".to_string(),
             diff_panel_open: false,
             diff_panel_expanded: false,
@@ -1176,6 +1215,17 @@ impl DesktopController {
             .permission_mode
             .clamp_to_ceiling(self.permission_mode_ceiling);
 
+        // Resolve revision-bound file context attachments strictly against `target.environment_id`
+        // (`P3-08`, `P3-AT-18`, `P3-AT-20`: refuses mismatched environments & revoked roots cleanly).
+        let context_receipts = match self.resolve_draft_file_context_receipts(&target) {
+            Ok(receipts) => receipts,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return Err(err);
+            }
+        };
+
         let mut scope = IntentScope::capture(target.environment_id.clone())
             .with_project(thread_snapshot.project_id.clone(), None)
             .with_provider(
@@ -1201,7 +1251,14 @@ impl DesktopController {
         let target_bg = target.clone();
         rt.spawn(async move {
             let turn = match client
-                .send_turn_with_options(&scope, "main", &text, &[], Some(admitted_mode), &[])
+                .send_turn_with_options(
+                    &scope,
+                    "main",
+                    &text,
+                    &[],
+                    Some(admitted_mode),
+                    &context_receipts,
+                )
                 .await
             {
                 Ok(t) => t,
@@ -1515,6 +1572,15 @@ impl DesktopController {
             .permission_mode
             .clamp_to_ceiling(self.permission_mode_ceiling);
 
+        let context_receipts = match self.resolve_draft_file_context_receipts(target) {
+            Ok(receipts) => receipts,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return Err(err);
+            }
+        };
+
         let mut scope = IntentScope::capture(target.environment_id.clone())
             .with_project(thread_snapshot.project_id.clone(), None)
             .with_provider(
@@ -1532,7 +1598,7 @@ impl DesktopController {
             &text,
             &[],
             Some(admitted_mode),
-            &[],
+            &context_receipts,
         )) {
             Ok(resp) => resp,
             Err(err) => {
@@ -2558,6 +2624,18 @@ impl DesktopController {
                 .unwrap_or("repo")
                 .to_string();
             let repo_id = RepositoryId::new(format!("repo-{ix}-{label}"));
+            let root_id = self.files.admit_root(AdmittedRoot {
+                root_id: RootId::new(format!("project-{ix}-{label}")),
+                environment_id: EnvironmentId::new("local"),
+                domain: FileRootDomain::ProjectCheckout,
+                label: label.clone(),
+                root_path: path.clone(),
+                read_only: false,
+                revoked: false,
+            });
+            if self.active_file_root.is_none() {
+                self.active_file_root = Some(root_id);
+            }
             repos.push(RepositoryRoot {
                 repository_id: repo_id,
                 label,
@@ -3274,6 +3352,555 @@ impl DesktopController {
             last_git_error: self.last_git_error.clone(),
             transport_audits,
         }
+    }
+
+    // ---- Native Files, Guarded Publication, Context Admission & Local OS Affordances (`P3-07`, `P3-08`, `P3-11`) ----
+
+    /// Admit a personal OS folder or Vault root without copying or creating a Git repo (`P3-AT-19`).
+    pub fn admit_file_root(
+        &mut self,
+        environment_id: EnvironmentId,
+        domain: FileRootDomain,
+        label: impl Into<String>,
+        path: PathBuf,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> RootId {
+        let label = label.into();
+        let slug: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let root_id = RootId::new(format!(
+            "{}-{}-{}",
+            domain.label().to_ascii_lowercase(),
+            slug,
+            self.files.catalog.active_roots().len() + 1
+        ));
+        let admitted = self.files.admit_root(AdmittedRoot {
+            root_id,
+            environment_id,
+            domain,
+            label,
+            root_path: path,
+            read_only,
+            revoked: false,
+        });
+        let _ = self.files.index_root(&admitted);
+        self.active_file_root = Some(admitted.clone());
+        self.files_panel_open = true;
+        self.files_last_error = None;
+        cx.notify();
+        admitted
+    }
+
+    /// Forget/revoke an admitted root without touching source files on disk (`P3-AT-19`).
+    pub fn forget_file_root(&mut self, root_id: &RootId, cx: &mut Context<Self>) {
+        if self.files.forget_root(root_id) {
+            if self.active_file_root.as_ref() == Some(root_id) {
+                self.active_file_root = self
+                    .files
+                    .catalog
+                    .active_roots()
+                    .first()
+                    .map(|r| r.root_id.clone());
+            }
+            if self
+                .active_document_key
+                .as_ref()
+                .is_some_and(|k| &k.root_id == root_id)
+            {
+                self.active_document_key = None;
+            }
+            if self
+                .active_file_preview
+                .as_ref()
+                .is_some_and(|(k, _)| &k.root_id == root_id)
+            {
+                self.active_file_preview = None;
+            }
+            self.expanded_file_dirs.retain(|(rid, _)| rid != root_id);
+            self.last_notice =
+                Some("Removed folder from Platinum (files on disk untouched).".into());
+            cx.notify();
+        }
+    }
+
+    pub fn select_file_root(&mut self, root_id: RootId, cx: &mut Context<Self>) {
+        self.active_file_root = Some(root_id);
+        self.files_last_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_file_dir_expanded(
+        &mut self,
+        root_id: RootId,
+        rel_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (root_id, rel_dir);
+        if !self.expanded_file_dirs.remove(&key) {
+            self.expanded_file_dirs.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Open a file into the revisioned document editor or honest image/binary/oversized preview (`P3-07`).
+    pub fn open_file_in_editor(
+        &mut self,
+        root_id: &RootId,
+        relative_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.files.drain_watch_events();
+        let key = DocumentKey::new(root_id.clone(), relative_path);
+        match self.files.open_document(root_id, relative_path) {
+            Ok(_) => {
+                self.active_file_root = Some(root_id.clone());
+                self.active_document_key = Some(key);
+                self.active_file_preview = None;
+                self.files_panel_open = true;
+                self.files_last_error = None;
+                cx.notify();
+                Ok(())
+            }
+            Err(_) => {
+                let preview = self.files.read_file(
+                    root_id,
+                    relative_path,
+                    platinum_theorem::files::DEFAULT_MAX_TEXT_BYTES,
+                )?;
+                self.active_file_root = Some(root_id.clone());
+                self.active_document_key = None;
+                self.active_file_preview = Some((key, preview));
+                self.files_panel_open = true;
+                self.files_last_error = None;
+                cx.notify();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn edit_active_document(&mut self, new_text: String, cx: &mut Context<Self>) {
+        if let Some(ref key) = self.active_document_key.clone()
+            && let Err(err) = self.files.edit_document(key, new_text)
+        {
+            self.files_last_error = Some(err.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn save_active_document(&mut self, cx: &mut Context<Self>) -> Result<SaveReceipt> {
+        let Some(ref key) = self.active_document_key.clone() else {
+            return Err(anyhow!("no open text file to save"));
+        };
+        match self.files.save_document(key) {
+            Ok(receipt) => {
+                self.files_last_error = None;
+                self.last_notice = Some(format!("Saved {}", key.relative_path));
+                cx.notify();
+                Ok(receipt)
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn reconcile_active_document(
+        &mut self,
+        resolution: ConflictResolution,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(ref key) = self.active_document_key.clone() else {
+            return Err(anyhow!("no active document"));
+        };
+        match self.files.reconcile_document(key, resolution) {
+            Ok(_) => {
+                self.files_last_error = None;
+                self.last_notice = Some(match resolution {
+                    ConflictResolution::KeepDisk => {
+                        format!("Reloaded {} from disk.", key.relative_path)
+                    }
+                    ConflictResolution::KeepAuthority => {
+                        format!("Saved your edits over {}", key.relative_path)
+                    }
+                });
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn create_file_in_active_root(
+        &mut self,
+        relative_path: &str,
+        initial_content: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<DocumentKey> {
+        let Some(root_id) = self.active_file_root.clone() else {
+            return Err(anyhow!("no file root selected"));
+        };
+        match self
+            .files
+            .create_file(&root_id, relative_path, initial_content)
+        {
+            Ok(key) => {
+                let _ = self.open_file_in_editor(&root_id, &key.relative_path, cx);
+                Ok(key)
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn create_dir_in_active_root(
+        &mut self,
+        relative_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String> {
+        let Some(root_id) = self.active_file_root.clone() else {
+            return Err(anyhow!("no file root selected"));
+        };
+        match self.files.create_dir(&root_id, relative_path) {
+            Ok(dir) => {
+                self.expanded_file_dirs.insert((root_id, dir.clone()));
+                self.files_last_error = None;
+                cx.notify();
+                Ok(dir)
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn rename_in_active_root(
+        &mut self,
+        from_rel: &str,
+        to_rel: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String> {
+        let Some(root_id) = self.active_file_root.clone() else {
+            return Err(anyhow!("no file root selected"));
+        };
+        match self.files.rename_or_move(&root_id, from_rel, to_rel) {
+            Ok(new_rel) => {
+                if self
+                    .active_document_key
+                    .as_ref()
+                    .is_some_and(|k| k.root_id == root_id && k.relative_path == from_rel)
+                {
+                    self.active_document_key = Some(DocumentKey::new(root_id, &new_rel));
+                }
+                self.files_last_error = None;
+                cx.notify();
+                Ok(new_rel)
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn duplicate_in_active_root(
+        &mut self,
+        src_rel: &str,
+        dst_rel: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<DocumentKey> {
+        let Some(root_id) = self.active_file_root.clone() else {
+            return Err(anyhow!("no file root selected"));
+        };
+        match self.files.duplicate_file(&root_id, src_rel, dst_rel) {
+            Ok(key) => {
+                let _ = self.open_file_in_editor(&root_id, &key.relative_path, cx);
+                Ok(key)
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn delete_in_active_root(
+        &mut self,
+        rel_path: &str,
+        mode: DeleteMode,
+        force_dirty: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(root_id) = self.active_file_root.clone() else {
+            return Err(anyhow!("no file root selected"));
+        };
+        match self
+            .files
+            .delete_path(&root_id, rel_path, mode, force_dirty)
+        {
+            Ok(trashed) => {
+                if self
+                    .active_document_key
+                    .as_ref()
+                    .is_some_and(|k| k.root_id == root_id && k.relative_path == rel_path)
+                {
+                    self.active_document_key = None;
+                }
+                self.files_last_error = None;
+                self.last_notice = Some(if trashed.is_some() {
+                    format!("Moved {rel_path} to Trash.")
+                } else {
+                    format!("Permanently deleted {rel_path}.")
+                });
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                self.files_last_error = Some(err.to_string());
+                cx.notify();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn run_files_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.files_search_query = query.clone();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.files_search_outcome = if self.files_search_content_mode {
+            self.files.search_content(&query, None, 80, &cancel)
+        } else {
+            self.files.search_files(&query, None, 80, &cancel)
+        };
+        cx.notify();
+    }
+
+    pub fn drain_file_watch_events(&mut self, cx: &mut Context<Self>) {
+        let evs = self.files.drain_watch_events();
+        if !evs.is_empty() {
+            cx.notify();
+        }
+    }
+
+    /// Attach a file (pinned snapshot, live reference, or selected line range) as a
+    /// typed [`FileContextBinding`] chip on the active thread draft (`P3-08`, `P3-AT-18`).
+    pub fn attach_file_to_active_thread(
+        &mut self,
+        root_id: &RootId,
+        relative_path: &str,
+        mode: FileContextMode,
+        line_range: Option<FileLineRange>,
+        cx: &mut Context<Self>,
+    ) -> Result<DraftAttachment> {
+        let Some(target) = self.active_thread.clone() else {
+            return Err(anyhow!(
+                "open or create a thread before attaching file context"
+            ));
+        };
+        let binding =
+            self.files
+                .create_file_context_binding(root_id, relative_path, mode, line_range)?;
+        let label = match line_range {
+            Some(r) => format!("{relative_path}:{}-{}", r.start_line, r.end_line),
+            None => relative_path.to_string(),
+        };
+        let att_id = format!(
+            "ctx-{}",
+            Self::fresh_idempotency_key(&target.environment_id).as_str()
+        );
+        let attachment = DraftAttachment {
+            attachment_id: att_id,
+            file_name: label,
+            mime_type: "text/plain".to_string(),
+            size_bytes: 0,
+            context_binding: Some(binding),
+        };
+        self.drafts.add_attachment(&target, attachment.clone());
+        self.last_notice = Some(format!(
+            "Attached {} ({}) to thread.",
+            relative_path,
+            mode.short_label()
+        ));
+        cx.notify();
+        Ok(attachment)
+    }
+
+    fn resolve_draft_file_context_receipts(
+        &self,
+        target: &ScopedThreadKey,
+    ) -> Result<Vec<AdmittedContextReceipt>> {
+        let Some(draft) = self.drafts.draft(target) else {
+            return Ok(Vec::new());
+        };
+        let mut receipts = Vec::new();
+        for att in &draft.attachments {
+            if let Some(ref binding) = att.context_binding {
+                let receipt = self.files.resolve_context_for_send(
+                    &target.environment_id,
+                    &att.attachment_id,
+                    binding,
+                )?;
+                receipts.push(receipt);
+            }
+        }
+        Ok(receipts)
+    }
+
+    /// Reveal a strictly local file in macOS Finder (`P3-11`; refuses remote environment roots).
+    pub fn reveal_local_file_in_finder(
+        &mut self,
+        root_id: &RootId,
+        relative_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let local_env = EnvironmentId::new("local");
+        let abs = self
+            .files
+            .local_os_path(root_id, relative_path, &local_env)?;
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&abs)
+            .spawn();
+        self.last_notice = Some(format!("Revealed {} in Finder.", abs.display()));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Open a strictly local file with the system default application (`P3-11`; refuses remote roots).
+    pub fn open_local_file_with_system(
+        &mut self,
+        root_id: &RootId,
+        relative_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let local_env = EnvironmentId::new("local");
+        let abs = self
+            .files
+            .local_os_path(root_id, relative_path, &local_env)?;
+        open::that_detached(&abs).map_err(|e| anyhow!("open file failed: {e}"))?;
+        self.last_notice = Some(format!("Opened {} with system app.", abs.display()));
+        cx.notify();
+        Ok(())
+    }
+
+    // ---- Multi-session Styled Terminal & Processes (`P3-09`, `P3-AT-22`, `P3-AT-23`) ----
+
+    /// Open an additional persistent OS PTY session without terminating existing sessions.
+    pub fn open_new_terminal_session(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalSessionSnapshot> {
+        let cwd = self
+            .active_file_root
+            .as_ref()
+            .and_then(|rid| self.files.catalog.root(rid))
+            .map(|r| r.root_path.clone())
+            .or_else(|| self.workspace_repos.first().map(|r| r.path.clone()))
+            .unwrap_or_else(|| self.profile_dir.clone());
+        self.open_terminal(cwd, 24, 96, cx)
+    }
+
+    /// Switch active terminal tab without killing any background PTY session.
+    pub fn select_terminal_session(
+        &mut self,
+        session_id: TerminalSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(snap) = self.terminals.snapshot(&session_id) {
+            self.active_terminal = Some(session_id);
+            if let Some(cwd) = snap.cwd_display {
+                self.terminal_cwd_label = cwd;
+            }
+            self.terminal_drawer_open = true;
+            self.ensure_terminal_poll_task(cx);
+            cx.notify();
+        }
+    }
+
+    /// Explicitly terminate one specific session by ID from the Processes/Tasks drawer.
+    pub fn terminate_terminal_session_by_id(
+        &mut self,
+        session_id: &TerminalSessionId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.terminals.terminate(session_id)?;
+        if self.active_terminal.as_ref() == Some(session_id) {
+            self.active_terminal = self
+                .terminals
+                .list()
+                .into_iter()
+                .find(|s| s.alive)
+                .map(|s| s.session_id);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Paste potentially large UTF-8 text via chunked bracketed paste with generation fencing (`P3-AT-23`).
+    pub fn paste_terminal_text(&mut self, text: &str, cx: &mut Context<Self>) -> Result<usize> {
+        let Some(ref session_id) = self.active_terminal else {
+            return Err(anyhow!("no active terminal session"));
+        };
+        let snap = self.terminals.snapshot(session_id)?;
+        let chunks = self.terminals.write_bracketed_paste(
+            session_id,
+            Some(snap.epoch),
+            Some(snap.process_generation),
+            text,
+            DEFAULT_PASTE_CHUNK_BYTES,
+        )?;
+        cx.notify();
+        Ok(chunks)
+    }
+
+    pub fn scroll_terminal(&mut self, delta_lines: isize, cx: &mut Context<Self>) {
+        let Some(ref session_id) = self.active_terminal else {
+            return;
+        };
+        if let Ok(snap) = self.terminals.snapshot(session_id) {
+            let next = if delta_lines >= 0 {
+                snap.scrollback_offset.saturating_add(delta_lines as usize)
+            } else {
+                snap.scrollback_offset
+                    .saturating_sub(delta_lines.unsigned_abs())
+            };
+            let _ = self.terminals.set_scrollback(session_id, next);
+            cx.notify();
+        }
+    }
+
+    pub fn search_active_terminal(&mut self, query: String, cx: &mut Context<Self>) {
+        self.terminal_search_query = query.clone();
+        self.terminal_search_matches = self
+            .active_terminal
+            .as_ref()
+            .and_then(|sid| self.terminals.search_scrollback(sid, &query, 50).ok())
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    pub fn all_terminal_snapshots(&self) -> Vec<TerminalSessionSnapshot> {
+        self.terminals.list()
     }
 }
 

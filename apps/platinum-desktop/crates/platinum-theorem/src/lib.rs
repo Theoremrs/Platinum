@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod chat_client;
 pub mod connection;
+pub mod files;
 #[cfg(feature = "local-server")]
 pub mod local_server;
 pub mod resources;

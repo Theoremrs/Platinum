@@ -1304,3 +1304,170 @@ fn pass3_checkpoint_b_interactive_spatial_map_edges_list_toggle_and_fresh_profil
 
     server.shutdown();
 }
+
+#[gpui_kit::test]
+fn pass3_checkpoint_c_files_editor_context_admission_and_styled_terminal(cx: &mut TestAppContext) {
+    use platinum_core::file_context::{FileContextMode, FileRootDomain};
+
+    let tmp = TempDir::new().expect("temp dir");
+    let proj_dir = tmp.path().join("project_a");
+    let notes_dir = tmp.path().join("personal_notes");
+    std::fs::create_dir_all(&proj_dir).expect("proj dir");
+    std::fs::create_dir_all(&notes_dir).expect("notes dir");
+    std::fs::write(
+        proj_dir.join("main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .expect("write");
+    std::fs::write(notes_dir.join("spec.md"), "# Original Spec\nLine two\n").expect("write");
+
+    let (window_handle, _view, controller) =
+        mount_workbench(cx, tmp.path(), vec![proj_dir.clone()]);
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "tok-p3c",
+        LocalProviderMode::FixedReply("Context received cleanly.".to_string()),
+    );
+
+    let (thread_key, notes_root_id) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p3c".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let tk = ctrl
+                .create_thread(Some("Files & Terminal Thread".to_string()), cx)
+                .expect("thread");
+            let notes_root = ctrl.admit_file_root(
+                EnvironmentId::new("local"),
+                FileRootDomain::PersonalFolder,
+                "Personal Notes",
+                notes_dir.clone(),
+                false,
+                cx,
+            );
+            (tk, notes_root)
+        })
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(controller.read(cx).files_panel_open);
+
+        // Open project Rust file, edit, and save through UI button (`P3-AT-14`).
+        let proj_root = controller
+            .read(cx)
+            .files
+            .catalog
+            .active_roots()
+            .into_iter()
+            .find(|r| r.domain == FileRootDomain::ProjectCheckout)
+            .expect("project root")
+            .root_id
+            .clone();
+
+        controller.update(cx, |ctrl, cx| {
+            ctrl.open_file_in_editor(&proj_root, "main.rs", cx)
+                .expect("open main.rs");
+            ctrl.edit_active_document(
+                "fn main() { println!(\"edited-in-ui\"); }\n".to_string(),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("platinum-files-save", cx);
+        window.render_frame(cx);
+        assert!(
+            std::fs::read_to_string(proj_dir.join("main.rs"))
+                .expect("read saved")
+                .contains("edited-in-ui")
+        );
+
+        // Attach BOTH PinnedSnapshot and LiveReference of personal spec.md, then edit disk!
+        controller.update(cx, |ctrl, cx| {
+            ctrl.attach_file_to_active_thread(
+                &notes_root_id,
+                "spec.md",
+                FileContextMode::PinnedSnapshot,
+                None,
+                cx,
+            )
+            .expect("attach pinned");
+            ctrl.attach_file_to_active_thread(
+                &notes_root_id,
+                "spec.md",
+                FileContextMode::LiveReference,
+                None,
+                cx,
+            )
+            .expect("attach live");
+        });
+        std::fs::write(notes_dir.join("spec.md"), "# Updated Live Spec\nLine two\n")
+            .expect("modify notes on disk");
+        window.render_frame(cx);
+
+        // Open multi-session terminal, spawn a second session, toggle Tasks drawer, run UTF-8 paste!
+        window.click("platinum-tb-terminal", cx);
+        window.render_frame(cx);
+        window.click("platinum-terminal-new-session", cx);
+        window.render_frame(cx);
+        assert!(
+            controller.read(cx).all_terminal_snapshots().len() >= 2,
+            "multi-session terminal must preserve first session when spawning second"
+        );
+        window.click("platinum-terminal-processes", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).terminal_processes_open);
+        controller.update(cx, |ctrl, cx| {
+            let chunks = ctrl
+                .paste_terminal_text("echo ANSI_OK_🚀\n", cx)
+                .expect("paste");
+            assert!(chunks >= 1);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Send prompt to real LocalTheoremServer and verify Theorem observed BOTH pinned & live receipts!
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.send_prompt_for_thread(
+                &thread_key,
+                Some("Compare pinned and live spec".to_string()),
+                cx,
+            )
+            .expect("send with file context receipts");
+        });
+    });
+
+    let owner_state = server.read_owner_state(Some(thread_key.thread_id.as_str()));
+    assert_eq!(
+        owner_state.admitted_context_receipts.len(),
+        2,
+        "Theorem owner must receive both pinned and live AdmittedContextReceipts"
+    );
+    let pinned_rec = owner_state
+        .admitted_context_receipts
+        .iter()
+        .find(|r| r.mode == FileContextMode::PinnedSnapshot)
+        .expect("pinned receipt");
+    let live_rec = owner_state
+        .admitted_context_receipts
+        .iter()
+        .find(|r| r.mode == FileContextMode::LiveReference)
+        .expect("live receipt");
+    assert!(pinned_rec.excerpt_preview.contains("Original Spec"));
+    assert!(live_rec.excerpt_preview.contains("Updated Live Spec"));
+    assert!(live_rec.resolved_newer_than_attached);
+    assert_ne!(pinned_rec.resolved_sha256, live_rec.resolved_sha256);
+
+    cx.update(|cx| {
+        controller.read(cx).terminals.terminate_all();
+    });
+    server.shutdown();
+}
