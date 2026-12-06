@@ -464,6 +464,12 @@ impl Render for ComposerView {
                     .find(|r| &r.repository_id == rid)
             })
             .map(|r| r.label.clone());
+        let active_branch_name = ctrl
+            .selected_repo_id
+            .as_ref()
+            .and_then(|rid| ctrl.repo_statuses.get(rid))
+            .and_then(|s| s.branch.clone());
+        let active_repo_for_footer = active_repo_name.clone();
 
         let current_model_cmp = model_label;
 
@@ -485,7 +491,7 @@ impl Render for ComposerView {
                     .gap(px(d.control_gap_px))
                     .rounded(px(d.radius_lg_px))
                     .border_1()
-                    .border_color(theme.input)
+                    .border_color(theme.border)
                     .bg(theme.secondary)
                     .when(is_archived, |el| {
                         el.child(
@@ -957,23 +963,6 @@ impl Render for ComposerView {
                                             ),
                                     )
                                     .child(
-                                        Button::new("platinum-composer-runtime")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(app_icon_name(AppIcon::Server))
-                                            .label(env_label)
-                                            .tooltip("Inspect execution runtime on map")
-                                            .on_click(move |_, _, cx| {
-                                                let eid = env_for_runtime.clone();
-                                                ctrl_runtime.update(cx, |ctrl, cx| {
-                                                    ctrl.open_devices_for_environment(
-                                                        eid.as_ref(),
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .child(
                                         Button::new("platinum-composer-attach")
                                             .ghost()
                                             .small()
@@ -1082,9 +1071,10 @@ impl Render for ComposerView {
                                         el.child(
                                             Button::new("platinum-send-btn")
                                                 .primary()
-                                                .xsmall()
+                                                .small()
+                                                .rounded_full()
                                                 .icon(app_icon_name(AppIcon::Send))
-                                                .label("Send")
+                                                .accessibility_label("Send prompt")
                                                 .tooltip("Send prompt (Enter)")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit_current_draft(window, cx);
@@ -1093,6 +1083,62 @@ impl Render for ComposerView {
                                     }),
                             ),
                     ),
+            )
+            // T3 Code oracle: quiet slim runtime + workspace branch context strip directly beneath composer
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w(rems(48.0))
+                    .mx_auto()
+                    .pt_1p5()
+                    .px_1()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("platinum-composer-runtime")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(app_icon_name(AppIcon::Server))
+                                    .label(env_label)
+                                    .tooltip("Inspect execution runtime on map")
+                                    .on_click(move |_, _, cx| {
+                                        let eid = env_for_runtime.clone();
+                                        ctrl_runtime.update(cx, |ctrl, cx| {
+                                            ctrl.open_devices_for_environment(eid.as_ref(), cx);
+                                        });
+                                    }),
+                            )
+                            .when_some(active_repo_for_footer, |row, repo_name| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground.opacity(0.6))
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(repo_name),
+                                )
+                            }),
+                    )
+                    .when_some(active_branch_name, |row, branch| {
+                        row.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(gpui_kit::component::Icon::new(app_icon_name(AppIcon::GitBranch)).xsmall())
+                                .child(branch),
+                        )
+                    }),
             )
     }
 }

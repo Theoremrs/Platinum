@@ -31,9 +31,7 @@ impl GitReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let commit_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Commit message for selected changes…")
-        });
+        let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message…"));
         let ctrl_for_commit = controller.clone();
         let commit_sub = cx.subscribe(&commit_input, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -539,14 +537,22 @@ impl Render for GitReviewView {
                                     .text_xs()
                                     .children(numbered_lines.into_iter().map(
                                         |(line_no, line)| {
-                                            let is_add = line.starts_with('+');
-                                            let is_del = line.starts_with('-');
+                                            let (sign, body, is_add, is_del) =
+                                                if let Some(rest) = line.strip_prefix('+') {
+                                                    ("+", rest.to_string(), true, false)
+                                                } else if let Some(rest) = line.strip_prefix('-') {
+                                                    ("-", rest.to_string(), false, true)
+                                                } else if let Some(rest) = line.strip_prefix(' ') {
+                                                    (" ", rest.to_string(), false, false)
+                                                } else {
+                                                    (" ", line, false, false)
+                                                };
                                             h_flex()
                                                 .w_full()
                                                 .px_2p5()
                                                 .py_0p5()
-                                                .gap_3()
-                                                .items_baseline()
+                                                .gap_2()
+                                                .items_start()
                                                 .when(is_add, |d| {
                                                     d.bg(theme.success.opacity(0.13))
                                                         .text_color(theme.foreground)
@@ -560,7 +566,7 @@ impl Render for GitReviewView {
                                                 })
                                                 .child(
                                                     div()
-                                                        .w(rems(2.6))
+                                                        .w(rems(2.4))
                                                         .flex_shrink_0()
                                                         .text_right()
                                                         .text_color(
@@ -568,7 +574,21 @@ impl Render for GitReviewView {
                                                         )
                                                         .child(line_no),
                                                 )
-                                                .child(div().min_w_0().flex_1().child(line))
+                                                .child(
+                                                    div()
+                                                        .w(rems(0.9))
+                                                        .flex_shrink_0()
+                                                        .text_center()
+                                                        .text_color(if is_add {
+                                                            theme.success
+                                                        } else if is_del {
+                                                            theme.danger
+                                                        } else {
+                                                            theme.muted_foreground.opacity(0.4)
+                                                        })
+                                                        .child(sign),
+                                                )
+                                                .child(div().min_w_0().flex_1().child(body))
                                         },
                                     )),
                             )

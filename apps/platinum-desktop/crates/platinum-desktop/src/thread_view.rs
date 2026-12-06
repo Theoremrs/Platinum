@@ -16,8 +16,7 @@ use gpui_kit::{
 use platinum_core::ids::{EnvironmentId, RequestId, RunId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadLifecycleState, ThreadMessage,
-    UnknownRichPart,
+    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
 };
 use platinum_theorem::auth::AuthFlowState;
 
@@ -225,7 +224,7 @@ impl ThreadWorkspaceView {
                             )
                             .child(
                                 Button::new("platinum-home-new-thread")
-                                    .primary()
+                                    .outline()
                                     .small()
                                     .icon(app_icon_name(AppIcon::NewThread))
                                     .label("New thread")
@@ -304,16 +303,12 @@ impl ThreadWorkspaceView {
                                         .py_2p5()
                                         .rounded_lg()
                                         .border_1()
-                                        .border_color(if needs_input {
-                                            theme.warning
-                                        } else {
-                                            theme.border
-                                        })
+                                        .border_color(theme.border)
                                         .bg(theme.secondary)
+                                        .hover(|s| s.bg(theme.list_hover))
                                         .items_center()
                                         .justify_between()
                                         .gap_3()
-                                        .cursor_pointer()
                                         .on_click(move |_, _, cx| {
                                             let k = key.clone();
                                             ctrl_open.update(cx, |ctrl, cx| {
@@ -355,9 +350,10 @@ impl ThreadWorkspaceView {
                                                         ),
                                                 ),
                                         )
-                                        .when_some(active_phase_tag(t.run_phase), |row, tag| {
-                                            row.child(tag)
-                                        })
+                                        .when_some(
+                                            active_phase_indicator(t.run_phase, cx),
+                                            |row, indicator| row.child(indicator),
+                                        )
                                 })),
                         )
                     })
@@ -484,7 +480,6 @@ impl ThreadWorkspaceView {
                                         .items_center()
                                         .justify_between()
                                         .gap(px(d.control_gap_px + 4.0))
-                                        .cursor_pointer()
                                         .hover(|s| s.bg(theme.list_hover))
                                         .on_click(move |_, _, cx| {
                                             let k = key.clone();
@@ -525,9 +520,10 @@ impl ThreadWorkspaceView {
                                                         .text_color(theme.muted_foreground)
                                                         .child(env_name),
                                                 )
-                                                .when_some(active_phase_tag(t.run_phase), |row, tag| {
-                                                    row.child(tag)
-                                                }),
+                                                .when_some(
+                                                    active_phase_indicator(t.run_phase, cx),
+                                                    |row, indicator| row.child(indicator),
+                                                ),
                                         )
                                 })),
                         )
@@ -571,7 +567,6 @@ impl ThreadWorkspaceView {
                                                 .border_color(theme.border)
                                                 .items_center()
                                                 .justify_between()
-                                                .cursor_pointer()
                                                 .hover(|s| s.bg(theme.list_hover))
                                                 .on_click(move |_, _, cx| {
                                                     let target = node_id.clone();
@@ -812,23 +807,41 @@ impl ThreadWorkspaceView {
         };
         let find_ix = ctrl.thread_find_match_ix;
         let scroll_locked = ctrl.thread_scroll_locked;
-        let is_settled = thread.lifecycle == ThreadLifecycleState::Settled;
+        let diff_open = ctrl.diff_panel_open;
 
-        let ctrl_pin = self.controller.clone();
-        let ctrl_settle = self.controller.clone();
-        let ctrl_arch = self.controller.clone();
-        let ctrl_export = self.controller.clone();
+        // T3-style quiet changed-files summary strip (shown above composer when diffs exist and diff pane is closed).
+        let (changed_file_count, total_adds, total_dels) = {
+            let mut files = std::collections::BTreeSet::new();
+            let mut adds = 0usize;
+            let mut dels = 0usize;
+            for group in ctrl.repo_diffs.values() {
+                for hunk in &group.hunks {
+                    files.insert(format!("{}:{}", group.label, hunk.path));
+                    for line in hunk
+                        .patch
+                        .lines()
+                        .skip_while(|l| !l.starts_with("@@"))
+                        .skip(1)
+                    {
+                        if line.starts_with('+') {
+                            adds += 1;
+                        } else if line.starts_with('-') {
+                            dels += 1;
+                        }
+                    }
+                }
+            }
+            (files.len(), adds, dels)
+        };
+
         let ctrl_rows = self.controller.clone();
         let ctrl_find_prev = self.controller.clone();
         let ctrl_find_next = self.controller.clone();
         let ctrl_find_close = self.controller.clone();
         let ctrl_jump_latest = self.controller.clone();
+        let ctrl_open_diff = self.controller.clone();
         let scroller_latest = self.scroller.clone();
         let msg_count_latest = messages.len();
-        let key_pin = thread_key.clone();
-        let key_settle = thread_key.clone();
-        let key_arch = thread_key.clone();
-        let key_export = thread_key.clone();
         let key_retry_send = thread_key.clone();
         let key_for_rows = thread_key;
 
@@ -839,128 +852,6 @@ impl ThreadWorkspaceView {
             .min_h_0()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(
-                // Compact contextual action strip (title/breadcrumb now live once in TitleBar)
-                h_flex()
-                    .px_4()
-                    .py_1()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .when_some(active_phase_tag(thread.run_phase), |row, tag| {
-                                row.child(tag)
-                            })
-                            .when(is_settled, |row| {
-                                row.child(Tag::secondary().xsmall().child("Settled"))
-                            })
-                            .when(thread.archived, |row| {
-                                row.child(Tag::warning().outline().xsmall().child("Archived"))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_0p5()
-                            .items_center()
-                            .child(
-                                Button::new("platinum-thread-settle")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if is_settled { "Reactivate" } else { "Settle" })
-                                    .tooltip(if is_settled {
-                                        "Move back to active threads"
-                                    } else {
-                                        "Settle completed thread (stays searchable)"
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        let key = key_settle.clone();
-                                        let next = !is_settled;
-                                        ctrl_settle.update(cx, |ctrl, cx| {
-                                            let _ = ctrl.set_thread_settled(&key, next, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("platinum-thread-pin")
-                                    .small()
-                                    .when(thread.pinned, |b| b.secondary())
-                                    .when(!thread.pinned, |b| b.ghost())
-                                    .icon(app_icon_name(AppIcon::Pin))
-                                    .accessibility_label(if thread.pinned {
-                                        "Unpin thread"
-                                    } else {
-                                        "Pin thread"
-                                    })
-                                    .tooltip(if thread.pinned {
-                                        "Unpin thread"
-                                    } else {
-                                        "Pin thread"
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        let key = key_pin.clone();
-                                        ctrl_pin.update(cx, |ctrl, cx| {
-                                            ctrl.toggle_thread_pinned(&key, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("platinum-thread-archive")
-                                    .small()
-                                    .when(thread.archived, |b| b.secondary())
-                                    .when(!thread.archived, |b| b.ghost())
-                                    .icon(app_icon_name(AppIcon::Archive))
-                                    .accessibility_label(if thread.archived {
-                                        "Restore thread"
-                                    } else {
-                                        "Archive thread"
-                                    })
-                                    .tooltip(if thread.archived {
-                                        "Restore thread"
-                                    } else {
-                                        "Archive thread"
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        let key = key_arch.clone();
-                                        let next = !thread.archived;
-                                        ctrl_arch.update(cx, |ctrl, cx| {
-                                            let _ = ctrl.set_thread_archived(&key, next, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("platinum-thread-export")
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Download)
-                                    .accessibility_label("Export thread JSON")
-                                    .tooltip("Export lossless thread JSON")
-                                    .on_click(move |_, _, cx| {
-                                        let key = key_export.clone();
-                                        ctrl_export.update(cx, |ctrl, cx| {
-                                            let path = ctrl.profile_dir().join(format!(
-                                                "export-{}.json",
-                                                key.thread_id.as_str()
-                                            ));
-                                            if let Err(err) = ctrl.export_thread(&key, &path) {
-                                                ctrl.last_error = Some(err.to_string());
-                                            } else {
-                                                ctrl.last_notice = Some(format!(
-                                                    "Exported thread to {}",
-                                                    path.display()
-                                                ));
-                                            }
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    ),
-            )
             .when(find_open, |el| {
                 let match_summary = if find_matches.is_empty() {
                     "0 matches".to_string()
@@ -1169,6 +1060,74 @@ impl ThreadWorkspaceView {
                         )
                     }),
             )
+            .when(changed_file_count > 0 && !diff_open, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(d.page_inset_x_px))
+                        .pb_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .max_w(rems(48.0))
+                                .mx_auto()
+                                .px_3()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(d.radius_lg_px))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(format!(
+                                                    "{changed_file_count} changed {}",
+                                                    if changed_file_count == 1 {
+                                                        "file"
+                                                    } else {
+                                                        "files"
+                                                    }
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_color(theme.success)
+                                                .child(format!("+{total_adds}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_color(theme.danger)
+                                                .child(format!("-{total_dels}")),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("platinum-thread-open-diff")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(app_icon_name(AppIcon::Review))
+                                        .label("Open diff")
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_open_diff.update(cx, |ctrl, cx| {
+                                                ctrl.diff_panel_open = true;
+                                                ctrl.refresh_repo_diffs_async(cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .child(self.composer.clone())
             .into_any_element()
     }
@@ -1182,18 +1141,29 @@ fn section_heading(label: &str, cx: &App) -> impl IntoElement {
         .child(label.to_string())
 }
 
-/// Show a status badge ONLY when a run is actively working, waiting for user input,
-/// or failed — never clutter completed/idle conversations with green badges.
-fn active_phase_tag(phase: RunPhase) -> Option<Tag> {
-    match phase {
+/// Show a calm T3-style dot + label indicator ONLY when a run is actively working,
+/// waiting for user input, or failed — never clutter completed/idle rows or stack
+/// outlined badge walls.
+fn active_phase_indicator(phase: RunPhase, cx: &App) -> Option<AnyElement> {
+    let theme = cx.theme();
+    let (dot_color, label) = match phase {
         RunPhase::Accepted | RunPhase::ProviderActive | RunPhase::SettlementPending => {
-            Some(Tag::info().outline().xsmall().child("Working"))
+            (theme.info, "Working")
         }
-        RunPhase::WaitingForUser => Some(Tag::warning().outline().xsmall().child("Needs input")),
-        RunPhase::Failed => Some(Tag::danger().outline().xsmall().child("Failed")),
-        RunPhase::Interrupted => Some(Tag::warning().outline().xsmall().child("Interrupted")),
-        _ => None,
-    }
+        RunPhase::WaitingForUser => (theme.warning, "Needs input"),
+        RunPhase::Failed => (theme.danger, "Failed"),
+        RunPhase::Interrupted => (theme.warning, "Interrupted"),
+        _ => return None,
+    };
+    Some(
+        h_flex()
+            .flex_shrink_0()
+            .gap_1p5()
+            .items_center()
+            .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+            .child(div().text_xs().text_color(dot_color).child(label))
+            .into_any_element(),
+    )
 }
 
 fn render_message_row(
@@ -1208,35 +1178,58 @@ fn render_message_row(
     let theme = cx.theme();
     let is_user = message.role == MessageRole::User;
 
+    let id = SharedString::from(format!("msg-{ix}-{}", message.message_id.as_str()));
+    let parts_els = message.parts.iter().enumerate().map(|(part_ix, part)| {
+        render_message_part(
+            ix,
+            part_ix,
+            part,
+            thread_key,
+            active_run_id,
+            expanded_parts,
+            controller,
+            cx,
+        )
+    });
+
+    if is_user {
+        // T3 Code oracle: right-aligned soft rounded user bubble with zero hard border or left rail.
+        return div()
+            .w_full()
+            .pb_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w(rems(48.0))
+                    .mx_auto()
+                    .justify_end()
+                    .child(
+                        v_flex()
+                            .id(id)
+                            .max_w(rems(36.0))
+                            .px_4()
+                            .py_2p5()
+                            .gap_1p5()
+                            .rounded_xl()
+                            .bg(theme.secondary)
+                            .children(parts_els),
+                    ),
+            )
+            .into_any_element();
+    }
+
     div()
         .w_full()
-        .pb_4()
+        .pb_5()
         .child(
             v_flex()
-                .id(SharedString::from(format!(
-                    "msg-{ix}-{}",
-                    message.message_id.as_str()
-                )))
+                .id(id)
                 .w_full()
                 .max_w(rems(48.0))
                 .mx_auto()
+                .px_1()
                 .gap_2()
-                .when(is_user, |el| {
-                    el.px_4().py_3().rounded_xl().bg(theme.secondary)
-                })
-                .when(!is_user, |el| el.px_1())
-                .children(message.parts.iter().enumerate().map(|(part_ix, part)| {
-                    render_message_part(
-                        ix,
-                        part_ix,
-                        part,
-                        thread_key,
-                        active_run_id,
-                        expanded_parts,
-                        controller,
-                        cx,
-                    )
-                })),
+                .children(parts_els),
         )
         .into_any_element()
 }
@@ -1467,7 +1460,7 @@ fn render_message_part(
             .px_3()
             .py_2p5()
             .gap_1()
-            .rounded(px(d.radius_md_px))
+            .rounded(px(d.radius_lg_px))
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary)
@@ -1622,16 +1615,13 @@ fn render_message_part(
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(if retry_info.is_some() {
-                                            theme.danger
-                                        } else {
-                                            theme.primary
-                                        }),
-                                )
+                                .child(div().size(px(6.0)).rounded_full().bg(
+                                    if retry_info.is_some() {
+                                        theme.danger
+                                    } else {
+                                        theme.primary
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .text_xs()
@@ -1864,16 +1854,13 @@ fn render_message_part(
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(if retry_info.is_some() {
-                                            theme.danger
-                                        } else {
-                                            theme.warning
-                                        }),
-                                )
+                                .child(div().size(px(6.0)).rounded_full().bg(
+                                    if retry_info.is_some() {
+                                        theme.danger
+                                    } else {
+                                        theme.warning
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .text_xs()

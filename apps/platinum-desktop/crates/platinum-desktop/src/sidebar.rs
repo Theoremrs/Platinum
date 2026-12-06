@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -86,7 +85,6 @@ impl Render for SidebarView {
             })
             .collect();
 
-        let mut attention_threads = Vec::new();
         let mut settled_threads = Vec::new();
         let mut archived_threads = Vec::new();
         let mut project_threads: BTreeMap<String, Vec<ThreadRecord>> = BTreeMap::new();
@@ -108,9 +106,6 @@ impl Render for SidebarView {
             if thread.lifecycle == ThreadLifecycleState::Settled && folded_query.is_empty() {
                 settled_threads.push(thread.clone());
                 continue;
-            }
-            if thread.run_phase.is_active() || thread.run_phase == RunPhase::WaitingForUser {
-                attention_threads.push(thread.clone());
             }
             if ctrl.catalog.project(&thread.project_id).is_some() {
                 project_threads
@@ -179,7 +174,7 @@ impl Render for SidebarView {
                     )
                     .child(
                         Button::new("platinum-new-thread")
-                            .primary()
+                            .ghost()
                             .small()
                             .icon(app_icon_name(AppIcon::NewThread))
                             .accessibility_label("New Thread")
@@ -203,66 +198,6 @@ impl Render for SidebarView {
                     .px_2()
                     .py_2()
                     .gap_3()
-                    .when(!attention_threads.is_empty(), |el| {
-                        // Compact alias shelf: never duplicates the primary `list_active` highlight
-                        // so only one row in the sidebar reads as selected (`P3-01 #6`, `P3-04 #3`).
-                        el.child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(theme.muted_foreground)
-                                        .child("ACTIVE"),
-                                )
-                                .child(h_flex().px_1().gap_1().flex_wrap().children(
-                                    attention_threads.into_iter().map(|thread| {
-                                        let ctrl_sel = self.controller.clone();
-                                        let key = thread.key.clone();
-                                        let waiting = thread.run_phase == RunPhase::WaitingForUser;
-                                        let dot_color =
-                                            if waiting { theme.warning } else { theme.info };
-                                        Button::new(SharedString::from(format!(
-                                            "attention-alias-{}",
-                                            thread.key.thread_id.as_str()
-                                        )))
-                                        .xsmall()
-                                        .outline()
-                                        .tooltip(format!(
-                                            "{} — {}",
-                                            thread.title,
-                                            if waiting { "Needs input" } else { "Working" }
-                                        ))
-                                        .on_click(move |_, _, cx| {
-                                            let k = key.clone();
-                                            ctrl_sel.update(cx, |ctrl, cx| {
-                                                ctrl.select_thread(k, cx);
-                                            });
-                                        })
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(dot_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .max_w(px(140.0))
-                                                        .truncate()
-                                                        .child(thread.title),
-                                                ),
-                                        )
-                                    }),
-                                )),
-                        )
-                    })
                     .when(has_projects, |el| {
                         el.children(projects.into_iter().map(|proj| {
                             let threads = project_threads
@@ -556,12 +491,13 @@ fn render_thread_row(
         .cloned()
         .unwrap_or_else(|| thread.key.environment_id.as_str().to_string());
 
-    let phase_badge = match thread.run_phase {
+    // Quiet T3-style status indicator dot without competing outlined badge boxes.
+    let status_dot = match thread.run_phase {
         RunPhase::Accepted | RunPhase::ProviderActive | RunPhase::SettlementPending => {
-            Some(("Working", false, false))
+            Some(theme.info)
         }
-        RunPhase::WaitingForUser => Some(("Input", true, false)),
-        RunPhase::Failed => Some(("Failed", false, true)),
+        RunPhase::WaitingForUser => Some(theme.warning),
+        RunPhase::Failed | RunPhase::UnknownOutcome => Some(theme.danger),
         _ => None,
     };
 
@@ -598,7 +534,11 @@ fn render_thread_row(
                             .gap_1p5()
                             .items_center()
                             .when(thread.pinned, |row| {
-                                row.child(app_icon(AppIcon::Pin).xsmall())
+                                row.child(
+                                    app_icon(AppIcon::Pin)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
                             })
                             .child(
                                 div()
@@ -618,14 +558,14 @@ fn render_thread_row(
                         )
                     }),
             )
-            .when_some(phase_badge, |el, (badge, warn, danger)| {
-                el.child(if danger {
-                    Tag::danger().outline().xsmall().child(badge)
-                } else if warn {
-                    Tag::warning().outline().xsmall().child(badge)
-                } else {
-                    Tag::info().outline().xsmall().child(badge)
-                })
+            .when_some(status_dot, |el, dot_color| {
+                el.child(
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(dot_color),
+                )
             }),
     )
 }

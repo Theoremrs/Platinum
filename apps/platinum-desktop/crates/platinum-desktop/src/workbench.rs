@@ -1,15 +1,18 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, h_flex, h_resizable, resizable_panel,
     v_flex, v_resizable,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::appearance::AppearanceMode;
 use platinum_core::notifications::NotificationCategory;
+use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 
 use crate::actions::{
     CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
@@ -470,6 +473,25 @@ impl Render for WorkbenchView {
                     .map(|t| t.title.clone())
                     .unwrap_or_else(|| "Conversation".to_string());
                 let find_open = ctrl.thread_find_open;
+                let phase_dot = active_thread_rec.as_ref().and_then(|t| match t.run_phase {
+                    RunPhase::Accepted | RunPhase::ProviderActive | RunPhase::SettlementPending => {
+                        Some((theme.info, "Working"))
+                    }
+                    RunPhase::WaitingForUser => Some((theme.warning, "Needs input")),
+                    RunPhase::Failed | RunPhase::UnknownOutcome => {
+                        Some((theme.danger, "Attention"))
+                    }
+                    _ => None,
+                });
+                let thread_menu_meta = active_thread_rec.as_ref().map(|t| {
+                    (
+                        t.key.clone(),
+                        t.lifecycle == ThreadLifecycleState::Settled,
+                        t.pinned,
+                        t.archived,
+                    )
+                });
+                let ctrl_thread_menu = self.controller.clone();
                 h_flex()
                     .min_w_0()
                     .gap_1p5()
@@ -497,6 +519,9 @@ impl Render for WorkbenchView {
                             .max_w(rems(22.0))
                             .child(title),
                     )
+                    .when_some(phase_dot, |row, (dot_color, _)| {
+                        row.child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    })
                     .when_some(active_env_label, |row, (eid, elabel)| {
                         row.child(
                             Button::new("platinum-tb-runtime")
@@ -524,6 +549,106 @@ impl Render for WorkbenchView {
                             .on_click(move |_, _, cx| {
                                 ctrl_find.update(cx, |ctrl, cx| ctrl.toggle_thread_find(cx));
                             }),
+                    )
+                    .when_some(
+                        thread_menu_meta,
+                        |row, (tkey, is_settled, is_pinned, is_archived)| {
+                            row.child(
+                                Button::new("platinum-tb-thread-actions")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Ellipsis)
+                                    .accessibility_label("Thread actions")
+                                    .tooltip("Thread actions")
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomLeft,
+                                        move |menu, _, _| {
+                                            let c1 = ctrl_thread_menu.clone();
+                                            let c2 = ctrl_thread_menu.clone();
+                                            let c3 = ctrl_thread_menu.clone();
+                                            let c4 = ctrl_thread_menu.clone();
+                                            let k1 = tkey.clone();
+                                            let k2 = tkey.clone();
+                                            let k3 = tkey.clone();
+                                            let k4 = tkey.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(if is_settled {
+                                                    "Reactivate thread"
+                                                } else {
+                                                    "Settle thread"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let k = k1.clone();
+                                                    c1.update(cx, |ctrl, cx| {
+                                                        let _ = ctrl.set_thread_settled(
+                                                            &k,
+                                                            !is_settled,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(if is_pinned {
+                                                    "Unpin thread"
+                                                } else {
+                                                    "Pin thread"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let k = k2.clone();
+                                                    c2.update(cx, |ctrl, cx| {
+                                                        ctrl.toggle_thread_pinned(&k, cx);
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(if is_archived {
+                                                    "Restore thread"
+                                                } else {
+                                                    "Archive thread"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let k = k3.clone();
+                                                    c3.update(cx, |ctrl, cx| {
+                                                        let _ = ctrl.set_thread_archived(
+                                                            &k,
+                                                            !is_archived,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new("Export JSON…").on_click(
+                                                    move |_, _, cx| {
+                                                        let k = k4.clone();
+                                                        c4.update(cx, |ctrl, cx| {
+                                                            let path =
+                                                                ctrl.profile_dir().join(format!(
+                                                                    "export-{}.json",
+                                                                    k.thread_id.as_str()
+                                                                ));
+                                                            if let Err(err) =
+                                                                ctrl.export_thread(&k, &path)
+                                                            {
+                                                                ctrl.last_error =
+                                                                    Some(err.to_string());
+                                                            } else {
+                                                                ctrl.last_notice = Some(format!(
+                                                                    "Exported thread to {}",
+                                                                    path.display()
+                                                                ));
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                    ),
+                            )
+                        },
                     )
                     .into_any_element()
             }
