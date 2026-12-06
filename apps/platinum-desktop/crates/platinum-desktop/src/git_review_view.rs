@@ -440,11 +440,12 @@ impl Render for GitReviewView {
                             .map(ToString::to_string)
                             .collect();
 
+                        let (start_old, start_new) = parse_hunk_line_starts(&hunk.header);
+                        let numbered_lines = number_hunk_lines(&code_lines, start_old, start_new);
+
                         v_flex()
                             .border_b_1()
                             .border_color(theme.border)
-                            .border_l_2()
-                            .when(checked, |el| el.border_color(theme.primary))
                             .child(
                                 h_flex()
                                     .min_h(px(d.row_height_px))
@@ -536,25 +537,40 @@ impl Render for GitReviewView {
                                     .bg(theme.background)
                                     .font_family(theme.mono_font_family.clone())
                                     .text_xs()
-                                    .children(code_lines.into_iter().map(|line| {
-                                        let is_add = line.starts_with('+');
-                                        let is_del = line.starts_with('-');
-                                        div()
-                                            .px_3()
-                                            .py_0p5()
-                                            .when(is_add, |d| {
-                                                d.bg(theme.success.opacity(0.14))
-                                                    .text_color(theme.foreground)
-                                            })
-                                            .when(is_del, |d| {
-                                                d.bg(theme.danger.opacity(0.14))
-                                                    .text_color(theme.foreground)
-                                            })
-                                            .when(!is_add && !is_del, |d| {
-                                                d.text_color(theme.muted_foreground)
-                                            })
-                                            .child(line)
-                                    })),
+                                    .children(numbered_lines.into_iter().map(
+                                        |(line_no, line)| {
+                                            let is_add = line.starts_with('+');
+                                            let is_del = line.starts_with('-');
+                                            h_flex()
+                                                .w_full()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .gap_3()
+                                                .items_baseline()
+                                                .when(is_add, |d| {
+                                                    d.bg(theme.success.opacity(0.13))
+                                                        .text_color(theme.foreground)
+                                                })
+                                                .when(is_del, |d| {
+                                                    d.bg(theme.danger.opacity(0.13))
+                                                        .text_color(theme.foreground)
+                                                })
+                                                .when(!is_add && !is_del, |d| {
+                                                    d.text_color(theme.muted_foreground)
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w(rems(2.6))
+                                                        .flex_shrink_0()
+                                                        .text_right()
+                                                        .text_color(
+                                                            theme.muted_foreground.opacity(0.65),
+                                                        )
+                                                        .child(line_no),
+                                                )
+                                                .child(div().min_w_0().flex_1().child(line))
+                                        },
+                                    )),
                             )
                     })),
             )
@@ -721,4 +737,46 @@ fn count_hunk_lines(patch: &str) -> (usize, usize) {
         }
     }
     (adds, dels)
+}
+
+fn parse_hunk_line_starts(header: &str) -> (usize, usize) {
+    // Parse standard unified diff header `@@ -old_start[,count] +new_start[,count] @@`.
+    let mut old_start = 1usize;
+    let mut new_start = 1usize;
+    for tok in header.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('-')
+            && let Some(n) = rest.split(',').next().and_then(|s| s.parse::<usize>().ok())
+        {
+            old_start = n;
+        } else if let Some(rest) = tok.strip_prefix('+')
+            && let Some(n) = rest.split(',').next().and_then(|s| s.parse::<usize>().ok())
+        {
+            new_start = n;
+        }
+    }
+    (old_start, new_start)
+}
+
+fn number_hunk_lines(
+    lines: &[String],
+    start_old: usize,
+    start_new: usize,
+) -> Vec<(String, String)> {
+    let mut old_ln = start_old;
+    let mut new_ln = start_new;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.starts_with('+') {
+            out.push((new_ln.to_string(), line.clone()));
+            new_ln += 1;
+        } else if line.starts_with('-') {
+            out.push((old_ln.to_string(), line.clone()));
+            old_ln += 1;
+        } else {
+            out.push((new_ln.to_string(), line.clone()));
+            old_ln += 1;
+            new_ln += 1;
+        }
+    }
+    out
 }

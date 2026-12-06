@@ -1329,11 +1329,11 @@ fn render_message_part(
                 .when(is_expanded, |el| {
                     el.child(
                         div()
-                            .ml_3()
-                            .pl_3()
-                            .py_1()
-                            .border_l_2()
-                            .border_color(theme.border)
+                            .ml_4()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(d.radius_sm_px))
+                            .bg(theme.secondary)
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(text.clone()),
@@ -1373,11 +1373,11 @@ fn render_message_part(
                 .when(is_expanded, |el| {
                     el.child(
                         div()
-                            .ml_3()
-                            .pl_3()
-                            .py_1()
-                            .border_l_2()
-                            .border_color(theme.border)
+                            .ml_4()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(d.radius_sm_px))
+                            .bg(theme.secondary)
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(detail.clone()),
@@ -1464,11 +1464,13 @@ fn render_message_part(
 
         MessagePart::Plan { title, steps, .. } => v_flex()
             .my_1()
-            .pl_3()
-            .py_1()
+            .px_3()
+            .py_2p5()
             .gap_1()
-            .border_l_2()
+            .rounded(px(d.radius_md_px))
+            .border_1()
             .border_color(theme.border)
+            .bg(theme.secondary)
             .child(
                 div()
                     .text_xs()
@@ -1565,12 +1567,12 @@ fn render_message_part(
                     .when(is_expanded, |el| {
                         el.child(
                             v_flex()
-                                .ml_3()
-                                .pl_3()
-                                .py_1()
+                                .ml_4()
+                                .px_3()
+                                .py_2()
                                 .gap_0p5()
-                                .border_l_2()
-                                .border_color(theme.border)
+                                .rounded(px(d.radius_sm_px))
+                                .bg(theme.secondary)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(format!("Question: {prompt}"))
@@ -1600,16 +1602,14 @@ fn render_message_part(
             v_flex()
                 .id(SharedString::from(format!("q-pending-{msg_ix}-{part_ix}")))
                 .my_1()
-                .pl_3p5()
-                .pr_3()
-                .py_3()
-                .gap_2()
-                .rounded_lg()
-                .border_l_2()
+                .p(px(d.decision_pad_px))
+                .gap(px(d.control_gap_px))
+                .rounded(px(d.radius_lg_px))
+                .border_1()
                 .border_color(if retry_info.is_some() {
-                    theme.danger
+                    theme.danger.opacity(0.6)
                 } else {
-                    theme.primary
+                    theme.border
                 })
                 .bg(theme.secondary)
                 .child(
@@ -1619,15 +1619,30 @@ fn render_message_part(
                         .gap_2()
                         .child(div().text_sm().font_semibold().child(prompt.clone()))
                         .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(if retry_info.is_some() {
-                                    theme.danger
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .child(state_label),
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(if retry_info.is_some() {
+                                            theme.danger
+                                        } else {
+                                            theme.primary
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(if retry_info.is_some() {
+                                            theme.danger
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(state_label),
+                                ),
                         ),
                 )
                 .when_some(retry_info, |el, (attempted, err)| {
@@ -1784,12 +1799,12 @@ fn render_message_part(
                     .when(is_expanded, |el| {
                         el.child(
                             v_flex()
-                                .ml_3()
-                                .pl_3()
-                                .py_1()
+                                .ml_4()
+                                .px_3()
+                                .py_2()
                                 .gap_0p5()
-                                .border_l_2()
-                                .border_color(theme.border)
+                                .rounded(px(d.radius_sm_px))
+                                .bg(theme.secondary)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(format!("Action: {action_summary}"))
@@ -1832,11 +1847,11 @@ fn render_message_part(
                 .p(px(d.decision_pad_px))
                 .gap(px(d.control_gap_px))
                 .rounded(px(d.radius_lg_px))
-                .border_l_2()
+                .border_1()
                 .border_color(if retry_info.is_some() {
-                    theme.danger
+                    theme.danger.opacity(0.6)
                 } else {
-                    theme.warning
+                    theme.border
                 })
                 .bg(theme.secondary)
                 .child(
@@ -1846,15 +1861,30 @@ fn render_message_part(
                         .gap_2()
                         .child(div().text_sm().font_semibold().child("Approval requested"))
                         .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(if retry_info.is_some() {
-                                    theme.danger
-                                } else {
-                                    theme.warning
-                                })
-                                .child(state_label),
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(if retry_info.is_some() {
+                                            theme.danger
+                                        } else {
+                                            theme.warning
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(if retry_info.is_some() {
+                                            theme.danger
+                                        } else {
+                                            theme.warning
+                                        })
+                                        .child(state_label),
+                                ),
                         ),
                 )
                 .child(div().text_sm().child(action_summary.clone()))
@@ -2032,12 +2062,12 @@ fn render_message_part(
                 .when(is_expanded, |el| {
                     el.child(
                         v_flex()
-                            .ml_3()
-                            .pl_3()
-                            .py_1()
+                            .ml_4()
+                            .px_3()
+                            .py_2()
                             .gap_1()
-                            .border_l_2()
-                            .border_color(theme.border)
+                            .rounded(px(d.radius_sm_px))
+                            .bg(theme.secondary)
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!(
