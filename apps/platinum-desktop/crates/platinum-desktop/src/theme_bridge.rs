@@ -45,6 +45,31 @@ pub fn apply_appearance_to_theme(
             }
         };
 
+        // Tailor Light mode surfaces to avoid heavy gray slabs (`GitHub Sharp` / default Light):
+        // whisper-soft neutral tints keep conversation prose primary and controls legible.
+        if target_mode == KitThemeMode::Light && config.semantic_overrides.background.is_none() {
+            if let Ok(bg) = try_parse_color("#ffffff") {
+                theme.colors.background = bg;
+                theme.colors.popover = bg;
+            }
+            if let Ok(sidebar) = try_parse_color("#f8f9fb") {
+                theme.colors.sidebar = sidebar;
+                theme.colors.title_bar = sidebar;
+            }
+            if let Ok(secondary) = try_parse_color("#f4f6f9") {
+                theme.colors.secondary = secondary;
+                theme.colors.muted = secondary;
+            }
+            if let Ok(list_active) = try_parse_color("#eef2f7") {
+                theme.colors.list_active = list_active;
+            }
+            if let Ok(border) = try_parse_color("#e4e8ef") {
+                theme.colors.border = border;
+                theme.colors.sidebar_border = border;
+                theme.colors.title_bar_border = border;
+            }
+        }
+
         if let Some(ref raw) = config.semantic_overrides.background
             && let Ok(color) = try_parse_color(raw)
         {
@@ -71,6 +96,7 @@ pub fn apply_appearance_to_theme(
         {
             theme.colors.accent = color;
             theme.colors.secondary = color;
+            theme.colors.muted = color;
             theme.colors.list_active = color;
         }
         if let Some(ref raw) = config.semantic_overrides.border

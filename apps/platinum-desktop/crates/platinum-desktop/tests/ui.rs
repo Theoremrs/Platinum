@@ -18,10 +18,16 @@ use gpui_kit::{
 };
 use platinum_core::appearance::AppearanceMode;
 use platinum_core::drafts::VoiceDeliveryOutcome;
-use platinum_core::ids::{EnvironmentId, MessageId, PartId, ProjectId, RepositoryId, RequestId};
+use platinum_core::ids::{
+    EnvironmentId, MessageId, ModelId, PartId, ProjectId, RepositoryId, RequestId,
+};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
 use platinum_core::stream::{MessagePart, MessageRole, ThreadMessage, UnknownRichPart};
+use platinum_core::topology::{
+    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RuntimeNode, RuntimeNodeKind,
+    ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
+};
 use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
     ActiveSurface, DesktopController, DesktopLaunchConfig, ReasoningEffort, WorkbenchView,
@@ -539,8 +545,8 @@ fn panel_close_preserves_pty_and_unknown_panel_reports_unavailable(cx: &mut Test
             "closing/detaching terminal panel must keep OS PTY process alive"
         );
 
-        // Re-open via sidebar button -> reattaches same surviving PTY PID!
-        window.click("platinum-nav-terminal", cx);
+        // Re-open via TitleBar button -> reattaches same surviving PTY PID!
+        window.click("platinum-tb-terminal", cx);
         window.render_frame(cx);
         assert!(controller.read(cx).terminal_drawer_open);
         assert_eq!(
@@ -552,7 +558,12 @@ fn panel_close_preserves_pty_and_unknown_panel_reports_unavailable(cx: &mut Test
             pty_pid
         );
 
-        // Explicitly terminate via Terminate button -> stops OS PTY process!
+        // Expand on-demand session details, then explicitly end session -> stops OS PTY!
+        controller.update(cx, |ctrl, cx| {
+            ctrl.terminal_details_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
         window.click("platinum-terminal-terminate", cx);
         window.render_frame(cx);
     })
@@ -599,21 +610,21 @@ fn multi_repo_git_selected_hunk_commit_and_stale_head_refusal(cx: &mut TestAppCo
 
     cx.update_window(window_handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("platinum-nav-diff", cx);
+        window.click("platinum-tb-diff", cx);
         window.render_frame(cx);
         assert!(controller.read(cx).diff_panel_open);
 
-        // Select ONLY hunk 0 and prepare commit bound to current HEAD.
+        // Select ONLY hunk 0 inline and verify Expand toggle works cleanly.
         controller.update(cx, |ctrl, cx| {
             ctrl.toggle_hunk_selection(&repo_id, 0, cx);
             ctrl.commit_message = "Commit hunk 0 only".to_string();
         });
         window.render_frame(cx);
-        window.click("platinum-git-prepare", cx);
+        window.click("platinum-git-expand", cx);
         window.render_frame(cx);
-        assert!(controller.read(cx).prepared_commit.is_some());
+        assert!(controller.read(cx).diff_panel_expanded);
 
-        // Externally advance HEAD before confirmation -> must refuse cleanly (`PTD-AT-11`).
+        // Externally advance HEAD before commit -> direct commit MUST refuse cleanly (`PTD-AT-11`)!
         std::fs::write(repo_dir.join("external.txt"), "external commit\n").expect("ext");
         run_git(&repo_dir, &["add", "external.txt"]);
         run_git(&repo_dir, &["commit", "-m", "external head advance"]);
@@ -626,12 +637,12 @@ fn multi_repo_git_selected_hunk_commit_and_stale_head_refusal(cx: &mut TestAppCo
                 .last_git_error
                 .as_deref()
                 .is_some_and(|e| e.contains("Stale HEAD")),
-            "confirming after external HEAD move must fail with explicit stale-HEAD refusal"
+            "committing after external HEAD move must fail with explicit stale-HEAD refusal"
         );
 
-        // Refresh, re-prepare against the new HEAD, and confirm selected hunk 0 commit.
+        // Refresh against the new HEAD and commit selected hunk 0 in one click.
         window.click("platinum-git-refresh", cx);
-        window.click("platinum-git-prepare", cx);
+        window.render_frame(cx);
         window.click("platinum-git-commit-confirm", cx);
         window.render_frame(cx);
     })
@@ -660,12 +671,13 @@ fn command_palette_opens_switches_theme_and_navigates(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(!controller.read(cx).command_palette_open);
 
-        // Open Command Palette via TitleBar trigger.
+        // Open Command Palette via TitleBar trigger, enter Change Theme, and select Tokyo Dusk.
         window.click("platinum-tb-cmd", cx);
         window.render_frame(cx);
         assert!(controller.read(cx).command_palette_open);
 
-        // Switch theme directly through the Command Palette.
+        window.click("cmd-change-theme", cx);
+        window.render_frame(cx);
         window.click("cmd-theme-Tokyo Dusk", cx);
         window.render_frame(cx);
         assert!(
@@ -677,12 +689,12 @@ fn command_palette_opens_switches_theme_and_navigates(cx: &mut TestAppContext) {
             "Tokyo Dusk"
         );
 
-        // Re-open palette and navigate to Settings.
+        // Re-open palette and navigate to Devices & Runtimes.
         window.click("platinum-tb-cmd", cx);
         window.render_frame(cx);
-        window.click("cmd-open-settings", cx);
+        window.click("cmd-open-devices", cx);
         window.render_frame(cx);
-        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
         assert!(!controller.read(cx).command_palette_open);
     })
     .unwrap();
@@ -758,9 +770,11 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
             });
         assert_eq!(answered.as_deref(), Some("Tokyo Dusk"));
 
-        // Cycle model, reasoning effort, and attach workspace context from composer bar.
-        window.click("platinum-composer-model", cx);
-        window.click("platinum-composer-effort", cx);
+        // Directly select model & effort (picker backing actions), attach context, and click runtime pill.
+        controller.update(cx, |ctrl, cx| {
+            ctrl.select_active_model(ModelId::new("claude-sonnet-4"), cx);
+            ctrl.select_reasoning_effort(ReasoningEffort::High, cx);
+        });
         window.click("platinum-composer-attach", cx);
         window.render_frame(cx);
 
@@ -780,12 +794,17 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
                 atts,
             )
         };
-        assert_ne!(model, "theorem-default", "model selector must cycle models");
+        assert_eq!(model, "claude-sonnet-4");
         assert_eq!(effort, ReasoningEffort::High);
         assert_eq!(att_count, 1);
 
-        // Open Settings -> Appearance page and verify Preview -> Cancel -> Preview -> Commit.
-        window.click("platinum-tb-settings", cx);
+        // Clicking the composer runtime pill opens Devices & Runtimes focused on that machine.
+        window.click("platinum-composer-runtime", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
+
+        // Open Focused Settings -> Appearance page and verify swatch Preview -> Cancel -> Preview -> Apply.
+        window.click("platinum-nav-settings", cx);
         let settings_view = view.read(cx).settings_view();
         settings_view.update(cx, |sv, cx| sv.select_page(1, cx));
         window.render_frame(cx);
@@ -822,6 +841,135 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
         );
     })
     .unwrap();
+
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn devices_and_runtimes_map_inspects_fly_and_hibernating_durable_object_without_moving_work(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+
+    let (thread_key, fly_id, do_id) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Mac",
+                server.base_url(),
+                Some("tok".to_string()),
+                cx,
+            )
+            .expect("bootstrap");
+            let tk = ctrl
+                .create_thread(Some("Topology Verification".to_string()), cx)
+                .expect("create thread");
+
+            let fly = ResourceNodeId::new("fly:theorem-runner-iad");
+            let do_node = ResourceNodeId::new("cf-do:thread-coordinator");
+            let local_edge = ResourceNodeId::new("edge:env:local");
+            ctrl.register_topology_resources(
+                vec![
+                    RuntimeNode {
+                        id: fly.clone(),
+                        label: "theorem-runner-iad".to_string(),
+                        subtitle: "Fly Machine · iad".to_string(),
+                        environment_id: None,
+                        kind: RuntimeNodeKind::FlyMachine {
+                            app: "theorem-runners".to_string(),
+                            region: "iad".to_string(),
+                            size_label: "performance-2x".to_string(),
+                            vm_state: FlyVmState::Started,
+                            service_health: ServiceHealth::Initializing,
+                            continues_when_window_closes: true,
+                        },
+                        observation: ObservationState::RecordedObservation {
+                            status_label: "Initializing".to_string(),
+                            observed_label: "30s ago".to_string(),
+                        },
+                        routes: vec![],
+                        attached_repos: vec![],
+                        technical_details: vec![],
+                    },
+                    RuntimeNode {
+                        id: do_node.clone(),
+                        label: "ThreadCoordinator".to_string(),
+                        subtitle: "theorem-sync · workspace-main".to_string(),
+                        environment_id: None,
+                        kind: RuntimeNodeKind::CloudflareDurableObject {
+                            worker_app: "theorem-sync".to_string(),
+                            namespace: "THREAD_COORDINATOR".to_string(),
+                            object_name: "workspace-main".to_string(),
+                            activity_state: DurableObjectState::Hibernating,
+                            app_operations: vec!["Inspect state".to_string()],
+                            recorded_activity: "Synced 2m ago".to_string(),
+                        },
+                        observation: ObservationState::RecordedObservation {
+                            status_label: "Hibernating".to_string(),
+                            observed_label: "2m ago".to_string(),
+                        },
+                        routes: vec![],
+                        attached_repos: vec![],
+                        technical_details: vec![],
+                    },
+                ],
+                vec![TopologyEdge {
+                    id: "edge-uses-do".to_string(),
+                    from: local_edge,
+                    to: do_node.clone(),
+                    kind: TopologyEdgeKind::UsesState,
+                }],
+                cx,
+            );
+            (tk, fly, do_node)
+        })
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-nav-devices", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
+        assert_eq!(
+            controller.read(cx).topology_scope,
+            TopologyScope::SupportingCurrentWork
+        );
+
+        // Switch to All resources, inspect Fly Machine -> Start VM transitions service health cleanly.
+        window.click("platinum-topo-scope-all", cx);
+        window.render_frame(cx);
+        controller.update(cx, |ctrl, cx| ctrl.select_topology_node(fly_id.clone(), cx));
+        window.render_frame(cx);
+        window.click("platinum-fly-start", cx);
+        window.render_frame(cx);
+
+        // Inspect Hibernating Durable Object on demand -> wakes cleanly, never moves active_thread!
+        controller.update(cx, |ctrl, cx| ctrl.select_topology_node(do_id.clone(), cx));
+        window.render_frame(cx);
+        window.click("cf-do-op-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        assert_eq!(
+            ctrl.active_thread.as_ref(),
+            Some(&thread_key),
+            "inspecting nodes in Devices & Runtimes must never move or drop the active thread"
+        );
+        let do_after = ctrl.topology.node(&do_id).expect("do node");
+        assert!(matches!(
+            do_after.kind,
+            RuntimeNodeKind::CloudflareDurableObject {
+                activity_state: DurableObjectState::Awake,
+                ..
+            }
+        ));
+    });
 
     server.shutdown();
 }

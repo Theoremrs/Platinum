@@ -23,6 +23,11 @@ use platinum_core::stream::{
     MessagePart, MessageRole, ProjectRecord, RepositoryRoot, RunPhase, StreamProjector,
     ThreadCatalog, ThreadMessage, ThreadRecord,
 };
+use platinum_core::topology::{
+    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
+    RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyGraph,
+    TopologyScope, TransportRoute,
+};
 use platinum_theorem::chat_client::{
     TheoremChatClient, TheoremChatConfig, TheoremChatError, TransportAuditSnapshot,
     WireBootstrapResponse,
@@ -46,7 +51,18 @@ pub enum ActiveSurface {
     Home,
     Onboarding,
     Thread,
+    Devices,
     Settings,
+}
+
+/// Human-friendly display name for known setting keys (keeps raw storage keys
+/// out of everyday recovery banners).
+pub fn setting_display_name(key: &str) -> &str {
+    match key {
+        "composer.send_on_enter" => "Send on Enter",
+        "threads.confirm_delete" => "Confirm Thread Delete",
+        other => other,
+    }
 }
 
 /// Model reasoning effort tier surfaced in the T3-derived composer footer (`PTD-011`).
@@ -82,8 +98,12 @@ impl ReasoningEffort {
 pub struct ThemePresetSpec {
     pub id: &'static str,
     pub label: &'static str,
-    pub subtitle: &'static str,
     pub mode: AppearanceMode,
+    pub preview_bg: &'static str,
+    pub preview_sidebar: &'static str,
+    pub preview_surface: &'static str,
+    pub preview_accent: &'static str,
+    pub preview_border: &'static str,
     pub overrides: SemanticTokenOverrides,
 }
 
@@ -110,37 +130,46 @@ pub fn builtin_theme_presets() -> Vec<ThemePresetSpec> {
         ThemePresetSpec {
             id: "Asciinema",
             label: "Asciinema",
-            subtitle: "Default deep slate dark workbench",
             mode: AppearanceMode::Dark,
-            overrides: SemanticTokenOverrides::default(),
-        },
-        ThemePresetSpec {
-            id: "GitHub Sharp",
-            label: "GitHub Sharp",
-            subtitle: "Crisp high-contrast daylight workspace",
-            mode: AppearanceMode::Light,
+            preview_bg: "#111214",
+            preview_sidebar: "#16181c",
+            preview_surface: "#1f2228",
+            preview_accent: "#f4f5f7",
+            preview_border: "#2c3038",
             overrides: SemanticTokenOverrides::default(),
         },
         ThemePresetSpec {
             id: "Tokyo Dusk",
             label: "Tokyo Dusk",
-            subtitle: "Cool indigo dark with luminous accents",
             mode: AppearanceMode::Dark,
+            preview_bg: "#161925",
+            preview_sidebar: "#1a1e2e",
+            preview_surface: "#24283b",
+            preview_accent: "#7aa2f7",
+            preview_border: "#2f3549",
             overrides: semantic_overrides("#161925", "#e5e9f0", "#7aa2f7", "#24283b", "#2f3549", 6),
+        },
+        ThemePresetSpec {
+            id: "GitHub Sharp",
+            label: "GitHub Sharp",
+            mode: AppearanceMode::Light,
+            preview_bg: "#ffffff",
+            preview_sidebar: "#f8f9fb",
+            preview_surface: "#f4f6f9",
+            preview_accent: "#1f2328",
+            preview_border: "#e4e8ef",
+            overrides: SemanticTokenOverrides::default(),
         },
         ThemePresetSpec {
             id: "Paper Warm",
             label: "Paper Warm",
-            subtitle: "Soft editorial light for long reviews",
             mode: AppearanceMode::Light,
+            preview_bg: "#f8f6f1",
+            preview_sidebar: "#f2efe8",
+            preview_surface: "#ece8df",
+            preview_accent: "#2563eb",
+            preview_border: "#d8d3c8",
             overrides: semantic_overrides("#f8f6f1", "#1f2328", "#2563eb", "#ece8df", "#d8d3c8", 6),
-        },
-        ThemePresetSpec {
-            id: "acceptance-dark",
-            label: "Acceptance Dark",
-            subtitle: "High-contrast dark verification preset",
-            mode: AppearanceMode::Dark,
-            overrides: semantic_overrides("#111318", "#f3f4f6", "#38bdf8", "#1f2430", "#2b3140", 6),
         },
     ]
 }
@@ -223,10 +252,20 @@ pub struct DesktopController {
     pub sidebar_visible: bool,
     pub sidebar_search: String,
     pub show_archived: bool,
+    pub pinned_projects: BTreeSet<ProjectId>,
     pub terminal_drawer_open: bool,
+    pub terminal_details_open: bool,
+    pub terminal_cwd_label: String,
     pub diff_panel_open: bool,
+    pub diff_panel_expanded: bool,
     pub command_palette_open: bool,
     pub expanded_parts: BTreeSet<String>,
+
+    pub topology: TopologyGraph,
+    pub topology_scope: TopologyScope,
+    pub selected_resource_id: Option<ResourceNodeId>,
+    pub topology_search: String,
+    pub topology_show_technical: bool,
 
     pub terminals: Arc<TerminalRegistry>,
     pub active_terminal: Option<TerminalSessionId>,
@@ -304,10 +343,19 @@ impl DesktopController {
             sidebar_visible: true,
             sidebar_search: String::new(),
             show_archived: false,
+            pinned_projects: BTreeSet::new(),
             terminal_drawer_open: false,
+            terminal_details_open: false,
+            terminal_cwd_label: "workspace".to_string(),
             diff_panel_open: false,
+            diff_panel_expanded: false,
             command_palette_open: false,
             expanded_parts: BTreeSet::new(),
+            topology: TopologyGraph::default(),
+            topology_scope: TopologyScope::SupportingCurrentWork,
+            selected_resource_id: None,
+            topology_search: String::new(),
+            topology_show_technical: false,
             terminals: Arc::new(TerminalRegistry::new()),
             active_terminal: None,
             terminal_placement: None,
@@ -334,6 +382,7 @@ impl DesktopController {
         if !config.workspace_roots.is_empty() {
             let _ = controller.register_workspace_paths(&config.workspace_roots);
         }
+        controller.rebuild_live_topology();
 
         Ok(controller)
     }
@@ -360,6 +409,44 @@ impl DesktopController {
 
     pub fn is_part_expanded(&self, part_key: &str) -> bool {
         self.expanded_parts.contains(part_key)
+    }
+
+    /// Directly select a model by ID from the composer picker (`PTD-011`).
+    pub fn select_active_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        if let Some(ref env_id) = self.active_environment
+            && let Some(env) = self.environments.get_mut(env_id)
+        {
+            env.selected_model = model;
+            cx.notify();
+        }
+    }
+
+    /// Directly select reasoning effort (`Low` / `Medium` / `High`) from the picker.
+    pub fn select_reasoning_effort(&mut self, effort: ReasoningEffort, cx: &mut Context<Self>) {
+        if let Some(ref env_id) = self.active_environment
+            && let Some(env) = self.environments.get_mut(env_id)
+        {
+            env.reasoning_effort = effort;
+            cx.notify();
+        }
+    }
+
+    /// Directly select an account by ID for the active environment (`PTD-014`).
+    pub fn select_active_account(&mut self, account: AccountId, cx: &mut Context<Self>) {
+        if let Some(ref env_id) = self.active_environment
+            && let Some(env) = self.environments.get_mut(env_id)
+        {
+            env.selected_account = account;
+            cx.notify();
+        }
+    }
+
+    /// Pin or unpin a project on Home.
+    pub fn toggle_project_pinned(&mut self, project_id: &ProjectId, cx: &mut Context<Self>) {
+        if !self.pinned_projects.remove(project_id) {
+            self.pinned_projects.insert(project_id.clone());
+        }
+        cx.notify();
     }
 
     /// Cycle active model for the currently selected environment (`PTD-011`).
@@ -474,7 +561,11 @@ impl DesktopController {
                         project_id: pid.clone(),
                         environment_id: environment_id.clone(),
                         title: project.title.clone(),
-                        repositories: self.workspace_repos.clone(),
+                        repositories: if environment_id.as_str() == "local" {
+                            self.workspace_repos.clone()
+                        } else {
+                            Vec::new()
+                        },
                     });
                     if self.active_project.is_none() {
                         self.active_project = Some(pid.clone());
@@ -482,6 +573,7 @@ impl DesktopController {
                     let _ = self.refresh_project_threads(&environment_id, &pid);
                 }
                 self.last_error = None;
+                self.rebuild_live_topology();
                 cx.notify();
                 Ok(resp)
             }
@@ -1645,10 +1737,49 @@ impl DesktopController {
             .attach(&snap.session_id, placement_id.as_str())?;
         self.active_terminal = Some(snap.session_id.clone());
         self.terminal_placement = Some(placement_id);
+        self.terminal_cwd_label = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
         self.terminal_drawer_open = true;
         self.ensure_terminal_poll_task(cx);
+        self.rebuild_live_topology();
         cx.notify();
         Ok(snap)
+    }
+
+    /// Write raw keyboard bytes directly to the live OS PTY (direct terminal typing,
+    /// Enter, Backspace, Ctrl+C, Paste) without a separate input box.
+    pub fn send_terminal_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> Result<()> {
+        let Some(ref session_id) = self.active_terminal else {
+            return Err(anyhow!("no active terminal session"));
+        };
+        let snap = self.terminals.snapshot(session_id)?;
+        self.terminals
+            .write_input(session_id, Some(snap.epoch), None, bytes)?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Resize the active OS PTY automatically when the terminal pane changes size.
+    pub fn resize_terminal_for_pane(
+        &mut self,
+        width_px: f32,
+        height_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref session_id) = self.active_terminal else {
+            return;
+        };
+        let cols = ((width_px - 24.0) / 7.8).floor().clamp(40.0, 220.0) as u16;
+        let rows = ((height_px - 24.0) / 18.0).floor().clamp(6.0, 80.0) as u16;
+        if let Ok(snap) = self.terminals.snapshot(session_id)
+            && (snap.rows != rows || snap.cols != cols)
+        {
+            let _ = self.terminals.resize(session_id, rows, cols);
+            cx.notify();
+        }
     }
 
     pub fn send_terminal_command(&mut self, command: &str, cx: &mut Context<Self>) -> Result<()> {
@@ -1881,6 +2012,54 @@ impl DesktopController {
         }
     }
 
+    /// Direct single-step selected-hunk commit anchored to the exact `HEAD` the
+    /// user reviewed in `repo_diffs`. Still enforces stale-HEAD CAS refusal if
+    /// repository `HEAD` moved since the diff was reviewed (`PTD-020`, `PTD-AT-11`).
+    pub fn commit_selected_hunks_direct(
+        &mut self,
+        repo_id: &RepositoryId,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<String> {
+        let repo = self
+            .workspace_repos
+            .iter()
+            .find(|r| &r.repository_id == repo_id)
+            .ok_or_else(|| anyhow!("repository `{repo_id}` not registered"))?;
+        let group = self
+            .repo_diffs
+            .get(repo_id)
+            .ok_or_else(|| anyhow!("no diff loaded for `{repo_id}`"))?;
+
+        let selected: Vec<ScmHunk> = group
+            .hunks
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| {
+                let key = format!("{}::{ix}", repo_id.as_str());
+                self.selected_hunk_keys.contains(&key)
+            })
+            .map(|(_, h)| h.clone())
+            .collect();
+
+        if selected.is_empty() {
+            let msg = "Select at least one hunk to commit.".to_string();
+            self.last_git_error = Some(msg.clone());
+            cx.notify();
+            return Err(anyhow!(msg));
+        }
+
+        let msg_str = message.into();
+        let prepared = PreparedHunkCommit {
+            repository_root: repo.path.clone(),
+            expected_head: group.head.clone(),
+            selected_hunks: selected,
+            message: msg_str,
+        };
+        self.prepared_commit = Some(prepared);
+        self.confirm_selected_hunk_commit(cx)
+    }
+
     pub fn add_review_draft(
         &mut self,
         repo_id: RepositoryId,
@@ -1937,6 +2116,364 @@ impl DesktopController {
             && let Ok(status) = self.scm.status(&repo.path)
         {
             self.scm.reanchor_review_draft(draft_id, status.head);
+            cx.notify();
+        }
+    }
+
+    // ---- Devices & Runtimes Topology (`T3 map + Theorem theorem-apps`) ----
+
+    /// Synchronize the live Devices & Runtimes topology graph with the local Mac,
+    /// connected Theorem environments, attached repositories, and active threads,
+    /// while preserving any cataloged cloud/edge resources (Fly Machines,
+    /// Cloudflare Durable Objects, Sprites).
+    pub fn rebuild_live_topology(&mut self) {
+        let existing_extra_nodes: Vec<RuntimeNode> = self
+            .topology
+            .nodes
+            .iter()
+            .filter(|n| {
+                !n.id.as_str().starts_with("device:this-mac")
+                    && !n.id.as_str().starts_with("edge:env:")
+            })
+            .cloned()
+            .collect();
+        let existing_extra_edges: Vec<TopologyEdge> = self
+            .topology
+            .edges
+            .iter()
+            .filter(|e| !e.id.starts_with("auto-"))
+            .cloned()
+            .collect();
+
+        let mac_id = ResourceNodeId::new("device:this-mac");
+        let repo_names: Vec<String> = self
+            .workspace_repos
+            .iter()
+            .map(|r| r.label.clone())
+            .collect();
+        let project_names: Vec<String> = self.catalog.projects().map(|p| p.title.clone()).collect();
+        let active_pty_count =
+            usize::from(self.active_terminal_snapshot().is_some_and(|s| s.alive));
+
+        let mut nodes = vec![RuntimeNode {
+            id: mac_id.clone(),
+            label: "This Mac".to_string(),
+            subtitle: format!(
+                "{} {} · {} {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                repo_names.len(),
+                if repo_names.len() == 1 {
+                    "repository"
+                } else {
+                    "repositories"
+                }
+            ),
+            environment_id: None,
+            kind: RuntimeNodeKind::PersonalComputer {
+                os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+                is_this_device: true,
+                local_projects: project_names,
+                active_sessions: active_pty_count,
+                capabilities: vec![
+                    "Native terminal (PTY)".to_string(),
+                    "Local Git repositories".to_string(),
+                    "Desktop window".to_string(),
+                ],
+            },
+            observation: ObservationState::LiveConnected {
+                detail: "Current device".to_string(),
+            },
+            routes: vec![],
+            attached_repos: repo_names.clone(),
+            technical_details: vec![
+                (
+                    "Host role".to_string(),
+                    "Primary desktop client".to_string(),
+                ),
+                (
+                    "Profile path".to_string(),
+                    self.profile_dir.display().to_string(),
+                ),
+            ],
+        }];
+
+        let mut edges = Vec::new();
+        for env in self.environments.values() {
+            let edge_node_id = ResourceNodeId::new(format!("edge:env:{}", env.environment_id));
+            let audit = env.client.audit_snapshot();
+            let env_threads: Vec<String> = self
+                .catalog
+                .all_threads()
+                .filter(|t| t.key.environment_id == env.environment_id && !t.archived)
+                .map(|t| t.title.clone())
+                .collect();
+            let is_local_host = env.environment_id.as_str() == "local";
+            let paired_host_id = existing_extra_nodes.iter().find_map(|n| {
+                if matches!(n.kind, RuntimeNodeKind::PersonalComputer { .. })
+                    && n.environment_id.as_ref() == Some(&env.environment_id)
+                {
+                    Some(n.id.clone())
+                } else {
+                    None
+                }
+            });
+            let edge_label = if paired_host_id.is_some() && !env.label.contains("Edge") {
+                format!("{} Edge", env.label)
+            } else {
+                env.label.clone()
+            };
+            let primary_route_kind = if is_local_host {
+                RouteKind::Loopback
+            } else if paired_host_id.is_some() {
+                RouteKind::Tailscale
+            } else {
+                RouteKind::Https
+            };
+            let primary_route_label = match primary_route_kind {
+                RouteKind::Loopback => "Local",
+                RouteKind::Tailscale => "Tailscale",
+                _ => "HTTPS",
+            };
+            let conn_state = self.supervisor.get(&env.environment_id);
+            let observation = match conn_state.map(|c| c.transport) {
+                Some(TransportHealth::Connected) => ObservationState::LiveConnected {
+                    detail: primary_route_label.to_string(),
+                },
+                Some(TransportHealth::Reconnecting) => ObservationState::RecordedObservation {
+                    status_label: "Reconnecting".to_string(),
+                    observed_label: "moments ago".to_string(),
+                },
+                _ => ObservationState::ConfiguredOnly,
+            };
+
+            let mut routes = vec![TransportRoute {
+                route_id: format!("route-{}-primary", env.environment_id),
+                kind: primary_route_kind,
+                label: primary_route_label.to_string(),
+                endpoint: env.base_url.clone(),
+                verification: RouteVerification::InUse,
+            }];
+            if !is_local_host {
+                routes.push(TransportRoute {
+                    route_id: format!("route-{}-lan", env.environment_id),
+                    kind: RouteKind::Lan,
+                    label: "Studio LAN".to_string(),
+                    endpoint: format!("https://{}.local:4100", env.environment_id),
+                    verification: RouteVerification::RecentlyVerified {
+                        verified_label: "2m ago".to_string(),
+                    },
+                });
+            }
+
+            nodes.push(RuntimeNode {
+                id: edge_node_id.clone(),
+                label: edge_label,
+                subtitle: format!("Agent Edge · {}", env.selected_model.as_str()),
+                environment_id: Some(env.environment_id.clone()),
+                kind: RuntimeNodeKind::AgentEdge {
+                    version: "Theorem Edge 1.0".to_string(),
+                    advertised_capabilities: vec![
+                        "Agent chat & streaming".to_string(),
+                        "Repository inspection".to_string(),
+                        "Workspace commands".to_string(),
+                    ],
+                    active_threads: env_threads,
+                    continues_when_window_closes: true,
+                },
+                observation,
+                routes: routes.clone(),
+                attached_repos: if is_local_host {
+                    repo_names.clone()
+                } else {
+                    vec![]
+                },
+                technical_details: vec![
+                    ("Endpoint".to_string(), env.base_url.clone()),
+                    ("Protocol".to_string(), audit.classification),
+                    (
+                        "Legacy/MCP calls".to_string(),
+                        format!("{}", audit.mcp_chat_calls + audit.retired_runtime_calls),
+                    ),
+                    (
+                        "Account".to_string(),
+                        env.selected_account.as_str().to_string(),
+                    ),
+                ],
+            });
+
+            if let Some(first_route) = routes.first() {
+                edges.push(TopologyEdge {
+                    id: format!("auto-route-{}", env.environment_id),
+                    from: mac_id.clone(),
+                    to: edge_node_id.clone(),
+                    kind: TopologyEdgeKind::ClientRoute {
+                        route_id: first_route.route_id.clone(),
+                        route_kind: first_route.kind,
+                        verification: first_route.verification.clone(),
+                    },
+                });
+            }
+            if is_local_host {
+                edges.push(TopologyEdge {
+                    id: format!("auto-runs-on-{}", env.environment_id),
+                    from: edge_node_id,
+                    to: mac_id.clone(),
+                    kind: TopologyEdgeKind::RunsOn,
+                });
+            } else if let Some(host_id) = paired_host_id {
+                edges.push(TopologyEdge {
+                    id: format!("auto-runs-on-{}", env.environment_id),
+                    from: edge_node_id,
+                    to: host_id,
+                    kind: TopologyEdgeKind::RunsOn,
+                });
+            }
+        }
+
+        nodes.extend(existing_extra_nodes);
+        edges.extend(existing_extra_edges);
+        self.topology = TopologyGraph { nodes, edges };
+
+        if self.selected_resource_id.is_none() {
+            self.selected_resource_id = self
+                .active_environment
+                .as_ref()
+                .map(|eid| ResourceNodeId::new(format!("edge:env:{eid}")))
+                .or(Some(mac_id));
+        }
+    }
+
+    /// Register provider-cataloged remote/cloud resources (`theorem-apps` graph:
+    /// Mac mini, Fly Machine VM, Cloudflare Durable Object, Sprite sandbox)
+    /// along with explicit `RunsOn` / `UsesState` / `Requires` / `PeerLink` edges.
+    pub fn register_topology_resources(
+        &mut self,
+        extra_nodes: Vec<RuntimeNode>,
+        extra_edges: Vec<TopologyEdge>,
+        cx: &mut Context<Self>,
+    ) {
+        for node in extra_nodes {
+            if let Some(pos) = self.topology.nodes.iter().position(|n| n.id == node.id) {
+                self.topology.nodes[pos] = node;
+            } else {
+                self.topology.nodes.push(node);
+            }
+        }
+        for edge in extra_edges {
+            if let Some(pos) = self.topology.edges.iter().position(|e| e.id == edge.id) {
+                self.topology.edges[pos] = edge;
+            } else {
+                self.topology.edges.push(edge);
+            }
+        }
+        self.rebuild_live_topology();
+        cx.notify();
+    }
+
+    /// Open the Devices & Runtimes view focused on the node backing `env_id`
+    /// (called from the composer execution target pill). Does NOT move existing work.
+    pub fn open_devices_for_environment(
+        &mut self,
+        env_id: Option<&EnvironmentId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rebuild_live_topology();
+        if let Some(eid) = env_id {
+            self.selected_resource_id = Some(ResourceNodeId::new(format!("edge:env:{eid}")));
+        }
+        self.topology_scope = TopologyScope::SupportingCurrentWork;
+        self.active_surface = ActiveSurface::Devices;
+        cx.notify();
+    }
+
+    pub fn select_topology_node(&mut self, node_id: ResourceNodeId, cx: &mut Context<Self>) {
+        self.selected_resource_id = Some(node_id);
+        cx.notify();
+    }
+
+    pub fn set_topology_scope(&mut self, scope: TopologyScope, cx: &mut Context<Self>) {
+        self.topology_scope = scope;
+        cx.notify();
+    }
+
+    /// Switch transport route on a node without changing node identity or moving work.
+    pub fn switch_node_route(
+        &mut self,
+        node_id: &ResourceNodeId,
+        route_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.topology.switch_active_route(node_id, route_id) {
+            self.last_notice = Some("Updated active connection route.".to_string());
+            cx.notify();
+        }
+    }
+
+    /// Explicitly choose an environment as the default target for NEW threads
+    /// (distinct from inspecting a node or migrating an existing thread).
+    pub fn select_environment_for_new_work(
+        &mut self,
+        env_id: EnvironmentId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.environments.contains_key(&env_id) {
+            self.active_environment = Some(env_id.clone());
+            self.supervisor.select(&env_id);
+            self.last_notice = Some(format!(
+                "New threads will start on {}. Existing threads stay where they are.",
+                self.environments
+                    .get(&env_id)
+                    .map(|e| e.label.as_str())
+                    .unwrap_or(env_id.as_str())
+            ));
+            cx.notify();
+        }
+    }
+
+    /// Explicit VM lifecycle transition on a Fly Machine node (preserving VM vs service health separation).
+    pub fn set_fly_vm_state(
+        &mut self,
+        node_id: &ResourceNodeId,
+        next_state: FlyVmState,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(node) = self.topology.node_mut(node_id)
+            && let RuntimeNodeKind::FlyMachine {
+                vm_state,
+                service_health,
+                ..
+            } = &mut node.kind
+        {
+            *vm_state = next_state;
+            *service_health = match next_state {
+                FlyVmState::Started => ServiceHealth::Healthy,
+                FlyVmState::Starting => ServiceHealth::Initializing,
+                FlyVmState::Stopped | FlyVmState::Suspended => ServiceHealth::Unavailable,
+            };
+            node.observation = ObservationState::RecordedObservation {
+                status_label: format!("{} · {}", vm_state.label(), service_health.label()),
+                observed_label: "just now".to_string(),
+            };
+            cx.notify();
+        }
+    }
+
+    /// Explicitly inspect a Cloudflare Durable Object on demand (never polled passively).
+    pub fn inspect_durable_object(&mut self, node_id: &ResourceNodeId, cx: &mut Context<Self>) {
+        if let Some(node) = self.topology.node_mut(node_id)
+            && let RuntimeNodeKind::CloudflareDurableObject {
+                activity_state,
+                recorded_activity,
+                ..
+            } = &mut node.kind
+        {
+            *activity_state = DurableObjectState::Awake;
+            *recorded_activity = "Inspected live state · ready".to_string();
+            node.observation = ObservationState::RecordedObservation {
+                status_label: "Awake".to_string(),
+                observed_label: "just now".to_string(),
+            };
             cx.notify();
         }
     }

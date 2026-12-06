@@ -3,7 +3,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, h_flex, h_resizable, resizable_panel,
-    v_flex,
+    v_flex, v_resizable,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -13,13 +13,14 @@ use gpui_kit::{
 use platinum_core::appearance::AppearanceMode;
 
 use crate::actions::{
-    CloseActivePanel, FocusComposer, NewThread, OpenCommandPalette, OpenHome, OpenSettings, Quit,
-    RefreshWorkspace, StopActiveRun, ToggleDiffPanel, ToggleSidebar, ToggleTerminalPanel,
-    ToggleThemeMode,
+    CloseActivePanel, FocusComposer, NewThread, OpenCommandPalette, OpenDevices, OpenHome,
+    OpenSettings, Quit, RefreshWorkspace, StopActiveRun, ToggleDiffPanel, ToggleSidebar,
+    ToggleTerminalPanel, ToggleThemeMode,
 };
 use crate::command_palette::CommandPaletteView;
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::devices_view::DevicesView;
 use crate::git_review_view::GitReviewView;
 use crate::settings_view::SettingsView;
 use crate::sidebar::SidebarView;
@@ -27,15 +28,18 @@ use crate::terminal_view::TerminalView;
 use crate::theme_bridge::apply_appearance_to_theme;
 use crate::thread_view::ThreadWorkspaceView;
 
-/// Top-level native Platinum Desktop workbench composing the T3-derived
-/// sidebar, center workspace (Home / Onboarding / Thread + Composer / Settings),
-/// persistent OS PTY terminal drawer, multi-repository Git & Review panel, and
-/// `⌘K` Command Palette overlay.
+/// Top-level native Platinum Desktop workbench composing:
+/// - Resizable work sidebar (automatically collapses during Focused Settings)
+/// - Center workspace (Home / Onboarding / Thread + Composer / Devices & Runtimes / Settings)
+/// - Vertically resizable persistent OS PTY terminal drawer (`v_resizable`)
+/// - Expandable Multi-Repository Code Review panel
+/// - `⌘K` Command Palette overlay
 pub struct WorkbenchView {
     focus_handle: FocusHandle,
     controller: Entity<DesktopController>,
     sidebar: Entity<SidebarView>,
     thread_workspace: Entity<ThreadWorkspaceView>,
+    devices_view: Entity<DevicesView>,
     settings_view: Entity<SettingsView>,
     terminal_view: Entity<TerminalView>,
     git_review_view: Entity<GitReviewView>,
@@ -55,6 +59,7 @@ impl WorkbenchView {
         let sidebar = cx.new(|cx| SidebarView::new(controller.clone(), window, cx));
         let thread_workspace =
             cx.new(|cx| ThreadWorkspaceView::new(controller.clone(), window, cx));
+        let devices_view = cx.new(|cx| DevicesView::new(controller.clone(), window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
@@ -66,6 +71,7 @@ impl WorkbenchView {
             controller,
             sidebar,
             thread_workspace,
+            devices_view,
             settings_view,
             terminal_view,
             git_review_view,
@@ -172,6 +178,7 @@ impl WorkbenchView {
             if ctrl.diff_panel_open {
                 let _ = ctrl.refresh_repo_diffs(cx);
             } else {
+                ctrl.diff_panel_expanded = false;
                 cx.notify();
             }
         });
@@ -188,6 +195,12 @@ impl WorkbenchView {
         self.controller.update(cx, |ctrl, cx| {
             ctrl.active_surface = ActiveSurface::Home;
             cx.notify();
+        });
+    }
+
+    fn on_open_devices(&mut self, _: &OpenDevices, _: &mut Window, cx: &mut Context<Self>) {
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.open_devices_for_environment(None, cx);
         });
     }
 
@@ -232,9 +245,17 @@ impl WorkbenchView {
                 let _ = ctrl.detach_terminal_pane(cx);
             } else if ctrl.diff_panel_open {
                 ctrl.diff_panel_open = false;
+                ctrl.diff_panel_expanded = false;
                 cx.notify();
-            } else if ctrl.active_surface == ActiveSurface::Settings {
-                ctrl.active_surface = ActiveSurface::Home;
+            } else if matches!(
+                ctrl.active_surface,
+                ActiveSurface::Settings | ActiveSurface::Devices
+            ) {
+                ctrl.active_surface = if ctrl.active_thread.is_some() {
+                    ActiveSurface::Thread
+                } else {
+                    ActiveSurface::Home
+                };
                 cx.notify();
             }
         });
@@ -251,34 +272,48 @@ impl Render for WorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
-        let sidebar_visible = ctrl.sidebar_visible;
         let active_surface = ctrl.active_surface;
-        let terminal_open = ctrl.terminal_drawer_open;
-        let diff_open = ctrl.diff_panel_open;
+        // Focused Settings hides the main work sidebar so only ONE navigation sidebar is visible.
+        let show_work_sidebar = ctrl.sidebar_visible && active_surface != ActiveSurface::Settings;
+        let terminal_open = ctrl.terminal_drawer_open && active_surface != ActiveSurface::Settings;
+        let diff_open = ctrl.diff_panel_open && active_surface != ActiveSurface::Settings;
         let palette_open = ctrl.command_palette_open;
         let is_dark = ctrl.appearance.active().mode == AppearanceMode::Dark;
-        let theme_name = ctrl.appearance.active().theme_name.clone();
 
         let ctrl_sidebar = self.controller.clone();
         let ctrl_cmd = self.controller.clone();
         let ctrl_theme = self.controller.clone();
-        let ctrl_settings = self.controller.clone();
         let ctrl_term = self.controller.clone();
         let ctrl_diff = self.controller.clone();
 
-        let center_pane = v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .size_full()
-            .child(div().flex_1().min_w_0().min_h_0().child(
-                if active_surface == ActiveSurface::Settings {
-                    self.settings_view.clone().into_any_element()
-                } else {
-                    self.thread_workspace.clone().into_any_element()
-                },
-            ))
-            .when(terminal_open, |el| el.child(self.terminal_view.clone()));
+        let primary_content = match active_surface {
+            ActiveSurface::Settings => self.settings_view.clone().into_any_element(),
+            ActiveSurface::Devices => self.devices_view.clone().into_any_element(),
+            _ => self.thread_workspace.clone().into_any_element(),
+        };
+
+        let center_pane = if terminal_open {
+            v_resizable("platinum-center-terminal-split")
+                .child(
+                    resizable_panel()
+                        .child(div().size_full().min_w_0().min_h_0().child(primary_content)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(230.0))
+                        .size_range(px(140.0)..px(460.0))
+                        .child(self.terminal_view.clone()),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .size_full()
+                .child(primary_content)
+                .into_any_element()
+        };
 
         v_flex()
             .id("platinum-workbench")
@@ -294,6 +329,7 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_toggle_diff))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_home))
+            .on_action(cx.listener(Self::on_open_devices))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_close_active_panel))
@@ -312,27 +348,30 @@ impl Render for WorkbenchView {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(
-                                    Button::new("platinum-tb-sidebar")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::PanelLeft)
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_sidebar.update(cx, |ctrl, cx| {
-                                                ctrl.sidebar_visible = !ctrl.sidebar_visible;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
+                                .when(active_surface != ActiveSurface::Settings, |el| {
+                                    el.child(
+                                        Button::new("platinum-tb-sidebar")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::PanelLeft)
+                                            .on_click(move |_, _, cx| {
+                                                ctrl_sidebar.update(cx, |ctrl, cx| {
+                                                    ctrl.sidebar_visible = !ctrl.sidebar_visible;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("Platinum Desktop · {theme_name}")),
+                                        .child("Platinum"),
                                 ),
                         )
                         .child(
+                            // Single primary home for Command Palette, Theme quick switch, Terminal, and Code Review toggles
                             h_flex()
                                 .gap_1()
                                 .items_center()
@@ -374,8 +413,10 @@ impl Render for WorkbenchView {
                                 .child(
                                     Button::new("platinum-tb-terminal")
                                         .xsmall()
-                                        .ghost()
+                                        .when(terminal_open, |b| b.secondary())
+                                        .when(!terminal_open, |b| b.ghost())
                                         .icon(IconName::PanelBottom)
+                                        .label("Terminal")
                                         .on_click(move |_, _, cx| {
                                             ctrl_term.update(cx, |ctrl, cx| {
                                                 if ctrl.terminal_drawer_open {
@@ -398,28 +439,19 @@ impl Render for WorkbenchView {
                                 .child(
                                     Button::new("platinum-tb-diff")
                                         .xsmall()
-                                        .ghost()
+                                        .when(diff_open, |b| b.secondary())
+                                        .when(!diff_open, |b| b.ghost())
                                         .icon(IconName::PanelRight)
+                                        .label("Review")
                                         .on_click(move |_, _, cx| {
                                             ctrl_diff.update(cx, |ctrl, cx| {
                                                 ctrl.diff_panel_open = !ctrl.diff_panel_open;
                                                 if ctrl.diff_panel_open {
                                                     let _ = ctrl.refresh_repo_diffs(cx);
                                                 } else {
+                                                    ctrl.diff_panel_expanded = false;
                                                     cx.notify();
                                                 }
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("platinum-tb-settings")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Settings)
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_settings.update(cx, |ctrl, cx| {
-                                                ctrl.active_surface = ActiveSurface::Settings;
-                                                cx.notify();
                                             });
                                         }),
                                 ),
@@ -432,18 +464,18 @@ impl Render for WorkbenchView {
                     .min_w_0()
                     .min_h_0()
                     .items_stretch()
-                    .child(if sidebar_visible {
+                    .child(if show_work_sidebar {
                         h_resizable("platinum-workbench-split")
                             .child(
                                 resizable_panel()
-                                    .size(px(264.0))
-                                    .size_range(px(210.0)..px(420.0))
+                                    .size(px(248.0))
+                                    .size_range(px(200.0)..px(380.0))
                                     .child(self.sidebar.clone()),
                             )
                             .child(resizable_panel().child(center_pane))
                             .into_any_element()
                     } else {
-                        center_pane.into_any_element()
+                        center_pane
                     })
                     .when(diff_open, |el| el.child(self.git_review_view.clone())),
             )

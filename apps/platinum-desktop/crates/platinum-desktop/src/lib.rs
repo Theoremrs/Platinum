@@ -4,6 +4,7 @@ pub mod actions;
 pub mod command_palette;
 pub mod composer;
 pub mod controller;
+pub mod devices_view;
 pub mod git_review_view;
 pub mod settings_view;
 pub mod sidebar;
@@ -12,8 +13,10 @@ pub mod theme_bridge;
 pub mod thread_view;
 pub mod workbench;
 
+pub use command_palette::CommandPaletteView;
 pub use controller::{
     ActiveSurface, DesktopController, DesktopLaunchConfig, ReasoningEffort, ThemePresetSpec,
-    WorkbenchObservation, builtin_theme_presets,
+    WorkbenchObservation, builtin_theme_presets, setting_display_name,
 };
+pub use devices_view::DevicesView;
 pub use workbench::WorkbenchView;

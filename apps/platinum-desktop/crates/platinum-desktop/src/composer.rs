@@ -1,31 +1,31 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, rems,
 };
 use platinum_core::drafts::DraftAttachment;
-use platinum_core::ids::ScopedThreadKey;
+use platinum_core::ids::{AccountId, ModelId, ScopedThreadKey};
 
-use crate::controller::DesktopController;
+use crate::controller::{DesktopController, ReasoningEffort};
 
-/// Native T3-derived multiline composer backed by GPUI Kit `TextareaState`.
+/// Generous native multiline composer backed by GPUI Kit `TextareaState`.
 ///
-/// Key invariants enforced directly in the live view:
-/// - **IME composition guard (`PTD-011`, `PTD-AT-08`)**: pressing `Enter` while
-///   `TextareaState::is_composing()` is true NEVER submits the message.
-/// - **Live theme preservation (`PTD-013`, `PTD-AT-05`)**: the `TextareaState`
-///   entity persists across `Theme::change` / `Theme::update`, retaining draft
-///   text, selection range, and keyboard focus.
-/// - **Voice routing (`PTD-011`, `PTD-P05`)**: dictation captures the thread key
-///   at capture start so late callbacks route strictly to the originating draft.
-/// - **Interactive selectors (`PTD-011`, `PTD-014`)**: live model picker,
-///   reasoning effort cycler, active account indicator, and context attachments.
+/// Key UX & correctness invariants:
+/// - **Real pickers, no cyclers**: Model (with account submenu section) and
+///   Reasoning Effort use native GPUI Kit `DropdownMenu` pickers for direct
+///   1-click selection.
+/// - **Execution-target link**: Clicking the quiet runtime label (e.g. "Local Mac")
+///   opens Devices & Runtimes focused on where this thread executes.
+/// - **Unambiguous run submit state**: Shows `Send` when idle, or `Stop` (plus
+///   explicit `Queue` when follow-up text is typed) during an active run.
+/// - **IME composition guard (`PTD-011`, `PTD-AT-08`)** and **Live theme
+///   preservation (`PTD-013`, `PTD-AT-05`)**.
 pub struct ComposerView {
     controller: Entity<DesktopController>,
     textarea: Entity<TextareaState>,
@@ -44,7 +44,7 @@ impl ComposerView {
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder("Ask Theorem anything… (Enter to send, Shift+Enter for newline)")
+                .placeholder("Ask anything… (Enter to send, Shift+Enter for newline)")
         });
 
         let ctrl_for_input = controller.clone();
@@ -168,9 +168,15 @@ impl Render for ComposerView {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
         let active_thread = ctrl.active_thread.clone();
-        let is_running = ctrl
-            .active_thread_record()
-            .is_some_and(|t| t.run_phase.is_active());
+        let is_streaming = ctrl.active_thread_record().is_some_and(|t| {
+            matches!(
+                t.run_phase,
+                platinum_core::stream::RunPhase::Accepted
+                    | platinum_core::stream::RunPhase::ProviderActive
+                    | platinum_core::stream::RunPhase::SettlementPending
+            )
+        });
+        let has_draft_text = !self.textarea.read(cx).value().trim().is_empty();
         let voice_active = ctrl.active_voice_capture_id.is_some();
         let attachments = active_thread
             .as_ref()
@@ -178,33 +184,51 @@ impl Render for ComposerView {
             .map(|d| d.attachments.clone())
             .unwrap_or_default();
 
-        let (model_label, effort_label, account_label) = ctrl
-            .active_environment
+        let active_env_id = active_thread
+            .as_ref()
+            .map(|k| k.environment_id.clone())
+            .or_else(|| ctrl.active_environment.clone());
+
+        let (
+            model_label,
+            available_models,
+            effort,
+            selected_account,
+            available_accounts,
+            env_label,
+        ) = active_env_id
             .as_ref()
             .and_then(|env_id| ctrl.environments.get(env_id))
             .map(|env| {
                 (
                     env.selected_model.as_str().to_string(),
-                    env.reasoning_effort.label().to_string(),
-                    env.selected_account.as_str().to_string(),
+                    env.available_models.clone(),
+                    env.reasoning_effort,
+                    env.selected_account.clone(),
+                    env.available_accounts.clone(),
+                    env.label.clone(),
                 )
             })
             .unwrap_or_else(|| {
                 (
                     "theorem-default".to_string(),
-                    "Medium".to_string(),
-                    "disconnected".to_string(),
+                    vec![ModelId::new("theorem-default")],
+                    ReasoningEffort::Medium,
+                    AccountId::new("local"),
+                    vec![AccountId::new("local")],
+                    "This Mac".to_string(),
                 )
             });
 
         let ctrl_model = self.controller.clone();
         let ctrl_effort = self.controller.clone();
-        let ctrl_account = self.controller.clone();
+        let ctrl_runtime = self.controller.clone();
         let ctrl_attach = self.controller.clone();
         let ctrl_voice = self.controller.clone();
         let ctrl_stop = self.controller.clone();
         let thread_for_attach = active_thread.clone();
         let thread_for_voice = active_thread;
+        let env_for_runtime = active_env_id;
         let active_repo_name = ctrl
             .selected_repo_id
             .as_ref()
@@ -215,31 +239,33 @@ impl Render for ComposerView {
             })
             .map(|r| r.label.clone());
 
+        let current_model_cmp = model_label.clone();
+
         div()
             .id("platinum-composer")
             .w_full()
             .px_4()
             .pb_3()
-            .pt_2()
+            .pt_1()
             .bg(theme.background)
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(rems(52.0))
+                    .max_w(rems(48.0))
                     .mx_auto()
-                    .p_3()
+                    .px_3p5()
+                    .py_3()
                     .gap_2()
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .when(!attachments.is_empty(), |el| {
                         el.child(h_flex().gap_1p5().flex_wrap().children(
                             attachments.into_iter().map(|att| {
-                                Tag::secondary().xsmall().child(SharedString::from(format!(
-                                    "{} ({} B)",
-                                    att.file_name, att.size_bytes
-                                )))
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child(SharedString::from(att.file_name))
                             }),
                         ))
                     })
@@ -251,13 +277,13 @@ impl Render for ComposerView {
                     )
                     .child(
                         h_flex()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme.border)
+                            .pt_1p5()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
+                                // Deliberate left controls: Model picker (w/ account inside),
+                                // Effort picker, Execution-target link, Attach
                                 h_flex()
                                     .gap_1()
                                     .items_center()
@@ -266,35 +292,101 @@ impl Render for ComposerView {
                                         Button::new("platinum-composer-model")
                                             .ghost()
                                             .xsmall()
-                                            .icon(IconName::Cpu)
                                             .label(model_label)
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_model.update(cx, |ctrl, cx| {
-                                                    ctrl.cycle_active_model(cx);
-                                                });
-                                            }),
+                                            .icon(IconName::ChevronDown)
+                                            .dropdown_menu_with_anchor(
+                                                Anchor::BottomLeft,
+                                                move |mut menu, _, _| {
+                                                    menu = menu.label("Model");
+                                                    for m in &available_models {
+                                                        let is_sel =
+                                                            m.as_str() == current_model_cmp;
+                                                        let chosen = m.clone();
+                                                        let c = ctrl_model.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(
+                                                                m.as_str().to_string(),
+                                                            )
+                                                            .checked(is_sel)
+                                                            .on_click(move |_, _, cx| {
+                                                                let chosen = chosen.clone();
+                                                                c.update(cx, |ctrl, cx| {
+                                                                    ctrl.select_active_model(
+                                                                        chosen, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu = menu.separator().label("Account");
+                                                    for acct in &available_accounts {
+                                                        let is_sel = acct == &selected_account;
+                                                        let chosen = acct.clone();
+                                                        let c = ctrl_model.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(
+                                                                acct.as_str().to_string(),
+                                                            )
+                                                            .checked(is_sel)
+                                                            .on_click(move |_, _, cx| {
+                                                                let chosen = chosen.clone();
+                                                                c.update(cx, |ctrl, cx| {
+                                                                    ctrl.select_active_account(
+                                                                        chosen, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            ),
                                     )
                                     .child(
                                         Button::new("platinum-composer-effort")
                                             .ghost()
                                             .xsmall()
-                                            .icon(IconName::SlidersHorizontal)
-                                            .label(effort_label)
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_effort.update(cx, |ctrl, cx| {
-                                                    ctrl.cycle_reasoning_effort(cx);
-                                                });
-                                            }),
+                                            .label(effort.label())
+                                            .icon(IconName::ChevronDown)
+                                            .dropdown_menu_with_anchor(
+                                                Anchor::BottomLeft,
+                                                move |mut menu, _, _| {
+                                                    menu = menu.label("Reasoning effort");
+                                                    for tier in [
+                                                        ReasoningEffort::Low,
+                                                        ReasoningEffort::Medium,
+                                                        ReasoningEffort::High,
+                                                    ] {
+                                                        let c = ctrl_effort.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(tier.label())
+                                                                .checked(tier == effort)
+                                                                .on_click(move |_, _, cx| {
+                                                                    c.update(cx, |ctrl, cx| {
+                                                                        ctrl.select_reasoning_effort(
+                                                                            tier, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            ),
                                     )
                                     .child(
-                                        Button::new("platinum-composer-account")
+                                        Button::new("platinum-composer-runtime")
                                             .ghost()
                                             .xsmall()
-                                            .icon(IconName::Shield)
-                                            .label(account_label)
+                                            .icon(IconName::Server)
+                                            .label(env_label)
                                             .on_click(move |_, _, cx| {
-                                                ctrl_account.update(cx, |ctrl, cx| {
-                                                    ctrl.cycle_active_account(cx);
+                                                let eid = env_for_runtime.clone();
+                                                ctrl_runtime.update(cx, |ctrl, cx| {
+                                                    ctrl.open_devices_for_environment(
+                                                        eid.as_ref(),
+                                                        cx,
+                                                    );
                                                 });
                                             }),
                                     )
@@ -303,7 +395,6 @@ impl Render for ComposerView {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Paperclip)
-                                            .label("Context")
                                             .on_click(move |_, _, cx| {
                                                 if let Some(ref key) = thread_for_attach {
                                                     let k = key.clone();
@@ -330,6 +421,7 @@ impl Render for ComposerView {
                                     ),
                             )
                             .child(
+                                // Deliberate right controls: Voice + single clear run/submit state
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
@@ -337,8 +429,7 @@ impl Render for ComposerView {
                                         Button::new("platinum-voice-btn")
                                             .xsmall()
                                             .icon(IconName::Mic)
-                                            .label(if voice_active { "Cancel" } else { "Voice" })
-                                            .when(voice_active, |b| b.danger())
+                                            .when(voice_active, |b| b.danger().label("Cancel"))
                                             .when(!voice_active, |b| b.ghost())
                                             .on_click(move |_, _, cx| {
                                                 let target = thread_for_voice.clone();
@@ -351,7 +442,18 @@ impl Render for ComposerView {
                                                 });
                                             }),
                                     )
-                                    .when(is_running, |el| {
+                                    .when(is_streaming && has_draft_text, |el| {
+                                        el.child(
+                                            Button::new("platinum-queue-btn")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Queue")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_current_draft(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_streaming, |el| {
                                         el.child(
                                             Button::new("platinum-stop-btn")
                                                 .danger()
@@ -365,17 +467,18 @@ impl Render for ComposerView {
                                                 }),
                                         )
                                     })
-                                    .child(Kbd::label("↵"))
-                                    .child(
-                                        Button::new("platinum-send-btn")
-                                            .primary()
-                                            .xsmall()
-                                            .icon(IconName::Send)
-                                            .label("Send")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit_current_draft(window, cx);
-                                            })),
-                                    ),
+                                    .when(!is_streaming, |el| {
+                                        el.child(
+                                            Button::new("platinum-send-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .icon(IconName::Send)
+                                                .label("Send")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_current_draft(window, cx);
+                                                })),
+                                        )
+                                    }),
                             ),
                     ),
             )

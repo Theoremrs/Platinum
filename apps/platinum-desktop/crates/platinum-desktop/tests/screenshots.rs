@@ -1,9 +1,9 @@
 //! Real Metal/WGPU offscreen GPUI Kit 0.12.0 screenshot generator for Platinum Desktop 1.0.
 //!
-//! Renders the actual compiled `WorkbenchView` via GPUI Kit's real offscreen GPU
-//! renderer (`gpui_kit::platform::current_headless_renderer`) with bundled Lucide
-//! `AllAssets` and real CoreText typography, backed by real loopback Theorem
-//! servers, real macOS OS PTY sessions, and real Git repositories.
+//! Renders the actual compiled `WorkbenchView` across calm everyday working states,
+//! expanded multi-repo code review, direct-input persistent OS PTY, the first-class
+//! Devices & Runtimes topology map, focused single-sidebar Settings, refined Light
+//! mode, and a compact `1024×700` laptop window with enlarged 15px text.
 //!
 //! Run explicitly with:
 //! `PLATINUM_SCREENSHOT_DIR=/path/to/out cargo test --locked -p platinum-desktop --test screenshots`
@@ -24,6 +24,11 @@ use platinum_core::ids::{EnvironmentId, MessageId, PartId, RequestId, RunId};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
 use platinum_core::stream::{MessagePart, MessageRole, RunPhase, ThreadMessage, UnknownRichPart};
+use platinum_core::topology::{
+    DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
+    RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
+    TransportRoute,
+};
 use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
     ActiveSurface, DesktopController, DesktopLaunchConfig, WorkbenchView, builtin_theme_presets,
@@ -40,7 +45,7 @@ fn main() {
 
     capture_all(&out_dir);
     println!(
-        "Captured all Platinum Desktop Metal screenshots to {}",
+        "Captured all Platinum Desktop Pass-2 Metal screenshots to {}",
         out_dir.display()
     );
 }
@@ -102,6 +107,181 @@ fn save_shot(
         image.width(),
         image.height()
     );
+}
+
+fn seed_rich_topology(controller: &gpui_kit::Entity<DesktopController>, cx: &mut gpui_kit::App) {
+    controller.update(cx, |ctrl, cx| {
+        let local_edge = ResourceNodeId::new("edge:env:local");
+        let mac_mini = ResourceNodeId::new("device:mac-mini");
+        let fly_vm = ResourceNodeId::new("fly:theorem-runner-iad");
+        let cf_do = ResourceNodeId::new("cf-do:thread-coordinator");
+        let sprite = ResourceNodeId::new("sprite:platinum-sandbox");
+
+        ctrl.register_topology_resources(
+            vec![
+                RuntimeNode {
+                    id: mac_mini.clone(),
+                    label: "Mac mini".to_string(),
+                    subtitle: "Studio host · macOS arm64".to_string(),
+                    environment_id: Some(EnvironmentId::new("mac-mini")),
+                    kind: RuntimeNodeKind::PersonalComputer {
+                        os: "macOS arm64".to_string(),
+                        is_this_device: false,
+                        local_projects: vec!["Platinum Desktop".to_string(), "Theorem".to_string()],
+                        active_sessions: 2,
+                        capabilities: vec![
+                            "Rust build cache".to_string(),
+                            "Test runner".to_string(),
+                            "Persistent PTY".to_string(),
+                        ],
+                    },
+                    observation: ObservationState::LiveConnected {
+                        detail: "Tailscale".to_string(),
+                    },
+                    routes: vec![
+                        TransportRoute {
+                            route_id: "mm-lan".to_string(),
+                            kind: RouteKind::Lan,
+                            label: "Studio LAN".to_string(),
+                            endpoint: "https://mac-mini.local:4100".to_string(),
+                            verification: RouteVerification::RecentlyVerified {
+                                verified_label: "2m ago".to_string(),
+                            },
+                        },
+                        TransportRoute {
+                            route_id: "mm-ts".to_string(),
+                            kind: RouteKind::Tailscale,
+                            label: "Tailscale".to_string(),
+                            endpoint: "https://mac-mini.tailnet.ts.net".to_string(),
+                            verification: RouteVerification::InUse,
+                        },
+                        TransportRoute {
+                            route_id: "mm-ssh".to_string(),
+                            kind: RouteKind::SshTunnel,
+                            label: "SSH tunnel".to_string(),
+                            endpoint: "ssh://travis@mac-mini".to_string(),
+                            verification: RouteVerification::SavedUnverified,
+                        },
+                    ],
+                    attached_repos: vec!["Theorem".to_string(), "Theorem-UI".to_string()],
+                    technical_details: vec![
+                        ("Protocol".to_string(), "current-typed-theorem".to_string()),
+                        ("Legacy/MCP calls".to_string(), "0".to_string()),
+                    ],
+                },
+                RuntimeNode {
+                    id: fly_vm.clone(),
+                    label: "theorem-runner-iad".to_string(),
+                    subtitle: "Fly Machine · iad · performance-2x".to_string(),
+                    environment_id: None,
+                    kind: RuntimeNodeKind::FlyMachine {
+                        app: "theorem-runners".to_string(),
+                        region: "iad".to_string(),
+                        size_label: "performance-2x · 4 GB RAM".to_string(),
+                        vm_state: FlyVmState::Started,
+                        service_health: ServiceHealth::Initializing,
+                        continues_when_window_closes: true,
+                    },
+                    observation: ObservationState::RecordedObservation {
+                        status_label: "Initializing".to_string(),
+                        observed_label: "40s ago".to_string(),
+                    },
+                    routes: vec![],
+                    attached_repos: vec![],
+                    technical_details: vec![
+                        ("Machine ID".to_string(), "148ed12c09a289".to_string()),
+                        ("Region".to_string(), "iad (Ashburn)".to_string()),
+                    ],
+                },
+                RuntimeNode {
+                    id: cf_do.clone(),
+                    label: "ThreadCoordinator".to_string(),
+                    subtitle: "theorem-sync · workspace-main".to_string(),
+                    environment_id: None,
+                    kind: RuntimeNodeKind::CloudflareDurableObject {
+                        worker_app: "theorem-sync".to_string(),
+                        namespace: "THREAD_COORDINATOR".to_string(),
+                        object_name: "workspace-main".to_string(),
+                        activity_state: DurableObjectState::Hibernating,
+                        app_operations: vec![
+                            "Inspect state".to_string(),
+                            "View recorded activity".to_string(),
+                        ],
+                        recorded_activity: "Synced 3 threads · 4m ago".to_string(),
+                    },
+                    observation: ObservationState::RecordedObservation {
+                        status_label: "Hibernating".to_string(),
+                        observed_label: "4m ago".to_string(),
+                    },
+                    routes: vec![],
+                    attached_repos: vec![],
+                    technical_details: vec![
+                        ("Worker".to_string(), "theorem-sync.workers.dev".to_string()),
+                        ("Storage".to_string(), "SQLite DO storage".to_string()),
+                    ],
+                },
+                RuntimeNode {
+                    id: sprite.clone(),
+                    label: "platinum-build-sandbox".to_string(),
+                    subtitle: "Sprite · Rust 1.100 · checkpoint v3".to_string(),
+                    environment_id: None,
+                    kind: RuntimeNodeKind::SpriteEnvironment {
+                        image: "theorem/rust-desktop:1.100".to_string(),
+                        sessions: 1,
+                        checkpoint_label: Some("pre-review-pass-2".to_string()),
+                        continues_when_window_closes: true,
+                    },
+                    observation: ObservationState::RecordedObservation {
+                        status_label: "Ready".to_string(),
+                        observed_label: "1m ago".to_string(),
+                    },
+                    routes: vec![],
+                    attached_repos: vec!["Theorem".to_string()],
+                    technical_details: vec![],
+                },
+            ],
+            vec![
+                TopologyEdge {
+                    id: "edge-client-mac-mini".to_string(),
+                    from: ResourceNodeId::new("device:this-mac"),
+                    to: mac_mini.clone(),
+                    kind: TopologyEdgeKind::ClientRoute {
+                        route_id: "mm-ts".to_string(),
+                        route_kind: RouteKind::Tailscale,
+                        verification: RouteVerification::InUse,
+                    },
+                },
+                TopologyEdge {
+                    id: "edge-peer-mini".to_string(),
+                    from: local_edge.clone(),
+                    to: mac_mini,
+                    kind: TopologyEdgeKind::PeerLink {
+                        scope_label: "Delegated builds".to_string(),
+                        healthy: true,
+                    },
+                },
+                TopologyEdge {
+                    id: "edge-uses-do".to_string(),
+                    from: local_edge.clone(),
+                    to: cf_do,
+                    kind: TopologyEdgeKind::UsesState,
+                },
+                TopologyEdge {
+                    id: "edge-req-sprite".to_string(),
+                    from: local_edge.clone(),
+                    to: sprite,
+                    kind: TopologyEdgeKind::Requires,
+                },
+                TopologyEdge {
+                    id: "edge-req-fly".to_string(),
+                    from: local_edge,
+                    to: fly_vm,
+                    kind: TopologyEdgeKind::Requires,
+                },
+            ],
+            cx,
+        );
+    });
 }
 
 fn capture_all(out_dir: &Path) {
@@ -193,18 +373,18 @@ fn capture_all(out_dir: &Path) {
             "travis@platinum.local",
             "local-token",
             None,
-            LocalProviderMode::FixedReply("Verified Theorem typed SSE stream.".to_string()),
+            LocalProviderMode::FixedReply("Verified Theorem stream.".to_string()),
         ))
         .expect("start local theorem server");
-    let mut staging_server = rt
+    let mut mini_server = rt
         .block_on(LocalTheoremServer::start(
-            "tenant-staging",
-            "ops@theorem.staging",
-            "staging-token",
+            "tenant-studio",
+            "travis@studio.local",
+            "mini-token",
             None,
-            LocalProviderMode::FixedReply("Staging ready.".to_string()),
+            LocalProviderMode::FixedReply("Mac mini ready.".to_string()),
         ))
-        .expect("start staging theorem server");
+        .expect("start studio server");
 
     let ctrl_for_win = controller.clone();
     let (handle, view) = cx.update(|cx| {
@@ -224,51 +404,54 @@ fn capture_all(out_dir: &Path) {
         .expect("open offscreen Metal window")
     });
 
-    let (main_thread_key, theorem_repo_id) = cx.update(|cx| {
+    let main_thread_key = cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
             ctrl.connect_environment(
                 EnvironmentId::new("local"),
-                "Local Theorem",
+                "Local Mac",
                 local_server.base_url(),
                 Some("local-token".to_string()),
                 cx,
             )
             .expect("connect local");
             ctrl.connect_environment(
-                EnvironmentId::new("staging"),
-                "Staging Cluster",
-                staging_server.base_url(),
-                Some("staging-token".to_string()),
+                EnvironmentId::new("mac-mini"),
+                "Mac mini",
+                mini_server.base_url(),
+                Some("mini-token".to_string()),
                 cx,
             )
-            .expect("connect staging");
+            .expect("connect mini");
             ctrl.select_environment(EnvironmentId::new("local"), cx)
                 .expect("select local");
+            let _ = ctrl.complete_onboarding(cx);
 
-            let _ = ctrl.create_project("Platinum Desktop 1.0", cx).expect("project");
+            let proj_id = ctrl.create_project("Platinum Workbench", cx).expect("project");
+            ctrl.toggle_project_pinned(&proj_id, cx);
 
             let t1 = ctrl
-                .create_thread(Some("Native GPUI Kit Workbench".to_string()), cx)
+                .create_thread(Some("Refactor stream reconnect & review".to_string()), cx)
                 .expect("thread 1");
             ctrl.toggle_thread_pinned(&t1, cx);
 
             let t2 = ctrl
-                .create_thread(Some("SSE Stream Projector & Resume".to_string()), cx)
+                .create_thread(Some("Run build suite on Mac mini".to_string()), cx)
                 .expect("thread 2");
             if let Some(rec) = ctrl.catalog.thread_mut(&t2) {
                 rec.run_phase = RunPhase::ProviderActive;
             }
 
             let t3 = ctrl
-                .create_thread(Some("Multi-Repo Selected-Hunk Commit".to_string()), cx)
+                .create_thread(Some("Refine light theme surface contrast".to_string()), cx)
                 .expect("thread 3");
             if let Some(rec) = ctrl.catalog.thread_mut(&t3) {
                 rec.run_phase = RunPhase::Completed;
             }
 
-            // Populate Stage 1 of the rich T3/Theorem transcript (User + Reasoning + Tool + Command + Markdown).
+            // Populate realistic conversation with clear hierarchy:
+            // compact activity rows + clean editorial prose + elevated decision cards + calm placeholder.
             if let Some(thread) = ctrl.catalog.thread_mut(&t1) {
-                thread.run_phase = RunPhase::Completed;
+                thread.run_phase = RunPhase::WaitingForUser;
                 thread.active_run_id = Some(RunId::new("run-0194b"));
                 thread.messages = vec![
                     ThreadMessage::new(
@@ -279,7 +462,7 @@ fn capture_all(out_dir: &Path) {
                         1,
                         vec![MessagePart::Text {
                             part_id: PartId::new("p-u1"),
-                            text: "Audit the Theorem SSE reconnect path, verify our persistent OS PTY survives panel detach, and prepare the selected hunk commit in `Theorem`.".to_string(),
+                            text: "Check why the stream reconnect skips cursor 0, run the test suite, and stage just the cursor fix in `Theorem`.".to_string(),
                         }],
                     ),
                     ThreadMessage::new(
@@ -291,40 +474,55 @@ fn capture_all(out_dir: &Path) {
                         vec![
                             MessagePart::Reasoning {
                                 part_id: PartId::new("p-r1"),
-                                summary: "Verified Theorem typed routes and off-UI-thread Tokio transport".to_string(),
-                                text: "Confirmed zero MCP-as-chat or retired runtime routes. StreamProjector tracks applied_cursor cleanly and resumes with after_seq on disconnect.".to_string(),
-                            },
-                            MessagePart::ToolActivity {
-                                part_id: PartId::new("p-t1"),
-                                tool_name: "theorem.chat.inspect_stream".to_string(),
-                                status: "Completed".to_string(),
-                                detail: "Inspected /api/chat/v1/bootstrap and /v1/theorem/agent/stream/{run_id} (0 legacy calls).".to_string(),
+                                summary: "Inspected reconnect guard in stream_projector.rs".to_string(),
+                                text: "When a connection drops before the first event arrives, applied_cursor stays 0 and can_reconnect returned false.".to_string(),
                             },
                             MessagePart::CommandActivity {
                                 part_id: PartId::new("p-c1"),
                                 command: "cargo test --workspace --locked".to_string(),
                                 exit_code: Some(0),
-                                output_preview: "test result: ok. 29 passed; 0 failed; 0 ignored".to_string(),
+                                output_preview: "test result: ok. 30 passed; 0 failed".to_string(),
                             },
                             MessagePart::FileActivity {
                                 part_id: PartId::new("p-f1"),
                                 repository_id: None,
                                 path: "Theorem/stream_projector.rs".to_string(),
-                                summary: "2 hunks staged for selective commit · HEAD verified".to_string(),
+                                summary: "Updated reconnect condition and comment (2 hunks)".to_string(),
                             },
                             MessagePart::Text {
                                 part_id: PartId::new("p-a1"),
-                                text: "All **Layer 1** invariants are green:\n\n- **Typed Theorem transport**: `current-typed-theorem` verified with zero MCP-as-chat fallback.\n- **Persistent OS PTY**: Detaching the drawer keeps the child shell PID alive.\n- **Selected-hunk commit**: Temp `GIT_INDEX_FILE` + stale-HEAD CAS guard active.".to_string(),
+                                text: "I found the issue in `stream_projector.rs` — `can_reconnect()` only checked `gap_detected`, so an early disconnect before sequence `1` wouldn't resume.\n\nAll **30 workspace tests** pass with the guard updated. Before committing, let me know which hunks you want included:".to_string(),
                             },
+                            MessagePart::Question {
+                                part_id: PartId::new("p-q1"),
+                                request_id: RequestId::new("req-q-01"),
+                                prompt: "Which hunks in stream_projector.rs should be committed now?".to_string(),
+                                options: vec![
+                                    "Commit reconnect fix only".to_string(),
+                                    "Commit both hunks".to_string(),
+                                    "Leave unstaged".to_string(),
+                                ],
+                                answered: Some("Commit reconnect fix only".to_string()),
+                            },
+                            MessagePart::Approval {
+                                part_id: PartId::new("p-ap1"),
+                                request_id: RequestId::new("req-approve-01"),
+                                action_summary: "Commit 1 selected hunk to Theorem on branch main".to_string(),
+                                status: "Pending".to_string(),
+                            },
+                            MessagePart::Unknown(UnknownRichPart {
+                                kind: "future.unity.scene-viewport".to_string(),
+                                schema_version: 2,
+                                resource_ref: Some("theorem.resource-ref/1:scene:main-level".to_string()),
+                                payload: json!({ "scene": "Assets/Main.unity", "camera": [0.0, 2.5, -8.0] }),
+                                extra: Map::new(),
+                            }),
                         ],
                     ),
                 ];
             }
 
-            // Expand reasoning block on assistant message (msg index 1, part index 0).
-            ctrl.toggle_part_expanded("part-1-0", cx);
-
-            // Seed preserved unknown Layer 2 panel (`PTD-018`, `PTD-AT-13`).
+            // Preserved future panel stored quietly (NO loud yellow banner in thread!).
             ctrl.panels
                 .upsert_unknown_panel(UnknownPanelRecord {
                     id: "future-unity-scene".to_string(),
@@ -334,43 +532,37 @@ fn capture_all(out_dir: &Path) {
                 })
                 .expect("seed unknown panel");
 
-            // Refresh real multi-repo diffs and seed realistic anchored reviews.
+            // Refresh multi-repo diffs + seed review notes (one healthy, one moved line).
             let _ = ctrl.refresh_repo_diffs(cx);
             let theorem_rid = ctrl.workspace_repos[0].repository_id.clone();
-            ctrl.toggle_hunk_selection(&theorem_rid, 0, cx);
-            ctrl.commit_message = "fix(stream): guard after_seq reconnect cursor".to_string();
-            let _ = ctrl.prepare_selected_hunk_commit(
-                &theorem_rid,
-                "fix(stream): guard after_seq reconnect cursor".to_string(),
-                cx,
-            );
             let ui_rid = ctrl.workspace_repos[1].repository_id.clone();
+            ctrl.toggle_hunk_selection(&theorem_rid, 0, cx);
+            ctrl.commit_message = "fix(stream): reconnect when cursor is zero".to_string();
+
             let _ = ctrl.add_review_draft(
-                theorem_rid.clone(),
+                theorem_rid,
                 "stream_projector.rs",
                 4,
-                "Confirm gap_detected resets after replay completion",
+                "Confirm gap_detected clears after replay finishes",
                 cx,
             );
             let _ = ctrl.add_review_draft(
                 ui_rid,
                 "workbench_theme.rs",
                 10,
-                "Verify density radius stays consistent in Light mode",
+                "Check corner radius on compact windows",
                 cx,
             );
-            // Advance HEAD in Theorem-UI genuinely so real SCM staleness detection flags the second draft!
             std::fs::write(repo_ui.join("README.md"), "# Theorem-UI\n").expect("write readme");
             run_git(&repo_ui, &["add", "README.md"]);
-            run_git(&repo_ui, &["commit", "-m", "docs: add Theorem-UI readme"]);
+            run_git(&repo_ui, &["commit", "-m", "docs: add readme"]);
             ctrl.check_review_drafts_staleness(cx);
 
-            // Attach context badge + draft text on thread 1.
             ctrl.add_draft_attachment(
                 &t1,
                 DraftAttachment {
                     attachment_id: "att-1".to_string(),
-                    file_name: "Theorem/stream_projector.rs".to_string(),
+                    file_name: "stream_projector.rs".to_string(),
                     mime_type: "text/x-rust".to_string(),
                     size_bytes: 1842,
                 },
@@ -378,46 +570,51 @@ fn capture_all(out_dir: &Path) {
             );
             ctrl.drafts.set_text(
                 &t1,
-                "Looks great — go ahead and commit hunk 0 after verifying the PTY session stays live.",
+                "Looks clean — commit the reconnect fix and run the build on Mac mini.",
             );
 
-            // Ensure Home is visible for Shot 1.
             ctrl.active_surface = ActiveSurface::Home;
+            ctrl.rebuild_live_topology();
             cx.notify();
-            (t1, theorem_rid)
+            t1
         })
     });
-    let _ = theorem_repo_id;
+
+    cx.update(|cx| seed_rich_topology(&controller, cx));
 
     // -------------------------------------------------------------------------
-    // Shot 1: Home Workspace (Asciinema Dark)
+    // Shot 1: Calm Work-First Home (Dark)
     // -------------------------------------------------------------------------
-    save_shot(&mut cx, handle, out_dir, "01-home-dark.png");
+    save_shot(&mut cx, handle, out_dir, "01-home-calm-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 2: Active Thread + Rich Transcript + Composer + Live Persistent OS PTY
+    // Shot 2: Calm Active Thread (Editorial Prose + Compact Activity + Elevated Decisions)
     // -------------------------------------------------------------------------
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
             ctrl.select_thread(main_thread_key.clone(), cx);
-            ctrl.open_terminal(repo_theorem.clone(), 24, 96, cx)
-                .expect("spawn real OS PTY");
-            ctrl.send_terminal_command(
-                "echo 'Platinum Desktop · Persistent OS PTY ready' && uname -sm && git status -sb",
-                cx,
-            )
-            .expect("send command to PTY");
         });
     });
+    save_shot(&mut cx, handle, out_dir, "02-thread-calm-dark.png");
 
-    // Wait briefly for real OS shell PTY output to appear in vt100 screen buffer.
+    // -------------------------------------------------------------------------
+    // Shot 3: Direct-Input Resizable Persistent OS PTY Terminal
+    // -------------------------------------------------------------------------
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.open_terminal(repo_theorem.clone(), 20, 100, cx)
+                .expect("spawn OS PTY");
+            ctrl.send_terminal_command("uname -sm && git status -sb", cx)
+                .expect("send command to PTY");
+        });
+    });
     let pty_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < pty_deadline {
         let ready = cx.update(|cx| {
             controller
                 .read(cx)
                 .active_terminal_snapshot()
-                .is_some_and(|s| s.screen_text.contains("Persistent OS PTY ready"))
+                .is_some_and(|s| s.screen_text.contains("stream_projector.rs"))
         });
         if ready {
             break;
@@ -427,91 +624,52 @@ fn capture_all(out_dir: &Path) {
     cx.update(|cx| {
         controller.update(cx, |_, cx| cx.notify());
     });
-
     save_shot(
         &mut cx,
         handle,
         out_dir,
-        "02-thread-composer-terminal-dark.png",
+        "03-thread-direct-terminal-dark.png",
     );
 
     // -------------------------------------------------------------------------
-    // Shot 3: Multi-Repo Git & Review Panel + Interactive Plan/Question/Approval/Unknown Part
+    // Shot 4: Expanded Multi-Repo Code Review with Inline Hunk Selection
     // -------------------------------------------------------------------------
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
-            let _ = ctrl.detach_terminal_pane(cx); // PTY survives detached!
-            if let Some(thread) = ctrl.catalog.thread_mut(&main_thread_key) {
-                thread.run_phase = RunPhase::WaitingForUser;
-                thread.messages.push(ThreadMessage::new(
-                    MessageId::new("msg-03"),
-                    MessageRole::Assistant,
-                    Some(RunId::new("run-0194b")),
-                    None,
-                    3,
-                    vec![
-                        MessagePart::Plan {
-                            part_id: PartId::new("p-p1"),
-                            title: "Release Readiness Checklist".to_string(),
-                            steps: vec![
-                                "Confirm Theorem SSE reconnect with after_seq cursor".to_string(),
-                                "Commit selected hunk 0 in Theorem repository".to_string(),
-                                "Verify live theme switch preserves composer draft & PTY".to_string(),
-                            ],
-                        },
-                        MessagePart::Question {
-                            part_id: PartId::new("p-q1"),
-                            request_id: RequestId::new("req-q-01"),
-                            prompt: "Which hunk strategy should we apply to Theorem/stream_projector.rs?".to_string(),
-                            options: vec![
-                                "Commit hunk 0 only".to_string(),
-                                "Stage both hunks".to_string(),
-                                "Defer to review".to_string(),
-                            ],
-                            answered: Some("Commit hunk 0 only".to_string()),
-                        },
-                        MessagePart::Approval {
-                            part_id: PartId::new("p-ap1"),
-                            request_id: RequestId::new("req-approve-01"),
-                            action_summary: "Run git commit on isolated index for Theorem (1 selected hunk)".to_string(),
-                            status: "Pending".to_string(),
-                        },
-                        MessagePart::Unknown(UnknownRichPart {
-                            kind: "future.unity.scene-viewport".to_string(),
-                            schema_version: 2,
-                            resource_ref: Some("theorem.resource-ref/1:scene:main-level".to_string()),
-                            payload: json!({ "scene": "Assets/Main.unity", "camera": [0.0, 2.5, -8.0] }),
-                            extra: Map::new(),
-                        }),
-                    ],
-                ));
-            }
+            let _ = ctrl.detach_terminal_pane(cx);
             ctrl.diff_panel_open = true;
+            ctrl.diff_panel_expanded = true;
             let _ = ctrl.refresh_repo_diffs(cx);
         });
     });
-
-    save_shot(
-        &mut cx,
-        handle,
-        out_dir,
-        "03-multi-repo-git-review-dark.png",
-    );
+    save_shot(&mut cx, handle, out_dir, "04-review-expanded-dark.png");
 
     // -------------------------------------------------------------------------
-    // Shot 4: Scoped Settings & Appearance Gallery + Live Preview + Failed-Write Retry Banner
+    // Shot 5: First-Class Devices & Runtimes Map + Node Inspector
+    // -------------------------------------------------------------------------
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.diff_panel_open = false;
+            ctrl.diff_panel_expanded = false;
+            ctrl.open_devices_for_environment(None, cx);
+            ctrl.set_topology_scope(TopologyScope::AllResources, cx);
+            ctrl.select_topology_node(ResourceNodeId::new("device:mac-mini"), cx);
+        });
+    });
+    save_shot(&mut cx, handle, out_dir, "05-devices-runtimes-map-dark.png");
+
+    // -------------------------------------------------------------------------
+    // Shot 6: Focused Single-Sidebar Settings + Visual Swatches + Localized Unsaved Pill
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
-            ctrl.diff_panel_open = false;
             ctrl.active_surface = ActiveSurface::Settings;
             let env_scope = SettingScope::Environment {
                 environment_id: EnvironmentId::new("local"),
             };
             ctrl.set_settings_scope(env_scope, cx);
-            ctrl.inject_next_settings_write_failure("remote environment sync timeout");
+            ctrl.inject_next_settings_write_failure("connection paused");
             let _ = ctrl.write_setting_value("composer.send_on_enter", json!(false), cx);
-            // Switch to Tokyo Dusk in Live Preview mode so Commit/Cancel Preview buttons appear!
             if let Some(tokyo) = builtin_theme_presets()
                 .into_iter()
                 .find(|p| p.id == "Tokyo Dusk")
@@ -520,51 +678,81 @@ fn capture_all(out_dir: &Path) {
             }
         });
         let settings_view = view.read(cx).settings_view();
-        settings_view.update(cx, |sv, cx| sv.select_page(1, cx)); // Appearance page
+        settings_view.update(cx, |sv, cx| sv.select_page(1, cx));
     })
     .unwrap();
-
-    save_shot(&mut cx, handle, out_dir, "04-settings-appearance-dark.png");
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "06-settings-focused-appearance.png",
+    );
 
     // -------------------------------------------------------------------------
-    // Shot 5: Live Theme Switch to GitHub Sharp Light (Thread + Terminal + Git)
+    // Shot 7: Refined Light Theme Composition (GitHub Sharp Light)
     // -------------------------------------------------------------------------
     cx.update_window(handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
             ctrl.cancel_theme_preview(Some(window), cx);
             let _ = ctrl.set_theme_mode(AppearanceMode::Light, Some(window), cx);
             ctrl.select_thread(main_thread_key.clone(), cx);
-            let _ = ctrl.reattach_terminal_pane(cx);
             ctrl.diff_panel_open = true;
+            ctrl.diff_panel_expanded = false;
             cx.notify();
         });
     })
     .unwrap();
-
-    save_shot(&mut cx, handle, out_dir, "05-thread-github-sharp-light.png");
+    save_shot(&mut cx, handle, out_dir, "07-thread-light-refined.png");
 
     // -------------------------------------------------------------------------
-    // Shot 6: Command Palette (⌘K) Overlay on Dark Theme
+    // Shot 8: Compact Laptop Window (1024x700) with Enlarged 15px Text
     // -------------------------------------------------------------------------
-    cx.update_window(handle, |_, window, cx| {
+    let ctrl_compact = controller.clone();
+    let (compact_handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1024.0), px(700.0)),
+                ))),
+                focus: true,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_compact.clone(), window, cx)),
+        )
+        .expect("open compact 1024x700 window")
+    });
+    cx.update_window(compact_handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
-            let _ = ctrl.set_theme_mode(AppearanceMode::Dark, Some(window), cx);
-            let _ = ctrl.detach_terminal_pane(cx);
+            if let Some(tokyo) = builtin_theme_presets()
+                .into_iter()
+                .find(|p| p.id == "Tokyo Dusk")
+            {
+                let _ = ctrl.apply_theme_preset(&tokyo, false, Some(window), cx);
+            }
+            let _ = ctrl.set_font_size(15.0, Some(window), cx);
+            ctrl.select_thread(main_thread_key.clone(), cx);
             ctrl.diff_panel_open = false;
-            ctrl.command_palette_open = true;
+            ctrl.terminal_drawer_open = false;
             cx.notify();
         });
     })
     .unwrap();
+    save_shot(
+        &mut cx,
+        compact_handle,
+        out_dir,
+        "08-compact-window-1024x700.png",
+    );
 
-    save_shot(&mut cx, handle, out_dir, "06-command-palette-dark.png");
-
-    // Cleanly terminate OS PTY and loopback servers.
+    // Clean shutdown of OS PTY and loopback servers.
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
             let _ = ctrl.terminate_terminal_process(cx);
         });
     });
     local_server.shutdown();
-    staging_server.shutdown();
+    mini_server.shutdown();
 }

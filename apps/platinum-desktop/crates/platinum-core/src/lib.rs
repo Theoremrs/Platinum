@@ -14,3 +14,4 @@ pub mod panels;
 pub mod parity;
 pub mod settings;
 pub mod stream;
+pub mod topology;
