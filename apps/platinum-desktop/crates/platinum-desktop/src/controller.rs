@@ -35,7 +35,7 @@ use platinum_core::stream::{
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, RouteKind, RouteVerification,
     RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyGraph,
-    TopologyScope, TransportRoute,
+    TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
 use platinum_theorem::auth::{
     AuthCancellationToken, AuthFlowState, AuthenticatedSession, TheoremAuthClient,
@@ -295,8 +295,10 @@ pub struct DesktopController {
     pub expanded_parts: BTreeSet<String>,
 
     pub topology: TopologyGraph,
+    pub topology_layout: TopologyLayoutStore,
     pub topology_scope: TopologyScope,
     pub selected_resource_id: Option<ResourceNodeId>,
+    pub selected_edge_id: Option<String>,
     pub topology_search: String,
     pub topology_show_technical: bool,
 
@@ -352,6 +354,8 @@ impl DesktopController {
             .unwrap_or_else(|_| KeybindingStore::new_in_memory());
         let notifications = NotificationCenter::open(config.profile_dir.join("notifications.json"));
         let file_roots = FileRootCatalog::open(config.profile_dir.join("roots.json"));
+        let topology_layout =
+            TopologyLayoutStore::open(config.profile_dir.join("topology_layout.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
 
         let runtime = Arc::new(
@@ -409,8 +413,10 @@ impl DesktopController {
             command_palette_open: false,
             expanded_parts: BTreeSet::new(),
             topology: TopologyGraph::default(),
+            topology_layout,
             topology_scope: TopologyScope::SupportingCurrentWork,
             selected_resource_id: None,
+            selected_edge_id: None,
             topology_search: String::new(),
             topology_show_technical: false,
             terminals: Arc::new(TerminalRegistry::new()),
@@ -2805,6 +2811,13 @@ impl DesktopController {
     /// while preserving any cataloged cloud/edge resources (Fly Machines,
     /// Cloudflare Durable Objects, Sprites).
     pub fn rebuild_live_topology(&mut self) {
+        let existing_edge_routes: BTreeMap<ResourceNodeId, Vec<TransportRoute>> = self
+            .topology
+            .nodes
+            .iter()
+            .filter(|n| n.id.as_str().starts_with("edge:env:"))
+            .map(|n| (n.id.clone(), n.routes.clone()))
+            .collect();
         let existing_extra_nodes: Vec<RuntimeNode> = self
             .topology
             .nodes
@@ -2932,16 +2945,27 @@ impl DesktopController {
                 endpoint: env.base_url.clone(),
                 verification: RouteVerification::InUse,
             }];
-            if !is_local_host {
-                routes.push(TransportRoute {
-                    route_id: format!("route-{}-lan", env.environment_id),
-                    kind: RouteKind::Lan,
-                    label: "Studio LAN".to_string(),
-                    endpoint: format!("https://{}.local:4100", env.environment_id),
-                    verification: RouteVerification::RecentlyVerified {
-                        verified_label: "2m ago".to_string(),
-                    },
-                });
+            // Preserve any real additional configured/observed routes on this node
+            // (never fabricate synthetic unconfigured LAN/relay routes).
+            if let Some(prev_routes) = existing_edge_routes.get(&edge_node_id) {
+                for extra in prev_routes {
+                    if !routes.iter().any(|r| r.route_id == extra.route_id) {
+                        routes.push(extra.clone());
+                    }
+                }
+                if let Some(in_use_id) = prev_routes
+                    .iter()
+                    .find(|r| matches!(r.verification, RouteVerification::InUse))
+                    .map(|r| r.route_id.clone())
+                    && in_use_id != routes[0].route_id
+                {
+                    routes[0].verification = RouteVerification::SavedUnverified;
+                    for r in &mut routes {
+                        if r.route_id == in_use_id {
+                            r.verification = RouteVerification::InUse;
+                        }
+                    }
+                }
             }
 
             nodes.push(RuntimeNode {
@@ -2980,15 +3004,15 @@ impl DesktopController {
                 ],
             });
 
-            if let Some(first_route) = routes.first() {
+            for route in &routes {
                 edges.push(TopologyEdge {
-                    id: format!("auto-route-{}", env.environment_id),
+                    id: format!("auto-route-{}-{}", env.environment_id, route.route_id),
                     from: mac_id.clone(),
                     to: edge_node_id.clone(),
                     kind: TopologyEdgeKind::ClientRoute {
-                        route_id: first_route.route_id.clone(),
-                        route_kind: first_route.kind,
-                        verification: first_route.verification.clone(),
+                        route_id: route.route_id.clone(),
+                        route_kind: route.kind,
+                        verification: route.verification.clone(),
                     },
                 });
             }
@@ -3066,13 +3090,57 @@ impl DesktopController {
     }
 
     pub fn select_topology_node(&mut self, node_id: ResourceNodeId, cx: &mut Context<Self>) {
+        self.selected_edge_id = None;
         self.selected_resource_id = Some(node_id);
+        cx.notify();
+    }
+
+    pub fn select_topology_edge(&mut self, edge_id: Option<String>, cx: &mut Context<Self>) {
+        self.selected_edge_id = edge_id;
         cx.notify();
     }
 
     pub fn set_topology_scope(&mut self, scope: TopologyScope, cx: &mut Context<Self>) {
         self.topology_scope = scope;
         cx.notify();
+    }
+
+    pub fn set_topology_view_mode(&mut self, mode: TopologyViewMode, cx: &mut Context<Self>) {
+        self.topology_layout.set_view_mode(mode);
+        cx.notify();
+    }
+
+    /// Return the scope- and search-filtered topology subgraph shared by BOTH Map and List views (`P3-02 #4`).
+    pub fn visible_topology_graph(&self) -> TopologyGraph {
+        let scoped = match self.topology_scope {
+            TopologyScope::SupportingCurrentWork => self
+                .topology
+                .supporting_work(self.active_environment.as_ref()),
+            TopologyScope::AllResources => self.topology.clone(),
+        };
+        let query = self.topology_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return scoped;
+        }
+        let nodes: Vec<RuntimeNode> = scoped
+            .nodes
+            .into_iter()
+            .filter(|n| {
+                n.label.to_ascii_lowercase().contains(&query)
+                    || n.subtitle.to_ascii_lowercase().contains(&query)
+                    || n.kind
+                        .category_label()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .collect();
+        let kept: BTreeSet<ResourceNodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+        let edges = scoped
+            .edges
+            .into_iter()
+            .filter(|e| kept.contains(&e.from) && kept.contains(&e.to))
+            .collect();
+        TopologyGraph { nodes, edges }
     }
 
     /// Switch transport route on a node without changing node identity or moving work.

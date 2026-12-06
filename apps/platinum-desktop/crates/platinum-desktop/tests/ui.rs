@@ -1099,3 +1099,208 @@ fn pass3_checkpoint_a_permission_mode_lifecycle_find_and_queued_draft_isolation(
 
     server.shutdown();
 }
+
+#[gpui_kit::test]
+fn pass3_checkpoint_b_interactive_spatial_map_edges_list_toggle_and_fresh_profile(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::topology::{
+        ObservationState, ResourceNodeId, RouteKind, RouteVerification, RuntimeNode,
+        RuntimeNodeKind, TopologyEdge, TopologyEdgeKind, TopologyScope, TopologyViewMode,
+        WorldPoint, compute_routed_edges, compute_spatial_layout,
+    };
+
+    // 1. Fresh unseeded profile MUST show only real `This Mac` — zero synthetic machines (`P3-AT-03`).
+    let tmp = TempDir::new().expect("temp dir");
+    let (window_handle, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        assert_eq!(
+            ctrl.topology.nodes.len(),
+            1,
+            "fresh profile must contain only real This Mac node, got {:?}",
+            ctrl.topology.nodes
+        );
+        assert_eq!(ctrl.topology.nodes[0].id.as_str(), "device:this-mac");
+        assert!(ctrl.topology.edges.is_empty());
+        assert_eq!(
+            ctrl.topology_layout.state().view_mode,
+            TopologyViewMode::Map
+        );
+    });
+
+    // 2. Connect real Theorem environment + register unknown & peer resources (`P3-AT-04`).
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "tok-p3b",
+        LocalProviderMode::FixedReply("ok".to_string()),
+    );
+    let (active_thread, edge_node_id, unknown_node_id) = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-p3b".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let tk = ctrl
+                .create_thread(Some("Pinned thread".to_string()), cx)
+                .expect("thread");
+            let edge_id = ResourceNodeId::new("edge:env:local");
+            let unknown_id = ResourceNodeId::new("ext:future-accelerator");
+            ctrl.register_topology_resources(
+                vec![RuntimeNode {
+                    id: unknown_id.clone(),
+                    label: "Future Accelerator".to_string(),
+                    subtitle: "External provider".to_string(),
+                    environment_id: None,
+                    kind: RuntimeNodeKind::Unknown {
+                        kind_name: "provider.gpu_mesh".to_string(),
+                        raw_metadata: vec![("region".to_string(), "us-east".to_string())],
+                    },
+                    observation: ObservationState::ConfiguredOnly,
+                    routes: vec![],
+                    attached_repos: vec![],
+                    technical_details: vec![],
+                }],
+                vec![TopologyEdge {
+                    id: "peer-local-accel".to_string(),
+                    from: edge_id.clone(),
+                    to: unknown_id.clone(),
+                    kind: TopologyEdgeKind::PeerLink {
+                        scope_label: "Full access".to_string(),
+                        healthy: true,
+                    },
+                }],
+                cx,
+            );
+            (tk, edge_id, unknown_id)
+        })
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-tb-devices", cx);
+        window.render_frame(cx);
+        assert_eq!(controller.read(cx).active_surface, ActiveSurface::Devices);
+
+        // Switch scope to All resources so unknown disconnected/peer node is visible.
+        window.click("platinum-topo-scope-all", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            controller.read(cx).topology_scope,
+            TopologyScope::AllResources
+        );
+
+        // Zoom controls mutate camera smoothly.
+        let zoom_before = controller.read(cx).topology_layout.state().zoom;
+        window.click("platinum-topo-zoom-in", cx);
+        window.render_frame(cx);
+        let zoom_after_in = controller.read(cx).topology_layout.state().zoom;
+        assert!(zoom_after_in > zoom_before);
+        window.click("platinum-topo-zoom-out", cx);
+        window.render_frame(cx);
+        window.click("platinum-topo-fit", cx);
+        window.render_frame(cx);
+
+        // Drag/pin node -> routed edge endpoints update & stay pinned across live refresh (`P3-03`).
+        let (end_before, route_edge_id) = {
+            let ctrl = controller.read(cx);
+            let graph = ctrl.visible_topology_graph();
+            let boxes = compute_spatial_layout(&graph, ctrl.topology_layout.state());
+            let routed = compute_routed_edges(&graph, &boxes);
+            let e = routed
+                .iter()
+                .find(|r| r.edge_id == "peer-local-accel")
+                .expect("peer route");
+            (e.start, e.edge_id.clone())
+        };
+
+        controller.update(cx, |ctrl, cx| {
+            ctrl.topology_layout
+                .pin_node(edge_node_id.clone(), WorldPoint::new(410.0, 260.0));
+            ctrl.rebuild_live_topology();
+            ctrl.select_topology_edge(Some(route_edge_id.clone()), cx);
+        });
+        window.render_frame(cx);
+
+        let (end_after, pinned_kept) = {
+            let ctrl = controller.read(cx);
+            let graph = ctrl.visible_topology_graph();
+            let boxes = compute_spatial_layout(&graph, ctrl.topology_layout.state());
+            let routed = compute_routed_edges(&graph, &boxes);
+            let e = routed
+                .iter()
+                .find(|r| r.edge_id == "peer-local-accel")
+                .expect("peer route after");
+            (
+                e.start,
+                ctrl.topology_layout
+                    .state()
+                    .pinned_positions
+                    .contains_key(&edge_node_id),
+            )
+        };
+        assert!(
+            pinned_kept,
+            "pinned position must survive live topology refresh"
+        );
+        assert!(
+            (end_after.x - end_before.x).abs() > 5.0 || (end_after.y - end_before.y).abs() > 5.0,
+            "moving a node must visibly move its attached routed edge endpoints"
+        );
+        assert_eq!(
+            controller.read(cx).selected_edge_id.as_deref(),
+            Some("peer-local-accel")
+        );
+
+        // Toggle Map <-> List over the exact same visible projection (`P3-02 #4`).
+        let map_node_ids: Vec<String> = controller
+            .read(cx)
+            .visible_topology_graph()
+            .nodes
+            .iter()
+            .map(|n| n.id.as_str().to_string())
+            .collect();
+        window.click("platinum-topo-mode-list", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            controller.read(cx).topology_layout.state().view_mode,
+            TopologyViewMode::List
+        );
+        let list_node_ids: Vec<String> = controller
+            .read(cx)
+            .visible_topology_graph()
+            .nodes
+            .iter()
+            .map(|n| n.id.as_str().to_string())
+            .collect();
+        assert_eq!(map_node_ids, list_node_ids);
+        assert!(
+            list_node_ids
+                .iter()
+                .any(|id| id == unknown_node_id.as_str()),
+            "unknown node kind must remain visible and inspectable"
+        );
+
+        window.click("platinum-topo-mode-map", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            controller.read(cx).topology_layout.state().view_mode,
+            TopologyViewMode::Map
+        );
+
+        // Verify inspecting/dragging never moved the active thread (`P3-AT-06`).
+        assert_eq!(
+            controller.read(cx).active_thread.as_ref(),
+            Some(&active_thread)
+        );
+        let _ = (RouteKind::Loopback, RouteVerification::InUse);
+    })
+    .unwrap();
+
+    server.shutdown();
+}

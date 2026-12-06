@@ -12,6 +12,7 @@ pub mod sidebar;
 pub mod terminal_view;
 pub mod theme_bridge;
 pub mod thread_view;
+pub mod topology_canvas;
 pub mod workbench;
 
 pub use command_palette::CommandPaletteView;

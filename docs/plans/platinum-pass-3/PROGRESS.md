@@ -17,9 +17,9 @@
 | Checkpoint | Packages | Status | Commit | Next Concrete Step |
 | --- | --- | --- | --- | --- |
 | 0 — Orientation & Planning | Repo orientation, T3/Theorem pins, `PROGRESS.md`, `PARITY-LEDGER.md` | **DONE** | `1278b58f` | Start Checkpoint A (`P3-01` + core `P3-03/04/05/06`) |
-| A — Integrated Shell, Quiet Icons & Core Loop | `P3-01`, core `P3-03`, `P3-04`, `P3-05`, `P3-06` | **IN PROGRESS** | pending | Create `icons.rs`, integrate `TitleBar` in `main.rs`/`workbench.rs`, icon-only toolbar + compact sidebar footer, auth/modes/queue/find/keybindings |
-| B — Interactive Devices & Runtimes Map | `P3-02`, `P3-03` inventory | **PENDING** | pending | Build `topology_canvas.rs` pan/zoom/drag bezier spatial graph + layout persistence + 50-node/100-edge stress case |
-| C — Native Files, File Context & Styled Terminal | `P3-07`, `P3-08`, `P3-09` | **PENDING** | pending | Build `files.rs` guarded atomic publisher + multi-root watcher + `files_view.rs` + `file_context.rs` resolver + styled ANSI/TUI `terminal.rs`/`terminal_view.rs` |
+| A — Integrated Shell, Quiet Icons & Core Loop | `P3-01`, core `P3-03`, `P3-04`, `P3-05`, `P3-06` | **DONE** | `d32c5305` | 44/44 workspace tests green, 0 clippy warnings, browser-free tree clean |
+| B — Interactive Devices & Runtimes Map | `P3-02`, `P3-03` inventory | **DONE** | pending commit | 46/46 workspace tests green; interactive GPUI `canvas` + `PathBuilder` dot-grid bezier graph, node drag/pan/zoom/fit, edge inspector, `Map \| List`, zero synthetic fresh nodes, 50-node/100-edge stress verified |
+| C — Native Files, File Context & Styled Terminal | `P3-07`, `P3-08`, `P3-09` | **IN PROGRESS** | pending | Build `files.rs` guarded atomic publisher + multi-root watcher + `files_view.rs` + `file_context.rs` resolver + styled ANSI/TUI `terminal.rs`/`terminal_view.rs` |
 | D — Complete Git/Review & Voice Loop | Remainder `P3-04`/`05`/`06`, `P3-10` | **PENDING** | pending | Whole-file + hunk commit verification, worktrees/scripts, native `SpeechButton` voice capture, review draft persistence |
 | E — Notifications, OS Affordances, Package & Verification | `P3-11`, `P3-12` | **PENDING** | pending | Native macOS notifications + deep link, OS file affordances, `.app` bundle + fresh-profile launch, PTD-AT-01..15 + P3-AT-01..30 + Retina Metal screenshots |
 
@@ -27,8 +27,8 @@
 
 | Package | Status | Primary Owners / Files | Evidence | Known External Blockers |
 | --- | --- | --- | --- | --- |
-| `P3-01` Shell, quiet controls, icons | In Progress | `icons.rs`, `main.rs`, `workbench.rs`, `sidebar.rs`, `thread_view.rs`, `settings_view.rs` | Pending Checkpoint A | Commercial Streamline/Flaticon asset pack not supplied (Lucide fallback + pack registry seam ready) |
-| `P3-02` Interactive Devices & Runtimes map | Pending | `topology.rs`, `topology_canvas.rs`, `devices_view.rs` | Pending Checkpoint B | Live Fly/Cloudflare cloud credentials not provided for live cloud probe (`P3-AT-05` live cloud leg) |
+| `P3-01` Shell, quiet controls, icons | Implemented (awaiting Pass 3 visual capture) | `icons.rs`, `main.rs`, `workbench.rs`, `sidebar.rs`, `thread_view.rs`, `settings_view.rs` | Checkpoint A (`d32c5305`) | Commercial Streamline/Flaticon asset pack not supplied (Lucide fallback + pack registry seam ready) |
+| `P3-02` Interactive Devices & Runtimes map | Implemented (awaiting Pass 3 visual capture) | `topology.rs`, `topology_canvas.rs`, `devices_view.rs` | Checkpoint B (46/46 tests, 50-node/100-edge + UI interaction test) | Live Fly/Cloudflare cloud credentials not provided for live cloud probe (`P3-AT-05` live cloud leg) |
 | `P3-03` Onboarding, accounts, connections, target ownership | Pending | `onboarding.rs`, `auth.rs`, `connection.rs`, `settings_view.rs`, `thread_view.rs` | Pending Checkpoint A/B | No live second remote Theorem host / commercial provider OAuth token in test env |
 | `P3-04` Projects, multi-repo, threads, navigation | Pending | `stream.rs`, `sidebar.rs`, `thread_view.rs`, `command_palette.rs` | Pending Checkpoint A/D | None for local/loopback |
 | `P3-05` Composer, attachments, streaming, decisions, voice | Pending | `drafts.rs`, `composer.rs`, `thread_view.rs`, `controller.rs` | Pending Checkpoint A/D | Live OS microphone/speech permission requires `.app` bundle + interactive user consent (`P3-AT-11` hardware leg) |
