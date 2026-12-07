@@ -1172,6 +1172,8 @@ mod tests {
         );
     }
 
+    /// Static token relationships only: rest-state text on each surface token. Rendered
+    /// hover, pressed, focused and disabled colours are not measured here.
     #[test]
     fn p4_at_10_13_all_builtin_themes_keep_distinct_surfaces_and_meet_wcag_contrast() {
         for preset in builtin_theme_presets() {

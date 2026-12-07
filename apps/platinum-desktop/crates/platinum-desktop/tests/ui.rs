@@ -3200,6 +3200,12 @@ fn pass4_at_20_composer_shows_the_owners_model_directory_notice(cx: &mut TestApp
     server.shutdown();
 }
 
+/// `P4-AT-21`: async connect and thread creation return to the UI at once, and the user can
+/// switch threads and type while both owner calls are delayed.
+///
+/// The typing check is a 1,200 ms wall-clock allowance around headless frames. It is not a
+/// measured frame latency or p95 input-to-paint figure, and it does not cover the sign-in
+/// callback (see the R5 tests).
 #[gpui_kit::test]
 fn pass4_at_21_non_blocking_3s_delayed_ops_and_stale_result_fencing(cx: &mut TestAppContext) {
     let tmp = TempDir::new().expect("tempdir");
@@ -3277,7 +3283,7 @@ fn pass4_at_21_non_blocking_3s_delayed_ops_and_stale_result_fencing(cx: &mut Tes
         window.render_frame(cx);
         assert!(
             start.elapsed() < Duration::from_millis(1200),
-            "UI interaction during 3s delayed network op must stay responsive (well under 1.5s/3s server delays), elapsed {:?}",
+            "typing during the delayed owner calls must finish inside the 1,200 ms wall-clock allowance, elapsed {:?}",
             start.elapsed()
         );
     })
@@ -3560,7 +3566,7 @@ fn message_text(m: &ThreadMessage) -> String {
 }
 
 #[gpui_kit::test]
-fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut TestAppContext) {
+fn pass4_at_22_negative_disconnected_owner_and_fixed_regression_sequences(cx: &mut TestAppContext) {
     use platinum_core::drafts::DraftAttachment;
     use platinum_core::ids::RunId;
     use platinum_core::panels::PanelLayoutStore;
@@ -3671,7 +3677,8 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
         })
     });
 
-    // 2. Property test — stale-generation fencing for out-of-order async connect completions!
+    // 2. Stale-result fence: a superseded slow connect does not overwrite the newer one.
+    // One fixed ordering, not a property test.
     let mut srv_slow = start_local_server(&rt, "tok-s", LocalProviderMode::FixedReply("s".into()));
     srv_slow.set_model_catalog(vec!["stale-model-v1".into()], None);
     srv_slow.update_faults(|f| f.global_delay_ms = Some(600));
@@ -3725,7 +3732,8 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
     srv_slow.shutdown();
     srv_fast.shutdown();
 
-    // 3. Property test — randomized queue-editor mutations NEVER alter unrelated active draft or attachments!
+    // 3. Fixed-seed regression sequence (one seed, twelve steps): queue-editor edits never
+    // alter the active draft or its attachments. Not randomized state-machine coverage.
     cx.update(|cx| {
         ctrl.update(cx, |c, cx| {
             let mut seed_srv_env = EnvironmentId::new("env-race");
@@ -3832,7 +3840,9 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
         .unwrap();
     }
 
-    // 4. Property test — PanelLayoutStore tolerates duplicate entries, unknown extra fields, and unknown panel kinds!
+    // 4. PanelLayoutStore keeps unknown panels and collapses a repeated entry. The store does
+    // not model `sidebar_width_px`, so it is ignored: this is not corruption recovery (a
+    // malformed panels.json is covered by the profile quarantine tests).
     let panel_path = tmp.path().join("panels_prop.json");
     let mut store = PanelLayoutStore::open(&panel_path);
     store
@@ -3843,7 +3853,7 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
             payload: json!({ "keep": 42, "nested": ["a", "b"] }),
         })
         .expect("upsert unknown");
-    // Corrupt with duplicate placement entry & invalid extra width on disk and reload.
+    // Add a repeated entry and a field the store does not model, then reload.
     let mut raw: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&panel_path).expect("read panels"))
             .expect("json");
@@ -3865,7 +3875,7 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
     let preserved = reopened
         .unknown_panels()
         .find(|u| u.kind == "future.inspector.v9")
-        .expect("unknown panel payload must survive corrupt width & duplicate reload");
+        .expect("unknown panel payload survives a repeated entry and an unmodelled field");
     assert_eq!(
         preserved.payload,
         json!({ "keep": 42, "nested": ["a", "b"] })
