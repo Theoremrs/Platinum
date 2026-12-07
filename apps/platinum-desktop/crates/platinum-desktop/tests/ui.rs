@@ -4867,3 +4867,156 @@ fn pass4_r6_a_run_reaches_its_thread_while_another_is_open(cx: &mut TestAppConte
     });
     server.shutdown();
 }
+
+/// R6: on connecting, a thread follows the run its owner reports live, even with no saved
+/// record of it (a crash after the owner started it, or another device started it).
+#[gpui_kit::test]
+fn pass4_r6_a_run_its_owner_reports_live_is_followed_on_connect(cx: &mut TestAppContext) {
+    use platinum_core::ids::{ScopedThreadKey, ThreadId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win, _view, ctrl) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r6-owner-token",
+        LocalProviderMode::FixedReply("Unused.".into()),
+    );
+    server.seed_thread("thr-live", "Started elsewhere", None);
+    server.seed_active_run("thr-live", "run-elsewhere");
+    let key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-live"));
+
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R6 Server",
+                server.base_url(),
+                Some("r6-owner-token".into()),
+                cx,
+            )
+            .expect("connect");
+        })
+    });
+    server.advance_held_run("run-elsewhere", &["Seen from here."], false);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            in_flight_text(&ctrl, &key, "run-elsewhere", cx).as_deref() == Some("Seen from here.")
+        })
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            ctrl.read(cx)
+                .connections
+                .active_run(&key)
+                .map(|r| r.run_id.as_str()),
+            Some("run-elsewhere"),
+            "the run is attached, so a relaunch reattaches it"
+        );
+    });
+
+    server.advance_held_run("run-elsewhere", &[" Done."], true);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl, &key, cx) == Some(RunPhase::Completed))
+    });
+    cx.update(|cx| assert_eq!(ctrl.read(cx).connections.active_run(&key), None));
+    server.shutdown();
+}
+
+/// R6: a thread whose last turn has an unknown outcome waits for "Retry safely" even when
+/// its owner reports a live run. The retry replays the turn under its key, so the owner
+/// answers with that same run, which then resolves the turn and is followed to its end.
+#[gpui_kit::test]
+fn pass4_r6_an_unresolved_turn_is_retried_before_its_live_run_is_followed(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win1, _view1, ctrl1) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r6-retry-token",
+        LocalProviderMode::HeldActiveRun {
+            partial_text: "Part 1 ".into(),
+        },
+    );
+    server.update_faults(|f| f.drop_send_response_after_admit = true);
+    let key = cx.update(|cx| {
+        ctrl1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R6 Server",
+                server.base_url(),
+                Some("r6-retry-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("R6 Proj", cx).expect("project");
+            let key = ctrl
+                .create_thread(Some("Unresolved".into()), cx)
+                .expect("thread");
+            ctrl.send_prompt_async(key.clone(), Some("Long task".into()), cx)
+                .expect("send");
+            key
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl1, &key, cx) == Some(RunPhase::UnknownOutcome))
+    });
+
+    let (win2, _view2, ctrl2) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    cx.update(|cx| {
+        ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
+    });
+    pump_gpui_for(cx, Duration::from_millis(300));
+    cx.update_window(win2, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            controller_phase(&ctrl2, &key, cx),
+            Some(RunPhase::UnknownOutcome)
+        );
+        assert_eq!(
+            ctrl2.read(cx).connections.active_run(&key),
+            None,
+            "the live run waits for the retry that resolves the turn"
+        );
+        window.click("platinum-retry-uncertain-send", cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            let ctrl = ctrl2.read(cx);
+            ctrl.connections.pending_send(&key).is_none()
+                && ctrl.connections.active_run(&key).is_some()
+        })
+    });
+    let run_id = cx.update(|cx| {
+        ctrl2
+            .read(cx)
+            .connections
+            .active_run(&key)
+            .expect("attached")
+            .run_id
+            .clone()
+    });
+    server.advance_held_run(run_id.as_str(), &["Part 2."], true);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl2, &key, cx) == Some(RunPhase::Completed))
+    });
+    let owner = server.read_owner_state(Some(key.thread_id.as_str()));
+    assert_eq!(
+        owner.provider_invocations, 1,
+        "the retry started no second run"
+    );
+    assert_eq!(owner.user_messages.len(), 1);
+    server.shutdown();
+}

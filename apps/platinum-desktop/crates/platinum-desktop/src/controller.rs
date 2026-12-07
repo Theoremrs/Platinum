@@ -710,6 +710,10 @@ impl DesktopController {
                 self.active_project = Some(pid);
             }
         }
+        let owner_live_runs: Vec<(ScopedThreadKey, RunId)> = fetched_threads
+            .iter()
+            .filter_map(|thread| Some((thread.key.clone(), thread.active_run_id.clone()?)))
+            .collect();
         if !fetched_threads.is_empty() {
             self.catalog.apply_partial_snapshot(fetched_threads);
         }
@@ -740,17 +744,26 @@ impl DesktopController {
             }
         }
 
-        // Reconcile any persisted active-run cursor attachments for this environment (`P4-AT-25`).
-        let attachments_to_resume: Vec<ActiveRunAttachment> = self
+        // Reconcile runs with their owner (`P4-AT-25`, R6). A thread follows the run its
+        // owner reports live, saved or not; a thread the owner did not report live keeps its
+        // saved attachment, which replays its run to the end. A thread whose last turn has
+        // an unknown outcome waits for its retry instead: the owner answers the replayed
+        // turn with that run, which resolves the turn and is followed from there.
+        let mut runs_to_follow: BTreeMap<ScopedThreadKey, RunId> = self
             .connections
             .state()
             .active_runs
             .values()
             .filter(|a| a.thread_key.environment_id == environment_id)
-            .cloned()
+            .map(|a| (a.thread_key.clone(), a.run_id.clone()))
             .collect();
-        for att in attachments_to_resume {
-            self.reattach_active_run_async(att.thread_key, att.run_id, cx);
+        runs_to_follow.extend(
+            owner_live_runs
+                .into_iter()
+                .filter(|(thread_key, _)| self.connections.pending_send(thread_key).is_none()),
+        );
+        for (thread_key, run_id) in runs_to_follow {
+            self.reattach_active_run_async(thread_key, run_id, cx);
         }
 
         // Mark any persisted uncertain send admissions visibly so retry reuses the exact Idempotency-Key (`P4-AT-26`).
