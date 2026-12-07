@@ -4600,3 +4600,270 @@ fn pass4_r6_a_turn_that_cannot_be_recorded_is_not_sent(cx: &mut TestAppContext) 
     );
     server.shutdown();
 }
+
+/// Let background work run for `span` without waiting on any condition.
+fn pump_gpui_for(cx: &mut TestAppContext, span: Duration) {
+    let deadline = Instant::now() + span;
+    while Instant::now() < deadline {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The text of the assistant message a thread shows for `run_id` while it is in flight.
+fn in_flight_text(
+    ctrl: &Entity<DesktopController>,
+    key: &platinum_core::ids::ScopedThreadKey,
+    run_id: &str,
+    cx: &gpui_kit::App,
+) -> Option<String> {
+    ctrl.read(cx).catalog.thread(key).and_then(|thread| {
+        thread
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == MessageRole::Assistant
+                    && m.run_id.as_ref().map(|r| r.as_str()) == Some(run_id)
+            })
+            .map(message_text)
+    })
+}
+
+/// R6: updates from a run the thread no longer follows change nothing on it. The thread
+/// follows its newer run, which keeps streaming while the older one ends.
+#[gpui_kit::test]
+fn pass4_r6_a_superseded_runs_updates_leave_its_thread_alone(cx: &mut TestAppContext) {
+    use platinum_core::ids::{RunId, ScopedThreadKey, ThreadId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win, _view, ctrl) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r6-run-token",
+        LocalProviderMode::FixedReply("Unused.".into()),
+    );
+    server.seed_thread("thr-r6", "Two runs", None);
+    server.seed_active_run("thr-r6", "run-old");
+    server.seed_active_run("thr-r6", "run-new");
+    let key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-r6"));
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R6 Server",
+                server.base_url(),
+                Some("r6-run-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.reattach_active_run_async(key.clone(), RunId::new("run-old"), cx);
+            ctrl.reattach_active_run_async(key.clone(), RunId::new("run-new"), cx);
+        })
+    });
+    server.advance_held_run("run-new", &["Fresh words."], false);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            in_flight_text(&ctrl, &key, "run-new", cx).as_deref() == Some("Fresh words.")
+        })
+    });
+
+    server.advance_held_run("run-old", &["Stale words."], true);
+    pump_gpui_for(cx, Duration::from_millis(500));
+
+    cx.update(|cx| {
+        let ctrl_ref = ctrl.read(cx);
+        let thread = ctrl_ref.catalog.thread(&key).expect("thread");
+        assert_eq!(
+            thread.run_phase,
+            RunPhase::ProviderActive,
+            "the run it follows is still going"
+        );
+        assert_eq!(
+            thread.active_run_id.as_ref().map(|r| r.as_str()),
+            Some("run-new")
+        );
+        assert_eq!(
+            ctrl_ref
+                .connections
+                .active_run(&key)
+                .map(|r| r.run_id.as_str()),
+            Some("run-new"),
+            "the newer run stays attached for a relaunch"
+        );
+        assert_eq!(
+            in_flight_text(&ctrl, &key, "run-new", cx).as_deref(),
+            Some("Fresh words.")
+        );
+        assert_eq!(in_flight_text(&ctrl, &key, "run-old", cx), None);
+    });
+    server.shutdown();
+}
+
+/// R6: once its session is revoked, a run's stream changes nothing on its thread. The
+/// run stays attached, to reattach when the user signs in again.
+#[gpui_kit::test]
+fn pass4_r6_a_revoked_sessions_stream_stops_changing_its_thread(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win, _view, ctrl) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r6-revoke-token",
+        LocalProviderMode::HeldActiveRun {
+            partial_text: "Part 1 ".into(),
+        },
+    );
+    let key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R6 Server",
+                server.base_url(),
+                Some("r6-revoke-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("R6 Proj", cx).expect("project");
+            let key = ctrl
+                .create_thread(Some("Revoked".into()), cx)
+                .expect("thread");
+            ctrl.send_prompt_async(key.clone(), Some("Long task".into()), cx)
+                .expect("send");
+            key
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            ctrl.read(cx).connections.active_run(&key).is_some()
+                && ctrl.read(cx).catalog.thread(&key).is_some_and(|thread| {
+                    thread
+                        .messages
+                        .iter()
+                        .any(|m| m.role == MessageRole::Assistant && message_text(m) == "Part 1 ")
+                })
+        })
+    });
+    let run_id = cx.update(|cx| {
+        let ctrl_ref = ctrl.read(cx);
+        ctrl_ref
+            .connections
+            .active_run(&key)
+            .expect("attached")
+            .run_id
+            .clone()
+    });
+
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            let account = ctrl.active_account_id().expect("account");
+            ctrl.revoke_account_session(&EnvironmentId::new("local"), &account, cx);
+        })
+    });
+    server.advance_held_run(run_id.as_str(), &["Part 2."], true);
+    pump_gpui_for(cx, Duration::from_millis(500));
+
+    cx.update(|cx| {
+        let ctrl_ref = ctrl.read(cx);
+        assert_eq!(
+            controller_phase(&ctrl, &key, cx),
+            Some(RunPhase::ProviderActive)
+        );
+        assert_eq!(
+            in_flight_text(&ctrl, &key, run_id.as_str(), cx).as_deref(),
+            Some("Part 1 "),
+            "nothing streamed after the revocation reaches the thread"
+        );
+        assert_eq!(
+            ctrl_ref
+                .connections
+                .active_run(&key)
+                .map(|r| r.run_id.clone()),
+            Some(run_id.clone()),
+            "the run stays attached for the next sign-in"
+        );
+    });
+    server.shutdown();
+}
+
+/// R6: a run's updates reach its own thread while the user has another thread open.
+#[gpui_kit::test]
+fn pass4_r6_a_run_reaches_its_thread_while_another_is_open(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win, _view, ctrl) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r6-visible-token",
+        LocalProviderMode::HeldActiveRun {
+            partial_text: "Part 1 ".into(),
+        },
+    );
+    let (busy, other) = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R6 Server",
+                server.base_url(),
+                Some("r6-visible-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("R6 Proj", cx).expect("project");
+            let busy = ctrl.create_thread(Some("Busy".into()), cx).expect("thread");
+            ctrl.send_prompt_async(busy.clone(), Some("Long task".into()), cx)
+                .expect("send");
+            let other = ctrl
+                .create_thread(Some("Other".into()), cx)
+                .expect("thread");
+            ctrl.select_thread(other.clone(), cx);
+            (busy, other)
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| ctrl.read(cx).connections.active_run(&busy).is_some())
+    });
+    let run_id = cx.update(|cx| {
+        ctrl.read(cx)
+            .connections
+            .active_run(&busy)
+            .expect("attached")
+            .run_id
+            .clone()
+    });
+
+    server.advance_held_run(run_id.as_str(), &["Part 2."], true);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl, &busy, cx) == Some(RunPhase::Completed))
+    });
+
+    cx.update(|cx| {
+        let ctrl_ref = ctrl.read(cx);
+        assert_eq!(
+            ctrl_ref.active_thread.as_ref(),
+            Some(&other),
+            "the other thread stays open"
+        );
+        let thread = ctrl_ref.catalog.thread(&busy).expect("busy thread");
+        let replies: Vec<String> = thread
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .map(message_text)
+            .collect();
+        assert_eq!(replies, vec!["Part 1 Part 2.".to_string()]);
+        assert_eq!(ctrl_ref.connections.active_run(&busy), None);
+    });
+    server.shutdown();
+}

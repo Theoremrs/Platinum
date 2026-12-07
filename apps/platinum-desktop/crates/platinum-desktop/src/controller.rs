@@ -1791,16 +1791,51 @@ impl DesktopController {
         let client = self.connected_client(&admission.thread_key.environment_id)?;
         self.mark_turn_accepted(&admission.thread_key);
         cx.notify();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.runtime.spawn(run_turn(client, admission, tx));
+        let (updates, rx) = self.stream_updates(&admission.thread_key);
+        self.runtime.spawn(run_turn(client, admission, updates));
         self.consume_stream_updates(rx, cx);
         Ok(())
+    }
+
+    /// The environment's current connection generation (see [`Self::next_connect_generation`]).
+    fn connection_generation(&self, environment_id: &EnvironmentId) -> u64 {
+        self.connect_request_gens
+            .get(environment_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A channel for one run task's updates on `target`, stamped with the connection
+    /// generation it starts under.
+    fn stream_updates(
+        &self,
+        target: &ScopedThreadKey,
+    ) -> (StreamUpdates, std::sync::mpsc::Receiver<StreamUpdate>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let updates = StreamUpdates {
+            target: target.clone(),
+            generation: self.connection_generation(&target.environment_id),
+            tx,
+        };
+        (updates, rx)
+    }
+
+    /// Whether an update still speaks for its thread: the connection it started under is
+    /// still current (no newer connect, no revoked session), and an update about a run is
+    /// about the run the thread follows. Which thread is open plays no part.
+    fn speaks_for_now(&self, update: &StreamUpdate) -> bool {
+        self.connection_generation(&update.target.environment_id) == update.generation
+            && update.msg.run_id().is_none_or(|run_id| {
+                self.connections
+                    .active_run(&update.target)
+                    .is_some_and(|attached| &attached.run_id == run_id)
+            })
     }
 
     /// Apply a background run's updates on the UI thread until it reports its end.
     fn consume_stream_updates(
         &mut self,
-        rx: std::sync::mpsc::Receiver<StreamUpdateMsg>,
+        rx: std::sync::mpsc::Receiver<StreamUpdate>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -1808,11 +1843,11 @@ impl DesktopController {
                 let mut drained_any = false;
                 loop {
                     match rx.try_recv() {
-                        Ok(msg) => {
+                        Ok(update) => {
                             drained_any = true;
-                            let ends = msg.ends_stream();
+                            let ends = update.msg.ends_stream();
                             let applied =
-                                this.update(cx, |ctrl, cx| ctrl.apply_stream_update(msg, cx));
+                                this.update(cx, |ctrl, cx| ctrl.apply_stream_update(update, cx));
                             if ends || applied.is_err() {
                                 return;
                             }
@@ -1854,17 +1889,28 @@ impl DesktopController {
             thread.active_run_id = Some(run_id.clone());
             thread.run_phase = RunPhase::ProviderActive;
         }
+        let saved = self.connections.record_active_run(ActiveRunAttachment {
+            thread_key: target.clone(),
+            run_id: run_id.clone(),
+        });
+        self.report_unsaved(
+            "this reply will not reattach if Platinum relaunches before it ends",
+            saved,
+        );
         cx.notify();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (updates, rx) = self.stream_updates(&target);
         self.runtime
-            .spawn(follow_run(client, target, run_id, projector, tx));
+            .spawn(follow_run(client, run_id, projector, updates));
         self.consume_stream_updates(rx, cx);
     }
 
-    fn apply_stream_update(&mut self, msg: StreamUpdateMsg, cx: &mut Context<Self>) {
+    fn apply_stream_update(&mut self, update: StreamUpdate, cx: &mut Context<Self>) {
+        if !self.speaks_for_now(&update) {
+            return;
+        }
+        let StreamUpdate { target, msg, .. } = update;
         match msg {
             StreamUpdateMsg::Admitted {
-                target,
                 user_msg,
                 run_id,
                 thread_revision,
@@ -1894,7 +1940,6 @@ impl DesktopController {
                 cx.notify();
             }
             StreamUpdateMsg::Progress {
-                target,
                 run_id,
                 assistant_text,
                 live_parts,
@@ -1909,7 +1954,6 @@ impl DesktopController {
                 cx.notify();
             }
             StreamUpdateMsg::Finished {
-                target,
                 run_id,
                 projector,
                 authoritative_detail,
@@ -2014,7 +2058,7 @@ impl DesktopController {
                 }
                 cx.notify();
             }
-            StreamUpdateMsg::SendFailed { target, err } => {
+            StreamUpdateMsg::SendFailed { err } => {
                 self.handle_chat_error(&target.environment_id, &err);
                 // Whether the owner admitted the turn is unknown: keep the admission so a
                 // retry replays it exactly (`P4-AT-26`). An idempotency conflict means the
@@ -2043,7 +2087,7 @@ impl DesktopController {
                 self.last_error = Some(err.to_string());
                 cx.notify();
             }
-            StreamUpdateMsg::Interrupted { target, err } => {
+            StreamUpdateMsg::Interrupted { err, .. } => {
                 self.handle_chat_error(&target.environment_id, &err);
                 self.last_error = Some(format!(
                     "Lost the run's live updates; it continues on its owner and reattaches on reconnect: {err}"
@@ -2066,17 +2110,17 @@ impl DesktopController {
         let admission = self.admit_turn(target, explicit_text, cx)?;
         let client = self.connected_client(&target.environment_id)?;
         self.mark_turn_accepted(target);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.runtime.block_on(run_turn(client, admission, tx));
+        let (updates, rx) = self.stream_updates(target);
+        self.runtime.block_on(run_turn(client, admission, updates));
         let mut admitted = None;
         let mut refusal = None;
-        for msg in rx.try_iter() {
-            match &msg {
+        for update in rx.try_iter() {
+            match &update.msg {
                 StreamUpdateMsg::Admitted { run_id, .. } => admitted = Some(run_id.clone()),
-                StreamUpdateMsg::SendFailed { err, .. } => refusal = Some(err.to_string()),
+                StreamUpdateMsg::SendFailed { err } => refusal = Some(err.to_string()),
                 _ => {}
             }
-            self.apply_stream_update(msg, cx);
+            self.apply_stream_update(update, cx);
         }
         admitted.ok_or_else(|| {
             anyhow!(refusal.unwrap_or_else(|| "the owner did not admit the turn".into()))
@@ -4897,9 +4941,33 @@ impl DesktopController {
     }
 }
 
+/// One update from a background run task, with the authority it speaks for.
+struct StreamUpdate {
+    target: ScopedThreadKey,
+    /// The environment's connection generation when the task started.
+    generation: u64,
+    msg: StreamUpdateMsg,
+}
+
+/// Where a run task sends its updates, each stamped with the authority it started under.
+struct StreamUpdates {
+    target: ScopedThreadKey,
+    generation: u64,
+    tx: std::sync::mpsc::Sender<StreamUpdate>,
+}
+
+impl StreamUpdates {
+    fn send(&self, msg: StreamUpdateMsg) {
+        let _ = self.tx.send(StreamUpdate {
+            target: self.target.clone(),
+            generation: self.generation,
+            msg,
+        });
+    }
+}
+
 enum StreamUpdateMsg {
     Admitted {
-        target: ScopedThreadKey,
         user_msg: ThreadMessage,
         run_id: RunId,
         thread_revision: Revision,
@@ -4907,7 +4975,6 @@ enum StreamUpdateMsg {
         sent_text: String,
     },
     Progress {
-        target: ScopedThreadKey,
         run_id: RunId,
         assistant_text: String,
         live_parts: Vec<MessagePart>,
@@ -4915,19 +4982,15 @@ enum StreamUpdateMsg {
         cursor: platinum_core::ids::SequenceCursor,
     },
     Finished {
-        target: ScopedThreadKey,
         run_id: RunId,
         projector: Box<StreamProjector>,
         authoritative_detail: Option<Box<platinum_theorem::chat_client::WireThreadView>>,
     },
     /// The owner refused the turn, or its answer was lost before it arrived.
-    SendFailed {
-        target: ScopedThreadKey,
-        err: TheoremChatError,
-    },
+    SendFailed { err: TheoremChatError },
     /// The run's event stream could not be opened; the run itself goes on at its owner.
     Interrupted {
-        target: ScopedThreadKey,
+        run_id: RunId,
         err: TheoremChatError,
     },
 }
@@ -4936,6 +4999,16 @@ impl StreamUpdateMsg {
     /// Whether no update follows this one.
     const fn ends_stream(&self) -> bool {
         matches!(self, Self::Finished { .. } | Self::SendFailed { .. })
+    }
+
+    /// The run this update is about; `None` for a turn's own admission or refusal.
+    const fn run_id(&self) -> Option<&RunId> {
+        match self {
+            Self::Progress { run_id, .. }
+            | Self::Finished { run_id, .. }
+            | Self::Interrupted { run_id, .. } => Some(run_id),
+            Self::Admitted { .. } | Self::SendFailed { .. } => None,
+        }
     }
 }
 
@@ -4946,39 +5019,32 @@ const RUN_STREAM_ATTEMPTS: u32 = 4;
 ///
 /// The live UI and the synchronous test path both run this, so both send the same
 /// envelope and project the same events.
-async fn run_turn(
-    client: TheoremChatClient,
-    admission: TurnAdmission,
-    tx: std::sync::mpsc::Sender<StreamUpdateMsg>,
-) {
-    let target = admission.thread_key.clone();
+async fn run_turn(client: TheoremChatClient, admission: TurnAdmission, updates: StreamUpdates) {
     let turn = match client.send_turn(&admission).await {
         Ok(turn) => turn,
         Err(err) => {
-            let _ = tx.send(StreamUpdateMsg::SendFailed { target, err });
+            updates.send(StreamUpdateMsg::SendFailed { err });
             return;
         }
     };
     let run_id = RunId::new(turn.run.run_id.clone());
-    let _ = tx.send(StreamUpdateMsg::Admitted {
-        target: target.clone(),
+    updates.send(StreamUpdateMsg::Admitted {
         user_msg: turn.record.into_domain(),
         run_id: run_id.clone(),
         thread_revision: Revision(turn.thread_revision),
-        sent_text: admission.prompt_text.clone(),
+        sent_text: admission.prompt_text,
     });
     let projector = StreamProjector::for_run(run_id.clone(), 1);
-    follow_run(client, target, run_id, projector, tx).await;
+    follow_run(client, run_id, projector, updates).await;
 }
 
 /// Follow a run's ordered events from where `projector` stands until the run settles,
 /// opening its stream at most [`RUN_STREAM_ATTEMPTS`] times, then read the owner's thread.
 async fn follow_run(
     client: TheoremChatClient,
-    target: ScopedThreadKey,
     run_id: RunId,
     mut projector: StreamProjector,
-    tx: std::sync::mpsc::Sender<StreamUpdateMsg>,
+    updates: StreamUpdates,
 ) {
     for _ in 0..RUN_STREAM_ATTEMPTS {
         match client
@@ -4988,8 +5054,7 @@ async fn follow_run(
             Ok(mut events) => {
                 while let Some(chunk) = events.recv().await {
                     projector.ingest(1, chunk);
-                    let _ = tx.send(StreamUpdateMsg::Progress {
-                        target: target.clone(),
+                    updates.send(StreamUpdateMsg::Progress {
                         run_id: run_id.clone(),
                         assistant_text: projector.assistant_text().to_string(),
                         live_parts: projector.live_parts(),
@@ -4999,8 +5064,8 @@ async fn follow_run(
                 }
             }
             Err(err) => {
-                let _ = tx.send(StreamUpdateMsg::Interrupted {
-                    target: target.clone(),
+                updates.send(StreamUpdateMsg::Interrupted {
+                    run_id: run_id.clone(),
                     err,
                 });
                 break;
@@ -5011,12 +5076,11 @@ async fn follow_run(
         }
     }
     let authoritative_detail = client
-        .get_thread(&target.thread_id)
+        .get_thread(&updates.target.thread_id)
         .await
         .ok()
         .map(Box::new);
-    let _ = tx.send(StreamUpdateMsg::Finished {
-        target,
+    updates.send(StreamUpdateMsg::Finished {
         run_id,
         projector: Box::new(projector),
         authoritative_detail,
