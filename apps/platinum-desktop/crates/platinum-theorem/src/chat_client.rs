@@ -707,14 +707,7 @@ impl WireProjectedEvent {
     pub fn into_stream_chunk(self) -> StreamChunkEvent {
         let kind = match self.source_event_type.as_str() {
             "CHAT.MESSAGE.PART" => live_part_kind(&self.payload),
-            // The event that records a decision is that decision's receipt.
-            "CHAT.APPROVAL.DECIDED" => match self.payload.get("part").and_then(part_upsert) {
-                Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
-                    part.record_receipt(self.seq);
-                    StreamEventKind::PartUpserted { part_id, part }
-                }
-                _ => StreamEventKind::Sequenced,
-            },
+            "CHAT.APPROVAL.DECIDED" => decided_part_kind(&self.payload, self.seq),
             "RUN.CREATED" => StreamEventKind::PhaseChanged {
                 phase: RunPhase::Accepted,
             },
@@ -760,6 +753,18 @@ fn live_part_kind(payload: &Value) -> StreamEventKind {
             text: text.to_string(),
         },
         None => StreamEventKind::Sequenced,
+    }
+}
+
+/// Project a `CHAT.APPROVAL.DECIDED` payload `{part, ...}`: the decided part replaces the
+/// request, and the event that records a decision is that decision's receipt.
+fn decided_part_kind(payload: &Value, seq: u64) -> StreamEventKind {
+    match payload.get("part").and_then(part_upsert) {
+        Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
+            part.record_receipt(seq);
+            StreamEventKind::PartUpserted { part_id, part }
+        }
+        _ => StreamEventKind::Sequenced,
     }
 }
 

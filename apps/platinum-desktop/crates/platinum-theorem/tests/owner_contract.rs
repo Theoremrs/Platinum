@@ -21,7 +21,7 @@ use platinum_core::file_context::{
     AdmittedContextReceipt, FileContextMode, FileLineRange, FileRootDomain, RootId,
 };
 use platinum_core::ids::{AccountId, EnvironmentId, ModelId, ScopedThreadKey, ThreadId};
-use platinum_core::stream::{MessagePart, RequestDeliveryState, StreamEventKind};
+use platinum_core::stream::{MessagePart, RequestDeliveryState, RunPhase, StreamEventKind};
 use platinum_theorem::chat_client::{
     DecisionChoice, DecisionReceipt, WireModelCatalog, WireProjectedEvent, WireStoredPart,
     approval_command_body, turn_request_body,
@@ -236,6 +236,11 @@ fn sequenced_events_without_a_visible_element_still_occupy_their_sequence() {
         ),
         ("CHAT.GRAPH.RECEIPTED", json!({"receipt": "r"})),
         ("CHAT.CLIENT_OPERATION.ANSWERED", json!({})),
+        // A decision event without the decided part has nothing to replace.
+        (
+            "CHAT.APPROVAL.DECIDED",
+            json!({"approvalId": "ap-1", "decision": "allow"}),
+        ),
         // The owner persists the assistant message before it decides the terminal
         // event: an empty answer persists and then fails, so persistence is not completion.
         (
@@ -246,6 +251,47 @@ fn sequenced_events_without_a_visible_element_still_occupy_their_sequence() {
         let chunk = projected(7, source, payload).into_stream_chunk();
         assert_eq!(chunk.sequence, 7);
         assert_eq!(chunk.kind, StreamEventKind::Sequenced, "{source}");
+    }
+}
+
+#[test]
+fn run_lifecycle_events_project_to_the_run_phase_they_report() {
+    for (source, payload, expected) in [
+        (
+            "RUN.CREATED",
+            json!({}),
+            StreamEventKind::PhaseChanged {
+                phase: RunPhase::Accepted,
+            },
+        ),
+        ("RUN.CLOSED", json!({}), StreamEventKind::Completed),
+        (
+            "RUN.FAILED",
+            json!({"message": "provider timed out"}),
+            StreamEventKind::Failed {
+                message: "provider timed out".into(),
+            },
+        ),
+        (
+            "RUN.FAILED",
+            json!({}),
+            StreamEventKind::Failed {
+                message: "run failed".into(),
+            },
+        ),
+        (
+            "RUN.CANCELLED",
+            json!({"stop": "cooperative"}),
+            StreamEventKind::Cancelled,
+        ),
+    ] {
+        let chunk = projected(9, source, payload).into_stream_chunk();
+        assert_eq!(
+            (chunk.sequence, chunk.run_id.as_str()),
+            (9, "run-1"),
+            "{source}"
+        );
+        assert_eq!(chunk.kind, expected, "{source}");
     }
 }
 
