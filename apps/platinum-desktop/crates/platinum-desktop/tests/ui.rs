@@ -34,7 +34,8 @@ use platinum_core::topology::{
 };
 use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{
-    ActiveSurface, DesktopController, DesktopLaunchConfig, ReasoningEffort, WorkbenchView,
+    ActiveSurface, DesktopController, DesktopLaunchConfig, LaunchConnection, ReasoningEffort,
+    WorkbenchView,
 };
 use platinum_theorem::auth::{CredentialStore, MemoryCredentialStore};
 use platinum_theorem::chat_client::DecisionChoice;
@@ -134,6 +135,41 @@ fn start_local_server(
         mode,
     ))
     .expect("start loopback theorem server")
+}
+
+/// A runtime for local owners that must outlive the client that first connected to them,
+/// so a relaunch test can close that client without stopping its owner.
+fn owner_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("owner runtime")
+}
+
+/// Close a workbench the way quitting does: remove its window, drop every handle, and
+/// prove the controller is gone, so it can no longer follow a run or write the profile.
+///
+/// The next launch in the same test is still the same process with the same in-memory
+/// credential store: this is reconstruction from the profile, not process death, a fresh
+/// process reading the Keychain, or a packaged Finder launch.
+fn close_workbench(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    view: Entity<WorkbenchView>,
+    controller: Entity<DesktopController>,
+) {
+    let released = controller.downgrade();
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .expect("close window");
+    drop(view);
+    drop(controller);
+    cx.run_until_parked();
+    // A dropped view's state, and the controller handle it holds, is freed only when an
+    // effect cycle ends; parking the executor alone does not end one.
+    cx.update(|_| ());
+    // The closed workbench's controller is released: it can no longer write the profile.
+    released.assert_released();
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
@@ -2756,9 +2792,10 @@ fn pass4_at_18_19_normal_launch_workspace_recovery_offline_and_expired_auth(
     let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
 
     // Launch #1: connect 3 distinct Theorem servers (live, offline-later, revoked-later).
-    let (win1, _view1, ctrl1) =
+    let (win1, view1, ctrl1) =
         mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
-    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let owner_rt = owner_runtime();
+    let rt = owner_rt.handle().clone();
     let mut srv_live = start_local_server(
         &rt,
         "live-secret-token",
@@ -2835,11 +2872,15 @@ fn pass4_at_18_19_normal_launch_workspace_recovery_offline_and_expired_auth(
         "connections.json must NEVER persist secret bearer tokens"
     );
 
-    // Simulate real world failures before relaunch: shut down srv_offline and revoke srv_revoked.
+    // Quit launch #1; its owners keep running.
+    close_workbench(cx, win1, view1, ctrl1);
+
+    // Fail two owners while no client is open: shut down srv_offline and revoke srv_revoked.
     srv_offline.shutdown();
     srv_revoked.update_faults(|f| f.revoked = true);
 
-    // Launch #2 (normal Finder/double-click launch: NO --theorem-url, NO connect_environment!).
+    // Launch #2 names no server, so it takes the launch path `main` takes without
+    // `--theorem-url`: reconnect what the profile saved. Same process and credential store.
     let (win2, _view2, ctrl2) =
         mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
 
@@ -2854,7 +2895,9 @@ fn pass4_at_18_19_normal_launch_workspace_recovery_offline_and_expired_auth(
             Some("Local draft survives offline startup!"),
             "local drafts must be available immediately on startup even while offline"
         );
-        let restored_count = ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+        let restored_count = ctrl2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(LaunchConnection::Saved, cx)
+        });
         assert_eq!(restored_count, 3);
     });
 
@@ -2901,6 +2944,82 @@ fn pass4_at_18_19_normal_launch_workspace_recovery_offline_and_expired_auth(
     srv_revoked.shutdown();
 }
 
+/// `--theorem-url` names the one server for a launch: Platinum connects to it as the
+/// local environment and leaves the profile's saved environments alone.
+#[gpui_kit::test]
+fn a_launch_given_a_theorem_url_connects_there_instead_of_the_saved_environments(
+    cx: &mut TestAppContext,
+) {
+    use platinum_theorem::connection::TransportHealth;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let profile_dir = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let owner_rt = owner_runtime();
+    let rt = owner_rt.handle().clone();
+    let mut saved_srv = start_local_server(
+        &rt,
+        "saved-token",
+        LocalProviderMode::FixedReply("Saved".into()),
+    );
+    let mut named_srv = start_local_server(
+        &rt,
+        "named-token",
+        LocalProviderMode::FixedReply("Named".into()),
+    );
+    let saved_env = EnvironmentId::new("env-saved");
+
+    let (win1, view1, ctrl1) =
+        mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
+    cx.update(|cx| {
+        ctrl1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                saved_env.clone(),
+                "Saved Box",
+                saved_srv.base_url(),
+                Some("saved-token".into()),
+                cx,
+            )
+            .expect("connect saved");
+        })
+    });
+    close_workbench(cx, win1, view1, ctrl1);
+
+    let (_win2, _view2, ctrl2) =
+        mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
+    let started = cx.update(|cx| {
+        ctrl2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(
+                LaunchConnection::CommandLine {
+                    url: named_srv.base_url(),
+                    token: Some("named-token".into()),
+                },
+                cx,
+            )
+        })
+    });
+    assert_eq!(started, 1);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
+    });
+    cx.update(|cx| {
+        let ctrl = ctrl2.read(cx);
+        let local = ctrl
+            .supervisor
+            .get(&EnvironmentId::new("local"))
+            .expect("the named server is the local environment");
+        assert_eq!(local.base_url, named_srv.base_url());
+        assert_eq!(local.transport, TransportHealth::Connected);
+        assert!(
+            ctrl.supervisor.get(&saved_env).is_none(),
+            "a launch given a server does not reconnect the saved ones"
+        );
+    });
+
+    saved_srv.shutdown();
+    named_srv.shutdown();
+}
+
 #[gpui_kit::test]
 fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
     cx: &mut TestAppContext,
@@ -2909,9 +3028,10 @@ fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
     let profile_dir = tmp.path().join("profile");
     let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
 
-    let (win1, _view1, ctrl1) =
+    let (win1, view1, ctrl1) =
         mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
-    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let owner_rt = owner_runtime();
+    let rt = owner_rt.handle().clone();
     let mut server = start_local_server(
         &rt,
         "cap-token",
@@ -2959,14 +3079,18 @@ fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
     cx.update_window(win1, |_, window, cx| window.render_frame(cx))
         .unwrap();
 
-    // Owner server drops `owner-model-beta` from advertised capabilities.
+    close_workbench(cx, win1, view1, ctrl1);
+
+    // While no client is open, the owner drops `owner-model-beta` from its catalog.
     server.set_model_catalog(vec!["owner-model-alpha".into()], None);
 
-    // Relaunch and recover via saved workspace connections.
+    // Relaunch on the same profile through the saved-connection launch path.
     let (win2, _view2, ctrl2) =
         mount_workbench_with_credentials(cx, &profile_dir, Vec::new(), Arc::clone(&creds));
     cx.update(|cx| {
-        ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+        ctrl2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(LaunchConnection::Saved, cx)
+        });
     });
     pump_gpui_until(cx, Duration::from_secs(5), |cx| {
         cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
@@ -3198,9 +3322,10 @@ fn pass4_at_25_26_active_run_cursor_reattach_and_uncertain_send_dedup(cx: &mut T
     let profile_a = tmp_a.path().join("profile");
     let creds_a: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
 
-    let (win_a1, _v_a1, ctrl_a1) =
+    let (win_a1, v_a1, ctrl_a1) =
         mount_workbench_with_credentials(cx, &profile_a, Vec::new(), Arc::clone(&creds_a));
-    let rt_a = cx.update(|cx| ctrl_a1.read(cx).runtime_handle());
+    let owner_rt_a = owner_runtime();
+    let rt_a = owner_rt_a.handle().clone();
     let mut srv_a = start_local_server(
         &rt_a,
         "idem-token",
@@ -3250,11 +3375,15 @@ fn pass4_at_25_26_active_run_cursor_reattach_and_uncertain_send_dedup(cx: &mut T
         1
     );
 
-    // Relaunch workbench #2 on the same profile & click Retry safely!
+    close_workbench(cx, win_a1, v_a1, ctrl_a1);
+
+    // Relaunch on the same profile and click Retry.
     let (win_a2, _v_a2, ctrl_a2) =
         mount_workbench_with_credentials(cx, &profile_a, Vec::new(), Arc::clone(&creds_a));
     cx.update(|cx| {
-        ctrl_a2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+        ctrl_a2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(LaunchConnection::Saved, cx)
+        });
     });
     pump_gpui_until(cx, Duration::from_secs(4), |cx| {
         cx.update(|cx| ctrl_a2.read(cx).connecting_environments.is_empty())
@@ -3308,9 +3437,10 @@ fn pass4_at_25_26_active_run_cursor_reattach_and_uncertain_send_dedup(cx: &mut T
     let profile_b = tmp_b.path().join("profile");
     let creds_b: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
 
-    let (_win_b1, _v_b1, ctrl_b1) =
+    let (win_b1, v_b1, ctrl_b1) =
         mount_workbench_with_credentials(cx, &profile_b, Vec::new(), Arc::clone(&creds_b));
-    let rt_b = cx.update(|cx| ctrl_b1.read(cx).runtime_handle());
+    let owner_rt_b = owner_runtime();
+    let rt_b = owner_rt_b.handle().clone();
     let mut srv_b = start_local_server(
         &rt_b,
         "cursor-token",
@@ -3362,14 +3492,18 @@ fn pass4_at_25_26_active_run_cursor_reattach_and_uncertain_send_dedup(cx: &mut T
             .clone()
     });
 
-    // While client is closed, owner continues streaming Part 2 + Part 3 and finishes!
+    close_workbench(cx, win_b1, v_b1, ctrl_b1);
+
+    // While the client is closed, the owner streams Part 2 and Part 3 and finishes.
     srv_b.advance_held_run(active_run_id.as_str(), &["Part 2 ", "Part 3."], true);
 
-    // Relaunch workbench #2 on the same profile -> restore_saved_connections_async reattaches from cursor 1!
+    // Relaunch on the same profile: the saved-connection launch path reattaches from cursor 1.
     let (win_b2, _v_b2, ctrl_b2) =
         mount_workbench_with_credentials(cx, &profile_b, Vec::new(), Arc::clone(&creds_b));
     cx.update(|cx| {
-        ctrl_b2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+        ctrl_b2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(LaunchConnection::Saved, cx)
+        });
     });
     pump_gpui_until(cx, Duration::from_secs(4), |cx| {
         cx.update(|cx| {
@@ -4143,9 +4277,10 @@ fn pass4_r3_unresolved_send_blocks_enter_and_retry_replays_the_same_envelope(
     .expect("write");
     let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
 
-    let (win1, _view1, ctrl1) =
+    let (win1, view1, ctrl1) =
         mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
-    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let owner_rt = owner_runtime();
+    let rt = owner_rt.handle().clone();
     let mut server = start_local_server(
         &rt,
         "r3-token",
@@ -4210,13 +4345,15 @@ fn pass4_r3_unresolved_send_blocks_enter_and_retry_replays_the_same_envelope(
     );
 
     // Close the first window; a fresh one opens the same profile.
-    cx.update_window(win1, |_, window, _| window.remove_window())
-        .unwrap();
-    drop(ctrl1);
+    close_workbench(cx, win1, view1, ctrl1);
     server.update_faults(|f| f.drop_send_response_after_admit = false);
     let (win2, view2, ctrl2) =
         mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
-    cx.update(|cx| ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx)));
+    cx.update(|cx| {
+        ctrl2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(LaunchConnection::Saved, cx)
+        })
+    });
     pump_gpui_until(cx, Duration::from_secs(4), |cx| {
         cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
     });
@@ -4962,9 +5099,10 @@ fn pass4_r6_an_unresolved_turn_is_retried_before_its_live_run_is_followed(cx: &m
     let tmp = TempDir::new().expect("tempdir");
     let profile = tmp.path().join("profile");
     let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
-    let (_win1, _view1, ctrl1) =
+    let (win1, view1, ctrl1) =
         mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
-    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let owner_rt = owner_runtime();
+    let rt = owner_rt.handle().clone();
     let mut server = start_local_server(
         &rt,
         "r6-retry-token",
@@ -4995,11 +5133,14 @@ fn pass4_r6_an_unresolved_turn_is_retried_before_its_live_run_is_followed(cx: &m
     pump_gpui_until(cx, Duration::from_secs(4), |cx| {
         cx.update(|cx| controller_phase(&ctrl1, &key, cx) == Some(RunPhase::UnknownOutcome))
     });
+    close_workbench(cx, win1, view1, ctrl1);
 
     let (win2, _view2, ctrl2) =
         mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
     cx.update(|cx| {
-        ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx));
+        ctrl2.update(cx, |ctrl, cx| {
+            ctrl.connect_at_launch(LaunchConnection::Saved, cx)
+        });
     });
     pump_gpui_until(cx, Duration::from_secs(4), |cx| {
         cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
@@ -5112,7 +5253,7 @@ fn a_damaged_profile_file_is_kept_aside_and_the_rest_of_the_profile_loads(cx: &m
     let tmp = TempDir::new().expect("tempdir");
     let profile = tmp.path().join("profile");
     let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
-    let (_win1, _view1, ctrl1) =
+    let (win1, view1, ctrl1) =
         mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
     cx.update(|cx| {
         ctrl1.update(cx, |ctrl, _| {
@@ -5121,6 +5262,7 @@ fn a_damaged_profile_file_is_kept_aside_and_the_rest_of_the_profile_loads(cx: &m
             ctrl.appearance.commit(light).expect("commit");
         })
     });
+    close_workbench(cx, win1, view1, ctrl1);
     let truncated_layout: &[u8] = br#"{"schema_version":1,"placements":["#;
     let mistyped_connections: &[u8] = br#"{"schema_version":1,"environments":"not a map"}"#;
     std::fs::write(profile.join("panels.json"), truncated_layout).expect("damage layout");

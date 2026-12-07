@@ -3,9 +3,8 @@ use std::path::PathBuf;
 use clap::Parser;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
-use platinum_core::ids::EnvironmentId;
 use platinum_desktop::actions::{bind_keys_and_menus, bind_keys_from_store};
-use platinum_desktop::{DesktopController, DesktopLaunchConfig, WorkbenchView};
+use platinum_desktop::{DesktopController, DesktopLaunchConfig, LaunchConnection, WorkbenchView};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -61,8 +60,13 @@ fn main() {
         workspace_roots: cli.workspace_roots,
     };
 
-    let theorem_url = cli.theorem_url;
-    let token = cli.token;
+    let connection = match cli.theorem_url {
+        Some(url) => LaunchConnection::CommandLine {
+            url,
+            token: cli.token,
+        },
+        None => LaunchConnection::Saved,
+    };
     let verify_window = cli.verify_window;
 
     gpui_kit::application()
@@ -77,24 +81,9 @@ fn main() {
             let kb_store = controller.read(cx).keybindings.clone();
             bind_keys_from_store(cx, &kb_store);
 
-            if let Some(url) = theorem_url.clone() {
-                controller.update(cx, |ctrl, cx| {
-                    ctrl.connect_environment_async(
-                        EnvironmentId::new("local"),
-                        "Local Theorem",
-                        url,
-                        token.clone(),
-                        false,
-                        cx,
-                    );
-                });
-            } else {
-                // Normal launch workspace recovery (`F09`, `P4-AT-18`, `P4-AT-19`):
-                // restore persisted non-secret environments & credentials without CLI flags.
-                controller.update(cx, |ctrl, cx| {
-                    ctrl.restore_saved_connections_async(cx);
-                });
-            }
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_at_launch(connection.clone(), cx)
+            });
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             // Integrate native macOS traffic lights, dragging, double-click zoom, and

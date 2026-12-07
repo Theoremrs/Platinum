@@ -131,6 +131,15 @@ pub struct DesktopLaunchConfig {
     pub workspace_roots: Vec<PathBuf>,
 }
 
+/// Where a launch gets its Theorem connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchConnection {
+    /// `--theorem-url` (with an optional `--token`) names the one server for this launch.
+    CommandLine { url: String, token: Option<String> },
+    /// A normal launch: reconnect the environments the profile saved (`F09`, `P4-AT-18`).
+    Saved,
+}
+
 /// Observable summary of the live desktop UI state for inspection and tests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkbenchObservation {
@@ -936,11 +945,29 @@ impl DesktopController {
         *generation
     }
 
+    /// Start a launch's connections without blocking local drafts; returns how many began.
+    pub fn connect_at_launch(&mut self, source: LaunchConnection, cx: &mut Context<Self>) -> usize {
+        match source {
+            LaunchConnection::CommandLine { url, token } => {
+                self.connect_environment_async(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    url,
+                    token,
+                    false,
+                    cx,
+                );
+                1
+            }
+            LaunchConnection::Saved => self.restore_saved_connections_async(cx),
+        }
+    }
+
     /// Normal app launch workspace recovery (`F09`, `P4-AT-18`, `P4-AT-19`):
     /// restores all non-secret saved environment descriptors from `<profile_dir>/connections.json`,
     /// reads credentials from `TheoremAuthClient::load_session_token`, and reconnects asynchronously
     /// without blocking local drafts or requiring CLI `--theorem-url`.
-    pub fn restore_saved_connections_async(&mut self, cx: &mut Context<Self>) -> usize {
+    fn restore_saved_connections_async(&mut self, cx: &mut Context<Self>) -> usize {
         let descriptors: Vec<SavedEnvironmentDescriptor> = self
             .connections
             .state()
