@@ -2933,6 +2933,157 @@ fn sidebar_rows_fit_two_lines_of_large_text_at_every_density(cx: &mut TestAppCon
     server.shutdown();
 }
 
+/// A resolved decision collapses to a one-line receipt; its Details disclosure is complete: what
+/// was asked, the full answer, decision or end reason (the receipt line may truncate it), and
+/// the owner's receipt when there is one.
+#[gpui_kit::test]
+fn resolved_decision_details_show_the_complete_outcome(cx: &mut TestAppContext) {
+    use platinum_core::ids::RunId;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+    // Long enough to wrap at any window width the workbench opens with.
+    let answer = "Deploy now, then hold the canary at five percent for an hour and page the \
+                  on-call reviewer before widening the rollout to every region, keeping the \
+                  previous build warm so a rollback takes one command, and post the dashboard \
+                  link in the release channel when each stage starts and when it finishes";
+    let reason = "The owner closed this request because the run it belonged to was superseded \
+                  by a newer run started from the same thread before anyone decided, so the \
+                  action it asked about will never run and a fresh request would have to come \
+                  from the newer run if the same command is still needed after it settles";
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok".to_string()),
+                cx,
+            )
+            .expect("bootstrap");
+            let key = ctrl
+                .create_thread(Some("Resolved decisions".to_string()), cx)
+                .expect("thread");
+            let run = Some(RunId::new("run-resolved"));
+            ctrl.catalog
+                .thread_mut(&key)
+                .expect("thread")
+                .messages
+                .push(ThreadMessage::new(
+                    MessageId::new("msg-resolved"),
+                    MessageRole::Assistant,
+                    run.clone(),
+                    None,
+                    1,
+                    vec![
+                        MessagePart::Question {
+                            part_id: PartId::new("pq"),
+                            request_id: RequestId::new("req-q"),
+                            run_id: run.clone(),
+                            prompt: "Deploy staging build?".to_string(),
+                            options: Vec::new(),
+                            answered: Some(answer.to_string()),
+                            delivery: RequestDeliveryState::Acknowledged {
+                                outcome: answer.to_string(),
+                                receipt_seq: Some(7),
+                            },
+                        },
+                        MessagePart::Approval {
+                            part_id: PartId::new("pa-expired"),
+                            request_id: RequestId::new("req-a1"),
+                            run_id: run.clone(),
+                            action_summary: "Run cargo test --workspace".to_string(),
+                            status: "expired".to_string(),
+                            delivery: RequestDeliveryState::Expired {
+                                reason: reason.to_string(),
+                            },
+                        },
+                        MessagePart::Approval {
+                            part_id: PartId::new("pa-denied"),
+                            request_id: RequestId::new("req-a2"),
+                            run_id: run,
+                            action_summary: "Push to main".to_string(),
+                            status: "complete".to_string(),
+                            delivery: RequestDeliveryState::Acknowledged {
+                                outcome: "denied".to_string(),
+                                receipt_seq: Some(9),
+                            },
+                        },
+                    ],
+                ));
+            ctrl.select_thread(key, cx);
+        })
+    });
+
+    let cases: [(&str, &str, Vec<String>); 3] = [
+        (
+            "q-receipt-0-0",
+            "q-receipt-details-0-0",
+            vec![
+                "Question: Deploy staging build?".to_string(),
+                format!("Answer: {answer}"),
+                "Owner receipt seq 7".to_string(),
+            ],
+        ),
+        (
+            "approval-receipt-0-1",
+            "approval-receipt-details-0-1",
+            vec![
+                "Action: Run cargo test --workspace".to_string(),
+                format!("Expired: {reason}"),
+            ],
+        ),
+        (
+            "approval-receipt-0-2",
+            "approval-receipt-details-0-2",
+            vec![
+                "Action: Push to main".to_string(),
+                "Decision: Declined".to_string(),
+                "Owner receipt seq 9".to_string(),
+            ],
+        ),
+    ];
+    for (receipt, details, expected) in cases {
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within(receipt)
+                    .try_find("decision-detail-0")
+                    .is_none(),
+                "{receipt}: collapsed until Details is opened"
+            );
+            window.click(details, cx);
+            window.render_frame(cx);
+            let scoped = window.within(receipt);
+            let snapshots: Vec<_> = (0..)
+                .map_while(|n| scoped.try_find(format!("decision-detail-{n}")))
+                .collect();
+            let lines: Vec<String> = snapshots
+                .iter()
+                .map(|line| {
+                    assert!(line.visible(), "{receipt}: every detail line is on screen");
+                    line.label().unwrap_or_default().to_string()
+                })
+                .collect();
+            assert_eq!(lines, expected, "{receipt}: Details is complete");
+            // A long outcome wraps rather than being cut to one line.
+            if expected[1].len() > 200 {
+                let (asked, outcome) = (snapshots[0].bounds(), snapshots[1].bounds());
+                assert!(
+                    outcome.size.height > asked.size.height,
+                    "{receipt}: the long outcome wraps ({outcome:?}) instead of one line \
+                     like {asked:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+    server.shutdown();
+}
+
 /// More than four attachments collapse to three and a summary. The summary is a disclosure
 /// the keyboard can open, so every attachment can still be read and removed.
 #[gpui_kit::test]

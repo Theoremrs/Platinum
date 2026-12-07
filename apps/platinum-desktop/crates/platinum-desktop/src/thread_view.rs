@@ -10,8 +10,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::{EnvironmentId, RequestId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
@@ -1267,6 +1267,64 @@ fn human_unknown_part_summary(unknown: &UnknownRichPart) -> (String, Option<Stri
     (title, object_name)
 }
 
+/// How a resolved approval's recorded outcome reads.
+fn approval_decision(outcome: &str) -> &str {
+    match outcome {
+        "approved" | "allow" => "Approved",
+        "denied" | "deny" => "Declined",
+        other => other,
+    }
+}
+
+/// Every line a resolved decision's Details disclosure shows, complete: what was asked, how it
+/// ended (the answer or decision, or why it expired or was cancelled), and the owner's receipt
+/// when there is one. The one-line receipt above it may truncate; these never do.
+fn resolved_detail_lines(
+    asked: String,
+    delivery: &RequestDeliveryState,
+    decided: impl FnOnce(&str) -> String,
+) -> Vec<String> {
+    let mut lines = vec![asked];
+    match delivery {
+        RequestDeliveryState::Acknowledged {
+            outcome,
+            receipt_seq,
+        } => {
+            lines.push(decided(outcome));
+            if let Some(seq) = receipt_seq {
+                lines.push(format!("Owner receipt seq {seq}"));
+            }
+        }
+        RequestDeliveryState::Expired { reason } => lines.push(format!("Expired: {reason}")),
+        RequestDeliveryState::Cancelled { reason } => lines.push(format!("Cancelled: {reason}")),
+        _ => {}
+    }
+    lines
+}
+
+/// The Details disclosure of a resolved decision: each line wraps, and is a label whose
+/// accessible name is the whole line.
+fn render_resolved_details(lines: Vec<String>, radius_px: f32, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .ml_4()
+        .px_3()
+        .py_2()
+        .gap_0p5()
+        .rounded(px(radius_px))
+        .bg(theme.secondary)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .children(lines.into_iter().enumerate().map(|(n, line)| {
+            div()
+                .id(SharedString::from(format!("decision-detail-{n}")))
+                .role(Role::Label)
+                .aria_label(line.clone())
+                .child(line)
+                .test_support()
+        }))
+}
+
 fn render_message_part(
     msg_ix: usize,
     part_ix: usize,
@@ -1499,13 +1557,10 @@ fn render_message_part(
                     RequestDeliveryState::Cancelled { reason } => format!("Cancelled · {reason}"),
                     _ => "Resolved".to_string(),
                 };
-                let seq_detail = match &delivery {
-                    RequestDeliveryState::Acknowledged {
-                        receipt_seq: Some(seq),
-                        ..
-                    } => Some(format!("Owner receipt seq {seq}")),
-                    _ => None,
-                };
+                let detail_lines =
+                    resolved_detail_lines(format!("Question: {prompt}"), &delivery, |outcome| {
+                        format!("Answer: {outcome}")
+                    });
                 return v_flex()
                     .id(SharedString::from(format!("q-receipt-{msg_ix}-{part_ix}")))
                     .gap_1()
@@ -1553,19 +1608,7 @@ fn render_message_part(
                             ),
                     )
                     .when(is_expanded, |el| {
-                        el.child(
-                            v_flex()
-                                .ml_4()
-                                .px_3()
-                                .py_2()
-                                .gap_0p5()
-                                .rounded(px(d.radius_sm_px))
-                                .bg(theme.secondary)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("Question: {prompt}"))
-                                .when_some(seq_detail, |col, s| col.child(s)),
-                        )
+                        el.child(render_resolved_details(detail_lines, d.radius_sm_px, cx))
                     })
                     .into_any_element();
             }
@@ -1710,26 +1753,17 @@ fn render_message_part(
                 let toggle_key = part_key;
                 let summary_text = match &delivery {
                     RequestDeliveryState::Acknowledged { outcome, .. } => {
-                        let label = if outcome == "approved" || outcome == "allow" {
-                            "Approved"
-                        } else if outcome == "denied" || outcome == "deny" {
-                            "Declined"
-                        } else {
-                            outcome.as_str()
-                        };
-                        format!("{label} · {action_summary}")
+                        format!("{} · {action_summary}", approval_decision(outcome))
                     }
                     RequestDeliveryState::Expired { reason } => format!("Expired · {reason}"),
                     RequestDeliveryState::Cancelled { reason } => format!("Cancelled · {reason}"),
                     _ => format!("Resolved · {action_summary}"),
                 };
-                let seq_detail = match &delivery {
-                    RequestDeliveryState::Acknowledged {
-                        receipt_seq: Some(seq),
-                        ..
-                    } => Some(format!("Owner receipt seq {seq}")),
-                    _ => None,
-                };
+                let detail_lines = resolved_detail_lines(
+                    format!("Action: {action_summary}"),
+                    &delivery,
+                    |outcome| format!("Decision: {}", approval_decision(outcome)),
+                );
                 return v_flex()
                     .id(SharedString::from(format!(
                         "approval-receipt-{msg_ix}-{part_ix}"
@@ -1779,19 +1813,7 @@ fn render_message_part(
                             ),
                     )
                     .when(is_expanded, |el| {
-                        el.child(
-                            v_flex()
-                                .ml_4()
-                                .px_3()
-                                .py_2()
-                                .gap_0p5()
-                                .rounded(px(d.radius_sm_px))
-                                .bg(theme.secondary)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("Action: {action_summary}"))
-                                .when_some(seq_detail, |col, s| col.child(s)),
-                        )
+                        el.child(render_resolved_details(detail_lines, d.radius_sm_px, cx))
                     })
                     .into_any_element();
             }
