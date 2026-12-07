@@ -2423,7 +2423,16 @@ mod tests {
         assert_eq!(audit.classification, "current-typed-theorem");
         assert_eq!(audit.mcp_chat_calls, 0);
         assert_eq!(audit.retired_runtime_calls, 0);
-        assert!(!audit.source_paths.is_empty());
+        // Each route is recorded once, by its template, never with a concrete id.
+        assert_eq!(
+            audit.source_paths,
+            vec![
+                "/api/chat/v1/bootstrap",
+                "/api/chat/v1/projects/:project_id/threads",
+                "/api/chat/v1/threads/:thread_id/messages",
+                "/api/chat/v1/runs/:run_id/events",
+            ]
+        );
     }
 
     #[tokio::test]
