@@ -2992,6 +2992,80 @@ fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
 }
 
 #[gpui_kit::test]
+fn pass4_at_20_composer_shows_the_owners_model_directory_notice(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (window, _view, controller) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "notice-token",
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+    // No default chat model: the owner answers the directory with `defaultError`.
+    server.set_model_catalog(vec!["owner-model-alpha".into()], None);
+    let env_id = EnvironmentId::new("local");
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env_id.clone(),
+                "Owner Server",
+                server.base_url(),
+                Some("notice-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("Notice Proj", cx).expect("project");
+            ctrl.create_thread(Some("Notice Thread".into()), cx)
+                .expect("thread");
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            controller.read(cx).environments[&env_id]
+                .catalog_notice
+                .as_deref(),
+            Some("No default chat model is configured.")
+        );
+        assert!(
+            window
+                .try_find("platinum-composer-catalog-notice")
+                .is_some(),
+            "the owner's directory notice must be visible beside the model picker"
+        );
+    })
+    .unwrap();
+
+    // Once the owner configures a default, reconnecting clears the notice.
+    server.set_model_catalog(
+        vec!["owner-model-alpha".into()],
+        Some("owner-model-alpha".into()),
+    );
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env_id.clone(),
+                "Owner Server",
+                server.base_url(),
+                Some("notice-token".into()),
+                cx,
+            )
+            .expect("reconnect");
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("platinum-composer-catalog-notice")
+                .is_none()
+        );
+    })
+    .unwrap();
+    server.shutdown();
+}
+
+#[gpui_kit::test]
 fn pass4_at_21_non_blocking_3s_delayed_ops_and_stale_result_fencing(cx: &mut TestAppContext) {
     let tmp = TempDir::new().expect("tempdir");
     let (window_handle, view, controller) =

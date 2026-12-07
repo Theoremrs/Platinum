@@ -1,3 +1,4 @@
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -395,6 +396,7 @@ impl Render for ComposerView {
             model_label,
             model_unavailable,
             available_models,
+            catalog_notice,
             effort,
             selected_account,
             available_accounts,
@@ -407,6 +409,7 @@ impl Render for ComposerView {
                     env.selected_model.as_str().to_string(),
                     env.selected_model_unavailable,
                     env.available_models.clone(),
+                    env.catalog_notice.clone(),
                     env.reasoning_effort,
                     env.selected_account.clone(),
                     env.available_accounts.clone(),
@@ -418,6 +421,7 @@ impl Render for ComposerView {
                     "unavailable".to_string(),
                     true,
                     Vec::new(),
+                    None,
                     ReasoningEffort::Medium,
                     AccountId::new("local"),
                     Vec::new(),
@@ -883,6 +887,18 @@ impl Render for ComposerView {
                                                 },
                                             ),
                                     )
+                                    // The owner's model directory notice (`P4-AT-20`): an
+                                    // outage or a missing default is said, not hidden.
+                                    .when_some(catalog_notice, |row, notice| {
+                                        row.child(
+                                            div()
+                                                .id("platinum-composer-catalog-notice")
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(notice)
+                                                .test_support(),
+                                        )
+                                    })
                                     .child(
                                         Button::new("platinum-composer-effort")
                                             .ghost()
