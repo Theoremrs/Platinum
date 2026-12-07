@@ -1937,93 +1937,134 @@ enum ApprovalOutcome {
 }
 
 /// The owner's `approval` / `permission-response` arm over a request's folded state.
+///
+/// The answer is validated before the request's state is consulted, so a malformed
+/// answer to a settled request is refused as malformed.
 fn decide_owner_approval(
     asked: &WireStoredPart,
     command: OwnerRunCommand,
 ) -> Result<ApprovalOutcome, CommandRefusal> {
     let request = &asked.payload;
-    let text = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_string);
-    let approval_id = text("approvalId").unwrap_or_else(|| asked.part_id.clone());
-    let offered: Vec<&Value> = request
+    let approval_id = payload_text(request, "approvalId").unwrap_or_else(|| asked.part_id.clone());
+    let decision = requested_decision(request, command)?;
+    if let Some(body) = already_settled(request, &approval_id, &decision)? {
+        return Ok(ApprovalOutcome::AlreadyDecided(body));
+    }
+    Ok(decided_outcome(request, approval_id, decision))
+}
+
+fn payload_text(payload: &Value, key: &str) -> Option<String> {
+    payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The decision a command asks for: one of the request's offered options, whose kind
+/// decides it, or, when the request offered none, an allow or deny word.
+fn requested_decision(
+    request: &Value,
+    command: OwnerRunCommand,
+) -> Result<OwnerDecision, CommandRefusal> {
+    let offered = request
         .get("options")
         .and_then(Value::as_array)
-        .map(|options| options.iter().collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let trimmed = |value: Option<String>| {
-        value
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let selected_option_id = if offered.is_empty() {
-        None
+    let (approved, selected_option_id) = if offered.is_empty() {
+        (approval_word(command.decision.as_deref())?, None)
     } else {
-        let option_id = trimmed(command.option_id)
-            .ok_or(CommandRefusal::Invalid("approval_option_id_required"))?;
-        if !offered.iter().any(|option| {
-            option.get("optionId").and_then(Value::as_str) == Some(option_id.as_str())
-        }) {
-            return Err(CommandRefusal::Invalid("approval_option_id_not_offered"));
-        }
-        Some(option_id)
+        let (option_id, kind) = offered_option(offered, command.option_id)?;
+        (
+            matches!(kind, Some("allow_once" | "allow_always")),
+            Some(option_id),
+        )
     };
-    let approved = match &selected_option_id {
-        Some(option_id) => offered
-            .iter()
-            .find(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id))
-            .and_then(|option| option.get("kind").and_then(Value::as_str))
-            .is_some_and(|kind| matches!(kind, "allow_once" | "allow_always")),
-        None => match command.decision.as_deref().map(str::trim) {
-            Some("allow" | "approved" | "approve") => true,
-            Some("reject" | "rejected" | "deny") => false,
-            _ => return Err(CommandRefusal::Invalid("approval_decision_invalid")),
-        },
-    };
-    let decision = OwnerDecision {
+    Ok(OwnerDecision {
         approved,
         reason: command.reason,
         selected_option_id,
-    };
+    })
+}
+
+/// The offered option a command names, trimmed, with its `kind`.
+fn offered_option(
+    offered: &[Value],
+    option_id: Option<String>,
+) -> Result<(String, Option<&str>), CommandRefusal> {
+    let option_id = option_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or(CommandRefusal::Invalid("approval_option_id_required"))?;
+    let option = offered
+        .iter()
+        .find(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id.as_str()))
+        .ok_or(CommandRefusal::Invalid("approval_option_id_not_offered"))?;
+    Ok((option_id, option.get("kind").and_then(Value::as_str)))
+}
+
+/// The owner's allow and deny words, for a request that offered no options.
+fn approval_word(decision: Option<&str>) -> Result<bool, CommandRefusal> {
+    match decision.map(str::trim) {
+        Some("allow" | "approved" | "approve") => Ok(true),
+        Some("reject" | "rejected" | "deny") => Ok(false),
+        _ => Err(CommandRefusal::Invalid("approval_decision_invalid")),
+    }
+}
+
+/// A request its owner already settled: an expired one refuses every answer, and a
+/// decided one accepts only the decision on record, reason included, and reports it
+/// instead of recording it again. `None` means the request is still open.
+fn already_settled(
+    request: &Value,
+    approval_id: &str,
+    decision: &OwnerDecision,
+) -> Result<Option<Value>, CommandRefusal> {
     match request.get("status").and_then(Value::as_str) {
-        Some("incomplete") => return Err(CommandRefusal::Conflict("approval_expired")),
+        Some("incomplete") => Err(CommandRefusal::Conflict("approval_expired")),
         Some("complete") => {
             let recorded = OwnerDecision {
                 approved: request
                     .get("approved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                reason: text("reason"),
-                selected_option_id: text("selectedOptionId"),
+                reason: payload_text(request, "reason"),
+                selected_option_id: payload_text(request, "selectedOptionId"),
             };
-            if recorded != decision {
+            if &recorded != decision {
                 return Err(CommandRefusal::Conflict("approval_already_decided"));
             }
-            return Ok(ApprovalOutcome::AlreadyDecided(json!({
+            Ok(Some(json!({
                 "approvalId": approval_id,
                 "status": "already_decided",
                 "approved": recorded.approved,
                 "selectedOptionId": recorded.selected_option_id,
-            })));
+            })))
         }
-        _ => {}
+        _ => Ok(None),
     }
-    let tool_call_id = text("toolCallId").unwrap_or_default();
-    let tool_name = text("toolName").unwrap_or_default();
+}
+
+/// A first decision on an open request: the `CHAT.APPROVAL.DECIDED` payload, with the
+/// decided part the owner folds over the request, and what the decision records.
+fn decided_outcome(
+    request: &Value,
+    approval_id: String,
+    decision: OwnerDecision,
+) -> ApprovalOutcome {
+    let tool_call_id = payload_text(request, "toolCallId").unwrap_or_default();
+    let tool_name = payload_text(request, "toolName").unwrap_or_default();
     let OwnerDecision {
         approved,
         reason,
         selected_option_id,
     } = decision;
+    let word = if approved { "allow" } else { "reject" };
     let (record_kind, value) = match &selected_option_id {
         Some(option_id) => ("option", option_id.clone()),
-        None => (
-            "decision",
-            if approved { "allow" } else { "reject" }.to_string(),
-        ),
+        None => ("decision", word.to_string()),
     };
     let payload = json!({
         "approvalId": approval_id,
         "toolCallId": tool_call_id,
-        "decision": if approved { "allow" } else { "reject" },
+        "decision": word,
         "part": {
             "type": "tool_approval",
             "partId": approval_id,
@@ -2045,11 +2086,11 @@ fn decide_owner_approval(
             "reason": reason,
         },
     });
-    Ok(ApprovalOutcome::Decided {
+    ApprovalOutcome::Decided {
         payload,
         record_kind,
         value,
-    })
+    }
 }
 
 /// Commands the owner implements that this server does not model.

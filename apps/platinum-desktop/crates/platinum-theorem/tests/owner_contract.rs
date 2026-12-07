@@ -869,6 +869,284 @@ mod local_server_fidelity {
         )));
     }
 
+    /// Seed one run holding a plain approval per id, then answer each through the
+    /// command route; ids that are not answered stay pending.
+    async fn plain_requests(fx: &Fixture, run: &str, ids: &[&str]) {
+        let (thread, _, _) = fx.thread().await;
+        fx.server
+            .seed_pending_approval(thread.as_str(), run, ids[0], "shell");
+        for id in &ids[1..] {
+            fx.server.emit_pending_decision(run, id, "shell", &[]);
+        }
+    }
+
+    fn admitted(fx: &Fixture, request: &str) -> Option<(String, String)> {
+        fx.server
+            .read_owner_state(None)
+            .admitted_approvals
+            .into_iter()
+            .find(|record| record.request_id == request)
+            .map(|record| (record.kind, record.value))
+    }
+
+    #[tokio::test]
+    async fn a_plain_approval_takes_the_owners_allow_and_deny_words() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let words = [
+            ("allow", true),
+            ("approved", true),
+            (" approve ", true),
+            ("reject", false),
+            ("rejected", false),
+            ("deny", false),
+        ];
+        let ids: Vec<String> = (0..words.len()).map(|i| format!("ap-w{i}")).collect();
+        let mut all: Vec<&str> = ids.iter().map(String::as_str).collect();
+        all.push("ap-unanswered");
+        plain_requests(&fx, "run-w", &all).await;
+        let path = "/v1/theorem/agent/stream/run-w/commands";
+
+        for bad in [json!("maybe"), json!(""), Value::Null] {
+            let (status, problem) = fx
+                .post(
+                    path,
+                    None,
+                    json!({"command": "approval", "approvalId": "ap-unanswered", "decision": bad}),
+                )
+                .await;
+            assert_eq!(
+                (status, problem["code"].as_str()),
+                (422, Some("approval_decision_invalid")),
+                "{bad}"
+            );
+        }
+        assert_eq!(admitted(&fx, "ap-unanswered"), None);
+
+        for ((word, approved), id) in words.iter().zip(&ids) {
+            let (status, event) = fx
+                .post(
+                    path,
+                    None,
+                    json!({"command": "approval", "approvalId": id, "decision": word}),
+                )
+                .await;
+            assert_eq!(status, 200, "{word}");
+            let recorded = if *approved { "allow" } else { "reject" };
+            let payload = &event["payload"];
+            assert_eq!(event["sourceEventType"], "CHAT.APPROVAL.DECIDED");
+            assert_eq!(
+                (
+                    &payload["approvalId"],
+                    &payload["toolCallId"],
+                    &payload["decision"]
+                ),
+                (&json!(id), &json!(format!("call-{id}")), &json!(recorded)),
+                "{word}"
+            );
+            assert_eq!(
+                payload["part"],
+                json!({
+                    "type": "tool_approval",
+                    "partId": id,
+                    "approvalId": id,
+                    "toolCallId": format!("call-{id}"),
+                    "toolName": "shell",
+                    "summary": "Allow shell to continue?",
+                    "risk": "provider_declared",
+                    "status": "complete",
+                    "approved": approved,
+                    "selectedOptionId": null,
+                    "reason": null,
+                }),
+                "{word}"
+            );
+            assert_eq!(
+                payload["streamPart"],
+                json!({
+                    "type": "tool-approval-response",
+                    "approvalId": id,
+                    "approved": approved,
+                    "selectedOptionId": null,
+                    "reason": null,
+                }),
+                "{word}"
+            );
+            assert_eq!(
+                admitted(&fx, id),
+                Some(("decision".into(), recorded.into())),
+                "{word}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offered_option_is_trimmed_and_its_kind_decides_the_answer() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, _, _) = fx.thread().await;
+        let options = [
+            ("allow-once", "Allow once", "allow_once"),
+            ("allow-always", "Always allow", "allow_always"),
+            ("reject-always", "Never", "reject_always"),
+            ("ask", "Ask later", "ask_later"),
+        ];
+        fx.server
+            .seed_pending_decision(thread.as_str(), "run-o", "ap-o0", "deploy", &options);
+        for id in ["ap-o1", "ap-o2", "ap-o3"] {
+            fx.server
+                .emit_pending_decision("run-o", id, "deploy", &options);
+        }
+        let path = "/v1/theorem/agent/stream/run-o/commands";
+
+        let (status, problem) = fx
+            .post(
+                path,
+                None,
+                json!({"command": "approval", "approvalId": "ap-o0", "optionId": "   "}),
+            )
+            .await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (422, Some("approval_option_id_required"))
+        );
+
+        for (id, option, approved) in [
+            ("ap-o0", " allow-always ", true),
+            ("ap-o1", "allow-once", true),
+            ("ap-o2", "reject-always", false),
+            ("ap-o3", "ask", false),
+        ] {
+            let (status, event) = fx
+                .post(
+                    path,
+                    None,
+                    json!({"command": "approval", "approvalId": id, "optionId": option, "decision": "allow"}),
+                )
+                .await;
+            assert_eq!(status, 200, "{option}");
+            let chosen = option.trim();
+            let payload = &event["payload"];
+            assert_eq!(
+                payload["decision"],
+                if approved { "allow" } else { "reject" },
+                "{option}"
+            );
+            for part in [&payload["part"], &payload["streamPart"]] {
+                assert_eq!(
+                    (&part["approved"], &part["selectedOptionId"]),
+                    (&json!(approved), &json!(chosen)),
+                    "{option}"
+                );
+            }
+            assert_eq!(
+                admitted(&fx, id),
+                Some(("option".into(), chosen.into())),
+                "{option}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_known_only_by_its_part_id_is_decided_under_that_id() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, _, _) = fx.thread().await;
+        fx.server.seed_active_run(thread.as_str(), "run-p");
+        fx.server.append_sequenced_event(
+            "run-p",
+            "CHAT.MESSAGE.PART",
+            json!({"part": {"type": "tool_approval", "partId": "perm-1", "status": "requires_action"}}),
+        );
+        let (status, event) = fx
+            .post(
+                "/v1/theorem/agent/stream/run-p/commands",
+                None,
+                json!({"command": "approval", "approvalId": "perm-1", "decision": "allow"}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let payload = &event["payload"];
+        assert_eq!(
+            (
+                &payload["approvalId"],
+                &payload["toolCallId"],
+                &payload["part"]["partId"]
+            ),
+            (&json!("perm-1"), &json!(""), &json!("perm-1"))
+        );
+        assert_eq!(payload["part"]["summary"], "Allow  to continue?");
+        assert_eq!(
+            admitted(&fx, "perm-1"),
+            Some(("decision".into(), "allow".into()))
+        );
+
+        // A completed request that records no approval reads as denied.
+        fx.server.append_sequenced_event(
+            "run-p",
+            "CHAT.MESSAGE.PART",
+            json!({"part": {"type": "tool_approval", "partId": "done-1", "status": "complete"}}),
+        );
+        let answer = |decision: &str| json!({"command": "approval", "approvalId": "done-1", "decision": decision});
+        let path = "/v1/theorem/agent/stream/run-p/commands";
+        let (status, repeated) = fx.post(path, None, answer("reject")).await;
+        assert_eq!(
+            (status, &repeated["status"], &repeated["approved"]),
+            (200, &json!("already_decided"), &json!(false))
+        );
+        let (status, problem) = fx.post(path, None, answer("allow")).await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (409, Some("approval_already_decided"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_decision_matches_only_with_the_same_answer_and_reason() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-r", &["ap-r"]).await;
+        let path = "/v1/theorem/agent/stream/run-r/commands";
+        let answer = |decision: &str, reason: Option<&str>| json!({"command": "approval", "approvalId": "ap-r", "decision": decision, "reason": reason});
+
+        let (status, event) = fx
+            .post(path, None, answer("reject", Some("too risky")))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(event["payload"]["part"]["reason"], "too risky");
+        assert_eq!(event["payload"]["streamPart"]["reason"], "too risky");
+
+        let (status, repeated) = fx.post(path, None, answer("deny", Some("too risky"))).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            repeated,
+            json!({
+                "approvalId": "ap-r",
+                "status": "already_decided",
+                "approved": false,
+                "selectedOptionId": null,
+            })
+        );
+        for (decision, reason) in [
+            ("reject", Some("changed my mind")),
+            ("reject", None),
+            ("allow", Some("too risky")),
+        ] {
+            let (status, problem) = fx.post(path, None, answer(decision, reason)).await;
+            assert_eq!(
+                (status, problem["code"].as_str()),
+                (409, Some("approval_already_decided")),
+                "{decision} {reason:?}"
+            );
+        }
+        assert_eq!(
+            fx.server
+                .read_owner_state(None)
+                .admitted_approvals
+                .iter()
+                .filter(|record| record.request_id == "ap-r")
+                .count(),
+            1,
+            "only the first decision is recorded"
+        );
+    }
+
     #[tokio::test]
     async fn an_expired_request_refuses_a_late_answer() {
         let fx = Fixture::start(LocalProviderMode::default()).await;
@@ -887,6 +1165,24 @@ mod local_server_fidelity {
             .await
             .expect_err("expired");
         assert_eq!(problem_code(late), (409, "approval_expired".into()));
+        // The answer is validated before the request's state is consulted.
+        let (status, problem) = fx
+            .post(
+                "/v1/theorem/agent/stream/run-x/commands",
+                None,
+                json!({"command": "approval", "approvalId": "ap-x", "decision": "maybe"}),
+            )
+            .await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (422, Some("approval_decision_invalid"))
+        );
+        assert!(
+            fx.server
+                .read_owner_state(None)
+                .admitted_approvals
+                .is_empty()
+        );
     }
 
     #[tokio::test]
