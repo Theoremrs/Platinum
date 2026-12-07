@@ -5957,6 +5957,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "platinum-ladybird"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "platinum-core",
+ "png",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "platinum-t3-bridge"
 version = "1.0.0"
 dependencies = [
