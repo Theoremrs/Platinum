@@ -423,6 +423,33 @@ impl MessagePart {
         self
     }
 
+    /// Keep the sequence of the owner event that recorded this decision. The owner's stored
+    /// part repeats the decision but not that sequence, so a refresh would otherwise lose
+    /// it. Only the same request with the same outcome inherits it.
+    pub fn keep_receipt(&mut self, previous: &MessagePart) {
+        let Some((
+            request,
+            RequestDeliveryState::Acknowledged {
+                outcome: seen,
+                receipt_seq: Some(seq),
+            },
+        )) = previous.request()
+        else {
+            return;
+        };
+        if self.request_id() != Some(request) {
+            return;
+        }
+        if let Some(RequestDeliveryState::Acknowledged {
+            outcome,
+            receipt_seq: receipt @ None,
+        }) = self.delivery_mut()
+            && outcome == seen
+        {
+            *receipt = Some(*seq);
+        }
+    }
+
     /// Return the effective delivery state for interactive `Question` / `Approval` parts,
     /// upgrading legacy pre-Pass-4 answered/decided JSON payloads cleanly.
     pub fn effective_delivery(&self) -> Option<RequestDeliveryState> {
@@ -1002,13 +1029,28 @@ impl ThreadCatalog {
     /// in-flight message stays: the owner's thread view names the live run but carries
     /// none of its parts, which only the run's events deliver.
     fn replace_thread(&mut self, mut thread: ThreadRecord) {
-        if let Some(run_id) = &thread.active_run_id
-            && let Some(previous) = self.threads.get(&thread.key)
-            && previous.active_run_id.as_ref() == Some(run_id)
-            && let Some(in_flight) = previous.in_flight_message(run_id)
-            && thread.in_flight_message(run_id).is_none()
-        {
-            thread.messages.push(in_flight.clone());
+        if let Some(previous) = self.threads.get(&thread.key) {
+            if let Some(run_id) = &thread.active_run_id
+                && previous.active_run_id.as_ref() == Some(run_id)
+                && let Some(in_flight) = previous.in_flight_message(run_id)
+                && thread.in_flight_message(run_id).is_none()
+            {
+                thread.messages.push(in_flight.clone());
+            }
+            let shown: Vec<&MessagePart> = previous
+                .messages
+                .iter()
+                .flat_map(|message| &message.parts)
+                .filter(|part| part.request_id().is_some())
+                .collect();
+            for part in thread.messages.iter_mut().flat_map(|m| m.parts.iter_mut()) {
+                if let Some(previous_part) = shown
+                    .iter()
+                    .find(|shown| shown.request_id() == part.request_id())
+                {
+                    part.keep_receipt(previous_part);
+                }
+            }
         }
         self.threads.insert(thread.key.clone(), thread);
     }
@@ -1616,5 +1658,51 @@ mod tests {
         // Once the run has ended, the owner's persisted messages are the whole story.
         catalog.upsert_thread(live(Vec::new(), None));
         assert!(catalog.thread(&key).expect("thread").messages.is_empty());
+    }
+
+    #[test]
+    fn a_refreshed_thread_keeps_the_receipt_of_a_decision_the_owner_recorded() {
+        let env = EnvironmentId::new("local");
+        let project = ProjectId::new("proj-1");
+        let with_question = |delivery: RequestDeliveryState| {
+            let mut thread =
+                ThreadRecord::new(env.clone(), project.clone(), ThreadId::new("t1"), "decided");
+            thread.messages = vec![ThreadMessage::new(
+                MessageId::new("msg-a"),
+                MessageRole::Assistant,
+                Some(RunId::new("run-live")),
+                None,
+                1,
+                vec![option_question(delivery)],
+            )];
+            thread
+        };
+        let acknowledged = |receipt_seq| RequestDeliveryState::Acknowledged {
+            outcome: "Allow once".into(),
+            receipt_seq,
+        };
+        let delivery = |catalog: &ThreadCatalog| {
+            let key = with_question(RequestDeliveryState::Pending).key;
+            catalog.thread(&key).expect("thread").messages[0].parts[0].effective_delivery()
+        };
+
+        let mut catalog = ThreadCatalog::new();
+        catalog.upsert_thread(with_question(acknowledged(Some(7))));
+        // The owner's stored part records the decision but not the event that recorded it.
+        catalog.upsert_thread(with_question(acknowledged(None)));
+        assert_eq!(delivery(&catalog), Some(acknowledged(Some(7))));
+
+        // A different outcome is a different decision: no receipt carries over to it.
+        catalog.upsert_thread(with_question(RequestDeliveryState::Acknowledged {
+            outcome: "Deny".into(),
+            receipt_seq: None,
+        }));
+        assert_eq!(
+            delivery(&catalog),
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: "Deny".into(),
+                receipt_seq: None
+            })
+        );
     }
 }

@@ -3916,3 +3916,167 @@ fn pass4_at_23_independent_t3_replay_and_mounted_platinum_differential(cx: &mut 
 
     server.shutdown();
 }
+
+/// Where a decision request sits in a thread's transcript, as `(message, part)` indices.
+fn decision_position(
+    ctrl: &DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    request: &RequestId,
+) -> Option<(usize, usize, Option<RequestDeliveryState>)> {
+    let thread = ctrl.catalog.thread(key)?;
+    thread.messages.iter().enumerate().find_map(|(m, msg)| {
+        msg.parts.iter().enumerate().find_map(|(p, part)| {
+            (part.request_id() == Some(request)).then(|| (m, p, part.effective_delivery()))
+        })
+    })
+}
+
+/// R2: a decision the owner asks while the run's stream is open appears without a reload,
+/// is answered through the rendered control, the same run resumes, and a refresh keeps the
+/// owner's receipt. An event that renders nothing sits between the visible ones.
+#[gpui_kit::test]
+fn pass4_r2_live_decision_arrives_on_the_open_stream_and_survives_refresh(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (window, _view, controller) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "live-token",
+        LocalProviderMode::HeldActiveRun {
+            partial_text: "Checking ".into(),
+        },
+    );
+    let env_id = EnvironmentId::new("local");
+    let key = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env_id.clone(),
+                "Owner Server",
+                server.base_url(),
+                Some("live-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("Live Proj", cx).expect("project");
+            let key = ctrl
+                .create_thread(Some("Live Thread".into()), cx)
+                .expect("thread");
+            ctrl.send_prompt_async(key.clone(), Some("Deploy the build".into()), cx)
+                .expect("send");
+            key
+        })
+    });
+
+    // The held run streams its first text over the open connection.
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            let ctrl = controller.read(cx);
+            ctrl.connections.active_run(&key).is_some()
+                && ctrl.catalog.thread(&key).is_some_and(|t| {
+                    t.messages
+                        .iter()
+                        .any(|m| m.role == MessageRole::Assistant && message_text(m) == "Checking ")
+                })
+        })
+    });
+    let run_id = cx.update(|cx| {
+        controller
+            .read(cx)
+            .connections
+            .active_run(&key)
+            .expect("attached run")
+            .run_id
+            .clone()
+    });
+
+    // An event that renders nothing, then the owner asks while the stream stays open.
+    server.append_sequenced_event(run_id.as_str(), "CHAT.GRAPH.RECEIPTED", json!({}));
+    server.emit_pending_decision(
+        run_id.as_str(),
+        "req-live",
+        "deploy",
+        &[
+            ("ship", "Ship it", "allow_once"),
+            ("wait", "Wait", "reject_once"),
+        ],
+    );
+    let request = RequestId::new("req-live");
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| decision_position(controller.read(cx), &key, &request).is_some())
+    });
+    let (msg_ix, part_ix, delivery) =
+        cx.update(|cx| decision_position(controller.read(cx), &key, &request).expect("asked"));
+    assert_eq!(delivery, Some(RequestDeliveryState::Pending));
+
+    // The rendered control answers it; nothing reloaded the thread in between.
+    let option_id = gpui_kit::SharedString::from(format!("q-opt-{msg_ix}-{part_ix}-0"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(option_id.clone()).is_some(),
+            "the live request must render its options without a reload"
+        );
+        window.click(option_id.clone(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            matches!(
+                decision_position(controller.read(cx), &key, &request),
+                Some((
+                    _,
+                    _,
+                    Some(RequestDeliveryState::Acknowledged {
+                        receipt_seq: Some(_),
+                        ..
+                    })
+                ))
+            )
+        })
+    });
+    let receipt = cx.update(|cx| {
+        decision_position(controller.read(cx), &key, &request)
+            .and_then(|(_, _, delivery)| delivery)
+            .expect("acknowledged")
+    });
+
+    // The same run resumes and settles.
+    server.advance_held_run(run_id.as_str(), &["and shipped."], true);
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            let ctrl = controller.read(cx);
+            ctrl.connections.active_run(&key).is_none()
+                && ctrl.catalog.thread(&key).is_some_and(|t| {
+                    t.run_phase.is_settled()
+                        && t.messages.iter().any(|m| {
+                            m.role == MessageRole::Assistant
+                                && message_text(m) == "Checking and shipped."
+                        })
+                })
+        })
+    });
+    let owner = server.read_owner_state(Some(key.thread_id.as_str()));
+    assert_eq!(owner.admitted_approvals.len(), 1);
+    assert_eq!(owner.admitted_approvals[0].run_id, run_id.as_str());
+    assert_eq!(owner.admitted_approvals[0].value, "ship");
+
+    // A refresh from the owner keeps the decision and its receipt.
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env_id.clone(),
+                "Owner Server",
+                server.base_url(),
+                Some("live-token".into()),
+                cx,
+            )
+            .expect("refresh");
+        });
+    });
+    let refreshed = cx.update(|cx| {
+        decision_position(controller.read(cx), &key, &request).and_then(|(_, _, delivery)| delivery)
+    });
+    assert_eq!(refreshed, Some(receipt));
+    server.shutdown();
+}
