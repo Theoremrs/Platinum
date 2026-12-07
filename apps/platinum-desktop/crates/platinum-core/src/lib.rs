@@ -6,9 +6,11 @@
 //! migration, and the explicit Layer 1 parity ledger.
 
 pub mod appearance;
+pub mod browser;
 pub mod connections;
 pub mod drafts;
 pub mod file_context;
+pub mod identity;
 pub mod ids;
 pub mod keybindings;
 pub mod migration;
@@ -18,4 +20,6 @@ pub mod panels;
 pub mod parity;
 pub mod settings;
 pub mod stream;
+pub mod theo_presence;
 pub mod topology;
+pub mod xanadu;

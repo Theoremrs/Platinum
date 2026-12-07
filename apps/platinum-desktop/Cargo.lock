@@ -5928,6 +5928,7 @@ dependencies = [
 name = "platinum-core"
 version = "1.0.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
