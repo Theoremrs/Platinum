@@ -793,12 +793,7 @@ impl DesktopController {
             label.clone(),
             base_url.clone(),
         ));
-        let gen_entry = self
-            .connect_request_gens
-            .entry(environment_id.clone())
-            .or_insert(0);
-        *gen_entry += 1;
-        let expected_gen = *gen_entry;
+        let expected_gen = self.next_connect_generation(&environment_id);
         self.connecting_environments.insert(environment_id.clone());
         cx.notify();
 
@@ -882,6 +877,17 @@ impl DesktopController {
             });
         });
         self._active_stream_tasks.push(task);
+    }
+
+    /// Supersede any connect in flight for `environment_id`: when its bootstrap returns,
+    /// the generation no longer matches and the result is dropped.
+    fn next_connect_generation(&mut self, environment_id: &EnvironmentId) -> u64 {
+        let generation = self
+            .connect_request_gens
+            .entry(environment_id.clone())
+            .or_insert(0);
+        *generation += 1;
+        *generation
     }
 
     /// Normal app launch workspace recovery (`F09`, `P4-AT-18`, `P4-AT-19`):
@@ -2738,39 +2744,39 @@ impl DesktopController {
                 }
             }
             Ok(AuthFlowEvent::Completed { label, session }) => {
-                // Scope isolation (`P3-AT-08`): always store under the session's OWN environment_id;
-                // never clobber a different active environment or switch the user away if they moved to B.
+                // Only the attempt the user is waiting on may sign them in; a completion
+                // from a cancelled or superseded attempt is dropped (`P3-AT-08`).
+                if self.active_auth_attempt.as_ref()
+                    != Some(&(session.environment_id.clone(), session.attempt_id.clone()))
+                {
+                    return;
+                }
+                self.active_auth_attempt = None;
+                self.active_auth_cancel = None;
+                // Scope isolation (`P3-AT-08`): the session is stored under its own environment.
                 let env_id = session.environment_id.clone();
-                let acct_id = session.account_id.clone();
+                let account_id = session.account_id.clone();
                 let tenant = session.tenant.clone();
                 let origin = session.origin.clone();
                 let token = session.access_token.clone();
-                let attempt_matches = self.active_auth_attempt.as_ref()
-                    == Some(&(env_id.clone(), session.attempt_id.clone()));
-
-                let prev_active_env = self.active_environment.clone();
                 self.authenticated_sessions.insert(env_id.clone(), session);
                 let _ = self.onboarding.choose_theorem(env_id.as_str(), &origin);
                 let _ = self.onboarding.mark_provider_ready();
-                let _ = self.connect_environment(env_id.clone(), label, origin, Some(token), cx);
-                // If the user already switched to a different environment B while A was authenticating,
-                // keep B selected and leave A cleanly authenticated in its own slot!
-                if let Some(prev) = prev_active_env
-                    && prev != env_id
-                    && self.environments.contains_key(&prev)
-                {
-                    self.active_environment = Some(prev.clone());
-                    self.supervisor.select(&prev);
-                }
-                if attempt_matches {
-                    self.active_auth_attempt = None;
-                    self.active_auth_cancel = None;
-                    self.auth_state = AuthFlowState::Completed {
-                        environment_id: env_id,
-                        account_id: acct_id,
-                        tenant,
-                    };
-                }
+                // The bootstrap runs off the UI thread (R5). It selects this environment only
+                // when none is active, so a user who moved elsewhere meanwhile stays there.
+                self.connect_environment_async(
+                    env_id.clone(),
+                    label,
+                    origin,
+                    Some(token),
+                    false,
+                    cx,
+                );
+                self.auth_state = AuthFlowState::Completed {
+                    environment_id: env_id,
+                    account_id,
+                    tenant,
+                };
                 cx.notify();
             }
             Err((env_id, attempt_id, err)) => {
@@ -2803,6 +2809,8 @@ impl DesktopController {
     ) {
         let _ = self.auth_client.revoke_session_token(env_id, account_id);
         self.authenticated_sessions.remove(env_id);
+        // A bootstrap still in flight for this environment belongs to the revoked session.
+        self.next_connect_generation(env_id);
         self.notifications.clear_account(account_id);
         if let Some(env) = self.environments.get_mut(env_id) {
             env.available_accounts.retain(|a| a != account_id);

@@ -4370,3 +4370,155 @@ fn an_edited_shortcut_stops_answering_at_its_old_chord(cx: &mut TestAppContext) 
         "GPUI Kit's text-input Enter survives every rebind, bound once"
     );
 }
+
+/// Start a device sign-in to `env` on `server` (auto-approving, slow bootstrap) and
+/// pump until the sign-in itself reports completion. Returns the signed-in account.
+fn complete_slow_sign_in(
+    cx: &mut TestAppContext,
+    ctrl: &Entity<DesktopController>,
+    env: &EnvironmentId,
+    server: &LocalTheoremServer,
+) -> platinum_core::ids::AccountId {
+    use platinum_theorem::auth::AuthFlowState;
+    use platinum_theorem::local_server::LocalDeviceAuthMode;
+
+    server.update_faults(|f| {
+        f.device_auth_mode = LocalDeviceAuthMode::ApproveAfterPolls(0);
+        f.global_delay_ms = Some(700);
+    });
+    let base_url = server.base_url();
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.start_device_auth_flow(env.clone(), "Slow", base_url, cx)
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| matches!(ctrl.read(cx).auth_state, AuthFlowState::Completed { .. }))
+    });
+    cx.update(|cx| match &ctrl.read(cx).auth_state {
+        AuthFlowState::Completed { account_id, .. } => account_id.clone(),
+        other => panic!("sign-in did not complete: {other:?}"),
+    })
+}
+
+/// Pass 4 R5: a production sign-in completes through the async connect path. While
+/// the newly signed-in environment bootstraps, the UI keeps taking keystrokes and a
+/// resize, and the user stays on the environment and thread they were using.
+#[gpui_kit::test]
+fn pass4_r5_a_slow_sign_in_completion_never_holds_the_ui(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (win, view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut home = start_local_server(
+        &rt,
+        "home-token",
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+    let mut slow = start_local_server(
+        &rt,
+        "slow-token",
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+    let home_env = EnvironmentId::new("home");
+    let home_key = cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.connect_environment(
+                home_env.clone(),
+                "Home",
+                home.base_url(),
+                Some("home-token".into()),
+                cx,
+            )
+            .expect("connect home");
+            c.create_project("Home Proj", cx).expect("project");
+            c.create_thread(Some("Home".into()), cx).expect("thread")
+        })
+    });
+
+    let slow_env = EnvironmentId::new("slow");
+    complete_slow_sign_in(cx, &ctrl, &slow_env, &slow);
+    assert!(
+        cx.update(|cx| ctrl.read(cx).connecting_environments.contains(&slow_env)),
+        "the sign-in completion returned before its bootstrap did"
+    );
+
+    cx.update_window(win, |_, window, cx| {
+        let composer = view.read(cx).composer(cx);
+        let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.input("typed during sign-in", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_window_resize(win, size(px(900.0), px(640.0)));
+    cx.update_window(win, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update(|cx| {
+        let c = ctrl.read(cx);
+        assert!(
+            c.connecting_environments.contains(&slow_env),
+            "typing and resizing happened while the bootstrap was still in flight"
+        );
+        assert_eq!(
+            c.drafts.draft(&home_key).map(|d| d.text.as_str()),
+            Some("typed during sign-in")
+        );
+    });
+
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            let c = ctrl.read(cx);
+            c.environments.contains_key(&slow_env) && !c.connecting_environments.contains(&slow_env)
+        })
+    });
+    cx.update(|cx| {
+        let c = ctrl.read(cx);
+        assert_eq!(
+            c.active_environment.as_ref(),
+            Some(&home_env),
+            "signing in elsewhere never switches the user away"
+        );
+        assert_eq!(c.active_thread.as_ref(), Some(&home_key));
+        assert_eq!(
+            c.drafts.draft(&home_key).map(|d| d.text.as_str()),
+            Some("typed during sign-in")
+        );
+    });
+    home.shutdown();
+    slow.shutdown();
+}
+
+/// Pass 4 R5 account fence: a session revoked while its environment is still
+/// bootstrapping is never installed when the bootstrap returns.
+#[gpui_kit::test]
+fn pass4_r5_a_session_revoked_during_its_bootstrap_is_not_installed(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut slow = start_local_server(
+        &rt,
+        "slow-token",
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+    let slow_env = EnvironmentId::new("slow");
+    let account = complete_slow_sign_in(cx, &ctrl, &slow_env, &slow);
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.revoke_account_session(&slow_env, &account, cx)
+        })
+    });
+
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| !ctrl.read(cx).connecting_environments.contains(&slow_env))
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let c = ctrl.read(cx);
+        assert!(
+            !c.environments.contains_key(&slow_env),
+            "the revoked account's bootstrap was dropped"
+        );
+        assert_eq!(c.active_environment, None);
+    });
+    slow.shutdown();
+}
