@@ -1174,6 +1174,26 @@ pub struct PaintSurface {
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
 }
 
+/// THEOREM PATCH: mirrors gpui-pre's `SurfaceRowOrder`, so that cbindgen gives
+/// the shaders its values. Keep the two identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub enum SurfaceRowOrder {
+    #[default]
+    TopDown = 0,
+    BottomUp = 1,
+}
+
+/// THEOREM PATCH: mirrors gpui-pre's `SurfaceAlpha` for cbindgen. Keep the two identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub enum SurfaceAlpha {
+    #[default]
+    Opaque = 0,
+    Premultiplied = 1,
+    Straight = 2,
+}
+
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)

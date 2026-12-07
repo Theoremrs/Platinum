@@ -11,7 +11,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    any::Any, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    sync::Arc, time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -1172,7 +1173,56 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    // THEOREM PATCH: the rounded corners from the surface element's style, how
+    // its producer laid out the buffer, and the value that tells the producer
+    // when the buffer may be reused.
+    pub corner_radii: Corners<ScaledPixels>,
+    pub metadata: SurfaceMetadata,
+    pub release: Option<SurfaceRelease>,
 }
+
+/// THEOREM PATCH: the order of a surface buffer's rows in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub enum SurfaceRowOrder {
+    /// The first row in memory is the top of the image: CoreVideo's and Metal's order.
+    #[default]
+    TopDown = 0,
+    /// The first row in memory is the bottom of the image: OpenGL's order.
+    BottomUp = 1,
+}
+
+/// THEOREM PATCH: what a surface buffer's alpha channel means. A buffer
+/// without one, such as a YCbCr buffer, is drawn opaque whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub enum SurfaceAlpha {
+    /// The alpha channel is ignored and every pixel is opaque.
+    #[default]
+    Opaque = 0,
+    /// The color channels are already multiplied by alpha.
+    Premultiplied = 1,
+    /// The color channels are not multiplied by alpha.
+    Straight = 2,
+}
+
+/// THEOREM PATCH: how a surface's producer laid out its buffer. Nothing is
+/// inferred: a producer that writes OpenGL's row order, or premultiplied
+/// colors, says so here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SurfaceMetadata {
+    /// The order of the buffer's rows in memory.
+    pub row_order: SurfaceRowOrder,
+    /// What the buffer's alpha channel means.
+    pub alpha: SurfaceAlpha,
+}
+
+/// THEOREM PATCH: a value a surface's producer hands over with its buffer.
+/// The scene that paints the surface holds a clone, and the renderer holds
+/// one until the GPU has finished reading the frame it drew, so the producer
+/// may reuse the buffer once the last clone is dropped. Receiving the next
+/// frame, or dropping the producer's own handle, is not that signal.
+pub type SurfaceRelease = Arc<dyn Any + Send + Sync>;
 
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {

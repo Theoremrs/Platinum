@@ -919,15 +919,39 @@ fragment float4 path_tile_fragment(
   return float4(color.rgb, color.a * coverage);
 }
 
+// THEOREM PATCH: a surface's bounds, corner radii and alpha mode reach its
+// fragments, where `surface_coverage` rounds it off.
 struct SurfaceVertexOutput {
   float4 position [[position]];
   float2 texture_position;
+  float4 bounds [[flat]];
+  float4 corner_radii [[flat]];
+  uint alpha [[flat]];
 };
 
 struct SurfaceFragmentInput {
   float4 position [[position]];
   float2 texture_position;
+  float4 bounds [[flat]];
+  float4 corner_radii [[flat]];
+  uint alpha [[flat]];
 };
+
+// THEOREM PATCH: how much of a fragment lies inside the surface's rounded
+// corners, antialiased as a quad's edge is.
+float surface_coverage(SurfaceFragmentInput input) {
+  Bounds_ScaledPixels bounds;
+  bounds.origin.x = input.bounds.x;
+  bounds.origin.y = input.bounds.y;
+  bounds.size.width = input.bounds.z;
+  bounds.size.height = input.bounds.w;
+  Corners_ScaledPixels corner_radii;
+  corner_radii.top_left = input.corner_radii.x;
+  corner_radii.top_right = input.corner_radii.y;
+  corner_radii.bottom_right = input.corner_radii.z;
+  corner_radii.bottom_left = input.corner_radii.w;
+  return saturate(0.5 - quad_sdf(input.position.xy, bounds, corner_radii));
+}
 
 vertex SurfaceVertexOutput surface_vertex(
     uint vertex_id [[vertex_id]], uint surface_id [[instance_id]],
@@ -945,9 +969,18 @@ vertex SurfaceVertexOutput surface_vertex(
   // We are going to copy the whole texture, so the texture position corresponds
   // to the vertex's position within the unclipped surface bounds.
   float2 texture_position = clipped.unit_vertex;
+  // THEOREM PATCH: a producer that writes the bottom row first is sampled flipped.
+  if (surface.row_order == SurfaceRowOrder_BottomUp) {
+    texture_position.y = 1.0 - texture_position.y;
+  }
   return SurfaceVertexOutput{
       device_position,
-      texture_position};
+      texture_position,
+      float4(surface.bounds.origin.x, surface.bounds.origin.y,
+             surface.bounds.size.width, surface.bounds.size.height),
+      float4(surface.corner_radii.top_left, surface.corner_radii.top_right,
+             surface.corner_radii.bottom_right, surface.corner_radii.bottom_left),
+      surface.alpha};
 }
 
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
@@ -965,7 +998,24 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
-  return ycbcrToRGBTransform * ycbcr;
+  float4 color = ycbcrToRGBTransform * ycbcr;
+  return float4(color.rgb, color.a * surface_coverage(input));
+}
+
+// THEOREM PATCH: a BGRA surface, read as its producer's metadata says. The
+// surface pipeline blends straight alpha, so premultiplied colors are divided
+// back out, and an opaque buffer's alpha channel is ignored.
+fragment float4 surface_bgra_fragment(SurfaceFragmentInput input [[stage_in]],
+                                      texture2d<float> bgra_texture
+                                      [[texture(SurfaceInputIndex_YTexture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  float4 color = bgra_texture.sample(texture_sampler, input.texture_position);
+  if (input.alpha == SurfaceAlpha_Opaque) {
+    color.a = 1.0;
+  } else if (input.alpha == SurfaceAlpha_Premultiplied) {
+    color.rgb = color.a > 0.0 ? color.rgb / color.a : float3(0.0);
+  }
+  return float4(color.rgb, color.a * surface_coverage(input));
 }
 
 struct NativeViewVertexOutput {
