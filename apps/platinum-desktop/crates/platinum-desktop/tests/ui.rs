@@ -2866,6 +2866,73 @@ fn light_dark_and_match_system_keep_the_chosen_themes_design(cx: &mut TestAppCon
     });
 }
 
+/// A sidebar thread row grows with its content: at every density, with large text and the
+/// environment line shown (more than one environment), both lines sit inside the row and keep
+/// the density's vertical inset.
+#[gpui_kit::test]
+fn sidebar_rows_fit_two_lines_of_large_text_at_every_density(cx: &mut TestAppContext) {
+    use platinum_core::appearance::DensityTier;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+    let thread = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            for (id, label) in [("home", "Home Theorem"), ("local", "Local Theorem")] {
+                ctrl.connect_environment(
+                    EnvironmentId::new(id),
+                    label,
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap");
+            }
+            ctrl.create_thread(Some("Row fit".to_string()), cx)
+                .expect("thread")
+        })
+    });
+    let row = format!(
+        "thread-item-{}-{}",
+        thread.environment_id.as_str(),
+        thread.thread_id.as_str()
+    );
+
+    let tiers = [
+        DensityTier::Compact,
+        DensityTier::Standard,
+        DensityTier::Comfortable,
+    ];
+    for (tier, font_size) in tiers
+        .into_iter()
+        .flat_map(|tier| [14.0, 20.0, 24.0].map(|size| (tier, size)))
+    {
+        cx.update_window(win, |_, window, cx| {
+            ctrl.update(cx, |ctrl, cx| {
+                ctrl.set_density(tier, Some(window), cx).expect("density");
+                ctrl.set_font_size(font_size, Some(window), cx)
+                    .expect("font size");
+            });
+            window.render_frame(cx);
+            let inset = px(ctrl.read(cx).appearance.resolved_density().row_inset_y_px - 0.5);
+            let row_bounds = window.find(row.clone()).bounds();
+            let scoped = window.within(row.clone());
+            for line in ["thread-row-title", "thread-row-environment"] {
+                let line_bounds = scoped.find(line).bounds();
+                assert!(
+                    line_bounds.top() >= row_bounds.top() + inset
+                        && line_bounds.bottom() <= row_bounds.bottom() - inset,
+                    "{tier:?} {font_size}px: {line} {line_bounds:?} must sit inside the row \
+                     {row_bounds:?}, inset by the density's {inset:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+    server.shutdown();
+}
+
 /// More than four attachments collapse to three and a summary. The summary is a disclosure
 /// the keyboard can open, so every attachment can still be read and removed.
 #[gpui_kit::test]
@@ -3079,7 +3146,17 @@ fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
                 "changing density must not alter font_size_px"
             );
             let snap = window.find(row_id.clone());
-            measured_heights.push(f32::from(snap.bounds().size.height));
+            let height = f32::from(snap.bounds().size.height);
+            let minimum = controller
+                .read(cx)
+                .appearance
+                .resolved_density()
+                .row_height_px;
+            assert!(
+                height >= minimum,
+                "{tier:?}: a one-line row is at least the tier's row height {minimum}, got {height}"
+            );
+            measured_heights.push(height);
         })
         .unwrap();
     }

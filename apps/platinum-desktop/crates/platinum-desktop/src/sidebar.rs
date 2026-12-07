@@ -1,3 +1,4 @@
+use gpui_kit::TestSupportExt as _;
 use std::collections::BTreeMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -507,8 +508,12 @@ fn render_thread_row(
         thread.key.thread_id.as_str()
     )))
     .w_full()
-    .h(px(d.row_height_px))
+    // A minimum, not a fixed height: larger text and the environment line grow the row,
+    // like every other density-scaled row.
+    .h_auto()
+    .min_h(px(d.row_height_px))
     .px(px(d.row_inset_x_px))
+    .py(px(d.row_inset_y_px))
     .rounded(px(d.radius_sm_px))
     .justify_start()
     .when(is_active, |b| b.secondary())
@@ -542,19 +547,23 @@ fn render_thread_row(
                             })
                             .child(
                                 div()
+                                    .id("thread-row-title")
                                     .text_xs()
                                     .when(is_active, |d| d.font_medium())
                                     .truncate()
-                                    .child(thread.title.clone()),
+                                    .child(thread.title.clone())
+                                    .test_support(),
                             ),
                     )
                     .when(show_env_meta, |col| {
                         col.child(
                             div()
+                                .id("thread-row-environment")
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(env_name),
+                                .child(env_name)
+                                .test_support(),
                         )
                     }),
             )
