@@ -1730,44 +1730,8 @@ impl DesktopController {
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<TurnAdmission> {
-        if let Some(draft) = self.drafts.draft(target)
-            && draft.ime_preedit.is_some()
-        {
-            return Err(anyhow!(
-                "cannot send while IME composition preedit is active"
-            ));
-        }
-        let text = match explicit_text {
-            Some(t) => t,
-            None => self
-                .drafts
-                .draft(target)
-                .map(|d| d.text.clone())
-                .unwrap_or_default(),
-        };
-        if text.trim().is_empty() {
-            return Err(anyhow!("message cannot be empty"));
-        }
-        let thread = self
-            .catalog
-            .thread(target)
-            .cloned()
-            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
-        if !thread.accepts_new_sends() {
-            return Err(self.refuse_send(
-                anyhow!("Thread is archived. Restore it before sending new messages."),
-                cx,
-            ));
-        }
-        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
-            return Err(self.refuse_send(anyhow!(reason), cx));
-        }
-        let Some(branch_id) = thread.selected_branch_id.clone() else {
-            return Err(self.refuse_send(
-                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
-                cx,
-            ));
-        };
+        let text = self.prompt_text(target, explicit_text)?;
+        let (thread, branch_id) = self.sendable_thread(target, cx)?;
         let env = self
             .environments
             .get(&target.environment_id)
@@ -1803,6 +1767,58 @@ impl DesktopController {
             .record_pending_send(admission.clone())
             .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
         Ok(admission)
+    }
+
+    /// The text a send carries: the explicit text, or else the thread's draft. A draft still
+    /// composing (IME preedit) cannot be sent, and neither can blank text.
+    fn prompt_text(
+        &self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+    ) -> Result<String> {
+        let draft = self.drafts.draft(target);
+        if draft.is_some_and(|draft| draft.ime_preedit.is_some()) {
+            return Err(anyhow!(
+                "cannot send while IME composition preedit is active"
+            ));
+        }
+        let text = explicit_text
+            .unwrap_or_else(|| draft.map(|draft| draft.text.clone()).unwrap_or_default());
+        if text.trim().is_empty() {
+            return Err(anyhow!("message cannot be empty"));
+        }
+        Ok(text)
+    }
+
+    /// The thread a send goes to and the branch it extends. A missing thread refuses the
+    /// send; an archived or unauthorized thread, or one with no branch from its owner yet,
+    /// refuses it and says why.
+    fn sendable_thread(
+        &mut self,
+        target: &ScopedThreadKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(ThreadRecord, String)> {
+        let thread = self
+            .catalog
+            .thread(target)
+            .cloned()
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread.accepts_new_sends() {
+            return Err(self.refuse_send(
+                anyhow!("Thread is archived. Restore it before sending new messages."),
+                cx,
+            ));
+        }
+        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
+            return Err(self.refuse_send(anyhow!(reason), cx));
+        }
+        let Some(branch_id) = thread.selected_branch_id.clone() else {
+            return Err(self.refuse_send(
+                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
+                cx,
+            ));
+        };
+        Ok((thread, branch_id))
     }
 
     /// The thread's admitted turn was refused: drop its record (see [`Self::pending_send_resolved`]).

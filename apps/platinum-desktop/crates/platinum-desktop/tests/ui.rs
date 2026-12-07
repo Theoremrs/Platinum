@@ -5355,6 +5355,205 @@ fn pass4_r6_a_turn_that_cannot_be_recorded_is_not_sent(cx: &mut TestAppContext) 
     server.shutdown();
 }
 
+/// A send is checked before it is recorded: a draft mid-composition or without text, a
+/// thread that does not exist, has no branch or cannot be authorized, an environment that
+/// is not connected and file context that no longer resolves are all refused, and none of
+/// them reaches the owner. Refusals caused by the thread or its owner are also shown in
+/// the workbench; a send with no explicit text takes the composer's draft.
+#[gpui_kit::test]
+fn a_send_is_refused_until_its_draft_thread_and_environment_can_take_it(cx: &mut TestAppContext) {
+    use platinum_core::file_context::{FileContextMode, FileRootDomain};
+    use platinum_core::ids::{ScopedThreadKey, ThreadId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let notes = tmp.path().join("notes");
+    std::fs::create_dir_all(&notes).expect("notes dir");
+    std::fs::write(notes.join("spec.md"), "# Spec\n").expect("write spec");
+    let (_win, _view, ctrl) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "refusal-token",
+        LocalProviderMode::FixedReply("Sent.".into()),
+    );
+    let env = EnvironmentId::new("local");
+    let (key, notes_root) = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env.clone(),
+                "Refusals",
+                server.base_url(),
+                Some("refusal-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Refusals".into()), cx)
+                .expect("thread");
+            let root = ctrl.admit_file_root(
+                env.clone(),
+                FileRootDomain::PersonalFolder,
+                "Notes",
+                notes.clone(),
+                false,
+                cx,
+            );
+            (key, root)
+        })
+    });
+    // Each send starts with no notice, and reports what it returned and what it showed.
+    let send = |cx: &mut TestAppContext, key: &ScopedThreadKey, text: Option<&str>| {
+        cx.update(|cx| {
+            ctrl.update(cx, |ctrl, cx| {
+                ctrl.last_error = None;
+                let refused = ctrl
+                    .send_prompt_async(key.clone(), text.map(str::to_string), cx)
+                    .err()
+                    .map(|err| err.to_string());
+                (refused, ctrl.last_error.clone())
+            })
+        })
+    };
+
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.begin_ime(&key, "にほん")));
+    assert_eq!(
+        send(cx, &key, Some("typed")),
+        (
+            Some("cannot send while IME composition preedit is active".into()),
+            None
+        )
+    );
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.cancel_ime(&key)));
+
+    let empty = (Some("message cannot be empty".to_string()), None);
+    assert_eq!(send(cx, &key, Some("  \n")), empty);
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.set_text(&key, "   ")));
+    assert_eq!(send(cx, &key, None), empty, "a blank draft is empty too");
+
+    let missing = ScopedThreadKey::new(env.clone(), ThreadId::new("no-such-thread"));
+    let (refused, shown) = send(cx, &missing, Some("hello"));
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|err| err.starts_with("thread `") && err.ends_with("` not found")),
+        "{refused:?}"
+    );
+    assert_eq!(shown, None);
+
+    let archived = "Thread is archived. Restore it before sending new messages.";
+    cx.update(|cx| ctrl.update(cx, |ctrl, cx| ctrl.set_thread_archived(&key, true, cx)))
+        .expect("archive");
+    assert_eq!(
+        send(cx, &key, Some("hello")),
+        (Some(archived.into()), Some(archived.into()))
+    );
+    cx.update(|cx| ctrl.update(cx, |ctrl, cx| ctrl.set_thread_archived(&key, false, cx)))
+        .expect("restore");
+
+    let branch = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            thread.selected_branch_id.take().expect("owner branch")
+        })
+    });
+    let no_branch = "This thread has no branch from its owner yet. Refresh it, then send.";
+    assert_eq!(
+        send(cx, &key, Some("hello")),
+        (Some(no_branch.into()), Some(no_branch.into()))
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.catalog
+                .thread_mut(&key)
+                .expect("thread")
+                .selected_branch_id = Some(branch);
+        })
+    });
+
+    let entry = cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.environments.remove(&env)));
+    assert_eq!(
+        send(cx, &key, Some("hello")),
+        (Some("environment `local` not connected".into()), None)
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.environments
+                .insert(env.clone(), entry.expect("connected environment"));
+        })
+    });
+
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.select_thread(key.clone(), cx);
+            ctrl.attach_file_to_active_thread(
+                &notes_root,
+                "spec.md",
+                FileContextMode::LiveReference,
+                None,
+                cx,
+            )
+            .expect("attach live spec");
+        })
+    });
+    std::fs::remove_file(notes.join("spec.md")).expect("remove spec");
+    let (refused, shown) = send(cx, &key, Some("with context"));
+    assert!(refused.is_some(), "context that no longer resolves refuses");
+    assert_eq!(shown, refused, "the context refusal is shown");
+    assert!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages
+            .is_empty(),
+        "no refused send reached the owner"
+    );
+
+    std::fs::write(notes.join("spec.md"), "# Spec\n").expect("restore spec");
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.set_text(&key, "From the draft")));
+    assert_eq!(send(cx, &key, None), (None, None));
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl, &key, cx) == Some(RunPhase::Completed))
+    });
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages,
+        vec!["From the draft".to_string()],
+        "a send without explicit text takes the draft"
+    );
+
+    server.update_faults(|faults| faults.revoked = true);
+    let project = cx.update(|cx| {
+        ctrl.read(cx)
+            .catalog
+            .thread(&key)
+            .expect("thread")
+            .project_id
+            .clone()
+    });
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            assert!(ctrl.refresh_project_threads(&env, &project).is_err());
+        })
+    });
+    let (refused, shown) = send(cx, &key, Some("after revocation"));
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|err| err.starts_with("unauthorized: ")),
+        "{refused:?}"
+    );
+    assert_eq!(shown, refused, "the authorization refusal is shown");
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages
+            .len(),
+        1,
+        "the unauthorized send never reached the owner"
+    );
+    server.shutdown();
+}
+
 /// Let background work run for `span` without waiting on any condition.
 fn pump_gpui_for(cx: &mut TestAppContext, span: Duration) {
     let deadline = Instant::now() + span;
