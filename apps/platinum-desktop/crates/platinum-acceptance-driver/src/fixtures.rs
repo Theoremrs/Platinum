@@ -912,8 +912,13 @@ impl FixtureManager {
                         .clone()
                         .ok_or_else(|| anyhow!("no active thread"))?;
                     let text = if action == "composer.send_current" {
+                        let current = f
+                            .drafts
+                            .draft(&key)
+                            .map(|draft| draft.text.clone())
+                            .unwrap_or_default();
                         f.drafts
-                            .take_for_send(&key)
+                            .take_for_send(&key, &current)
                             .map(|(t, _)| t)
                             .ok_or_else(|| anyhow!("draft empty or IME composing"))?
                     } else {

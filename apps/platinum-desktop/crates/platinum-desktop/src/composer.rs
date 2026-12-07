@@ -39,7 +39,20 @@ pub struct ComposerView {
     last_synced_text: String,
     editing_queue_id: Option<String>,
     queue_edit_notice: Option<String>,
+    /// Mirrors the `composer.send_on_enter` setting into the textarea, so a plain Enter
+    /// either submits (and inserts nothing) or inserts a newline, never both.
+    submit_on_enter: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The effective `composer.send_on_enter` setting (on unless the user turned it off).
+fn send_on_enter(ctrl: &DesktopController) -> bool {
+    let scope = ctrl.settings.active_scope();
+    ctrl.settings
+        .resolve_effective(scope, "composer.send_on_enter")
+        .value
+        .as_bool()
+        .unwrap_or(true)
 }
 
 impl ComposerView {
@@ -49,9 +62,11 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_thread = controller.read(cx).active_thread.clone();
+        let submit_on_enter = send_on_enter(controller.read(cx));
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
+                .submit_on_enter(submit_on_enter)
                 .placeholder("Ask anything… (Enter to send, Shift+Enter for newline)")
         });
         let queue_edit_input =
@@ -130,16 +145,7 @@ impl ComposerView {
                     if state.read(cx).is_composing() {
                         return;
                     }
-                    let send_on_enter = {
-                        let ctrl = ctrl_for_input.read(cx);
-                        let scope = ctrl.settings.active_scope();
-                        ctrl.settings
-                            .resolve_effective(scope, "composer.send_on_enter")
-                            .value
-                            .as_bool()
-                            .unwrap_or(true)
-                    };
-                    if send_on_enter {
+                    if send_on_enter(ctrl_for_input.read(cx)) {
                         this.submit_current_draft(window, cx);
                     }
                 }
@@ -164,6 +170,12 @@ impl ComposerView {
         );
 
         let ctrl_sub = cx.observe_in(&controller, window, |this, ctrl, window, cx| {
+            let submit_on_enter = send_on_enter(ctrl.read(cx));
+            if submit_on_enter != this.submit_on_enter {
+                this.submit_on_enter = submit_on_enter;
+                this.textarea
+                    .update(cx, |ta, cx| ta.set_submit_on_enter(submit_on_enter, cx));
+            }
             let active = ctrl.read(cx).active_thread.clone();
             if active != this.synced_thread {
                 this.synced_thread = active.clone();
@@ -226,6 +238,7 @@ impl ComposerView {
             last_synced_text: String::new(),
             editing_queue_id: None,
             queue_edit_notice: None,
+            submit_on_enter,
             _subscriptions: vec![speech_sub, input_sub, queue_edit_sub, ctrl_sub],
         }
     }

@@ -326,14 +326,16 @@ impl DraftStore {
         }
     }
 
-    /// Take and clear the draft text/attachments on confirmed send acceptance,
-    /// recording the sent prompt in recall history.
+    /// Take and clear the draft text/attachments once the turn sent from it is accepted,
+    /// recording the sent prompt in recall history. A draft holding other text is a later
+    /// draft, not the one `sent_text` came from, and stays as the user left it.
     pub fn take_for_send(
         &mut self,
         target: &ScopedThreadKey,
+        sent_text: &str,
     ) -> Option<(String, Vec<DraftAttachment>)> {
         let entry = self.drafts.get_mut(target)?;
-        if !entry.allows_enter_send() {
+        if !entry.allows_enter_send() || entry.text.trim() != sent_text.trim() {
             return None;
         }
         let text = std::mem::take(&mut entry.text);
@@ -557,6 +559,23 @@ mod tests {
 
     fn key(name: &str) -> ScopedThreadKey {
         ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new(name))
+    }
+
+    #[test]
+    fn a_draft_is_consumed_only_by_the_turn_sent_from_it() {
+        let mut store = DraftStore::new();
+        let a = key("A");
+        store.set_text(&a, "Next idea");
+        // An older turn (retried after its answer was lost) carried other text.
+        assert_eq!(store.take_for_send(&a, "Release with the plan"), None);
+        assert_eq!(store.draft(&a).map(|d| d.text.as_str()), Some("Next idea"));
+
+        // The turn sent from this draft consumes it and enters recall history.
+        assert_eq!(
+            store.take_for_send(&a, "Next idea").map(|(text, _)| text),
+            Some("Next idea".to_string())
+        );
+        assert_eq!(store.draft(&a).map(|d| d.text.as_str()), Some(""));
     }
 
     #[test]

@@ -10,7 +10,8 @@ use platinum_core::appearance::{
     ThemeImportOutcome,
 };
 use platinum_core::connections::{
-    ActiveRunAttachment, SavedEnvironmentDescriptor, TurnAdmission, WorkspaceConnectionsStore,
+    ActiveRunAttachment, SavedEnvironmentDescriptor, TurnAdmission, UnresolvedAdmission,
+    WorkspaceConnectionsStore,
 };
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
@@ -1514,6 +1515,7 @@ impl DesktopController {
             "q-{}",
             Self::fresh_idempotency_key(&target.environment_id).as_str()
         );
+        let _ = self.drafts.take_for_send(target, &text);
         let queued = QueuedPrompt {
             queue_id: queue_id.clone(),
             text,
@@ -1527,7 +1529,6 @@ impl DesktopController {
                 .map_or(0, |d| d.as_millis() as i64),
         };
         self.drafts.enqueue_prompt(target, queued);
-        let _ = self.drafts.take_for_send(target);
         cx.notify();
         Ok(queue_id)
     }
@@ -1725,6 +1726,15 @@ impl DesktopController {
         Ok(admission)
     }
 
+    /// The thread's admitted turn now has a known outcome: drop its record, and with it
+    /// the refusal notice it caused, which no longer holds.
+    fn resolve_pending_send(&mut self, target: &ScopedThreadKey) {
+        self.connections.clear_pending_send(target);
+        if self.last_error.as_deref() == Some(UnresolvedAdmission::MESSAGE) {
+            self.last_error = None;
+        }
+    }
+
     /// Show why a send was refused and hand the refusal back to the caller.
     fn refuse_send(&mut self, err: anyhow::Error, cx: &mut Context<Self>) -> anyhow::Error {
         self.last_error = Some(err.to_string());
@@ -1830,13 +1840,14 @@ impl DesktopController {
                 user_msg,
                 run_id,
                 thread_revision,
+                sent_text,
             } => {
-                self.connections.clear_pending_send(&target);
+                self.resolve_pending_send(&target);
                 self.connections.record_active_run(ActiveRunAttachment {
                     thread_key: target.clone(),
                     run_id: run_id.clone(),
                 });
-                let _ = self.drafts.take_for_send(&target);
+                let _ = self.drafts.take_for_send(&target, &sent_text);
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     if !thread
                         .messages
@@ -1987,7 +1998,7 @@ impl DesktopController {
                             }
                     );
                 if !outcome_unknown {
-                    self.connections.clear_pending_send(&target);
+                    self.resolve_pending_send(&target);
                 }
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     if outcome_unknown {
@@ -4858,6 +4869,8 @@ enum StreamUpdateMsg {
         user_msg: ThreadMessage,
         run_id: RunId,
         thread_revision: Revision,
+        /// The text this turn sent; only a draft still holding it is consumed.
+        sent_text: String,
     },
     Progress {
         target: ScopedThreadKey,
@@ -4918,6 +4931,7 @@ async fn run_turn(
         user_msg: turn.record.into_domain(),
         run_id: run_id.clone(),
         thread_revision: Revision(turn.thread_revision),
+        sent_text: admission.prompt_text.clone(),
     });
     let projector = StreamProjector::for_run(run_id.clone(), 1);
     follow_run(client, target, run_id, projector, tx).await;

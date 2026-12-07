@@ -60,6 +60,23 @@ fn mount_workbench(
     )
 }
 
+/// App-wide setup, run once per test app. `gpui_kit::init` registers the kit's
+/// keybindings; running it again (a second window in a reconstruction test)
+/// would bind every kit key twice, and a propagated submit (Enter in a
+/// submit-on-enter textarea) would then dispatch to both copies.
+fn init_app(cx: &mut TestAppContext) {
+    struct AppInitialized;
+    impl gpui_kit::Global for AppInitialized {}
+    cx.update(|cx| {
+        if cx.has_global::<AppInitialized>() {
+            return;
+        }
+        gpui_kit::init(cx);
+        bind_keys_and_menus(cx);
+        cx.set_global(AppInitialized);
+    });
+}
+
 fn mount_workbench_with_credentials(
     cx: &mut TestAppContext,
     profile_dir: &Path,
@@ -70,10 +87,7 @@ fn mount_workbench_with_credentials(
     Entity<WorkbenchView>,
     Entity<DesktopController>,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        bind_keys_and_menus(cx);
-    });
+    init_app(cx);
 
     let launch = DesktopLaunchConfig {
         profile_dir: profile_dir.to_path_buf(),
@@ -2589,10 +2603,7 @@ fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
     std::fs::write(repo_dir.join("notes.txt"), "line 1\nline 2 modified\n").expect("modify");
 
     // Mount in a compact 1024x700 laptop window to verify P4-AT-09 & P4-AT-15 directly!
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        bind_keys_and_menus(cx);
-    });
+    init_app(cx);
     let controller = cx.update(|cx| {
         cx.new(|_| {
             DesktopController::load_with_credentials(
@@ -4078,5 +4089,211 @@ fn pass4_r2_live_decision_arrives_on_the_open_stream_and_survives_refresh(cx: &m
         decision_position(controller.read(cx), &key, &request).and_then(|(_, _, delivery)| delivery)
     });
     assert_eq!(refreshed, Some(receipt));
+    server.shutdown();
+}
+
+/// R3: a turn with file context and a non-default permission mode loses its response. After
+/// the first window is closed and a fresh one opens the same profile, Enter cannot admit a
+/// second turn while the first is unresolved, the next draft stays editable, and Retry
+/// replays the identical envelope: one owner admission. Same-process reconstruction: a
+/// process death and a fresh Keychain read are not exercised here.
+#[gpui_kit::test]
+fn pass4_r3_unresolved_send_blocks_enter_and_retry_replays_the_same_envelope(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::drafts::ExecutionPermissionMode;
+    use platinum_core::file_context::{FileContextMode, FileRootDomain};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let notes_dir = tmp.path().join("notes");
+    std::fs::create_dir_all(&notes_dir).expect("notes dir");
+    std::fs::write(
+        notes_dir.join("plan.md"),
+        "# Release plan\nShip on Friday\n",
+    )
+    .expect("write");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+
+    let (win1, _view1, ctrl1) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl1.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r3-token",
+        LocalProviderMode::FixedReply("Released.".into()),
+    );
+    server.update_faults(|f| f.drop_send_response_after_admit = true);
+    let key = cx.update(|cx| {
+        ctrl1.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R3 Server",
+                server.base_url(),
+                Some("r3-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("R3 Proj", cx).expect("project");
+            let key = ctrl.create_thread(Some("R3".into()), cx).expect("thread");
+            ctrl.set_thread_permission_mode(&key, ExecutionPermissionMode::AutoAcceptEdits, cx);
+            let notes = ctrl.admit_file_root(
+                EnvironmentId::new("local"),
+                FileRootDomain::PersonalFolder,
+                "Notes",
+                notes_dir.clone(),
+                false,
+                cx,
+            );
+            ctrl.attach_file_to_active_thread(
+                &notes,
+                "plan.md",
+                FileContextMode::PinnedSnapshot,
+                None,
+                cx,
+            )
+            .expect("attach");
+            ctrl.send_prompt_async(key.clone(), Some("Release with the plan".into()), cx)
+                .expect("send");
+            key
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl1, &key, cx) == Some(RunPhase::UnknownOutcome))
+    });
+    let admitted = cx.update(|cx| {
+        ctrl1
+            .read(cx)
+            .connections
+            .pending_send(&key)
+            .cloned()
+            .expect("the unresolved admission is on file")
+    });
+    assert_eq!(
+        admitted.permission_mode,
+        ExecutionPermissionMode::AutoAcceptEdits
+    );
+    assert_eq!(admitted.context_receipts.len(), 1);
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .send_count,
+        1
+    );
+
+    // Close the first window; a fresh one opens the same profile.
+    cx.update_window(win1, |_, window, _| window.remove_window())
+        .unwrap();
+    drop(ctrl1);
+    server.update_faults(|f| f.drop_send_response_after_admit = false);
+    let (win2, view2, ctrl2) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    cx.update(|cx| ctrl2.update(cx, |ctrl, cx| ctrl.restore_saved_connections_async(cx)));
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| ctrl2.read(cx).connecting_environments.is_empty())
+    });
+    cx.update(|cx| {
+        ctrl2.update(cx, |ctrl, cx| ctrl.select_thread(key.clone(), cx));
+        assert_eq!(
+            ctrl2.read(cx).connections.pending_send(&key),
+            Some(&admitted)
+        );
+    });
+
+    // Enter with a new draft cannot admit a second turn; the draft stays as typed.
+    let draft_text = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let composer = view2.read(cx).composer(cx);
+            composer
+                .read(cx)
+                .textarea_state()
+                .read(cx)
+                .value()
+                .to_string()
+        })
+    };
+    cx.update_window(win2, |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view2.read(cx).composer(cx);
+        let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.input("Next idea", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(draft_text(cx), "Next idea");
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .send_count,
+        1
+    );
+    cx.update(|cx| {
+        let ctrl = ctrl2.read(cx);
+        assert_eq!(ctrl.connections.pending_send(&key), Some(&admitted));
+        assert!(
+            ctrl.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("outcome is not known")),
+            "the refusal must say why: {:?}",
+            ctrl.last_error
+        );
+    });
+
+    // Retry replays the identical envelope; the owner admits nothing new.
+    cx.update_window(win2, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-retry-uncertain-send", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| {
+            controller_phase(&ctrl2, &key, cx) == Some(RunPhase::Completed)
+                && ctrl2.read(cx).connections.pending_send(&key).is_none()
+        })
+    });
+    let owner = server.read_owner_state(Some(key.thread_id.as_str()));
+    assert_eq!(owner.send_count, 1, "one owner admission");
+    assert_eq!(
+        owner.user_messages,
+        vec!["Release with the plan".to_string()]
+    );
+    assert_eq!(owner.admitted_context_references.len(), 1);
+    assert_eq!(draft_text(cx), "Next idea");
+
+    // Resolved: the next draft now sends.
+    cx.update_window(win2, |_, window, cx| {
+        let composer = view2.read(cx).composer(cx);
+        let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl2, &key, cx) == Some(RunPhase::Completed))
+            && server
+                .read_owner_state(Some(key.thread_id.as_str()))
+                .send_count
+                == 2
+    });
+    cx.run_until_parked();
+    let owner = server.read_owner_state(Some(key.thread_id.as_str()));
+    assert_eq!(
+        owner.user_messages,
+        vec!["Release with the plan".to_string(), "Next idea".to_string()],
+        "one Enter admits the next draft exactly once"
+    );
+    assert_eq!(draft_text(cx), "");
+    cx.update(|cx| {
+        assert_eq!(
+            ctrl2.read(cx).last_error,
+            None,
+            "a resolved send clears the unknown-outcome notice"
+        )
+    });
     server.shutdown();
 }

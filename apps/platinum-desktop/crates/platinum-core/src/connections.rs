@@ -72,11 +72,15 @@ pub struct UnresolvedAdmission {
     pub idempotency_key: String,
 }
 
+impl UnresolvedAdmission {
+    /// What the user is told when a turn is refused for this reason.
+    pub const MESSAGE: &'static str =
+        "The last message's outcome is not known yet. Retry or resolve it before sending another.";
+}
+
 impl std::fmt::Display for UnresolvedAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "The last message's outcome is not known yet. Retry or resolve it before sending another.",
-        )
+        f.write_str(Self::MESSAGE)
     }
 }
 
