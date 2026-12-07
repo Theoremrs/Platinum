@@ -924,6 +924,7 @@ fragment float4 path_tile_fragment(
 struct SurfaceVertexOutput {
   float4 position [[position]];
   float2 texture_position;
+  float4 texture_clamp [[flat]];
   float4 bounds [[flat]];
   float4 corner_radii [[flat]];
   uint alpha [[flat]];
@@ -932,6 +933,7 @@ struct SurfaceVertexOutput {
 struct SurfaceFragmentInput {
   float4 position [[position]];
   float2 texture_position;
+  float4 texture_clamp [[flat]];
   float4 bounds [[flat]];
   float4 corner_radii [[flat]];
   uint alpha [[flat]];
@@ -979,11 +981,19 @@ vertex SurfaceVertexOutput surface_vertex(
       float2(surface.content.origin.x, surface.content.origin.y);
   float2 content_size =
       float2(surface.content.size.width, surface.content.size.height);
+  float2 texture_extent = float2(texture_size->width, texture_size->height);
   texture_position = (content_origin + texture_position * content_size) /
-                     float2(texture_size->width, texture_size->height);
+                     texture_extent;
+  // THEOREM PATCH: the linear filter reads the texels around a sample, so
+  // samples stay half a texel inside the region, never blending in the
+  // buffer's pixels beyond it.
+  float4 texture_clamp =
+      float4((content_origin + 0.5) / texture_extent,
+             (content_origin + content_size - 0.5) / texture_extent);
   return SurfaceVertexOutput{
       device_position,
       texture_position,
+      texture_clamp,
       float4(surface.bounds.origin.x, surface.bounds.origin.y,
              surface.bounds.size.width, surface.bounds.size.height),
       float4(surface.corner_radii.top_left, surface.corner_radii.top_right,
@@ -1002,9 +1012,11 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                float4(+0.0000f, -0.3441f, +1.7720f, +0.0000f),
                float4(+1.4020f, -0.7141f, +0.0000f, +0.0000f),
                float4(-0.7010f, +0.5291f, -0.8860f, +1.0000f));
-  float4 ycbcr = float4(
-      y_texture.sample(texture_sampler, input.texture_position).r,
-      cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
+  float2 texture_position = clamp(input.texture_position, input.texture_clamp.xy,
+                                  input.texture_clamp.zw);
+  float4 ycbcr =
+      float4(y_texture.sample(texture_sampler, texture_position).r,
+             cb_cr_texture.sample(texture_sampler, texture_position).rg, 1.0);
 
   float4 color = ycbcrToRGBTransform * ycbcr;
   return float4(color.rgb, color.a * surface_coverage(input));
@@ -1017,7 +1029,9 @@ fragment float4 surface_bgra_fragment(SurfaceFragmentInput input [[stage_in]],
                                       texture2d<float> bgra_texture
                                       [[texture(SurfaceInputIndex_YTexture)]]) {
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
-  float4 color = bgra_texture.sample(texture_sampler, input.texture_position);
+  float2 texture_position = clamp(input.texture_position, input.texture_clamp.xy,
+                                  input.texture_clamp.zw);
+  float4 color = bgra_texture.sample(texture_sampler, texture_position);
   if (input.alpha == SurfaceAlpha_Opaque) {
     color.a = 1.0;
   } else if (input.alpha == SurfaceAlpha_Premultiplied) {

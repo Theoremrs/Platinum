@@ -2063,6 +2063,29 @@ mod tests {
     }
 
     #[test]
+    fn render_ycbcr_surface_never_filters_in_pixels_beyond_its_content() {
+        // Bright rows 4 to 19 hold the frame; the rows around them are stale
+        // and dark. Magnified three times, its top and bottom rows stay bright.
+        let image_buffer = ycbcr_buffer(24, |y| if (4..20).contains(&y) { 235 } else { 16 });
+        let bounds = square(0.0, 48.0);
+        let mut surface = paint_surface(
+            image_buffer,
+            bounds,
+            bounds,
+            metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque),
+        );
+        surface.metadata.content = Some(Bounds {
+            origin: Point::new(DevicePixels(0), DevicePixels(4)),
+            size: size(DevicePixels(24), DevicePixels(16)),
+        });
+        let image = render_over_white(48, vec![surface]).unwrap();
+        for y in [0, 47] {
+            let [red, ..] = rgb(&image, 24, y);
+            assert!(red > 200, "row {y}: {red}");
+        }
+    }
+
+    #[test]
     fn render_ycbcr_surface_clipped_by_its_corners() {
         let bounds = square(0.0, 16.0);
         let mut rounded = paint_surface(
@@ -2235,6 +2258,38 @@ mod tests {
                 at(0.25, 3.0),
                 [0, 0, 255],
                 &format!("{scale}x first column"),
+            );
+        }
+    }
+
+    #[test]
+    fn render_bgra_surface_never_filters_in_pixels_beyond_its_content() {
+        // A red frame in the middle of a buffer whose other pixels are stale
+        // blue, drawn magnified: the filter must not reach across the
+        // frame's edges into the stale pixels.
+        let image_buffer = bgra_buffer(32, 24, |x, y| {
+            let inside = (8..24).contains(&x) && (4..20).contains(&y);
+            if inside { RED } else { BLUE }
+        });
+        let side = 64.0;
+        let bounds = square(0.0, side);
+        let mut surface = paint_surface(
+            image_buffer,
+            bounds,
+            bounds,
+            metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque),
+        );
+        surface.metadata.content = Some(Bounds {
+            origin: Point::new(DevicePixels(8), DevicePixels(4)),
+            size: size(DevicePixels(16), DevicePixels(16)),
+        });
+        let image = render_over_white(side as i32, vec![surface]).unwrap();
+        let last = side as u32 - 1;
+        for (x, y) in [(0, 0), (last, 0), (0, last), (last, last), (0, 32), (32, 0)] {
+            assert_near(
+                rgb(&image, x, y),
+                [255, 0, 0],
+                &format!("edge pixel ({x}, {y})"),
             );
         }
     }

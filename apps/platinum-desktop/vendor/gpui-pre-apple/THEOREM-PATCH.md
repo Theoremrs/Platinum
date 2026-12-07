@@ -23,6 +23,11 @@ The changes:
     rectangle within the buffer, from the metadata, or the whole buffer),
     using the per-surface texture size; the row order applies within the
     region. A producer may paint a frame into part of a larger buffer.
+  - both surface fragments clamp their samples to the content region inset
+    by half a texel (`texture_clamp`, from `surface_vertex`): the linear
+    filter reads the texels around a sample, and a magnified frame would
+    otherwise blend in the stale pixels beyond its edges. For a whole buffer
+    the clamp matches the sampler's clamp to edge.
   - `surface_coverage` measures the bounds and radii with `quad_sdf`; both
     surface fragments scale their alpha by it, so a surface is clipped by its
     content mask and its own rounded corners.
@@ -54,6 +59,8 @@ The changes:
     `render_bgra_surface_alpha_as_the_producer_says`,
     `render_bgra_surface_clipped_by_its_mask_and_corners`,
     `render_bgra_surface_samples_only_its_content`,
+    `render_bgra_surface_never_filters_in_pixels_beyond_its_content`,
+    `render_ycbcr_surface_never_filters_in_pixels_beyond_its_content`,
     `render_bgra_surface_at_one_and_two_device_pixels_per_pixel`,
     `render_refuses_an_unsupported_surface_format` and
     `surface_release_waits_for_the_gpu_to_finish_the_frame`. Upstream's
