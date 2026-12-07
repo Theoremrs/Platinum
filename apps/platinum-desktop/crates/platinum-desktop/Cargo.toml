@@ -11,14 +11,20 @@ workspace = true
 
 [features]
 default = []
+# Opt-in Layer 2/3 integration: multi-process Ladybird browser + programmable Theo presence.
+# Default builds remain 100% browser-free (`TR-PTL-01`, `TR-PTL-02`).
+ladybird-presence = ["dep:platinum-ladybird", "dep:platinum-theo", "dep:image"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, optional = true }
 open.workspace = true
 platinum-core.workspace = true
+platinum-ladybird = { workspace = true, optional = true }
+platinum-theo = { workspace = true, optional = true }
 platinum-theorem.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,5 +41,13 @@ tempfile.workspace = true
 name = "screenshots"
 # Uses GPUI Kit's real Metal/WGPU offscreen renderer on the main thread.
 # Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
+test = false
+harness = false
+
+[[test]]
+name = "presence_screenshots"
+# Real Retina Metal offscreen screenshots for opt-in Ladybird + Theo presence (`PTL-AT-19`).
+# Run with: cargo test -p platinum-desktop --features ladybird-presence --test presence_screenshots
+required-features = ["ladybird-presence"]
 test = false
 harness = false

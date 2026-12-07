@@ -27,6 +27,8 @@ use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
+#[cfg(feature = "ladybird-presence")]
+use crate::presence_browser::PresenceBrowserView;
 use crate::settings_view::SettingsView;
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
@@ -52,6 +54,10 @@ pub struct WorkbenchView {
     terminal_view: Entity<TerminalView>,
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
+    #[cfg(feature = "ladybird-presence")]
+    presence_browser: Entity<PresenceBrowserView>,
+    #[cfg(feature = "ladybird-presence")]
+    _presence_subscription: Subscription,
     command_palette: Entity<CommandPaletteView>,
     _subscription: Subscription,
 }
@@ -73,6 +79,11 @@ impl WorkbenchView {
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
+        #[cfg(feature = "ladybird-presence")]
+        let presence_browser =
+            cx.new(|cx| PresenceBrowserView::new(controller.clone(), window, cx));
+        #[cfg(feature = "ladybird-presence")]
+        let _presence_subscription = cx.observe(&presence_browser, |_, _, cx| cx.notify());
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
         let subscription = cx.observe(&controller, |_, _, cx| cx.notify());
 
@@ -86,9 +97,18 @@ impl WorkbenchView {
             terminal_view,
             files_view,
             git_review_view,
+            #[cfg(feature = "ladybird-presence")]
+            presence_browser,
+            #[cfg(feature = "ladybird-presence")]
+            _presence_subscription,
             command_palette,
             _subscription: subscription,
         }
+    }
+
+    #[cfg(feature = "ladybird-presence")]
+    pub fn presence_browser(&self) -> Entity<PresenceBrowserView> {
+        self.presence_browser.clone()
     }
 
     pub fn controller(&self) -> Entity<DesktopController> {
@@ -817,6 +837,31 @@ impl Render for WorkbenchView {
                                             });
                                         }),
                                 )
+                                .when(cfg!(feature = "ladybird-presence"), |row| {
+                                    #[cfg(feature = "ladybird-presence")]
+                                    {
+                                        let pb = self.presence_browser.clone();
+                                        let pb_open = pb.read(cx).open;
+                                        row.child(
+                                            Button::new("platinum-tb-presence")
+                                                .small()
+                                                .when(pb_open, |b| b.secondary())
+                                                .when(!pb_open, |b| b.ghost())
+                                                .icon(IconName::Globe)
+                                                .accessibility_label("Ladybird & Theo Presence")
+                                                .tooltip("Ladybird & Theo Presence")
+                                                .on_click(move |_, _, cx| {
+                                                    pb.update(cx, |view, cx| {
+                                                        view.set_open(!view.open, cx);
+                                                    });
+                                                }),
+                                        )
+                                    }
+                                    #[cfg(not(feature = "ladybird-presence"))]
+                                    {
+                                        row
+                                    }
+                                })
                                 .child(
                                     div()
                                         .relative()
@@ -877,7 +922,29 @@ impl Render for WorkbenchView {
                         center_pane
                     })
                     .when(files_open, |el| el.child(self.files_view.clone()))
-                    .when(diff_open, |el| el.child(self.git_review_view.clone())),
+                    .when(diff_open, |el| el.child(self.git_review_view.clone()))
+                    .when(
+                        {
+                            #[cfg(feature = "ladybird-presence")]
+                            {
+                                self.presence_browser.read(cx).open
+                            }
+                            #[cfg(not(feature = "ladybird-presence"))]
+                            {
+                                false
+                            }
+                        },
+                        |el| {
+                            #[cfg(feature = "ladybird-presence")]
+                            {
+                                el.child(self.presence_browser.clone())
+                            }
+                            #[cfg(not(feature = "ladybird-presence"))]
+                            {
+                                el
+                            }
+                        },
+                    ),
             )
             .when(notifications_open, |el| {
                 el.child(

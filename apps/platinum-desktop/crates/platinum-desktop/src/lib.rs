@@ -8,6 +8,8 @@ pub mod devices_view;
 pub mod files_view;
 pub mod git_review_view;
 pub mod icons;
+#[cfg(feature = "ladybird-presence")]
+pub mod presence_browser;
 pub mod settings_view;
 pub mod sidebar;
 pub mod terminal_view;

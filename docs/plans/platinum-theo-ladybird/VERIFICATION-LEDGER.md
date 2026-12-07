@@ -1,46 +1,50 @@
 # Verification Ledger — Platinum Ladybird + Programmable Theo
 
 **Branch:** `feat/platinum-theo-ladybird-presence`  
-**Starting SHA:** `3647c343` (`feat/platinum-desktop-1.0`)  
-**Host Environment:** macOS Apple Silicon (8-core Mac mini), Rust `1.100.0` (`apps/platinum-desktop/rust-toolchain.toml`), Ladybird `2026.49.1` (`/Applications/Ladybird.app/Contents/MacOS/ladybird-driver`), disk ~8.7–14 GiB free (bounded `-j 2`, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`).
+**Starting SHA:** `3647c343` (`feat/platinum-desktop-1.0`, Pass 4 worktree untouched)  
+**Checkpoints:**
+- Checkpoint 0 (`36e165eb`): Spec, technical requirements, implementation plan, acceptance matrix, baseline ledger.
+- Checkpoint 1 (`879923f5`): `platinum-core` six-way canonical identity, Ladybird Three Contracts, Theo programmable forms/signals/quiet presence, Xanadu & responsibilities + `proptest` property suite.
+- Checkpoint 2 (`6cb25b44`): `platinum-ladybird` isolated multi-process Ladybird `2026.49.1` supervisor + real macOS `IOSurface`/`CVPixelBuffer`/Apple Metal GPU BGRA pipeline.
+- Checkpoint 3 (`2af861fc`): `platinum-theo` sandboxed PsychoScript/JS programmable form host, PR #28 `.luau` lossless catalog preservation, replay, overlapping `boombox`/`camera` activity session, and anchored Rune bridge protocol.
+- Checkpoint 4 (`c01bd83c`): `platinum-theorem` canonical `/api/resources/v1/{keep,objects/*}`, `/api/agents/v1/*/figure-expression`, `/api/xanadu/v1/annotations`, `/api/responsibilities/v1/*` client + `LocalTheoremServer` HTTP owners.
+- Checkpoint 5 (HEAD): Opt-in `ladybird-presence` GPUI Kit `0.12.0` desktop integration (`PresenceBrowserView` + `WorkbenchView`), mounted Integrated Product Witness (`PTL-AT-18`), Retina Metal screenshot (`PTL-AT-19`), browser-free default build/bundle & Pass 4 regression verification (`PTL-AT-01`).
 
-> Every entry distinguishes **Implemented**, **Passed**, **Failed**, **Blocked**, **Skipped**, and **Not Run**, and names the exact evidence tier (`unit_property`, `real_gpu_metal`, `real_native_process`, `real_owner_http`, `mounted_gpui`, `packaging`). No mock or skipped check is ever recorded as passing.
-
----
-
-## Baseline Observations (2026-12-06)
-
-- **Git baseline:** `3647c343` clean working tree on `feat/platinum-theo-ladybird-presence`; sibling Pass 4 worktree untouched.
-- **Live Ladybird probe (`2026.49.1`):** `/Applications/Ladybird.app/Contents/MacOS/ladybird-driver --headless --listen-address 127.0.0.1 --port <P>` returned HTTP 200 `/status`, opened a live multi-process session (`ladybird-driver` connected to browser process), navigated to a local HTTP fixture, reported W3C `computedrole = button` and `computedlabel = Inc`, executed JS click mutation (`cnt: 0 -> 1`), and captured a 36,216-byte PNG frame.
-- **Known Host Prerequisites / Explicit Scopes (Honest Blockers Recorded Up Front):**
-  1. **Direct C++ Ladybird `HubServer.ipc` zero-copy Mach-port `SharedImageBuffer` bridge:** Requires compiling Ladybird C++ from source (`d4c1e28834a5c7b3f66474850b30b1638f75d27d`); `cmake` is not installed and disk has <9 GiB free. Real multi-process Ladybird `2026.49.1` frames are imported via WebDriver into real macOS `IOSurface` + `CVPixelBuffer` + Apple Metal GPU (`CVMetalTextureCache`) with explicit measured copy telemetry (1 CPU PNG decode + IOSurface upload, 0 extra GPU texture copies).
-  2. **Native Rune `winit`/`wgpu` standalone process window (`anomalyco/rune` `395c7d1c`):** `rune` git crate is not cached in `/Users/travisgilbert/.cargo/git/checkouts/` and building its full `wgpu`/`winit`/`parley` stack exceeds safe free disk margin. We preserve PR #28's Luau legacy format/replay, implement the language- & renderer-independent host contract + sandboxed PsychoScript/JS runtime + anchored Rune window IPC protocol seam, and mount the live Theo companion inside GPUI Platinum (`TheoCompanionPanel`) while recording standalone `rune` binary build as an explicit external cache/disk prerequisite.
-  3. **Live upstream Theorem server (`codex/agent-object-model-1.0` + `origin/feat/xanadu-1.0`) binary:** The local Theorem repo has unmerged feature branches (`fc2f63455` and `d7f4a96bd`) in separate worktrees; we mirror their exact verified wire routes (`/api/resources/v1/*`, `/api/agents/v1/*/figure-expression`, `/api/xanadu/v1/*`, `/api/responsibilities/v1/*`) in `platinum-theorem` and test live against `LocalTheoremServer` (real Axum HTTP server), explicitly recording reconciliation with a merged live `rustyred-thg-server` binary as an integration follow-up.
-  4. **Signed/Notarized macOS Distribution (`P4-AT-24`):** `security find-identity -v -p codesigning` reports `0 valid identities` on this host; `--dev-adhoc` bundle and browser-free audit are verified directly, while Developer ID notarization remains blocked on host credentials.
+**Host Environment:** macOS Apple Silicon (8-core Mac mini), Rust `1.100.0` (`apps/platinum-desktop/rust-toolchain.toml`), Ladybird `2026.49.1` (`/Applications/Ladybird.app/Contents/MacOS/ladybird-driver`), disk 19–24 GiB free (bounded `-j 3`, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`).
 
 ---
 
-## Acceptance Matrix Status (Updated Per Checkpoint)
+## Acceptance Matrix Results (`PTL-AT-01`–`PTL-AT-20`)
 
-| ID | Status | Evidence Tier(s) Executed | Exact Command / Test Target | Notes |
+| ID | Status | Evidence Tier(s) Executed | Exact Command / Test Target | Verified Outcome |
 | --- | --- | --- | --- | --- |
-| `PTL-AT-01` | Not Run | — | — | Pending Checkpoint 5 |
-| `PTL-AT-02` | Not Run | — | — | Pending Checkpoint 2 |
-| `PTL-AT-03` | Not Run | — | — | Pending Checkpoint 2 |
-| `PTL-AT-04` | Not Run | — | — | Pending Checkpoint 2/5 |
-| `PTL-AT-05` | Not Run | — | — | Pending Checkpoint 2/5 |
-| `PTL-AT-06` | Not Run | — | — | Pending Checkpoint 4/5 |
-| `PTL-AT-07` | Not Run | — | — | Pending Checkpoint 3/5 |
-| `PTL-AT-08` | Not Run | — | — | Pending Checkpoint 3 |
-| `PTL-AT-09` | Not Run | — | — | Pending Checkpoint 3 |
-| `PTL-AT-10` | Not Run | — | — | Pending Checkpoint 3/5 |
-| `PTL-AT-11` | Not Run | — | — | Pending Checkpoint 2/5 |
-| `PTL-AT-12` | Not Run | — | — | Pending Checkpoint 4/5 |
-| `PTL-AT-13` | Not Run | — | — | Pending Checkpoint 1/4 |
-| `PTL-AT-14` | Not Run | — | — | Pending Checkpoint 2/5 |
-| `PTL-AT-15` | Not Run | — | — | Pending Checkpoint 4/5 |
-| `PTL-AT-16` | Not Run | — | — | Pending Checkpoint 4/5 |
-| `PTL-AT-17` | Not Run | — | — | Pending Checkpoint 1 |
-| `PTL-AT-18` | Not Run | — | — | Pending Checkpoint 5 |
-| `PTL-AT-19` | Not Run | — | — | Pending Checkpoint 5 |
-| `PTL-AT-20` | Not Run | — | — | Pending Checkpoint 1/2/3 |
+| `PTL-AT-01` | **Passed** | `packaging`, `mounted_gpui` | `cargo tree --locked -p platinum-desktop --edges normal`, `cargo clippy -p platinum-desktop --all-targets -- -D warnings`, `cargo test -p platinum-desktop --test ui`, `./scripts/bundle-macos.sh --dev-adhoc --profile debug` | Default `platinum-desktop` normal tree & `otool -L` are 100% browser-free (zero `ladybird`/`servo`/`gstreamer`/`rune`/`axum`), 24/24 Pass 4 UI regression tests pass, ad-hoc bundle signed & verified (`codesign --verify --deep --strict`). |
+| `PTL-AT-02` | **Passed** | `real_gpu_metal` | `cargo test -p platinum-ladybird --test ladybird_live_and_metal ptl_at_02` | Real Apple Metal GPU shader + `IOSurface`-backed `CVPixelBuffer` + `CVMetalTextureCache` verified exact BGRA R/G/B/A pixels, `TopDown` (Ladybird) AND `BottomUp` (Servo compat) orientation, straight vs premultiplied alpha blending, rounded-corner SDF clipping, 2x scale, and honest copy telemetry. |
+| `PTL-AT-03` | **Passed** | `real_gpu_metal`, `unit_property` | `cargo test -p platinum-ladybird --test ladybird_live_and_metal ptl_at_03` + `platinum-core` | Multi-reader GPU leases block producer overwrite until BOTH readers' `MTLCommandBuffer::addCompletedHandler` callbacks release; stale `resize_generation` frames rejected cleanly. |
+| `PTL-AT-04` | **Passed** | `real_native_process`, `real_gpu_metal`, `mounted_gpui` | `cargo test -p platinum-ladybird --test ladybird_live_and_metal ptl_at_04_05_11_14` + `ptl_at_18` | Real multi-process Ladybird `2026.49.1` opened local fixture, reported W3C `computedrole=button` / `computedlabel`, forwarded click + IME kanji commit + DOM selection + resize, and imported live rendered frame via macOS `IOSurface` + Apple Metal GPU (`1 CPU copy`, `0 GPU copy`). |
+| `PTL-AT-05` | **Passed** | `real_native_process`, `mounted_gpui`, `unit_property` | `platinum-core::browser::tests::cobrowse_*` + `ptl_at_04_05_11_14` + `ptl_at_18` | Watch/Pair/Drive (`AgentDrive`/`Pair`/`HumanDrive`) telegraphed intent, safe click executed, human takeover advanced `ControlGeneration`, rejected stale agent dispatch, settled in-flight atomic effect honestly without implying rollback, required fresh observation to resume. |
+| `PTL-AT-06` | **Passed** | `real_native_process`, `real_owner_http`, `mounted_gpui` | `cargo test -p platinum-theorem --features local-server --test canonical_owners` + `ptl_at_18` | `Keep` captured real Ladybird selection with provenance to `/api/resources/v1/keep` and independently resolved via `/api/resources/v1/resolve`; owner 403 denial and disconnect returned explicit `Forbidden`/`Disconnected` errors (never faked success). |
+| `PTL-AT-07` | **Passed** | `real_owner_http`, `mounted_gpui` | `cargo test -p platinum-theo --test programmable_forms ptl_at_07_and_08` + `ptl_at_18` | Newly authored `Dependency Evidence Compare` instrument (absent from any shipped enum) loaded at runtime without rebuild, exposed interactive controls, and dispatched capability-gated Theorem owner updates with receipts. |
+| `PTL-AT-08` | **Passed** | `unit_property` | `cargo test -p platinum-theo --test programmable_forms ptl_at_07_and_08` | Hot revision migrated hot state (`0.95` weight & edited note), persisted exact sources & `revisions.json`, preserved PR #28 `.luau` revision 1 losslessly, dropped stale v2 callback after v3 replacement, and reproduced identical traces across JSON replay round-trip. |
+| `PTL-AT-09` | **Passed** | `unit_property` | `cargo test -p platinum-theo --test programmable_forms ptl_at_09` | Malformed syntax, runaway `while (true)` loop, `process.env` host escape, and ungranted capability each failed atomically while preserving last-good active revision 1. |
+| `PTL-AT-10` | **Passed** | `unit_property`, `mounted_gpui` | `cargo test -p platinum-theo --test programmable_forms ptl_at_10` + `ptl_at_18` | Overlapping `boombox` audio stayed alive while brief `camera` capture took priority and restored `boombox` on completion; unmetered audio fabricated zero amplitude; unavailable capture refused honestly; hiding Theo never stopped audio. |
+| `PTL-AT-11` | **Passed** | `real_native_process`, `mounted_gpui` | `ptl_at_04_05_11_14` + `ptl_at_18` | Moved SAME live Ladybird page from docked pane to detached presentation without reload (live JS counter `1`, IME form input, DOM selection all persisted); read-only mirror blocked from emitting conflicting resizes. |
+| `PTL-AT-12` | **Passed** | `real_owner_http`, `mounted_gpui` | `canonical_owners` + `ptl_at_18` | Same Theorem object edited in Theo and read back in GPUI with optimistic revision CAS (stale rev 1 write rejected with HTTP 409); unsaved local draft checkpointed across collapse/reopen and explicitly adopted onto canonical owner. |
+| `PTL-AT-13` | **Passed** | `real_owner_http`, `unit_property`, `mounted_gpui` | `platinum-core::identity::tests` + `canonical_owners` + `ptl_at_18` | Second view shared `AgentId`/`RunId`, explicit `spawn_agent` created distinct `AgentId`, model rebind preserved `AgentId` and persisted `FigureExpressionRecord` across server restart. |
+| `PTL-AT-14` | **Passed** | `real_native_process`, `mounted_gpui` | `ptl_at_04_05_11_14` + `ptl_at_18` | Real `SIGKILL` of live `ladybird-driver` child process left workspace, Theorem objects, and responsibilities intact; post-crash queries/stale dispatches refused; clean relaunch under incremented `ProcessGeneration` succeeded. |
+| `PTL-AT-15` | **Passed** | `real_owner_http`, `mounted_gpui` | `canonical_owners` + `ptl_at_18` | Theo targeted passage via `XanaduPointer` (pinned revision + selector + page generation) and posted attributable concurrent `XanaduFinding` via `/api/xanadu/v1/annotations` without locking conversation. |
+| `PTL-AT-16` | **Passed** | `real_owner_http`, `mounted_gpui` | `canonical_owners` + `ptl_at_18` | Canonical `MaintainedResponsibility` on `/api/responsibilities/v1` transitioned to `Due` on closed-view source change, rejected stale basis with HTTP 409, published deterministic owner-fenced update, and survived server restart. |
+| `PTL-AT-17` | **Passed** | `unit_property` | `platinum-core::theo_presence::tests::quiet_presence_never_triggers_model_calls_on_observations` | Passive observations recorded `PermissionedObservation` with `model_calls_triggered == 0` and `unsolicited_interventions == 0`; `InferredProcedure`, `DelegationOffer`, and `AcceptedResponsibility` kept distinct. |
+| `PTL-AT-18` | **Passed** | `real_native_process`, `real_owner_http`, `mounted_gpui` | `cargo test -p platinum-desktop --features ladybird-presence --test ladybird_presence_ui` | Full Integrated Product Witness passed end-to-end in 3.44s inside mounted GPUI `WorkbenchView`. |
+| `PTL-AT-19` | **Passed** | `real_gpu_metal`, `mounted_gpui` | `PLATINUM_SCREENSHOT_DIR=... cargo test -p platinum-desktop --features ladybird-presence --test presence_screenshots` | Captured and visually inspected Retina Metal screenshot [01-ladybird-theo-presence-dark.png](evidence/01-ladybird-theo-presence-dark.png): real Ladybird rendered page + read-only mirror + Watch/Pair/Drive + gold Keep + oxblood approval + anchored Theo (`boombox` unmetered) + newly authored `Dependency Evidence Compare` instrument; zero colored left rails, zero raw JSON. |
+| `PTL-AT-20` | **Passed** | `unit_property` | `cargo test -p platinum-core --test properties` | 4/4 `proptest` suites passed (stale frame generation races, multi-reader GPU lease refcount exclusion, co-browse fence races, origin/partition isolation). |
+
+---
+
+## Explicit Follow-Up Integration & External Environment Boundaries (Honest Debt)
+
+1. **Direct C++ Ladybird `HubServer.ipc` Zero-Copy Mach-Port `SharedImageBuffer` Bridge (`d4c1e28834a5c7b3f66474850b30b1638f75d27d`):** Not built on this host (`cmake` absent, Ladybird C++ build exceeds free disk budget). Live multi-process Ladybird `2026.49.1` frames are imported via W3C WebDriver into real macOS `IOSurface` + `CVPixelBuffer` + `CVMetalTextureCache` + Apple Metal GPU with honest measured telemetry (`1 CPU copy`, `0 GPU copies`).
+2. **Standalone Native Rune Window Process (`anomalyco/rune` `395c7d1c`):** `rune` git crate is not cached locally and its full `winit`/`wgpu`/`parley` stack exceeds safe disk headroom. `platinum-theo` implements the renderer- & language-independent host contract, sandboxed PsychoScript/JS runtime, lossless PR #28 `.luau` revision catalog, and `AnchoredRuneAttachment` (`platinum.theo-rune-bridge/1`) protocol seam while mounting live Theo inside GPUI `PresenceBrowserView`.
+3. **Live Merged Upstream Theorem Server (`rustyred-thg-server`):** Upstream `codex/agent-object-model-1.0` (`fc2f63455`) and `origin/feat/xanadu-1.0` (`d7f4a96bd`) live in separate unmerged Theorem worktrees. All client contracts and HTTP routes match their verified wire paths and were exercised live against `LocalTheoremServer` (real Axum HTTP + durable disk reload); final live cross-repo reconciliation awaits merging those Theorem branches.
+4. **Linux Native Shared-Surface Backend:** `platinum-core::browser` and `platinum-ladybird::surface` are platform-neutral and explicitly return `SurfaceBridgeError::UnsupportedPlatform` on non-macOS hosts rather than mocking IOSurface.
+5. **Signed & Notarized macOS Distribution (`P4-AT-24`):** Still blocked on host (`security find-identity -v -p codesigning` reports 0 valid identities); `--dev-adhoc` bundle and strict browser-free `otool -L` audit verified directly.
