@@ -5946,6 +5946,7 @@ dependencies = [
  "gpui-kit",
  "open",
  "platinum-core",
+ "platinum-t3-bridge",
  "platinum-theorem",
  "serde",
  "serde_json",

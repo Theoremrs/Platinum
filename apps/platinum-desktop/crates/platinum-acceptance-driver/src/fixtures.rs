@@ -1582,7 +1582,7 @@ impl FixtureManager {
                         "comparison_kind": "replay_protocol_and_platinum_domain_projection",
                         "client_a": "t3-code-dev-replay-acp@f6c4ee5e39181f11af4b1154c89312e40b581d75",
                         "client_b": "platinum-core-thread-message-part-projector",
-                        "t3_harness_note": "Target original-t3 reads raw pinned T3 dev-replay-agent.ts ACP output; target native-t3-bridge projects every emitted item through platinum-core ThreadRecord/MessagePart. Full mounted GPUI UI differential verification runs in platinum-desktop --test ui::pass4_at_23_independent_t3_replay_and_mounted_platinum_differential."
+                        "t3_harness_note": "Target original-t3 reads raw pinned T3 dev-replay-agent.ts ACP output; target native-t3-bridge projects every emitted item through platinum-core ThreadRecord/MessagePart. A mounted GPUI smoke of the assistant prose path (expected reply installed in the local owner) is platinum-desktop --test ui pass4_at_23_smoke_t3_replay_text_reaches_platinum_transcript; the actual-client differential is incomplete."
                     })
                 }
                 "settings" => {

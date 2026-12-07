@@ -3739,16 +3739,35 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
     assert!(reopened.has_unavailable_unknown_panels());
 }
 
+/// `P4-AT-23` smoke: the pinned T3 replay agent's assistant text, installed as the reply of
+/// Platinum's local owner, reaches the mounted transcript through the real composer, send
+/// path, run stream and renderer.
+///
+/// This is a protocol and message-path smoke test, not the actual-client differential. The
+/// expected answer is installed in Platinum's server before it sends, and only assistant
+/// prose is compared: T3's tool calls, permission request, plan updates, cancellation and
+/// reconnection are not. Actual-client parity stays incomplete until both clients consume
+/// the same provider scenario independently and those results are compared.
+///
+/// Needs `node` and `PLATINUM_T3_ORACLE_REPO` pointing at a T3 checkout at the pinned
+/// commit. Run with `--ignored`; without the prerequisites it fails as blocked, never passes.
 #[gpui_kit::test]
-fn pass4_at_23_independent_t3_replay_and_mounted_platinum_differential(cx: &mut TestAppContext) {
+#[ignore = "blocked without PLATINUM_T3_ORACLE_REPO at the pinned T3 commit; run with --ignored"]
+fn pass4_at_23_smoke_t3_replay_text_reaches_platinum_transcript(cx: &mut TestAppContext) {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::Stdio;
 
     let Some(t3_repo) = std::env::var_os("PLATINUM_T3_ORACLE_REPO").map(std::path::PathBuf::from)
     else {
-        // Explicit skip note when run without PLATINUM_T3_ORACLE_REPO; our verification run sets it!
-        return;
+        panic!(
+            "blocked: PLATINUM_T3_ORACLE_REPO is not set; P4-AT-23 smoke was not run \
+             (needs a T3 checkout at {})",
+            platinum_core::parity::T3_ORACLE_PIN
+        );
     };
+    if let Err(err) = platinum_t3_bridge::verify_pinned_t3_checkout(&t3_repo) {
+        panic!("blocked: P4-AT-23 smoke was not run: {err}");
+    }
     let agent_script = t3_repo.join("apps/server/scripts/dev-replay-agent.ts");
     assert!(
         agent_script.is_file(),
@@ -3841,20 +3860,13 @@ fn pass4_at_23_independent_t3_replay_and_mounted_platinum_differential(cx: &mut 
     let _ = child.wait();
 
     let mut t3_assistant_text = String::new();
-    let mut t3_has_tool_call = false;
     for msg in &prompt_msgs {
         if msg.get("method").and_then(|v| v.as_str()) == Some("session/update")
             && let Some(upd) = msg.pointer("/params/update")
+            && upd.get("sessionUpdate").and_then(|v| v.as_str()) == Some("agent_message_chunk")
+            && let Some(chunk) = upd.pointer("/content/text").and_then(|v| v.as_str())
         {
-            match upd.get("sessionUpdate").and_then(|v| v.as_str()) {
-                Some("agent_message_chunk") => {
-                    if let Some(chunk) = upd.pointer("/content/text").and_then(|v| v.as_str()) {
-                        t3_assistant_text.push_str(chunk);
-                    }
-                }
-                Some("tool_call") => t3_has_tool_call = true,
-                _ => {}
-            }
+            t3_assistant_text.push_str(chunk);
         }
     }
     assert!(
@@ -3911,21 +3923,37 @@ fn pass4_at_23_independent_t3_replay_and_mounted_platinum_differential(cx: &mut 
 
     cx.update_window(win, |_, window, cx| {
         window.render_frame(cx);
-        let thr = ctrl.read(cx).catalog.thread(&key).expect("thread");
-        let rendered_assistant: String = thr
-            .messages
+        let painted: Vec<String> = gpui_kit::base::test_support::texts(window)
             .iter()
-            .filter(|m| m.role == MessageRole::Assistant)
-            .map(message_text)
+            .map(|snapshot| snapshot.text().to_string())
             .collect();
-        assert_eq!(
-            rendered_assistant, t3_assistant_text,
-            "Client B (platinum-desktop-mounted-gpui-workbench) must render exact Client A (t3-code-dev-replay-acp, has_tool_call={t3_has_tool_call}) assistant output"
+        let painted_words = prose_words(&painted.join(" "));
+        let t3_words = prose_words(&t3_assistant_text);
+        let mut remaining = painted_words.iter();
+        let missing: Vec<&String> = t3_words
+            .iter()
+            .filter(|word| !remaining.any(|painted| painted == *word))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the transcript must paint T3's assistant prose in order; first missing words: \
+             {:?}\npainted: {painted:?}",
+            &missing[..missing.len().min(8)]
         );
     })
     .unwrap();
 
     server.shutdown();
+}
+
+/// The words of rendered or Markdown prose with Markdown markers removed, so the source
+/// text and the painted text compare by what a reader sees.
+fn prose_words(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || "|`#*".contains(c))
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '+'))
+        .filter(|word| !word.is_empty() && *word != "ts" && !word.chars().all(|c| c == '-'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Where a decision request sits in a thread's transcript, as `(message, part)` indices.
