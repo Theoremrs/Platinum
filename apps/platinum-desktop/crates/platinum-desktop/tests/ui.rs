@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::theme::{Theme, ThemeMode as KitThemeMode};
+use gpui_kit::component::theme::{Theme, ThemeMode as KitThemeMode, ThemeRegistry};
 use gpui_kit::test::{TestInput, TestWindowExt};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ElementInputHandler, Entity, Focusable as _,
@@ -2620,6 +2620,151 @@ fn pass4_at_10_12_theme_presets_preserve_distinct_surfaces_and_match_preview_tok
             assert_eq!(colors.primary, try_parse_color(&p.action_accent).unwrap());
             assert_eq!(colors.border, try_parse_color(&p.separator).unwrap());
             assert_eq!(colors.input, try_parse_color(&p.control_border).unwrap());
+        })
+        .unwrap();
+    }
+}
+
+/// Hovered and pressed buttons take their colours from the Platinum theme in use, not from the
+/// kit's defaults, and status buttons rest on the theme's status backgrounds. Applying the same
+/// appearance again (as a font-size change does) keeps every colour.
+#[gpui_kit::test]
+fn button_hover_and_pressed_colours_come_from_the_platinum_theme(cx: &mut TestAppContext) {
+    use gpui_kit::component::theme::try_parse_color;
+    use platinum_desktop::builtin_theme_presets;
+    use platinum_desktop::theme_bridge::resolve_theme_palette;
+
+    /// A hover or pressed step of `base`: a different colour of the same hue (when the base has
+    /// one) and nearby lightness. Saturation is not compared: a step may blend toward the
+    /// neutral background, which lowers it.
+    fn step_of(state: gpui_kit::Hsla, base: gpui_kit::Hsla) -> bool {
+        let hue_gap = (state.h - base.h).abs();
+        let same_hue = base.s < 0.2 || hue_gap.min(1.0 - hue_gap) <= 0.02;
+        state != base && same_hue && (state.l - base.l).abs() <= 0.2
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (win, _view, ctrl) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    for (preset, pass) in builtin_theme_presets()
+        .into_iter()
+        .flat_map(|preset| [(preset.clone(), "applied"), (preset, "applied again")])
+    {
+        cx.update_window(win, |_, window, cx| {
+            ctrl.update(cx, |ctrl, cx| {
+                ctrl.apply_theme_preset(&preset, false, Some(window), cx)
+                    .expect("apply preset");
+            });
+            let palette = resolve_theme_palette(ctrl.read(cx).appearance.active(), Some(window));
+            let hex = |value: &str| try_parse_color(value).expect("palette colour");
+            let theme = Theme::global(cx);
+            let name = format!("{} ({pass})", preset.label);
+            assert_eq!(theme.mode.is_dark(), palette.is_dark, "{name}: mode");
+            // Syntax colours follow the kit's default theme for the same mode, so a light preset
+            // never keeps a dark editor palette.
+            let registry = ThemeRegistry::global(cx);
+            let mode_default = if palette.is_dark {
+                registry.default_dark_theme()
+            } else {
+                registry.default_light_theme()
+            };
+            assert_eq!(
+                Some(&theme.highlight_theme.style),
+                mode_default.highlight.as_ref(),
+                "{name}: syntax colours match the mode"
+            );
+            // Badges read the kit's base hues, which carry the status foregrounds; the selected
+            // row is Platinum's opaque selection. Colour and token must agree.
+            let tokens = &theme.tokens;
+            for (slot, colour, token, value) in [
+                (
+                    "yellow",
+                    theme.colors.yellow,
+                    tokens.yellow.color,
+                    &palette.attention_fg,
+                ),
+                (
+                    "red",
+                    theme.colors.red,
+                    tokens.red.color,
+                    &palette.danger_fg,
+                ),
+                (
+                    "green",
+                    theme.colors.green,
+                    tokens.green.color,
+                    &palette.success_fg,
+                ),
+                (
+                    "list_active",
+                    theme.colors.list_active,
+                    tokens.list_active.color,
+                    &palette.selection,
+                ),
+                (
+                    "table_active",
+                    theme.colors.table_active,
+                    tokens.table_active.color,
+                    &palette.selection,
+                ),
+            ] {
+                assert_eq!(colour, hex(value), "{name}: {slot} colour is {value}");
+                assert_eq!(token, hex(value), "{name}: {slot} token is {value}");
+            }
+
+            let accent = hex(&palette.action_accent);
+            assert_eq!(
+                tokens.button_primary.color, accent,
+                "{name}: primary at rest"
+            );
+            for (state, colour) in [
+                ("hover", tokens.button_primary_hover.color),
+                ("pressed", tokens.button_primary_active.color),
+            ] {
+                assert!(
+                    step_of(colour, accent),
+                    "{name}: primary {state} {colour:?} must be a step from the accent {accent:?}"
+                );
+            }
+            let elevated = hex(&palette.elevated);
+            for (state, colour) in [
+                ("hover", tokens.button_secondary_hover.color),
+                ("pressed", tokens.button_secondary_active.color),
+            ] {
+                assert!(
+                    step_of(colour, elevated),
+                    "{name}: secondary {state} {colour:?} must be a step from {elevated:?}"
+                );
+            }
+            for (role, bg, fg, rest, hover, text) in [
+                (
+                    "danger",
+                    &palette.danger_bg,
+                    &palette.danger_fg,
+                    tokens.button_danger.color,
+                    tokens.button_danger_hover.color,
+                    theme.colors.button_danger_foreground,
+                ),
+                (
+                    "attention",
+                    &palette.attention_bg,
+                    &palette.attention_fg,
+                    tokens.button_warning.color,
+                    tokens.button_warning_hover.color,
+                    theme.colors.button_warning_foreground,
+                ),
+                (
+                    "success",
+                    &palette.success_bg,
+                    &palette.success_fg,
+                    tokens.button_success.color,
+                    tokens.button_success_hover.color,
+                    theme.colors.button_success_foreground,
+                ),
+            ] {
+                assert_eq!(rest, hex(bg), "{name}: {role} button rests on {role}_bg");
+                assert_eq!(text, hex(fg), "{name}: {role} button text is {role}_fg");
+                assert_ne!(hover, rest, "{name}: {role} hover differs from rest");
+            }
         })
         .unwrap();
     }

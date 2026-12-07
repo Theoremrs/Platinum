@@ -1,6 +1,11 @@
-use gpui_kit::component::theme::{Theme, ThemeMode as KitThemeMode, try_parse_color};
+use std::rc::Rc;
+
+use gpui_kit::component::theme::{
+    Theme, ThemeConfig, ThemeConfigColors, ThemeMode as KitThemeMode, ThemeRegistry,
+    try_parse_color,
+};
 use gpui_kit::{App, SharedString, Window, px};
-use platinum_core::appearance::{AppearanceConfig, AppearanceMode, ResolvedPalette};
+use platinum_core::appearance::{AppearanceConfig, ResolvedPalette};
 
 /// Resolve the exact [`ResolvedPalette`] that [`apply_appearance_to_theme`] applies for `config`.
 pub fn resolve_theme_palette(
@@ -15,36 +20,32 @@ pub fn resolve_theme_palette(
 
 /// Apply `AppearanceConfig` directly to the live GPUI Kit `Theme` global (`P4-02`, `F01`, `F02`).
 ///
-/// Maps every resolved semantic role cleanly to its distinct GPUI Kit `ThemeColor` slot without
-/// collapsing `canvas`, `panel`, `elevated`, `selection`, or `action_accent` onto one color,
-/// and updates typography/radii in place without recreating windows or losing draft/focus/PTY state.
+/// The resolved palette becomes a kit theme file, installed through the kit's own
+/// `apply_config`. The kit then derives every hover, pressed and tinted state from Platinum's
+/// colours with its own rules, instead of keeping the defaults of whichever kit theme was
+/// loaded before. Typography and radii are updated in place without recreating windows or
+/// losing draft, focus or PTY state.
 pub fn apply_appearance_to_theme(
     config: &AppearanceConfig,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    let system_is_dark = window
-        .as_deref()
-        .map(|win| KitThemeMode::from(win.appearance()) == KitThemeMode::Dark)
-        .unwrap_or(true);
-    let palette = config.resolved_palette(system_is_dark);
+    let palette = resolve_theme_palette(config, window.as_deref());
     let density = config.resolved_density();
 
-    let target_mode = match config.mode {
-        AppearanceMode::Dark => KitThemeMode::Dark,
-        AppearanceMode::Light => KitThemeMode::Light,
-        AppearanceMode::System => {
-            if system_is_dark {
-                KitThemeMode::Dark
-            } else {
-                KitThemeMode::Light
-            }
-        }
+    let mut theme_file = kit_theme_config(&palette);
+    // Syntax colours still follow the kit's default theme for the resolved mode.
+    let registry = ThemeRegistry::global(cx);
+    let mode_default = if palette.is_dark {
+        registry.default_dark_theme()
+    } else {
+        registry.default_light_theme()
     };
-
-    Theme::change(target_mode, window, cx);
+    theme_file.highlight = mode_default.highlight.clone();
+    let theme_file = Rc::new(theme_file);
 
     Theme::update(cx, |theme| {
+        theme.apply_config(&theme_file);
         theme.font_size = px(config.font_size_px);
         theme.mono_font_size = px(config.mono_font_size_px);
         if !config.font_family.trim().is_empty() {
@@ -55,105 +56,110 @@ pub fn apply_appearance_to_theme(
         }
         theme.radius = px(f32::from(palette.radius_sm_px).max(density.radius_sm_px));
         theme.radius_lg = px(f32::from(palette.radius_lg_px).max(density.radius_lg_px));
+    });
 
-        // 1. Distinct Neutral Surfaces (`canvas != panel != elevated`, `P4-AT-10`)
-        if let Ok(canvas) = try_parse_color(&palette.canvas) {
-            theme.colors.background = canvas;
-            theme.colors.list = canvas;
-            theme.colors.table = canvas;
-        }
-        if let Ok(panel) = try_parse_color(&palette.panel) {
-            theme.colors.sidebar = panel;
-            theme.colors.title_bar = panel;
-            theme.colors.tab_bar = panel;
-            theme.colors.status_bar = panel;
-            theme.colors.group_box = panel;
-        }
-        if let Ok(elevated) = try_parse_color(&palette.elevated) {
-            theme.colors.popover = elevated;
-            theme.colors.secondary = elevated;
-            theme.colors.muted = elevated;
-            theme.colors.tab_active = elevated;
-            theme.colors.button_secondary = elevated;
-            theme.colors.button = elevated;
-        }
-
-        // 2. Selection & Row Emphasis (kept distinct from primary action accent)
-        if let Ok(selection) = try_parse_color(&palette.selection) {
-            theme.colors.list_active = selection;
-            theme.colors.sidebar_accent = selection;
-            theme.colors.accent = selection;
-            theme.colors.table_active = selection;
-            theme.colors.list_hover = selection;
-            theme.colors.table_hover = selection;
-        }
-
-        // 3. Text Hierarchy (`>= 4.5:1` across canvas/panel/elevated, `P4-AT-13`)
-        if let Ok(fg) = try_parse_color(&palette.text_primary) {
-            theme.colors.foreground = fg;
-            theme.colors.sidebar_foreground = fg;
-            theme.colors.popover_foreground = fg;
-            theme.colors.secondary_foreground = fg;
-            theme.colors.group_box_foreground = fg;
-            theme.colors.sidebar_accent_foreground = fg;
-            theme.colors.accent_foreground = fg;
-            theme.colors.tab_active_foreground = fg;
-            theme.colors.button_foreground = fg;
-            theme.colors.button_secondary_foreground = fg;
-        }
-        if let Ok(fg_sec) = try_parse_color(&palette.text_secondary) {
-            theme.colors.muted_foreground = fg_sec;
-            theme.colors.tab_foreground = fg_sec;
-            theme.colors.description_list_label_foreground = fg_sec;
-            theme.colors.table_head_foreground = fg_sec;
-        }
-
-        // 4. Structural Hairlines vs Interactive Control Borders (`>= 3.0:1`, `P4-AT-13`)
-        if let Ok(sep) = try_parse_color(&palette.separator) {
-            theme.colors.border = sep;
-            theme.colors.sidebar_border = sep;
-            theme.colors.title_bar_border = sep;
-            theme.colors.status_bar_border = sep;
-            theme.colors.table_row_border = sep;
-            theme.colors.window_border = sep;
-        }
-        if let Ok(ctrl_border) = try_parse_color(&palette.control_border) {
-            theme.colors.input = ctrl_border;
-            theme.colors.list_active_border = ctrl_border;
-            theme.colors.table_active_border = ctrl_border;
-        }
-
-        // 5. Primary Action Accent & Focus Ring
-        if let Ok(action) = try_parse_color(&palette.action_accent) {
-            theme.colors.primary = action;
-            theme.colors.button_primary = action;
-            theme.colors.sidebar_primary = action;
-            theme.colors.link = action;
-            theme.colors.progress_bar = action;
-            theme.colors.caret = action;
-        }
-        if let Ok(action_fg) = try_parse_color(&palette.action_accent_fg) {
-            theme.colors.primary_foreground = action_fg;
-            theme.colors.button_primary_foreground = action_fg;
-            theme.colors.sidebar_primary_foreground = action_fg;
-        }
-        if let Ok(focus) = try_parse_color(&palette.focus) {
-            theme.colors.ring = focus;
-            theme.colors.drag_border = focus;
-        }
-
-        // 6. Semantic Status Roles (darker contrast-verified Light foregrounds, `P4-AT-13`)
-        if let Ok(warn) = try_parse_color(&palette.attention_fg) {
-            theme.colors.warning = warn;
-            theme.colors.yellow = warn;
-        }
-        if let Ok(danger) = try_parse_color(&palette.danger_fg) {
-            theme.colors.danger = danger;
-            theme.colors.red = danger;
-        }
-        if let Ok(success) = try_parse_color(&palette.success_fg) {
-            theme.colors.success = success;
-            theme.colors.green = success;
+    // Set directly, after the file: a theme file cannot set the kit's base hues (badges read
+    // them; the status foregrounds stand in), and the kit clamps a file's selected row to 20%
+    // alpha, while Platinum's selection is an opaque surface colour. This is its own update
+    // because the kit keeps a token in step with its colour only when the colour changed during
+    // the update: written in the same update as the file, a value equal to the one before
+    // (re-applying an unchanged theme) would lose to the token the file just derived.
+    Theme::update(cx, |theme| {
+        for (slot, value) in [
+            (&mut theme.colors.yellow, &palette.attention_fg),
+            (&mut theme.colors.red, &palette.danger_fg),
+            (&mut theme.colors.green, &palette.success_fg),
+            (&mut theme.colors.list_active, &palette.selection),
+            (&mut theme.colors.table_active, &palette.selection),
+        ] {
+            if let Ok(colour) = try_parse_color(value) {
+                *slot = colour;
+            }
         }
     });
+}
+
+/// The kit theme file for a resolved palette: each Platinum role on its distinct kit slots,
+/// without collapsing `canvas`, `panel`, `elevated`, `selection` or `action_accent` onto one
+/// colour. Hover and pressed slots are left for the kit to derive from these.
+fn kit_theme_config(p: &ResolvedPalette) -> ThemeConfig {
+    let mut c = ThemeConfigColors::default();
+    let hex = |value: &str| Some(SharedString::from(value.to_string()));
+
+    // 1. Distinct neutral surfaces (`canvas != panel != elevated`, `P4-AT-10`).
+    c.background = hex(&p.canvas);
+    c.list = hex(&p.canvas);
+    c.table = hex(&p.canvas);
+    c.sidebar = hex(&p.panel);
+    c.title_bar = hex(&p.panel);
+    c.tab_bar = hex(&p.panel);
+    c.status_bar = hex(&p.panel);
+    c.group_box = hex(&p.panel);
+    c.popover = hex(&p.elevated);
+    c.secondary = hex(&p.elevated);
+    c.muted = hex(&p.elevated);
+    c.tab_active = hex(&p.elevated);
+    c.button = hex(&p.elevated);
+
+    // 2. Selection and row emphasis, kept distinct from the primary action accent. Row hover
+    // derives from `accent`, so it stays distinguishable from the selected row. The selected
+    // row itself is set after the file is applied (see `apply_appearance_to_theme`).
+    c.sidebar_accent = hex(&p.selection);
+    c.accent = hex(&p.selection);
+
+    // 3. Text hierarchy (`>= 4.5:1` across canvas/panel/elevated, `P4-AT-13`).
+    c.foreground = hex(&p.text_primary);
+    c.sidebar_foreground = hex(&p.text_primary);
+    c.popover_foreground = hex(&p.text_primary);
+    c.secondary_foreground = hex(&p.text_primary);
+    c.group_box_foreground = hex(&p.text_primary);
+    c.sidebar_accent_foreground = hex(&p.text_primary);
+    c.accent_foreground = hex(&p.text_primary);
+    c.tab_active_foreground = hex(&p.text_primary);
+    c.button_foreground = hex(&p.text_primary);
+    c.muted_foreground = hex(&p.text_secondary);
+    c.tab_foreground = hex(&p.text_secondary);
+    c.description_list_label_foreground = hex(&p.text_secondary);
+    c.table_head_foreground = hex(&p.text_secondary);
+
+    // 4. Structural hairlines vs interactive control borders (`>= 3.0:1`, `P4-AT-13`).
+    c.border = hex(&p.separator);
+    c.sidebar_border = hex(&p.separator);
+    c.title_bar_border = hex(&p.separator);
+    c.status_bar_border = hex(&p.separator);
+    c.table_row_border = hex(&p.separator);
+    c.window_border = hex(&p.separator);
+    c.input = hex(&p.control_border);
+    c.list_active_border = hex(&p.control_border);
+    c.table_active_border = hex(&p.control_border);
+
+    // 5. Primary action accent and focus ring.
+    c.primary = hex(&p.action_accent);
+    c.sidebar_primary = hex(&p.action_accent);
+    c.link = hex(&p.action_accent);
+    c.progress_bar = hex(&p.action_accent);
+    c.caret = hex(&p.action_accent);
+    c.primary_foreground = hex(&p.action_accent_fg);
+    c.sidebar_primary_foreground = hex(&p.action_accent_fg);
+    c.ring = hex(&p.focus);
+    c.drag_border = hex(&p.focus);
+
+    // 6. Semantic status roles: contrast-verified foregrounds, and tinted status buttons that
+    // rest on the matching status background (`P4-AT-13`).
+    c.warning = hex(&p.attention_fg);
+    c.button_warning = hex(&p.attention_bg);
+    c.danger = hex(&p.danger_fg);
+    c.button_danger = hex(&p.danger_bg);
+    c.success = hex(&p.success_fg);
+    c.button_success = hex(&p.success_bg);
+
+    let mut theme_file = ThemeConfig::default();
+    theme_file.name = SharedString::from("Platinum");
+    theme_file.mode = if p.is_dark {
+        KitThemeMode::Dark
+    } else {
+        KitThemeMode::Light
+    };
+    theme_file.colors = c;
+    theme_file
 }

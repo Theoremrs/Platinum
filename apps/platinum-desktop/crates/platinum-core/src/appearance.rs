@@ -1226,16 +1226,23 @@ mod tests {
                 preset.id
             );
 
-            // Semantic status foregrounds on canvas & elevated >= 4.5:1
-            for (role, fg) in [
-                ("attention_fg", &p.attention_fg),
-                ("danger_fg", &p.danger_fg),
-                ("success_fg", &p.success_fg),
+            // Semantic status foregrounds on canvas, and on their own status background (the
+            // rest colour of the matching status button), >= 4.5:1
+            for (role, fg, bg) in [
+                ("attention", &p.attention_fg, &p.attention_bg),
+                ("danger", &p.danger_fg, &p.danger_bg),
+                ("success", &p.success_fg, &p.success_bg),
             ] {
                 let cr = contrast_ratio_hex(fg, &p.canvas).expect("status ratio");
                 assert!(
                     cr >= 4.5,
-                    "{}: {role} on canvas contrast {cr:.2} < 4.5",
+                    "{}: {role}_fg on canvas contrast {cr:.2} < 4.5",
+                    preset.id
+                );
+                let on_own = contrast_ratio_hex(fg, bg).expect("status button ratio");
+                assert!(
+                    on_own >= 4.5,
+                    "{}: {role}_fg on {role}_bg contrast {on_own:.2} < 4.5",
                     preset.id
                 );
             }
