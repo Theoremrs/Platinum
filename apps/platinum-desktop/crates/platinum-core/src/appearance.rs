@@ -180,6 +180,61 @@ pub struct SemanticTokenOverrides {
 }
 
 impl SemanticTokenOverrides {
+    /// Every colour override by its theme-file key: the v2 roles, then the legacy v1 keys
+    /// that commit migrates. One list serves theme import, validation and load.
+    fn colors_mut(&mut self) -> [(&'static str, &mut Option<String>); 22] {
+        [
+            ("canvas", &mut self.canvas),
+            ("panel", &mut self.panel),
+            ("elevated", &mut self.elevated),
+            ("text_primary", &mut self.text_primary),
+            ("text_secondary", &mut self.text_secondary),
+            ("separator", &mut self.separator),
+            ("control_border", &mut self.control_border),
+            ("selection", &mut self.selection),
+            ("focus", &mut self.focus),
+            ("action_accent", &mut self.action_accent),
+            ("action_accent_fg", &mut self.action_accent_fg),
+            ("attention_fg", &mut self.attention_fg),
+            ("attention_bg", &mut self.attention_bg),
+            ("danger_fg", &mut self.danger_fg),
+            ("danger_bg", &mut self.danger_bg),
+            ("success_fg", &mut self.success_fg),
+            ("success_bg", &mut self.success_bg),
+            ("background", &mut self.background),
+            ("foreground", &mut self.foreground),
+            ("primary", &mut self.primary),
+            ("accent", &mut self.accent),
+            ("border", &mut self.border),
+        ]
+    }
+
+    /// The first override that is not a colour, by key and value as written.
+    fn first_invalid_color(&self) -> Option<(&'static str, String)> {
+        self.clone()
+            .colors_mut()
+            .into_iter()
+            .find_map(|(key, value)| {
+                value
+                    .as_deref()
+                    .filter(|color| parse_hex_rgb(color).is_none())
+                    .map(|color| (key, color.to_string()))
+            })
+    }
+
+    /// Drop overrides that are not colours. Resolution never rendered them, so a profile
+    /// saved before colours were validated keeps the look it had and can be saved again.
+    fn drop_invalid_colors(&mut self) {
+        for (_, slot) in self.colors_mut() {
+            if slot
+                .as_deref()
+                .is_some_and(|color| parse_hex_rgb(color).is_none())
+            {
+                *slot = None;
+            }
+        }
+    }
+
     /// Migrate legacy `v1` coarse token keys into explicit `v2` semantic roles without
     /// misinterpreting legacy `accent` (which was a surface fill) as a high-emphasis `action_accent` (`P4-AT-11`).
     pub fn migrate_legacy_v1(&mut self) {
@@ -453,19 +508,16 @@ pub fn builtin_theme_presets() -> Vec<BuiltinThemePreset> {
 
 /// Parse `#RRGGBB` (or `#RGB`) into `(r, g, b)` bytes.
 pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    let clean = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if clean.len() == 6 {
-        let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
-        Some((r, g, b))
-    } else if clean.len() == 3 {
-        let r = u8::from_str_radix(&clean[0..1], 16).ok()? * 17;
-        let g = u8::from_str_radix(&clean[1..2], 16).ok()? * 17;
-        let b = u8::from_str_radix(&clean[2..3], 16).ok()? * 17;
-        Some((r, g, b))
-    } else {
-        None
+    let trimmed = hex.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed).as_bytes();
+    // Read byte by byte: `to_digit(16)` accepts only ASCII hexadecimal, so a multi-byte
+    // character or a sign fails here instead of being sliced or parsed as a number.
+    let nibble = |i: usize| (digits[i] as char).to_digit(16).map(|d| d as u8);
+    let byte = |i: usize| Some((nibble(i)? << 4) | nibble(i + 1)?);
+    match digits.len() {
+        6 => Some((byte(0)?, byte(2)?, byte(4)?)),
+        3 => Some((nibble(0)? * 17, nibble(1)? * 17, nibble(2)? * 17)),
+        _ => None,
     }
 }
 
@@ -734,6 +786,8 @@ pub enum AppearanceError {
     InvalidSchema,
     #[error("invalid font size `{0}` (must be between 10 and 32)")]
     InvalidFontSize(String),
+    #[error("invalid colour `{value}` for `{field}` (expected #RRGGBB or #RGB)")]
+    InvalidColor { field: &'static str, value: String },
     #[error("appearance persistence I/O failed: {0}")]
     Io(String),
 }
@@ -781,6 +835,7 @@ impl AppearanceStore {
         } else {
             AppearanceConfig::default()
         };
+        committed.semantic_overrides.drop_invalid_colors();
         committed.migrate_to_current();
         Ok(Self {
             storage_path: Some(path),
@@ -898,94 +953,19 @@ impl AppearanceStore {
         if let Some(colors) = obj.get("colors").and_then(Value::as_object) {
             let mut overrides = SemanticTokenOverrides::default();
             for (k, v) in colors {
-                match (k.as_str(), v.as_str()) {
-                    ("canvas", Some(val)) => {
-                        overrides.canvas = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("panel", Some(val)) => {
-                        overrides.panel = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("elevated", Some(val)) => {
-                        overrides.elevated = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("text_primary", Some(val)) => {
-                        overrides.text_primary = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("text_secondary", Some(val)) => {
-                        overrides.text_secondary = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("separator", Some(val)) => {
-                        overrides.separator = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("control_border", Some(val)) => {
-                        overrides.control_border = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("selection", Some(val)) => {
-                        overrides.selection = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("focus", Some(val)) => {
-                        overrides.focus = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("action_accent", Some(val)) => {
-                        overrides.action_accent = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("action_accent_fg", Some(val)) => {
-                        overrides.action_accent_fg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("attention_fg", Some(val)) => {
-                        overrides.attention_fg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("attention_bg", Some(val)) => {
-                        overrides.attention_bg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("danger_fg", Some(val)) => {
-                        overrides.danger_fg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("danger_bg", Some(val)) => {
-                        overrides.danger_bg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("success_fg", Some(val)) => {
-                        overrides.success_fg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("success_bg", Some(val)) => {
-                        overrides.success_bg = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    // Legacy v1 keys migrated safely on commit (`P4-AT-11`)
-                    ("background", Some(val)) => {
-                        overrides.background = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("foreground", Some(val)) => {
-                        overrides.foreground = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("primary", Some(val)) => {
-                        overrides.primary = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("accent", Some(val)) => {
-                        overrides.accent = Some(val.to_string());
-                        rendered_semantic_keys.push(k.clone());
-                    }
-                    ("border", Some(val)) => {
-                        overrides.border = Some(val.to_string());
+                let slot = overrides
+                    .colors_mut()
+                    .into_iter()
+                    .find(|(key, _)| *key == k.as_str());
+                match (slot, v.as_str()) {
+                    (Some((field, slot)), Some(val)) => {
+                        if parse_hex_rgb(val).is_none() {
+                            return Err(AppearanceError::InvalidColor {
+                                field,
+                                value: val.to_string(),
+                            });
+                        }
+                        *slot = Some(val.to_string());
                         rendered_semantic_keys.push(k.clone());
                     }
                     _ => {
@@ -1079,6 +1059,9 @@ impl AppearanceStore {
 }
 
 fn validate_config(cfg: &AppearanceConfig) -> Result<(), AppearanceError> {
+    if let Some((field, value)) = cfg.semantic_overrides.first_invalid_color() {
+        return Err(AppearanceError::InvalidColor { field, value });
+    }
     if !(10.0..=32.0).contains(&cfg.font_size_px) {
         return Err(AppearanceError::InvalidFontSize(
             cfg.font_size_px.to_string(),
@@ -1324,5 +1307,113 @@ mod tests {
         assert_ne!(palette.panel, palette.elevated);
         assert_eq!(palette.action_accent, "#7aa2f7");
         assert_eq!(palette.elevated, "#24283b");
+    }
+
+    #[test]
+    fn a_colour_parses_only_from_ascii_hexadecimal() {
+        assert_eq!(parse_hex_rgb("#A1B2C3"), Some((0xA1, 0xB2, 0xC3)));
+        assert_eq!(parse_hex_rgb(" abc "), Some((0xAA, 0xBB, 0xCC)));
+        // Three bytes, one character: must not be sliced as three hex digits.
+        assert_eq!(parse_hex_rgb("€"), None);
+        assert_eq!(parse_hex_rgb("#€€"), None);
+        // `from_str_radix` accepts a sign; a colour does not.
+        assert_eq!(parse_hex_rgb("+1+2+3"), None);
+        assert_eq!(parse_hex_rgb("#12345G"), None);
+        assert_eq!(parse_hex_rgb("#1234"), None);
+    }
+
+    #[test]
+    fn a_theme_with_an_invalid_colour_is_refused_and_the_last_valid_appearance_stays() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("appearance.json");
+        let mut store = AppearanceStore::open(&path).expect("open");
+        store
+            .import_theme_json(r##"{"name":"Good","colors":{"canvas":"#202020"}}"##)
+            .expect("valid import");
+        let good = store.committed().clone();
+
+        for bad in [
+            r#"{"name":"Bad","colors":{"canvas":"€"}}"#,
+            r##"{"name":"Bad","colors":{"panel":"#12345G"}}"##,
+            r#"{"name":"Bad","colors":{"background":"+1+2+3"}}"#,
+        ] {
+            let err = store
+                .import_theme_json(bad)
+                .expect_err("invalid colour refused");
+            assert!(
+                matches!(err, AppearanceError::InvalidColor { .. }),
+                "{bad}: {err}"
+            );
+            assert_eq!(
+                store.committed(),
+                &good,
+                "{bad}: committed appearance unchanged"
+            );
+        }
+
+        // The refusal names the key as the theme file wrote it, before legacy migration.
+        let err = store
+            .import_theme_json(r#"{"name":"Bad","colors":{"background":"zz"}}"#)
+            .expect_err("legacy key refused");
+        assert!(
+            matches!(
+                err,
+                AppearanceError::InvalidColor {
+                    field: "background",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        // Every commit path validates, not only import.
+        let mut direct = good.clone();
+        direct.semantic_overrides.focus = Some("#GGGGGG".into());
+        assert!(matches!(
+            store.commit(direct),
+            Err(AppearanceError::InvalidColor { field: "focus", .. })
+        ));
+        assert_eq!(store.committed(), &good);
+
+        let reopened = AppearanceStore::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.committed(),
+            &good,
+            "nothing invalid reached the disk"
+        );
+        assert_eq!(reopened.resolved_palette(true).canvas, "#202020");
+    }
+
+    #[test]
+    fn a_saved_invalid_colour_is_dropped_on_load_and_later_commits_still_save() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("appearance.json");
+        let saved = AppearanceConfig {
+            theme_name: "Saved".into(),
+            font_size_px: 15.0,
+            semantic_overrides: SemanticTokenOverrides {
+                canvas: Some("€".into()),
+                panel: Some("#303030".into()),
+                ..SemanticTokenOverrides::default()
+            },
+            ..AppearanceConfig::default()
+        };
+        fs::write(&path, serde_json::to_vec(&saved).expect("json")).expect("write");
+
+        let mut store = AppearanceStore::open(&path).expect("open");
+        let cfg = store.committed();
+        assert_eq!(
+            cfg.semantic_overrides.canvas, None,
+            "never rendered, so dropped"
+        );
+        assert_eq!(cfg.semantic_overrides.panel.as_deref(), Some("#303030"));
+        assert_eq!(cfg.font_size_px, 15.0);
+        assert_eq!(store.resolved_palette(true).panel, "#303030");
+
+        let mut next = store.committed().clone();
+        next.font_size_px = 16.0;
+        store.commit(next).expect("a later commit is not blocked");
+        let reopened = AppearanceStore::open(&path).expect("reopen");
+        assert_eq!(reopened.committed().font_size_px, 16.0);
     }
 }
