@@ -13,6 +13,7 @@ workspace = true
 companion = { path = "../../../../crates/companion" }
 platinum-core.workspace = true
 presence = { path = "../../../../crates/presence" }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "9586ffb408eb21b8a6181c5296aa4acb6b5ec8f7", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 theo = { path = "../../../../crates/theo" }

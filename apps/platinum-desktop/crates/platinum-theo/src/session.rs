@@ -24,74 +24,101 @@ use theo::engine::FaceOptions;
 use crate::runtime::ProgrammableFormHost;
 
 /// Sample newly authored functional instrument loaded dynamically at runtime
+/// and executed inside the confined pure-Rust `psychoscript` VM
 /// (absent from any compiled Rust form enum — `TR-PTL-16`, `PTL-AT-07`).
 pub const DEPENDENCY_EVIDENCE_COMPARE_JS: &str = r#"
-// Authored at runtime in PsychoScript/JS (not a compiled shell enum variant).
+// Authored at runtime in PsychoScript/JS (executed in confined psychoscript VM).
+function tierForWeight(weight) {
+  if (weight >= 0.85) return "high";
+  if (weight >= 0.50) return "medium";
+  return "low";
+}
+
 export default defineForm({
-  "title": "Dependency Evidence Compare",
-  "subtitle": "Compare captured passages and revise shared evidence note",
-  "declared_capabilities": [
+  title: "Dependency Evidence Compare",
+  subtitle: "Compare captured passages and revise shared evidence note",
+  declared_capabilities: [
     "read_bound_resource",
     "update_bound_object",
     "post_xanadu_finding",
     "request_responsibility",
     "read_signal"
   ],
-  "hot_state_keys": ["claim_link", "confidence_weight", "evidence_note"],
-  "initial_state": {
-    "claim_link": "Ladybird SharedImageBuffer vs GPUI Surface",
-    "confidence_weight": 0.75,
-    "evidence_note": "Verified IOSurface BGRA top-down orientation and GPU completion fence."
+  hot_state_keys: ["claim_link", "confidence_weight", "confidence_tier", "evidence_note"],
+  initial_state: {
+    claim_link: "Ladybird SharedImageBuffer vs GPUI Surface",
+    confidence_weight: 0.75,
+    confidence_tier: tierForWeight(0.75),
+    evidence_note: "Verified IOSurface BGRA top-down orientation and GPU completion fence."
   },
-  "controls": [
+  controls: [
     {
-      "kind": "select",
-      "control_id": "claim_link",
-      "label": "Evidence Link",
-      "options": [
+      kind: "select",
+      control_id: "claim_link",
+      label: "Evidence Link",
+      options: [
         "Ladybird SharedImageBuffer vs GPUI Surface",
         "W3C Accessibility vs Pixel Targeting",
         "Process Isolation on SIGKILL"
       ],
-      "selected": "Ladybird SharedImageBuffer vs GPUI Surface"
+      selected: "Ladybird SharedImageBuffer vs GPUI Surface"
     },
     {
-      "kind": "slider",
-      "control_id": "confidence_weight",
-      "label": "Confidence Weight",
-      "min": 0.0,
-      "max": 1.0,
-      "step": 0.05,
-      "value": 0.75
+      kind: "slider",
+      control_id: "confidence_weight",
+      label: "Confidence Weight",
+      min: 0.0,
+      max: 1.0,
+      step: 0.05,
+      value: 0.75
     },
     {
-      "kind": "text_note",
-      "control_id": "evidence_note",
-      "label": "Shared Evidence Note",
-      "text": "Verified IOSurface BGRA top-down orientation and GPU completion fence."
+      kind: "text_note",
+      control_id: "evidence_note",
+      label: "Shared Evidence Note",
+      text: "Verified IOSurface BGRA top-down orientation and GPU completion fence."
     },
     {
-      "kind": "action_button",
-      "control_id": "save_note",
-      "label": "Save to Theorem Object",
-      "operation": "update_bound_object",
-      "requires_approval": false
+      kind: "action_button",
+      control_id: "save_note",
+      label: "Save to Theorem Object",
+      operation: "update_bound_object",
+      requires_approval: false
     },
     {
-      "kind": "action_button",
-      "control_id": "share_finding",
-      "label": "Leave Xanadu Finding",
-      "operation": "post_xanadu_finding",
-      "requires_approval": false
+      kind: "action_button",
+      control_id: "share_finding",
+      label: "Leave Xanadu Finding",
+      operation: "post_xanadu_finding",
+      requires_approval: false
     },
     {
-      "kind": "action_button",
-      "control_id": "watch_dep",
-      "label": "Keep Dependency Current",
-      "operation": "request_responsibility",
-      "requires_approval": false
+      kind: "action_button",
+      control_id: "watch_dep",
+      label: "Keep Dependency Current",
+      operation: "request_responsibility",
+      requires_approval: false
     }
-  ]
+  ],
+  migrate(prev) {
+    const w = typeof prev.confidence_weight === "number" ? prev.confidence_weight : 0.75;
+    return {
+      claim_link: prev.claim_link ?? "Ladybird SharedImageBuffer vs GPUI Surface",
+      confidence_weight: w,
+      confidence_tier: tierForWeight(w),
+      evidence_note: prev.evidence_note ?? ""
+    };
+  },
+  onControl(id, value, state) {
+    if (id === "confidence_weight" && typeof value === "number") {
+      return {
+        state: { confidence_tier: tierForWeight(value) },
+        notice: "authored.confidence_changed",
+        weight: Math.min(1.0, Math.max(0.1, value))
+      };
+    }
+    return null;
+  }
 });
 "#;
 

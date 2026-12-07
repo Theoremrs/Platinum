@@ -65,10 +65,11 @@ fn ptl_at_07_and_08_newly_authored_form_hot_replace_luau_preservation_and_replay
         .expect("load authored form");
     assert_eq!(proj_v2.revision, ProgramRevision(2));
     assert_eq!(proj_v2.title, "Dependency Evidence Compare");
+    assert_eq!(proj_v2.hot_state["confidence_tier"], "medium");
     assert!(proj_v2.controls.len() >= 5);
 
-    // User manipulates controls: adjust slider, edit note, trigger owner update.
-    let (proj_after_slider, _) = host
+    // User manipulates controls: adjust slider -> real psychoscript VM `onControl` recomputes `confidence_tier`!
+    let (proj_after_slider, slider_cmds) = host
         .dispatch_control(CallbackEnvelope {
             program_id: form_id.clone(),
             revision: proj_v2.revision,
@@ -80,6 +81,11 @@ fn ptl_at_07_and_08_newly_authored_form_hot_replace_luau_preservation_and_replay
         })
         .expect("slider update");
     assert_eq!(proj_after_slider.hot_state["confidence_weight"], 0.95);
+    assert_eq!(proj_after_slider.hot_state["confidence_tier"], "high");
+    assert!(slider_cmds.iter().any(|c| matches!(
+        c,
+        HostCommand::FaceNotice { notice, .. } if notice == "authored.confidence_changed"
+    )));
 
     let (proj_after_note, _) = host
         .dispatch_control(CallbackEnvelope {
@@ -310,6 +316,116 @@ fn ptl_at_09_malformed_runaway_and_unauthorized_updates_preserve_last_good_form(
     assert_eq!(
         host.projection(&form_id).unwrap().revision,
         ProgramRevision(1)
+    );
+
+    // 5. Obfuscated infinite loop (no `while (true)` literal!) -> genuinely halted by
+    //    real `psychoscript` VM `Limits::timeout_ms`/`slice_ms`, rev 1 remains active!
+    assert!(matches!(
+        host.author_or_revise(
+            form_id.clone(),
+            FormRuntimeKind::PsychoScriptJs,
+            "theo",
+            "Obfuscated runaway loop",
+            "let k = 1; while (k > 0) { k = (k % 997) + 1; } export default defineForm({ title: 'never' });",
+            BTreeSet::new(),
+            vec![],
+            600,
+        ),
+        Err(FormRuntimeError::BudgetExceeded(_))
+    ));
+    assert_eq!(
+        host.projection(&form_id).unwrap().revision,
+        ProgramRevision(1)
+    );
+
+    // 6. Real heap allocation bomb -> genuinely halted by `psychoscript` VM `Limits::max_heap_bytes`!
+    let mut small_heap_host = ProgrammableFormHost::new(
+        AuthoredFormCatalog::in_memory(),
+        ExecutionBudget {
+            max_memory_bytes: 512 * 1024,
+            max_wall_ms: 500,
+            ..ExecutionBudget::default()
+        },
+    );
+    assert!(matches!(
+        small_heap_host.author_or_revise(
+            ProgramId::new("heap-bomb"),
+            FormRuntimeKind::PsychoScriptJs,
+            "theo",
+            "Heap bomb",
+            "const bag = []; for (let i = 0; i < 4000; i++) { bag.push('x'.repeat(1024)); } export default defineForm({ title: 'boom' });",
+            BTreeSet::new(),
+            vec![],
+            700,
+        ),
+        Err(FormRuntimeError::BudgetExceeded(_))
+    ));
+}
+
+#[test]
+fn ptl_at_08_lossless_import_of_real_pr28_theo_rune_luau_behaviors_dir() {
+    let dir = TempDir::new().expect("tempdir");
+    let wave_dir = dir.path().join("wave.v1");
+    std::fs::create_dir_all(&wave_dir).expect("mkdir wave.v1");
+
+    // Exact on-disk schema written by PR #28 `apps/theo-rune/src/behavior/store.rs`.
+    let luau_src = "local theo = require('@theo/host')\ntheo.perform('wave')\n";
+    std::fs::write(wave_dir.join("1.luau"), luau_src).expect("write 1.luau");
+    std::fs::write(
+        wave_dir.join("revisions.json"),
+        r#"[
+  {
+    "number": 1,
+    "by": "travis",
+    "runtime": "luau (rune-luau @ anomalyco/rune 63ad0209)",
+    "status": "Active"
+  }
+]"#,
+    )
+    .expect("write PR #28 revisions.json");
+
+    let catalog = AuthoredFormCatalog::open(dir.path()).expect("open PR #28 behaviors dir");
+    let wave_id = ProgramId::new("wave.v1");
+    let revs = catalog.revisions(&wave_id);
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0].revision, ProgramRevision(1));
+    assert_eq!(revs[0].runtime_kind, FormRuntimeKind::LuauLegacy);
+    assert_eq!(revs[0].author, "travis");
+    assert_eq!(revs[0].source, luau_src);
+
+    // Now author rev 2 in real executable PsychoScript/JS right alongside preserved 1.luau!
+    let mut host = ProgrammableFormHost::new(catalog, ExecutionBudget::default());
+    let proj = host
+        .author_or_revise(
+            wave_id.clone(),
+            FormRuntimeKind::PsychoScriptJs,
+            "theo",
+            "Migrated wave.v1 instrument to PsychoScript/JS",
+            r#"export default defineForm({
+              title: "Wave Companion",
+              subtitle: "Migrated from PR #28 Luau",
+              initial_state: { greeting: "hello" },
+              controls: []
+            });"#,
+            BTreeSet::new(),
+            vec![],
+            9_000,
+        )
+        .expect("author rev 2 in psychoscript");
+    assert_eq!(proj.revision, ProgramRevision(2));
+    assert_eq!(
+        std::fs::read_to_string(wave_dir.join("1.luau")).expect("1.luau still intact"),
+        luau_src
+    );
+    assert!(wave_dir.join("2.js").exists());
+
+    // Reopen from disk -> both preserved 1.luau and active 2.js survive intact!
+    let reopened = AuthoredFormCatalog::open(dir.path()).expect("reopen");
+    assert_eq!(reopened.revisions(&wave_id).len(), 2);
+    assert_eq!(reopened.revisions(&wave_id)[0].source, luau_src);
+    assert_eq!(
+        reopened.active_revision(&wave_id).unwrap().revision,
+        ProgramRevision(2)
     );
 }
 

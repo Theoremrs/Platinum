@@ -198,13 +198,16 @@ pub enum FormCatalogError {
     Json(String),
 }
 
-/// Validate a safe authored form identifier (`wave`, `dependency-evidence-compare`).
+/// Validate a safe authored form identifier (`wave`, `wave.v1`, `dependency-evidence-compare`).
+/// Matches PR #28 `apps/theo-rune` naming while forbidding leading `.` or `..` traversal.
 pub fn validate_form_name(name: &str) -> Result<ProgramId, FormCatalogError> {
     if name.is_empty()
         || name.len() > 64
+        || name.starts_with('.')
+        || name.contains("..")
         || !name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
     {
         return Err(FormCatalogError::InvalidName(name.to_string()));
     }
@@ -240,6 +243,25 @@ pub struct AuthoredFormCatalog {
     forms: BTreeMap<ProgramId, Vec<FormRevisionRecord>>,
 }
 
+/// Legacy PR #28 (`apps/theo-rune/src/behavior/mod.rs`) `revisions.json` status schema.
+#[derive(Debug, Clone, Deserialize)]
+enum LegacyPr28Status {
+    Pending,
+    Active,
+    Superseded,
+    Failed(String),
+    Stopped,
+}
+
+/// Legacy PR #28 (`apps/theo-rune/src/behavior/mod.rs`) `revisions.json` record schema.
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyPr28Revision {
+    number: u32,
+    by: String,
+    runtime: String,
+    status: LegacyPr28Status,
+}
+
 impl AuthoredFormCatalog {
     /// Create an in-memory catalog.
     #[must_use]
@@ -248,6 +270,9 @@ impl AuthoredFormCatalog {
     }
 
     /// Open or initialize a disk-backed catalog, loading exact sources and revisions.
+    ///
+    /// Losslessly imports existing PR #28 `apps/theo-rune` `behaviors/<name>/revisions.json`
+    /// + `<number>.luau` directories alongside newer PsychoScript/JS revisions (`TR-PTL-17`).
     pub fn open(root_dir: impl AsRef<Path>) -> Result<Self, FormCatalogError> {
         let root = root_dir.as_ref().to_path_buf();
         let mut catalog = Self {
@@ -275,17 +300,60 @@ impl AuthoredFormCatalog {
             }
             let raw = fs::read_to_string(&manifest_path)
                 .map_err(|e| FormCatalogError::Io(e.to_string()))?;
-            let mut revisions: Vec<FormRevisionRecord> =
-                serde_json::from_str(&raw).map_err(|e| FormCatalogError::Json(e.to_string()))?;
-            for rev in &mut revisions {
-                let src_path = path.join(format!(
-                    "{}.{}",
-                    rev.revision.value(),
-                    rev.runtime_kind.file_extension()
-                ));
-                rev.source = fs::read_to_string(&src_path)
-                    .map_err(|e| FormCatalogError::Io(format!("{}: {e}", src_path.display())))?;
-            }
+            let revisions = match serde_json::from_str::<Vec<FormRevisionRecord>>(&raw) {
+                Ok(mut native) => {
+                    for rev in &mut native {
+                        let src_path = path.join(format!(
+                            "{}.{}",
+                            rev.revision.value(),
+                            rev.runtime_kind.file_extension()
+                        ));
+                        rev.source = fs::read_to_string(&src_path).map_err(|e| {
+                            FormCatalogError::Io(format!("{}: {e}", src_path.display()))
+                        })?;
+                    }
+                    native
+                }
+                Err(native_err) => {
+                    let legacy: Vec<LegacyPr28Revision> = serde_json::from_str(&raw)
+                        .map_err(|_| FormCatalogError::Json(native_err.to_string()))?;
+                    let mut imported = Vec::with_capacity(legacy.len());
+                    for item in legacy {
+                        let src_path = path.join(format!("{}.luau", item.number));
+                        let source = fs::read_to_string(&src_path).map_err(|e| {
+                            FormCatalogError::Io(format!("{}: {e}", src_path.display()))
+                        })?;
+                        let outcome = match item.status {
+                            LegacyPr28Status::Failed(reason) => RevisionOutcome::Rejected {
+                                reason: format!("PR #28 legacy Luau failed: {reason}"),
+                            },
+                            LegacyPr28Status::Pending
+                            | LegacyPr28Status::Active
+                            | LegacyPr28Status::Superseded
+                            | LegacyPr28Status::Stopped => RevisionOutcome::PreservedLegacy {
+                                migration_note: format!(
+                                    "Imported losslessly from PR #28 ({}); migrate to PsychoScript/JS to execute live",
+                                    item.runtime
+                                ),
+                            },
+                        };
+                        imported.push(FormRevisionRecord {
+                            program_id: program_id.clone(),
+                            revision: ProgramRevision(u64::from(item.number)),
+                            runtime_kind: FormRuntimeKind::LuauLegacy,
+                            author: item.by,
+                            summary: format!("PR #28 legacy Luau ({})", item.runtime),
+                            source_sha256: sha256_hex(&source),
+                            source,
+                            granted_capabilities: BTreeSet::new(),
+                            bound_resources: Vec::new(),
+                            outcome,
+                            recorded_at_ms: 0,
+                        });
+                    }
+                    imported
+                }
+            };
             catalog.forms.insert(program_id, revisions);
         }
         Ok(catalog)

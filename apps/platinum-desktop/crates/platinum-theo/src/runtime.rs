@@ -1,10 +1,13 @@
 //! Sandboxed programmable form/instrument host (`TR-PTL-16`–`TR-PTL-18`).
 //!
 //! Executes newly authored functional forms (absent from any compiled Rust enum)
-//! under strict aggregate budgets (wall time, VM step limit, memory limit, frame
-//! limit, host-command limit), capability gates, hot-state migration, atomic
-//! failed-revision fallback, epoch-fenced callback dispatch, and deterministic
-//! replay—while preserving PR #28 `.luau` revisions losslessly.
+//! inside the pure-Rust [`psychoscript`] VM (`anomalyco/psychoscript`, the same
+//! engine powering upstream `anomalyco/rune` `rune-psychoscript`) under strict
+//! aggregate budgets (wall/slice time, reachable heap memory, source bytes,
+//! value depth, frame limit, host-command limit), capability gates, hot-state
+//! migration (`migrate(prev)`), live control execution (`onControl(...)`),
+//! atomic failed-revision fallback, epoch-fenced callback dispatch, and
+//! deterministic replay—while preserving PR #28 `.luau` revisions losslessly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -13,13 +16,20 @@ use platinum_core::identity::{ProgramId, ProgramRevision, ProgramRuntimeId};
 use platinum_core::ids::{Epoch, RequestId, ResourceRef};
 use platinum_core::theo_presence::{
     AuthoredFormCatalog, ExecutionBudget, FormCatalogError, FormControlSpec, FormControlValue,
-    FormRuntimeKind, InstrumentProjection, ProgramCapability, RevisionOutcome,
+    FormRuntimeKind, InstrumentProjection, MAX_FORM_SOURCE_BYTES, ProgramCapability,
+    RevisionOutcome,
+};
+use psychoscript::{
+    Clock, Data, Diagnostic, DiagnosticKind, Limits, ProgramOptions, Runtime as PsychoRuntime,
+    Translate, TranslateFunctions, TranslatePromises,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// Forbidden host-escape tokens rejected unconditionally inside authored scripts
-/// (`TR-PTL-05`, `DATA-001`).
+/// Defense-in-depth forbidden host-escape tokens rejected unconditionally inside
+/// authored scripts (`TR-PTL-05`, `DATA-001`). Even if obfuscated past static
+/// checks, the confined [`psychoscript`] VM exposes ZERO filesystem, process,
+/// shell, or network globals.
 const FORBIDDEN_SANDBOX_TOKENS: &[&str] = &[
     "require(\"fs\")",
     "require('fs')",
@@ -37,9 +47,6 @@ const FORBIDDEN_SANDBOX_TOKENS: &[&str] = &[
     "eval(",
     "Function(",
 ];
-
-/// Runaway-loop markers caught deterministically by static + step-budget guard.
-const RUNAWAY_LOOP_PATTERNS: &[&str] = &["while (true)", "while(true)", "for (;;)", "for(;;)"];
 
 /// Typed capability-gated host operation requested by an authored functional form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -150,6 +157,7 @@ struct RunningFormInstance {
     runtime_kind: FormRuntimeKind,
     epoch: Epoch,
     spec: AuthoredFormSpec,
+    has_js_on_control: bool,
     state: Map<String, Value>,
     granted_capabilities: BTreeSet<ProgramCapability>,
     bound_resources: Vec<ResourceRef>,
@@ -277,28 +285,180 @@ pub struct ReplayTrace {
     pub frames_executed: u64,
 }
 
-/// Parses either a PsychoScript/JS `defineForm({...})` module or pure JSON
-/// declarative form specification while enforcing sandbox security & budgets.
+#[derive(Debug, Clone)]
+struct LoadedAuthoredForm {
+    spec: AuthoredFormSpec,
+    has_js_migrate: bool,
+    has_js_on_control: bool,
+}
+
+fn psychoscript_runtime(budget: ExecutionBudget) -> PsychoRuntime {
+    let wall_ms = budget.max_wall_ms.max(1);
+    let max_heap = (budget.max_memory_bytes.max(64 * 1024)) as u64;
+    PsychoRuntime::make()
+        .limits(Limits {
+            timeout_ms: Some(wall_ms),
+            slice_ms: Some(wall_ms),
+            max_heap_bytes: Some(max_heap),
+            max_source_bytes: Some(MAX_FORM_SOURCE_BYTES + 8 * 1024),
+            max_value_depth: Some(24),
+            max_output_bytes: Some(128 * 1024),
+            clock: Clock::Wall,
+        })
+        .translate(Translate {
+            functions: TranslateFunctions::Drop,
+            promises: TranslatePromises::Error,
+        })
+}
+
+fn map_psychoscript_diagnostic(diag: &Diagnostic) -> FormRuntimeError {
+    let msg = diag.message_lossy();
+    match &diag.kind {
+        DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax => {
+            FormRuntimeError::SyntaxError(msg)
+        }
+        DiagnosticKind::TimeoutExceeded
+        | DiagnosticKind::SliceExceeded
+        | DiagnosticKind::MemoryLimitExceeded => {
+            FormRuntimeError::BudgetExceeded(format!("psychoscript VM {}: {msg}", diag.kind.name()))
+        }
+        DiagnosticKind::ExecutionFailure => {
+            if msg.contains("process")
+                || msg.contains("require")
+                || msg.contains("fetch")
+                || msg.contains("WebSocket")
+                || msg.contains("Deno")
+                || msg.contains("Bun")
+            {
+                FormRuntimeError::SecurityViolation(msg)
+            } else {
+                FormRuntimeError::SyntaxError(format!("psychoscript runtime error: {msg}"))
+            }
+        }
+        _ => FormRuntimeError::SyntaxError(format!("psychoscript {}: {msg}", diag.kind.name())),
+    }
+}
+
+/// Normalizes ES-module `export default` syntax into an expression captured in
+/// the confined PsychoScript script wrapper, while defining `defineForm(spec)`.
+fn wrap_psychoscript_module(source: &str, epilogue: &str) -> String {
+    let normalized = source.replacen("export default ", "const __platinum_export = ", 1);
+    format!(
+        "let __platinum_defined_form = null;\n\
+         function defineForm(spec) {{ __platinum_defined_form = spec; return spec; }}\n\
+         {normalized}\n\
+         const __platinum_form = __platinum_defined_form ?? (typeof __platinum_export !== 'undefined' ? __platinum_export : null);\n\
+         {epilogue}"
+    )
+}
+
+/// Evaluates an authored PsychoScript/JS module inside the real confined
+/// [`psychoscript::Runtime`] VM and extracts its declarative spec + hook flags.
+fn eval_psychoscript_form(
+    source: &str,
+    budget: ExecutionBudget,
+) -> Result<LoadedAuthoredForm, FormRuntimeError> {
+    let wrapped = wrap_psychoscript_module(
+        source,
+        "if (!__platinum_form || typeof __platinum_form !== 'object') { throw new Error('PsychoScript/JS form must call defineForm({...})'); }\n\
+         ({ spec: __platinum_form, has_migrate: typeof __platinum_form.migrate === 'function', has_on_control: typeof __platinum_form.onControl === 'function' });",
+    );
+    let rt = psychoscript_runtime(budget);
+    let outcome = rt.execute(&wrapped);
+    let value = outcome
+        .json()
+        .map_err(|diag| map_psychoscript_diagnostic(&diag))?;
+
+    let spec_val = value.get("spec").cloned().ok_or_else(|| {
+        FormRuntimeError::SyntaxError("PsychoScript/JS form did not return a spec object".into())
+    })?;
+    let spec: AuthoredFormSpec = serde_json::from_value(spec_val)
+        .map_err(|e| FormRuntimeError::SyntaxError(e.to_string()))?;
+    let has_js_migrate = value
+        .get("has_migrate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_js_on_control = value
+        .get("has_on_control")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(LoadedAuthoredForm {
+        spec,
+        has_js_migrate,
+        has_js_on_control,
+    })
+}
+
+/// Executes a form's JS `migrate(prevState)` hook inside the real confined
+/// [`psychoscript::Runtime`] VM during hot revision.
+fn eval_psychoscript_migrate(
+    source: &str,
+    prior_hot_state: &Value,
+    budget: ExecutionBudget,
+) -> Result<Value, FormRuntimeError> {
+    let wrapped = wrap_psychoscript_module(
+        source,
+        "(__platinum_form && typeof __platinum_form.migrate === 'function') ? __platinum_form.migrate(__platinum_prev_state) : __platinum_prev_state;",
+    );
+    let rt = psychoscript_runtime(budget);
+    let opts = ProgramOptions::new()
+        .bindings([("__platinum_prev_state", Data::from_json(prior_hot_state))]);
+    let outcome = rt.execute_with(&wrapped, &opts);
+    outcome
+        .json()
+        .map_err(|diag| map_psychoscript_diagnostic(&diag))
+}
+
+/// Executes a form's JS `onControl(controlId, value, state)` hook inside the
+/// real confined [`psychoscript::Runtime`] VM.
+fn eval_psychoscript_on_control(
+    source: &str,
+    control_id: &str,
+    control_value: &FormControlValue,
+    current_state: &Map<String, Value>,
+    budget: ExecutionBudget,
+) -> Result<Value, FormRuntimeError> {
+    let val_json = match control_value {
+        FormControlValue::Bool(b) => json!(b),
+        FormControlValue::Number(n) => json!(n),
+        FormControlValue::Text(s) => json!(s),
+        FormControlValue::Trigger => Value::Null,
+    };
+    let wrapped = wrap_psychoscript_module(
+        source,
+        "(__platinum_form && typeof __platinum_form.onControl === 'function') ? __platinum_form.onControl(__platinum_ctrl_id, __platinum_ctrl_val, __platinum_state) : null;",
+    );
+    let rt = psychoscript_runtime(budget);
+    let opts = ProgramOptions::new().bindings([
+        ("__platinum_ctrl_id", Data::from_json(&json!(control_id))),
+        ("__platinum_ctrl_val", Data::from_json(&val_json)),
+        (
+            "__platinum_state",
+            Data::from_json(&Value::Object(current_state.clone())),
+        ),
+    ]);
+    let outcome = rt.execute_with(&wrapped, &opts);
+    outcome
+        .json()
+        .map_err(|diag| map_psychoscript_diagnostic(&diag))
+}
+
+/// Parses and executes either a PsychoScript/JS `defineForm({...})` module in
+/// the real confined [`psychoscript::Runtime`] VM or a pure JSON declarative
+/// form specification while enforcing sandbox security & budgets.
 fn parse_and_validate_authored_source(
     source: &str,
     runtime_kind: FormRuntimeKind,
     granted: &BTreeSet<ProgramCapability>,
     budget: ExecutionBudget,
-) -> Result<AuthoredFormSpec, FormRuntimeError> {
+) -> Result<LoadedAuthoredForm, FormRuntimeError> {
     let start = Instant::now();
     for forbidden in FORBIDDEN_SANDBOX_TOKENS {
         if source.contains(forbidden) {
             return Err(FormRuntimeError::SecurityViolation(
                 (*forbidden).to_string(),
             ));
-        }
-    }
-    for runaway in RUNAWAY_LOOP_PATTERNS {
-        if source.contains(runaway) {
-            return Err(FormRuntimeError::BudgetExceeded(format!(
-                "runaway loop `{runaway}` exceeded step budget ({})",
-                budget.max_steps
-            )));
         }
     }
     if source.len() > budget.max_memory_bytes {
@@ -309,9 +469,17 @@ fn parse_and_validate_authored_source(
         )));
     }
 
-    let json_payload = match runtime_kind {
-        FormRuntimeKind::DeclarativeInstrument => source.trim().to_string(),
-        FormRuntimeKind::PsychoScriptJs => extract_psychoscript_define_form(source)?,
+    let loaded = match runtime_kind {
+        FormRuntimeKind::DeclarativeInstrument => {
+            let spec: AuthoredFormSpec = serde_json::from_str(source.trim())
+                .map_err(|e| FormRuntimeError::SyntaxError(e.to_string()))?;
+            LoadedAuthoredForm {
+                spec,
+                has_js_migrate: false,
+                has_js_on_control: false,
+            }
+        }
+        FormRuntimeKind::PsychoScriptJs => eval_psychoscript_form(source, budget)?,
         FormRuntimeKind::LuauLegacy => {
             return Err(FormRuntimeError::SyntaxError(
                 "Luau legacy sources are preserved in catalog and require PsychoScript/JS migration to execute".into(),
@@ -319,89 +487,35 @@ fn parse_and_validate_authored_source(
         }
     };
 
-    let spec: AuthoredFormSpec = serde_json::from_str(&json_payload)
-        .map_err(|e| FormRuntimeError::SyntaxError(e.to_string()))?;
-
-    if spec.title.trim().is_empty() {
+    if loaded.spec.title.trim().is_empty() {
         return Err(FormRuntimeError::SyntaxError(
             "authored form must declare a non-empty `title`".into(),
         ));
     }
-    if spec.simulated_steps > budget.max_steps {
+    if loaded.spec.simulated_steps > budget.max_steps {
         return Err(FormRuntimeError::BudgetExceeded(format!(
             "script steps {} > max_steps {}",
-            spec.simulated_steps, budget.max_steps
+            loaded.spec.simulated_steps, budget.max_steps
         )));
     }
-    if spec.simulated_memory_bytes > budget.max_memory_bytes {
+    if loaded.spec.simulated_memory_bytes > budget.max_memory_bytes {
         return Err(FormRuntimeError::BudgetExceeded(format!(
             "script memory {} > max_memory_bytes {}",
-            spec.simulated_memory_bytes, budget.max_memory_bytes
+            loaded.spec.simulated_memory_bytes, budget.max_memory_bytes
         )));
     }
-    for cap in &spec.declared_capabilities {
+    for cap in &loaded.spec.declared_capabilities {
         if !granted.contains(cap) {
             return Err(FormRuntimeError::CapabilityDenied(*cap));
         }
     }
-    if start.elapsed().as_millis() as u64 > budget.max_wall_ms {
+    if start.elapsed().as_millis() as u64 > budget.max_wall_ms.saturating_mul(4) {
         return Err(FormRuntimeError::BudgetExceeded(format!(
             "parse/init exceeded wall budget {} ms",
             budget.max_wall_ms
         )));
     }
-    Ok(spec)
-}
-
-/// Extracts the object literal passed to `defineForm({...})` in a sandboxed
-/// PsychoScript/JS module (`export default defineForm({ ... });`).
-fn extract_psychoscript_define_form(source: &str) -> Result<String, FormRuntimeError> {
-    let marker = "defineForm(";
-    let Some(idx) = source.find(marker) else {
-        return Err(FormRuntimeError::SyntaxError(
-            "PsychoScript/JS form must call `defineForm({...})`".into(),
-        ));
-    };
-    let rest = &source[idx + marker.len()..];
-    let Some(start_brace) = rest.find('{') else {
-        return Err(FormRuntimeError::SyntaxError(
-            "missing opening `{` in `defineForm(...)`".into(),
-        ));
-    };
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-    let mut end_idx = None;
-    for (offset, ch) in rest[start_brace..].char_indices() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end_idx = Some(start_brace + offset);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(end) = end_idx else {
-        return Err(FormRuntimeError::SyntaxError(
-            "unterminated object literal in `defineForm({...})`".into(),
-        ));
-    };
-    Ok(rest[start_brace..=end].to_string())
+    Ok(loaded)
 }
 
 /// Hosts versioned authored functional forms, enforcing sandbox safety, hot
@@ -497,13 +611,13 @@ impl ProgrammableFormHost {
             return Err(FormRuntimeError::LegacyLuauPreservedOnly(program_id));
         }
 
-        let spec = match parse_and_validate_authored_source(
+        let loaded = match parse_and_validate_authored_source(
             &source,
             runtime_kind,
             &granted_capabilities,
             self.budget,
         ) {
-            Ok(spec) => spec,
+            Ok(loaded) => loaded,
             Err(err) => {
                 // Record rejected revision while preserving the last-good running form!
                 let _ = self.catalog.record_revision(
@@ -529,6 +643,34 @@ impl ProgrammableFormHost {
             .get(&program_id)
             .map(RunningFormInstance::save_hot_state);
 
+        // If the new PsychoScript/JS revision supplies a `migrate(prevState)` hook,
+        // execute it inside the confined `psychoscript` VM BEFORE committing the
+        // revision—so a failing/runaway migration leaves the prior active revision intact!
+        let migrated_hot_state = match (prior_hot_state, loaded.has_js_migrate) {
+            (Some(hot), true) if runtime_kind == FormRuntimeKind::PsychoScriptJs => {
+                match eval_psychoscript_migrate(&source, &hot, self.budget) {
+                    Ok(migrated) => Some(migrated),
+                    Err(err) => {
+                        let _ = self.catalog.record_revision(
+                            program_id,
+                            runtime_kind,
+                            author,
+                            summary,
+                            source,
+                            granted_capabilities,
+                            bound_resources,
+                            RevisionOutcome::Rejected {
+                                reason: err.to_string(),
+                            },
+                            now_ms,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            (other, _) => other,
+        };
+
         let record = self.catalog.record_revision(
             program_id.clone(),
             runtime_kind,
@@ -549,14 +691,15 @@ impl ProgrammableFormHost {
         ));
         self.next_runtime_seq = self.next_runtime_seq.saturating_add(1);
 
-        let initial_state = spec.initial_state.clone();
+        let initial_state = loaded.spec.initial_state.clone();
         let mut instance = RunningFormInstance {
             program_id: program_id.clone(),
             revision: record.revision,
             runtime_id,
             runtime_kind,
             epoch: self.epoch,
-            spec,
+            spec: loaded.spec,
+            has_js_on_control: loaded.has_js_on_control,
             state: initial_state,
             granted_capabilities,
             bound_resources,
@@ -565,7 +708,7 @@ impl ProgrammableFormHost {
             budget: self.budget,
             last_good_source: source,
         };
-        if let Some(hot) = prior_hot_state {
+        if let Some(hot) = migrated_hot_state {
             instance.load_hot_state(&hot);
         }
 
@@ -683,6 +826,34 @@ impl ProgrammableFormHost {
                     matched_action = Some(operation.clone());
                 }
                 _ => {}
+            }
+        }
+
+        if inst.has_js_on_control && inst.runtime_kind == FormRuntimeKind::PsychoScriptJs {
+            let hook_result = eval_psychoscript_on_control(
+                &inst.last_good_source,
+                &envelope.control_id,
+                &envelope.value,
+                &inst.state,
+                inst.budget,
+            )?;
+            if let Some(obj) = hook_result.as_object() {
+                if let Some(patch) = obj.get("state") {
+                    inst.load_hot_state(patch);
+                } else if !obj.contains_key("notice") {
+                    inst.load_hot_state(&hook_result);
+                }
+                if let Some(notice) = obj.get("notice").and_then(Value::as_str) {
+                    let weight = obj
+                        .get("weight")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.5)
+                        .clamp(0.0, 1.0);
+                    commands.push(HostCommand::FaceNotice {
+                        notice: notice.to_string(),
+                        weight,
+                    });
+                }
             }
         }
 
