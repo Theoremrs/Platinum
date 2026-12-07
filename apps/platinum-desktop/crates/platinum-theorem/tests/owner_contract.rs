@@ -844,6 +844,164 @@ mod local_server_fidelity {
     }
 
     #[tokio::test]
+    async fn a_cancel_stops_a_live_run_once_and_its_snapshot_reports_the_stop() {
+        let fx = Fixture::start(LocalProviderMode::HeldActiveRun {
+            partial_text: "Working".into(),
+        })
+        .await;
+        let (thread, branch, revision) = fx.thread().await;
+        let turn = fx
+            .client
+            .send_turn(&admission(
+                &thread,
+                &branch,
+                revision,
+                LOCAL_DEFAULT_MODEL_REF,
+            ))
+            .await
+            .expect("send");
+        let run = RunId::new(turn.run.run_id.clone());
+
+        let cancelled = fx
+            .client
+            .cancel_run(&run, Some("user_requested"), &IdempotencyKey::new("k-c1"))
+            .await
+            .expect("the owner stops a live run");
+        assert_eq!(
+            cancelled["cancellation"],
+            json!({
+                "scope": "run_and_delegated_children",
+                "affectedRunIds": [run.as_str()],
+                "stop": "cooperative"
+            })
+        );
+        assert_eq!(cancelled["event"]["sourceEventType"], "RUN.CANCELLED");
+        let cancel_seq = cancelled["event"]["seq"].as_u64().expect("sequenced");
+
+        let stopped = fx
+            .client
+            .get_run_snapshot(&run, 0, 200)
+            .await
+            .expect("snapshot");
+        assert_eq!(
+            (stopped.status.as_str(), stopped.terminal),
+            ("cancelled", true)
+        );
+        assert_eq!(
+            stopped
+                .events
+                .last()
+                .map(|event| (event.seq, event.source_event_type.as_str())),
+            Some((cancel_seq, "RUN.CANCELLED"))
+        );
+
+        // The run is already stopped: a second cancel reports that and records nothing.
+        let again = fx
+            .client
+            .cancel_run(&run, None, &IdempotencyKey::new("k-c2"))
+            .await
+            .expect("a stopped run answers too");
+        assert_eq!(again["cancellation"]["stop"], "already_terminal");
+        assert_eq!(
+            again["cancellation"]["affectedRunIds"],
+            json!([run.as_str()])
+        );
+        assert!(again.get("event").is_none());
+        let after = fx
+            .client
+            .get_run_snapshot(&run, 0, 200)
+            .await
+            .expect("snapshot");
+        assert_eq!(after.events, stopped.events);
+
+        let missing = fx
+            .client
+            .cancel_run(
+                &RunId::new("run-missing"),
+                None,
+                &IdempotencyKey::new("k-c3"),
+            )
+            .await
+            .expect_err("no such run");
+        assert_eq!(
+            problem_code(missing),
+            (404, "chat_resource_not_found".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_snapshot_pages_the_events_after_its_cursor() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, _, _) = fx.thread().await;
+        fx.server.seed_active_run(thread.as_str(), "run-s");
+        for source in ["CHAT.GRAPH.RECEIPTED", "CHAT.GRAPH.RECEIPTED", "RUN.CLOSED"] {
+            fx.server.append_sequenced_event("run-s", source, json!({}));
+        }
+        let run = RunId::new("run-s");
+        let seqs = |snapshot: &platinum_theorem::chat_client::WireRunSnapshot| {
+            snapshot
+                .events
+                .iter()
+                .map(|event| (event.seq, event.source_event_type.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let first = fx.client.get_run_snapshot(&run, 0, 2).await.expect("page");
+        assert_eq!(
+            (first.run_id.as_str(), first.thread_id.as_str()),
+            ("run-s", thread.as_str())
+        );
+        assert_eq!(
+            seqs(&first),
+            [
+                (1, "RUN.CREATED".to_string()),
+                (2, "CHAT.GRAPH.RECEIPTED".to_string())
+            ]
+        );
+        assert_eq!((first.next_after_seq, first.has_more), (2, true));
+
+        let rest = fx
+            .client
+            .get_run_snapshot(&run, first.next_after_seq, 200)
+            .await
+            .expect("page");
+        assert_eq!(
+            seqs(&rest),
+            [
+                (3, "CHAT.GRAPH.RECEIPTED".to_string()),
+                (4, "RUN.CLOSED".to_string())
+            ]
+        );
+        assert_eq!((rest.next_after_seq, rest.has_more), (4, false));
+
+        let caught_up = fx
+            .client
+            .get_run_snapshot(&run, 4, 200)
+            .await
+            .expect("page");
+        assert!(caught_up.events.is_empty());
+        assert_eq!(
+            (caught_up.next_after_seq, caught_up.has_more),
+            (4, false),
+            "an empty page keeps the cursor"
+        );
+
+        // A page holds at least one event.
+        let smallest = fx.client.get_run_snapshot(&run, 0, 0).await.expect("page");
+        assert_eq!(seqs(&smallest), [(1, "RUN.CREATED".to_string())]);
+
+        let missing = fx
+            .client
+            .get_run_snapshot(&RunId::new("run-missing"), 0, 200)
+            .await
+            .expect_err("no such run");
+        assert_eq!(
+            problem_code(missing),
+            (404, "chat_resource_not_found".into())
+        );
+    }
+
+    #[tokio::test]
     async fn an_open_stream_delivers_a_decision_and_the_run_continuing_after_it() {
         let fx = Fixture::start(LocalProviderMode::HeldActiveRun {
             partial_text: "Working".into(),
