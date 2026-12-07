@@ -566,6 +566,25 @@ mod tests {
     }
 
     #[test]
+    fn cycling_reasoning_effort_visits_every_level_and_returns_to_the_start() {
+        let mut effort = ReasoningEffort::default();
+        let mut seen = vec![(effort.label(), effort.wire_name())];
+        for _ in 0..3 {
+            effort = effort.next();
+            seen.push((effort.label(), effort.wire_name()));
+        }
+        assert_eq!(
+            seen,
+            [
+                ("Medium", "medium"),
+                ("High", "high"),
+                ("Low", "low"),
+                ("Medium", "medium"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_draft_is_consumed_only_by_the_turn_sent_from_it() {
         let mut store = DraftStore::new();
         let a = key("A");
