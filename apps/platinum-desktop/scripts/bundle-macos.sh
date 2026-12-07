@@ -92,6 +92,8 @@ fi
 
 export PATH="${HOME}/.cargo/bin:${PATH}"
 cd "${WORKSPACE_DIR}"
+# Cargo writes where CARGO_TARGET_DIR says when it is set.
+TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_DIR}/target}"
 
 echo "[bundle-macos] Verifying browser-free production dependency tree..."
 if cargo tree --locked -p platinum-desktop --edges normal | grep -Eiq 'servo|gstreamer|ladybird|t3-server|gpui-fast|theoremweb|platinum-t3-bridge|axum'; then
@@ -102,11 +104,11 @@ fi
 if [[ "${PROFILE}" == "release" ]]; then
   echo "[bundle-macos] Building release binary (cargo build --release --locked -p platinum-desktop)..."
   cargo build --release --locked -p platinum-desktop
-  BIN_PATH="${WORKSPACE_DIR}/target/release/platinum-desktop"
+  BIN_PATH="${TARGET_DIR}/release/platinum-desktop"
 elif [[ "${PROFILE}" == "debug" ]]; then
   echo "[bundle-macos] Building debug binary (cargo build --locked -p platinum-desktop)..."
   cargo build --locked -p platinum-desktop
-  BIN_PATH="${WORKSPACE_DIR}/target/debug/platinum-desktop"
+  BIN_PATH="${TARGET_DIR}/debug/platinum-desktop"
 else
   echo "[bundle-macos] ERROR: unsupported --profile '${PROFILE}' (expected release or debug)." >&2
   exit 2
