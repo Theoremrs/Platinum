@@ -1,4 +1,7 @@
-use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, actions};
+use gpui_kit::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Menu, MenuItem,
+    actions,
+};
 use platinum_core::keybindings::KeybindingStore;
 use std::rc::Rc;
 
@@ -34,7 +37,13 @@ pub fn bind_keys_and_menus(cx: &mut App) {
     install_native_menus(cx);
 }
 
-/// Rebind shortcuts dynamically whenever the user edits or resets keybindings in Settings.
+/// Tags the bindings Platinum owns in the app-wide GPUI keymap. GPUI Kit's own bindings
+/// carry no tag, so a rebind can replace exactly Platinum's set.
+const PLATINUM_KEYMAP: KeyBindingMetaIndex = KeyBindingMetaIndex(0x504c_4154);
+
+/// Make the keymap dispatch exactly the shortcuts in `store`: Platinum's previous bindings
+/// are replaced, so an edited, unassigned or reset chord stops answering, while every
+/// GPUI Kit binding stays in place, once, ahead of Platinum's.
 pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
     let mut bindings = Vec::new();
     for entry in store.effective_bindings() {
@@ -70,10 +79,18 @@ pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
         if let Some(action) = action
             && let Ok(binding) = KeyBinding::load(chord, action, predicate, false, None, cx)
         {
-            bindings.push(binding);
+            bindings.push(binding.with_meta(PLATINUM_KEYMAP));
         }
     }
-    cx.bind_keys(bindings);
+    let kept: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| binding.meta() != Some(PLATINUM_KEYMAP))
+        .cloned()
+        .collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(kept.into_iter().chain(bindings));
 }
 
 fn install_native_menus(cx: &mut App) {

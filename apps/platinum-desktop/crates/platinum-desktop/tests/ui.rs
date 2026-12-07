@@ -4297,3 +4297,76 @@ fn pass4_r3_unresolved_send_blocks_enter_and_retry_replays_the_same_envelope(
     });
     server.shutdown();
 }
+
+/// Chords that currently dispatch `action`, in keymap order.
+fn chords_for(cx: &mut TestAppContext, action: &dyn gpui_kit::Action) -> Vec<String> {
+    cx.update(|cx| {
+        let os = cx.platform_info().os;
+        cx.key_bindings()
+            .borrow()
+            .bindings_for_action(action)
+            .map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| k.inner().unparse(os))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    })
+}
+
+/// `P3-06 #7`: editing, unassigning and resetting a shortcut replaces what the keymap
+/// dispatches. The old chord stops answering, and GPUI Kit's own bindings (text input,
+/// lists, dialogs) are neither lost nor duplicated by the rebuild.
+#[gpui_kit::test]
+fn an_edited_shortcut_stops_answering_at_its_old_chord(cx: &mut TestAppContext) {
+    use platinum_core::keybindings::BindingContext;
+    use platinum_desktop::actions::NewThread;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let total =
+        |cx: &mut TestAppContext| cx.update(|cx| cx.key_bindings().borrow().bindings().len());
+    let before = total(cx);
+    assert_eq!(chords_for(cx, &NewThread), vec!["cmd-n".to_string()]);
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_keybinding(
+                "thread.new",
+                "cmd-shift-y",
+                Some(BindingContext::Global),
+                cx,
+            )
+        })
+    })
+    .expect("rebind");
+    assert_eq!(chords_for(cx, &NewThread), vec!["cmd-shift-y".to_string()]);
+
+    cx.update(|cx| controller.update(cx, |ctrl, cx| ctrl.unassign_keybinding("thread.new", cx)))
+        .expect("unassign");
+    assert!(
+        chords_for(cx, &NewThread).is_empty(),
+        "an unassigned shortcut answers nothing"
+    );
+
+    cx.update(|cx| controller.update(cx, |ctrl, cx| ctrl.reset_keybinding("thread.new", cx)))
+        .expect("reset");
+    assert_eq!(chords_for(cx, &NewThread), vec!["cmd-n".to_string()]);
+    assert_eq!(
+        total(cx),
+        before,
+        "the rebuild keeps every other binding exactly once"
+    );
+    let submit = gpui_kit::base::input::Enter {
+        secondary: false,
+        shift: false,
+    };
+    assert_eq!(
+        chords_for(cx, &submit),
+        vec!["enter".to_string()],
+        "GPUI Kit's text-input Enter survives every rebind, bound once"
+    );
+}
