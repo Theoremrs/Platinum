@@ -132,7 +132,7 @@ pub enum FormControlSpec {
 
 /// Typed control value sent from user UI manipulation back to the authored form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum FormControlValue {
     Bool(bool),
     Number(f64),

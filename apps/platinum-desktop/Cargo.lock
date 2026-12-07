@@ -1310,6 +1310,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "companion"
+version = "0.1.0"
+dependencies = [
+ "presence",
+ "theo",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5992,6 +6000,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "platinum-theo"
+version = "1.0.0"
+dependencies = [
+ "companion",
+ "platinum-core",
+ "presence",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "theo",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "platinum-theorem"
 version = "1.0.0"
 dependencies = [
@@ -6171,6 +6193,10 @@ name = "precomputed-hash"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
+
+[[package]]
+name = "presence"
+version = "0.1.0"
 
 [[package]]
 name = "presser"
@@ -7757,6 +7783,10 @@ checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
 ]
+
+[[package]]
+name = "theo"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"
