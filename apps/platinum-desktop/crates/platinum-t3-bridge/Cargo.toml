@@ -1,0 +1,20 @@
+[package]
+name = "platinum-t3-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Development-only T3 Code oracle bridge using pinned T3 server and client-runtime. Never linked into production platinum-desktop."
+
+[lints]
+workspace = true
+
+[dependencies]
+platinum-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

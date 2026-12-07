@@ -334,3 +334,8 @@ binary; a bundle would name the same file in its `Info.plist`. The wordmark
 is DejaVu Sans Bold, outlined to paths (`assets/brand/DejaVu-font-notice.txt`).
 
 Home and the places’ icons (mail, media, notes, terminal, agent) are redrawn from Streamline Ultimate Light; All apps is drawn to match them. Ask uses the agent’s icon.
+
+## Platinum Desktop (Browser-Free Native Workbench)
+
+The browser-free native Theorem desktop workbench (`SPEC-PLATINUM-DESKTOP-1.0`, Layer 1) lives in its own isolated Cargo workspace at [`apps/platinum-desktop/`](apps/platinum-desktop/README.md). It targets GPUI Kit `0.12.0` (`gpui-pre 0.3.15`) on Rust `1.100.0` with zero Servo, GStreamer, Ladybird, or T3 server dependencies, leaving the legacy `frame` browser package and user profiles intact.
+

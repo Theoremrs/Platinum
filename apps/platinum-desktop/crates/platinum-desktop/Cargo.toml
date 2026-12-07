@@ -1,0 +1,40 @@
+[package]
+name = "platinum-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native GPUI Kit 0.12.0 desktop workbench for Platinum on Theorem (browser-free Layer 1)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+gpui-kit.workspace = true
+open.workspace = true
+platinum-core.workspace = true
+platinum-theorem.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "=0.12.0", features = ["syntect", "speech", "test-support"] }
+platinum-theorem = { path = "../platinum-theorem", features = ["local-server"] }
+platinum-t3-bridge.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "screenshots"
+# Uses GPUI Kit's real Metal/WGPU offscreen renderer on the main thread.
+# Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
+test = false
+harness = false

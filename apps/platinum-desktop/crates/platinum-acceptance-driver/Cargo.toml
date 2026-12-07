@@ -1,0 +1,23 @@
+[package]
+name = "platinum-acceptance-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Real product acceptance driver implementing platinum-acceptance-driver/1 for SPEC-PLATINUM-DESKTOP-1.0."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+platinum-core.workspace = true
+platinum-t3-bridge.workspace = true
+platinum-theorem = { path = "../platinum-theorem", features = ["local-server"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
