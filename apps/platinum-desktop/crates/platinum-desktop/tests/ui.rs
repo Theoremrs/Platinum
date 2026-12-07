@@ -5900,3 +5900,80 @@ fn a_damaged_profile_file_is_kept_aside_and_the_rest_of_the_profile_loads(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut TestAppContext) {
+    use platinum_desktop::settings_view::SETTINGS_FORM_MAX_WIDTH_PX;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (win, view, _ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+
+    // A wide window, tall enough to hold the whole Appearance page: the form keeps one
+    // compact column beside its page list instead of spreading each label and its value
+    // across the whole window.
+    cx.simulate_window_resize(win, size(px(1800.0), px(1600.0)));
+    cx.update_window(win, |_, window, cx| {
+        window.click("platinum-nav-settings", cx);
+        let settings_view = view.read(cx).settings_view();
+        settings_view.update(cx, |sv, cx| sv.select_page(1, cx));
+        window.render_frame(cx);
+
+        let available = window.find("platinum-settings-view").bounds();
+        let form = window.find("platinum-settings-form").bounds();
+        assert!(
+            f32::from(available.size.width) > SETTINGS_FORM_MAX_WIDTH_PX + 100.0,
+            "the window must be wide enough to exercise the cap: {available:?}"
+        );
+        assert!(
+            f32::from(form.size.width) <= SETTINGS_FORM_MAX_WIDTH_PX + 0.5,
+            "a wide window keeps the form compact: {form:?}"
+        );
+        assert_eq!(
+            form.origin.x, available.origin.x,
+            "the form stays aligned with the page list"
+        );
+
+        // The theme JSON importer waits behind Advanced.
+        assert!(
+            window.try_find("platinum-theme-import").is_none(),
+            "theme JSON import is not shown until Advanced is opened"
+        );
+        assert!(window.try_find("platinum-theme-export").is_none());
+        window
+            .within("platinum-theme-advanced")
+            .click(("trigger", 0usize), cx);
+    })
+    .unwrap();
+    // The reveal is a spring on the executor's clock.
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.update_window(win, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    cx.update_window(win, |_, window, _| {
+        let form = window.find("platinum-settings-form").bounds();
+        let import = window.find("platinum-theme-import");
+        assert!(import.visible(), "opening Advanced shows theme JSON import");
+        assert!(window.find("platinum-theme-export").visible());
+        let import = import.bounds();
+        assert!(
+            import.origin.x >= form.origin.x
+                && import.origin.x + import.size.width <= form.origin.x + form.size.width,
+            "the importer sits inside the compact form: {import:?} in {form:?}"
+        );
+    })
+    .unwrap();
+
+    // A narrow window: the form uses all the width it has.
+    cx.simulate_window_resize(win, size(px(900.0), px(640.0)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let available = window.find("platinum-settings-view").bounds();
+        let form = window.find("platinum-settings-form").bounds();
+        assert!(
+            (f32::from(form.size.width) - f32::from(available.size.width)).abs() <= 0.5,
+            "a narrow window gives the form its full width: {form:?} of {available:?}"
+        );
+    })
+    .unwrap();
+}

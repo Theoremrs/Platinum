@@ -1,4 +1,6 @@
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::accordion::Accordion;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
@@ -27,6 +29,10 @@ use crate::controller::{
 };
 use crate::icons::{AppIcon, app_icon_name};
 
+/// The widest the settings form grows (page list plus its fields), so a wide window keeps each
+/// label beside its value instead of spreading them across the screen.
+pub const SETTINGS_FORM_MAX_WIDTH_PX: f32 = 960.0;
+
 /// Focused Settings & Appearance surface built with GPUI Kit `Settings`.
 ///
 /// Key refinements:
@@ -38,6 +44,8 @@ use crate::icons::{AppIcon, app_icon_name};
 /// - Simplified Theme Picker with real mini-UI visual preview swatches: clicking
 ///   any theme previews it live; a single Apply / Cancel bar commits or reverts.
 /// - Engineering/protocol diagnostics live cleanly on the `Diagnostics` page.
+/// - The form stops growing at [`SETTINGS_FORM_MAX_WIDTH_PX`] so labels stay beside their values,
+///   and theme JSON import/export waits behind Appearance > Advanced.
 pub struct SettingsView {
     controller: Entity<DesktopController>,
     settings_state: Entity<SettingsState>,
@@ -47,6 +55,8 @@ pub struct SettingsView {
     kb_editing_action: Option<String>,
     kb_error: Option<String>,
     conn_url_input: Entity<InputState>,
+    /// Whether Appearance > Advanced shows the theme JSON importer.
+    theme_json_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,6 +95,7 @@ impl SettingsView {
             kb_editing_action: None,
             kb_error: None,
             conn_url_input,
+            theme_json_open: false,
             _subscriptions: vec![ctrl_sub, json_sub, kb_search_sub, kb_chord_sub, state_sub],
         }
     }
@@ -594,20 +605,22 @@ impl SettingsView {
                             }),
                         ),
                     ]),
-                    SettingGroup::new().title("Custom Theme JSON").items(vec![
+                    SettingGroup::new().title("Advanced").items(vec![
                         SettingItem::new(
-                            "Import / Export",
+                            "Theme JSON",
                             SettingField::render({
                                 let c = ctrl_ref.clone();
                                 let json_state = theme_json_state;
                                 let import_outcome = last_import;
+                                let view = this_view.clone();
+                                let open = self.theme_json_open;
                                 move |_, _, cx| {
                                     let c_import = c.clone();
                                     let c_export = c.clone();
                                     let state_import = json_state.clone();
                                     let state_export = json_state.clone();
                                     let theme = cx.theme();
-                                    v_flex()
+                                    let importer = v_flex()
                                         .w_full()
                                         .gap_2()
                                         .child(Textarea::new(&json_state).bordered(true))
@@ -668,6 +681,19 @@ impl SettingsView {
                                                         out.preserved_unsupported_keys.join(", ")
                                                     )),
                                             )
+                                        });
+                                    let view = view.clone();
+                                    Accordion::new("platinum-theme-advanced")
+                                        .item(|item| {
+                                            item.title("Import or export a theme as JSON")
+                                                .open(open)
+                                                .child(importer)
+                                        })
+                                        .on_toggle_click(move |open_items, _, cx| {
+                                            view.update(cx, |view, cx| {
+                                                view.theme_json_open = !open_items.is_empty();
+                                                cx.notify();
+                                            });
                                         })
                                 }
                             }),
@@ -1472,6 +1498,7 @@ impl Render for SettingsView {
 
         v_flex()
             .id("platinum-settings-view")
+            .test_support()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1612,12 +1639,18 @@ impl Render for SettingsView {
                 )
             })
             .child(
-                div().flex_1().min_h_0().child(
-                    Settings::new("platinum-settings-shell")
-                        .state(&self.settings_state)
-                        .with_group_variant(GroupBoxVariant::Normal)
-                        .pages(pages),
-                ),
+                div()
+                    .id("platinum-settings-form")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .max_w(px(SETTINGS_FORM_MAX_WIDTH_PX))
+                    .child(
+                        Settings::new("platinum-settings-shell")
+                            .state(&self.settings_state)
+                            .with_group_variant(GroupBoxVariant::Normal)
+                            .pages(pages),
+                    ),
             )
     }
 }
