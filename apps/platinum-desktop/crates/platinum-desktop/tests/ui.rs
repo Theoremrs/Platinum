@@ -176,8 +176,8 @@ fn workbench_home_new_thread_send_and_stream_over_real_theorem(cx: &mut TestAppC
         window.render_frame(cx);
         assert!(controller.read(cx).observe(cx).home_visible);
 
-        // Click real Home -> New thread button (now non-blocking async `F11`).
-        window.click("platinum-home-new-thread", cx);
+        // Click real left sidebar -> New thread button (Home's duplicate button removed; non-blocking async `F11`).
+        window.click("platinum-new-thread", cx);
         window.render_frame(cx);
     })
     .unwrap();

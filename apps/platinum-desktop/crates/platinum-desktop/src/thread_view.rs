@@ -190,7 +190,6 @@ impl ThreadWorkspaceView {
             .map(|(k, v)| (k.as_str().to_string(), v.label.clone()))
             .collect();
 
-        let ctrl_new = self.controller.clone();
         let ctrl_devices = self.controller.clone();
         let ctrl_onboard = self.controller.clone();
 
@@ -211,32 +210,11 @@ impl ThreadWorkspaceView {
                     .py(px(d.section_gap_px + 8.0))
                     .gap(px(d.section_gap_px))
                     .child(
-                        // Calm work-first header: no redundant Settings trigger or helper prose
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_semibold()
-                                    .child("Welcome back"),
-                            )
-                            .child(
-                                Button::new("platinum-home-new-thread")
-                                    .outline()
-                                    .small()
-                                    .icon(app_icon_name(AppIcon::NewThread))
-                                    .label("New thread")
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_new.update(cx, |ctrl, cx| {
-                                            if let Err(err) = ctrl.create_thread_async(None, cx) {
-                                                ctrl.last_error = Some(err.to_string());
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            ),
+                        // Calm work-first header (new threads live in the left sidebar).
+                        div()
+                            .text_2xl()
+                            .font_semibold()
+                            .child("Welcome back"),
                     )
                     .when_some(last_error, |el, err| {
                         el.child(Alert::error("platinum-home-error", err))

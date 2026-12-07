@@ -254,4 +254,18 @@ fn main() {
         "Captured Retina Metal screenshot to {}",
         out_dir.join("01-ladybird-theo-presence-dark.png").display()
     );
+
+    presence.update(&mut cx, |view, cx| {
+        view.set_open(false, cx);
+    });
+    save_shot(
+        &mut cx,
+        handle,
+        &out_dir,
+        "02-open-home-split-caps-dark.png",
+    );
+    println!(
+        "Captured Retina Metal screenshot to {}",
+        out_dir.join("02-open-home-split-caps-dark.png").display()
+    );
 }
