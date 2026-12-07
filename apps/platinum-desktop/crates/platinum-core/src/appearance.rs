@@ -2,10 +2,10 @@
 //! real density layout geometry tokens, WCAG contrast verification, preview/cancel/commit,
 //! and lossless web-CSS import/export (`PTD-013`, `PTD-AT-05`, `P4-02`, `P4-AT-09`..`AT-13`).
 
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Current durable appearance schema version (`v2` adds distinct semantic role tokens).
@@ -805,6 +805,7 @@ pub struct ThemeImportOutcome {
 #[derive(Debug, Clone)]
 pub struct AppearanceStore {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     committed: AppearanceConfig,
     preview: Option<AppearanceConfig>,
 }
@@ -820,28 +821,29 @@ impl AppearanceStore {
     pub fn new_in_memory() -> Self {
         Self {
             storage_path: None,
+            quarantined: None,
             committed: AppearanceConfig::default(),
             preview: None,
         }
     }
 
     /// Open or initialize a disk-backed appearance store, automatically migrating v1 configs to v2 (`P4-AT-11`).
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, AppearanceError> {
+    pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let mut committed = if path.exists() {
-            let bytes = fs::read(&path).map_err(|err| AppearanceError::Io(err.to_string()))?;
-            serde_json::from_slice(&bytes)
-                .map_err(|err| AppearanceError::InvalidJson(err.to_string()))?
-        } else {
-            AppearanceConfig::default()
-        };
+        let (mut committed, quarantined) = load_or_quarantine::<AppearanceConfig>(&path);
         committed.semantic_overrides.drop_invalid_colors();
         committed.migrate_to_current();
-        Ok(Self {
+        Self {
             storage_path: Some(path),
+            quarantined,
             committed,
             preview: None,
-        })
+        }
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     /// Return the currently effective appearance (active preview if present, else committed).
@@ -1083,13 +1085,14 @@ fn validate_config(cfg: &AppearanceConfig) -> Result<(), AppearanceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
     fn import_preserves_unsupported_css_without_claiming_it_rendered() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("appearance.json");
-        let mut store = AppearanceStore::open(&path).expect("open");
+        let mut store = AppearanceStore::open(&path);
 
         let raw = r##"{
             "name": "acceptance-dark",
@@ -1120,7 +1123,7 @@ mod tests {
                 .contains(&"colors.custom-gradient-stop".to_string())
         );
 
-        let reopened = AppearanceStore::open(&path).expect("reopen");
+        let reopened = AppearanceStore::open(&path);
         assert_eq!(reopened.active().theme_name, "acceptance-dark");
         let exported: Value =
             serde_json::from_str(&reopened.export_theme_json().expect("export")).expect("json");
@@ -1283,7 +1286,7 @@ mod tests {
         }"##;
         fs::write(&path, v1_json).expect("write v1");
 
-        let store = AppearanceStore::open(&path).expect("open & migrate v1");
+        let store = AppearanceStore::open(&path);
         let cfg = store.active();
         assert_eq!(cfg.schema_version, APPEARANCE_SCHEMA_VERSION);
         assert_eq!(cfg.theme_name, "Legacy Tokyo Custom");
@@ -1326,7 +1329,7 @@ mod tests {
     fn a_theme_with_an_invalid_colour_is_refused_and_the_last_valid_appearance_stays() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("appearance.json");
-        let mut store = AppearanceStore::open(&path).expect("open");
+        let mut store = AppearanceStore::open(&path);
         store
             .import_theme_json(r##"{"name":"Good","colors":{"canvas":"#202020"}}"##)
             .expect("valid import");
@@ -1375,7 +1378,7 @@ mod tests {
         ));
         assert_eq!(store.committed(), &good);
 
-        let reopened = AppearanceStore::open(&path).expect("reopen");
+        let reopened = AppearanceStore::open(&path);
         assert_eq!(
             reopened.committed(),
             &good,
@@ -1400,7 +1403,7 @@ mod tests {
         };
         fs::write(&path, serde_json::to_vec(&saved).expect("json")).expect("write");
 
-        let mut store = AppearanceStore::open(&path).expect("open");
+        let mut store = AppearanceStore::open(&path);
         let cfg = store.committed();
         assert_eq!(
             cfg.semantic_overrides.canvas, None,
@@ -1413,7 +1416,7 @@ mod tests {
         let mut next = store.committed().clone();
         next.font_size_px = 16.0;
         store.commit(next).expect("a later commit is not blocked");
-        let reopened = AppearanceStore::open(&path).expect("reopen");
+        let reopened = AppearanceStore::open(&path);
         assert_eq!(reopened.committed().font_size_px, 16.0);
     }
 }

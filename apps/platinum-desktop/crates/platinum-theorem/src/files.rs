@@ -24,6 +24,7 @@ use platinum_core::file_context::{
     FileContextMode, FileLineRange, FileRootCatalog, FileRootDomain, RootId,
 };
 use platinum_core::ids::EnvironmentId;
+use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
 use platinum_core::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -287,6 +288,8 @@ pub struct WorkspaceFileOwner {
     pub catalog: FileRootCatalog,
     open_docs: BTreeMap<DocumentKey, OpenDocument>,
     publish_journal: BTreeMap<DocumentKey, PendingPublishJournalEntry>,
+    /// Damaged unsaved-document and publish-journal files moved aside at open.
+    recovered: Vec<QuarantinedFile>,
     /// Per-file in-flight save guard preventing overlapping writes to one target.
     active_saves: BTreeMap<DocumentKey, u64>,
     watcher: Option<RecommendedWatcher>,
@@ -373,6 +376,7 @@ impl WorkspaceFileOwner {
             catalog,
             open_docs: BTreeMap::new(),
             publish_journal: BTreeMap::new(),
+            recovered: Vec::new(),
             active_saves: BTreeMap::new(),
             watcher,
             watch_queue,
@@ -1700,22 +1704,28 @@ impl WorkspaceFileOwner {
     }
 
     fn load_persisted_state(&mut self) {
-        if let Ok(bytes) = fs::read(self.unsaved_docs_path())
-            && let Ok(parsed) = serde_json::from_slice::<PersistedUnsavedDocs>(&bytes)
-        {
-            for doc in parsed.docs {
-                if self.catalog.root(&doc.key.root_id).is_some() {
-                    self.open_docs.insert(doc.key.clone(), doc);
-                }
+        let (unsaved, unsaved_recovery) =
+            load_or_quarantine::<PersistedUnsavedDocs>(&self.unsaved_docs_path());
+        let (journal, journal_recovery) =
+            load_or_quarantine::<PersistedPublishJournal>(&self.publish_journal_path());
+        self.recovered
+            .extend(unsaved_recovery.into_iter().chain(journal_recovery));
+        for doc in unsaved.docs {
+            if self.catalog.root(&doc.key.root_id).is_some() {
+                self.open_docs.insert(doc.key.clone(), doc);
             }
         }
-        if let Ok(bytes) = fs::read(self.publish_journal_path())
-            && let Ok(parsed) = serde_json::from_slice::<PersistedPublishJournal>(&bytes)
-        {
-            for entry in parsed.pending {
-                self.publish_journal.insert(entry.key.clone(), entry);
-            }
+        for entry in journal.pending {
+            self.publish_journal.insert(entry.key.clone(), entry);
         }
+    }
+
+    /// The damaged files this owner could not read at open, kept aside for diagnosis.
+    pub fn quarantined(&self) -> impl Iterator<Item = &QuarantinedFile> {
+        self.catalog
+            .quarantined()
+            .into_iter()
+            .chain(&self.recovered)
     }
 
     /// Reconcile any interrupted publish journal entries upon restart (`P3-AT-16`).

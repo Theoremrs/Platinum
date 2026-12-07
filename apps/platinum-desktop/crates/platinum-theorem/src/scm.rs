@@ -8,6 +8,7 @@
 //! unselected edits in the worktree (`PTD-AT-11`).
 
 use platinum_core::ids::{RepositoryId, RunId};
+use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
 use platinum_core::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,6 +158,7 @@ pub enum ScmError {
 #[derive(Debug, Clone, Default)]
 pub struct ScmService {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     /// Linked worktree paths currently held by active (including archived) runs (`PTD-020`).
     active_worktree_holders: BTreeMap<PathBuf, RunId>,
     /// Anchored review drafts keyed by draft ID (`PTD-021`, `P3-10`).
@@ -172,19 +174,22 @@ impl ScmService {
     /// Open a durable SCM service persisting anchored review drafts across restarts (`P3-10`, `P3-AT-25`).
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let mut svc = Self {
-            storage_path: Some(path.clone()),
+        let (parsed, quarantined) = load_or_quarantine::<PersistedReviewDrafts>(&path);
+        Self {
+            storage_path: Some(path),
+            quarantined,
             active_worktree_holders: BTreeMap::new(),
-            review_drafts: BTreeMap::new(),
-        };
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<PersistedReviewDrafts>(&bytes)
-        {
-            for d in parsed.drafts {
-                svc.review_drafts.insert(d.draft_id.clone(), d);
-            }
+            review_drafts: parsed
+                .drafts
+                .into_iter()
+                .map(|d| (d.draft_id.clone(), d))
+                .collect(),
         }
-        svc
+    }
+
+    /// The damaged review-drafts file this service could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     fn flush_review_drafts(&self) {

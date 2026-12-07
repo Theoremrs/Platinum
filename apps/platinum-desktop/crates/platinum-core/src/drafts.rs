@@ -5,10 +5,10 @@
 
 use crate::file_context::FileContextBinding;
 use crate::ids::{AccountId, EnvironmentId, ModelId, ScopedThreadKey};
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Execution & permission mode for a thread or queued turn (`T3-MODES`, `P3-05 #10`).
@@ -231,6 +231,7 @@ struct PersistedDrafts {
 #[derive(Debug, Clone, Default)]
 pub struct DraftStore {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
     active_thread: Option<ScopedThreadKey>,
     next_capture_id: u64,
@@ -248,16 +249,19 @@ impl DraftStore {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let mut store = Self::new();
-        store.storage_path = Some(path.clone());
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<PersistedDrafts>(&bytes)
-        {
-            for (key, mut draft) in parsed.entries {
-                draft.ime_preedit = None;
-                store.drafts.insert(key, draft);
-            }
+        let (parsed, quarantined) = load_or_quarantine::<PersistedDrafts>(&path);
+        store.storage_path = Some(path);
+        store.quarantined = quarantined;
+        for (key, mut draft) in parsed.entries {
+            draft.ime_preedit = None;
+            store.drafts.insert(key, draft);
         }
         store
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     /// Set the currently focused/selected thread in the UI.

@@ -1,9 +1,9 @@
 //! Resumable onboarding and local service/helper lifecycle ownership
 //! (`PTD-016`, `PTD-AT-13`, `PTD-P06`).
 
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Ownership contract for the Theorem service/helper process connected to this desktop session.
@@ -92,6 +92,7 @@ pub enum OnboardingError {
 #[derive(Debug, Clone)]
 pub struct OnboardingStore {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     record: OnboardingRecord,
 }
 
@@ -106,23 +107,25 @@ impl OnboardingStore {
     pub fn new_in_memory() -> Self {
         Self {
             storage_path: None,
+            quarantined: None,
             record: OnboardingRecord::default(),
         }
     }
 
     /// Open or initialize a disk-backed onboarding store.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, OnboardingError> {
+    pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let record = if path.exists() {
-            let bytes = fs::read(&path).map_err(|err| OnboardingError::Io(err.to_string()))?;
-            serde_json::from_slice(&bytes).map_err(|err| OnboardingError::Json(err.to_string()))?
-        } else {
-            OnboardingRecord::default()
-        };
-        Ok(Self {
+        let (record, quarantined) = load_or_quarantine(&path);
+        Self {
             storage_path: Some(path),
+            quarantined,
             record,
-        })
+        }
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     /// Read current durable onboarding record.
@@ -214,7 +217,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("onboarding.json");
 
-        let mut store = OnboardingStore::open(&path).expect("open");
+        let mut store = OnboardingStore::open(&path);
         store
             .configure_helper(HelperOwnership::StartedByPlatinum, false)
             .expect("config");
@@ -226,7 +229,7 @@ mod tests {
         assert_eq!(store.record().setup_completion_count, 1);
 
         // Simulate restart and repeated call: count must stay 1.
-        let mut reopened = OnboardingStore::open(&path).expect("reopen");
+        let mut reopened = OnboardingStore::open(&path);
         reopened.complete().expect("complete second time");
         assert!(reopened.record().completed);
         assert_eq!(reopened.record().setup_completion_count, 1);

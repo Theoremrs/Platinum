@@ -3700,7 +3700,7 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
 
     // 4. Property test — PanelLayoutStore tolerates duplicate entries, unknown extra fields, and unknown panel kinds!
     let panel_path = tmp.path().join("panels_prop.json");
-    let mut store = PanelLayoutStore::open(&panel_path).expect("open panels");
+    let mut store = PanelLayoutStore::open(&panel_path);
     store
         .upsert_unknown_panel(UnknownPanelRecord {
             id: "pl-unk-prop".into(),
@@ -3722,7 +3722,7 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
         }
     }
     std::fs::write(&panel_path, serde_json::to_vec_pretty(&raw).unwrap()).expect("write");
-    let reopened = PanelLayoutStore::open(&panel_path).expect("reopen panels");
+    let reopened = PanelLayoutStore::open(&panel_path);
     assert_eq!(
         reopened.unknown_panels().count(),
         1,
@@ -5019,4 +5019,125 @@ fn pass4_r6_an_unresolved_turn_is_retried_before_its_live_run_is_followed(cx: &m
     );
     assert_eq!(owner.user_messages.len(), 1);
     server.shutdown();
+}
+
+/// Every file Platinum writes into the profile is protected the same way: none of them
+/// stops the launch, and none is reset in place where the next save would overwrite it.
+#[gpui_kit::test]
+fn every_profile_file_platinum_writes_is_kept_aside_when_damaged(cx: &mut TestAppContext) {
+    const PROFILE_FILES: [&str; 13] = [
+        "appearance.json",
+        "connections.json",
+        "drafts.json",
+        "file_roots.json",
+        "keybindings.json",
+        "notifications.json",
+        "onboarding.json",
+        "panels.json",
+        "publish_journal.json",
+        "review_drafts.json",
+        "settings.json",
+        "topology_layout.json",
+        "unsaved_docs.json",
+    ];
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    std::fs::create_dir_all(&profile).expect("profile dir");
+    for name in PROFILE_FILES {
+        std::fs::write(profile.join(name), format!("{{\"damaged\": \"{name}\"")).expect("damage");
+    }
+
+    let (_win, _view, ctrl) = mount_workbench(cx, &profile, Vec::new());
+
+    cx.update(|cx| {
+        let mut kept: Vec<(String, String)> = ctrl
+            .read(cx)
+            .profile_recoveries
+            .iter()
+            .map(|file| {
+                let name = file
+                    .original
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (
+                    name,
+                    std::fs::read_to_string(&file.kept_at).expect("kept file"),
+                )
+            })
+            .collect();
+        kept.sort();
+        let expected: Vec<(String, String)> = PROFILE_FILES
+            .iter()
+            .map(|name| (name.to_string(), format!("{{\"damaged\": \"{name}\"")))
+            .collect();
+        assert_eq!(kept, expected);
+    });
+}
+
+/// Acceptance narrowing: a damaged layout or connections file does not stop a launch.
+/// Normal startup keeps each damaged file aside byte for byte, starts a fresh one, loads
+/// the rest of the profile, and says which files it could not read.
+#[gpui_kit::test]
+fn a_damaged_profile_file_is_kept_aside_and_the_rest_of_the_profile_loads(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win1, _view1, ctrl1) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    cx.update(|cx| {
+        ctrl1.update(cx, |ctrl, _| {
+            let mut light = ctrl.appearance.active().clone();
+            light.mode = AppearanceMode::Light;
+            ctrl.appearance.commit(light).expect("commit");
+        })
+    });
+    let truncated_layout: &[u8] = br#"{"schema_version":1,"placements":["#;
+    let mistyped_connections: &[u8] = br#"{"schema_version":1,"environments":"not a map"}"#;
+    std::fs::write(profile.join("panels.json"), truncated_layout).expect("damage layout");
+    std::fs::write(profile.join("connections.json"), mistyped_connections)
+        .expect("damage connections");
+
+    let (win2, _view2, ctrl2) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+
+    cx.update_window(win2, |_, window, cx| {
+        window.render_frame(cx);
+        let ctrl = ctrl2.read(cx);
+        assert_eq!(
+            ctrl.appearance.active().mode,
+            AppearanceMode::Light,
+            "the rest of the profile loads"
+        );
+        let mut kept: Vec<(String, Vec<u8>)> = ctrl
+            .profile_recoveries
+            .iter()
+            .map(|file| {
+                let name = file
+                    .original
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (name, std::fs::read(&file.kept_at).expect("kept file"))
+            })
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            vec![
+                (
+                    "connections.json".to_string(),
+                    mistyped_connections.to_vec()
+                ),
+                ("panels.json".to_string(), truncated_layout.to_vec()),
+            ]
+        );
+        assert!(
+            window.try_find("platinum-profile-recovered").is_some(),
+            "the user is told which files were kept aside"
+        );
+    })
+    .unwrap();
 }

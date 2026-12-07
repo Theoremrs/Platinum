@@ -7,6 +7,7 @@
 //! dismissed.
 
 use crate::ids::{EnvironmentId, ProjectId, Revision};
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -139,6 +140,7 @@ impl PersistedSettingsFile {
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     definitions: BTreeMap<String, SettingDefinition>,
     records: BTreeMap<SettingScope, ScopeSettingsRecord>,
     unavailable_scopes: BTreeMap<SettingScope, String>,
@@ -157,6 +159,7 @@ impl SettingsStore {
     pub fn new_in_memory() -> Self {
         let mut store = Self {
             storage_path: None,
+            quarantined: None,
             definitions: BTreeMap::new(),
             records: BTreeMap::new(),
             unavailable_scopes: BTreeMap::new(),
@@ -168,21 +171,23 @@ impl SettingsStore {
     }
 
     /// Open or create a file-backed settings store with atomic persistence.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
+    pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
+        let (file, quarantined) = load_or_quarantine::<PersistedSettingsFile>(&path);
         let mut store = Self::new_in_memory();
-        store.storage_path = Some(path.clone());
-        if path.exists() {
-            let bytes = fs::read(&path).map_err(|err| SettingsError::Io(err.to_string()))?;
-            let file: PersistedSettingsFile =
-                serde_json::from_slice(&bytes).map_err(|err| SettingsError::Io(err.to_string()))?;
-            for (raw_key, record) in file.scopes {
-                if let Some(scope) = parse_storage_key(&raw_key) {
-                    store.records.insert(scope, record);
-                }
+        store.storage_path = Some(path);
+        store.quarantined = quarantined;
+        for (raw_key, record) in file.scopes {
+            if let Some(scope) = parse_storage_key(&raw_key) {
+                store.records.insert(scope, record);
             }
         }
-        Ok(store)
+        store
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     fn register_builtin_definitions(&mut self) {
@@ -640,7 +645,7 @@ mod tests {
     fn failed_write_retains_captured_target_across_scope_switch_and_retries_once() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
-        let mut store = SettingsStore::open(&path).expect("open settings");
+        let mut store = SettingsStore::open(&path);
 
         let scope_a = SettingScope::Environment {
             environment_id: EnvironmentId::new("A"),
@@ -693,7 +698,7 @@ mod tests {
         assert!(store.failed_writes().is_empty());
 
         // Independent readback from disk confirms durable state and exact counts.
-        let reopened = SettingsStore::open(&path).expect("reopen settings");
+        let reopened = SettingsStore::open(&path);
         let rec_a = reopened.scope_record(&scope_a);
         let rec_b = reopened.scope_record(&scope_b);
         assert_eq!(

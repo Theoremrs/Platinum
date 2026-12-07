@@ -6,7 +6,6 @@
 //! Keychain / `CredentialStore` keyed by `(environment_id, account_id)`.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::drafts::{ExecutionPermissionMode, ReasoningEffort};
 use crate::file_context::AdmittedContextReceipt;
 use crate::ids::{AccountId, EnvironmentId, ModelId, ProjectId, RunId, ScopedThreadKey};
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 
 pub const WORKSPACE_CONNECTIONS_SCHEMA_VERSION: u32 = 1;
@@ -145,6 +145,7 @@ impl Default for SavedWorkspaceState {
 pub struct WorkspaceConnectionsStore {
     storage_path: Option<PathBuf>,
     state: SavedWorkspaceState,
+    quarantined: Option<QuarantinedFile>,
 }
 
 impl Default for WorkspaceConnectionsStore {
@@ -158,23 +159,25 @@ impl WorkspaceConnectionsStore {
         Self {
             storage_path: None,
             state: SavedWorkspaceState::default(),
+            quarantined: None,
         }
     }
 
+    /// Open the store at `path`. A damaged file is kept aside and the store starts empty
+    /// (see [`load_or_quarantine`]).
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let state = if path.exists() {
-            fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<SavedWorkspaceState>(&bytes).ok())
-                .unwrap_or_default()
-        } else {
-            SavedWorkspaceState::default()
-        };
+        let (state, quarantined) = load_or_quarantine(&path);
         Self {
             storage_path: Some(path),
             state,
+            quarantined,
         }
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     pub fn state(&self) -> &SavedWorkspaceState {
@@ -299,6 +302,7 @@ mod tests {
     use super::*;
     use crate::file_context::{FileContextMode, FileRootDomain, RootId};
     use crate::ids::ThreadId;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]

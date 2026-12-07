@@ -14,12 +14,12 @@
 //!   from client transport routes (`ClientRoute`) and peer delegation (`PeerLink`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::EnvironmentId;
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 
 /// Stable identity for any device, runtime, VM, Durable Object, or sandbox.
@@ -556,6 +556,7 @@ impl TopologyLayoutState {
 #[derive(Debug, Clone, Default)]
 pub struct TopologyLayoutStore {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     state: TopologyLayoutState,
 }
 
@@ -567,13 +568,16 @@ impl TopologyLayoutStore {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let mut store = Self::new_in_memory();
-        store.storage_path = Some(path.clone());
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<TopologyLayoutState>(&bytes)
-        {
-            store.state = parsed;
-        }
+        let (state, quarantined) = load_or_quarantine(&path);
+        store.storage_path = Some(path);
+        store.quarantined = quarantined;
+        store.state = state;
         store
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     pub fn state(&self) -> &TopologyLayoutState {

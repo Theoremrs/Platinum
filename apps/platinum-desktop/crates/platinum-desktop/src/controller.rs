@@ -33,6 +33,7 @@ use platinum_core::notifications::{
 };
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
+use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
     MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
@@ -194,6 +195,8 @@ pub struct DesktopController {
     active_auth_attempt: Option<(EnvironmentId, String)>,
     pub authenticated_sessions: BTreeMap<EnvironmentId, AuthenticatedSession>,
     pub connections: WorkspaceConnectionsStore,
+    /// Profile files that could not be read at launch, kept aside for diagnosis.
+    pub profile_recoveries: Vec<QuarantinedFile>,
     pub connecting_environments: BTreeSet<EnvironmentId>,
     connect_request_gens: BTreeMap<EnvironmentId, u64>,
     git_refresh_gen: u64,
@@ -300,13 +303,12 @@ impl DesktopController {
             None
         };
 
-        let settings = SettingsStore::open(config.profile_dir.join("settings.json"))?;
-        let appearance = AppearanceStore::open(config.profile_dir.join("appearance.json"))?;
-        let onboarding = OnboardingStore::open(config.profile_dir.join("onboarding.json"))?;
-        let panels = PanelLayoutStore::open(config.profile_dir.join("panels.json"))?;
+        let settings = SettingsStore::open(config.profile_dir.join("settings.json"));
+        let appearance = AppearanceStore::open(config.profile_dir.join("appearance.json"));
+        let onboarding = OnboardingStore::open(config.profile_dir.join("onboarding.json"));
+        let panels = PanelLayoutStore::open(config.profile_dir.join("panels.json"));
         let drafts = DraftStore::open(config.profile_dir.join("drafts.json"));
-        let keybindings = KeybindingStore::open(config.profile_dir.join("keybindings.json"))
-            .unwrap_or_else(|_| KeybindingStore::new_in_memory());
+        let keybindings = KeybindingStore::open(config.profile_dir.join("keybindings.json"));
         let notifications = NotificationCenter::open(config.profile_dir.join("notifications.json"));
         let files = WorkspaceFileOwner::open(&config.profile_dir);
         let initial_file_root = files
@@ -319,7 +321,24 @@ impl DesktopController {
         let connections =
             WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
-        let profile_dir_for_scm = config.profile_dir.join("review_drafts.json");
+        let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
+        let profile_recoveries: Vec<QuarantinedFile> = [
+            settings.quarantined(),
+            appearance.quarantined(),
+            onboarding.quarantined(),
+            panels.quarantined(),
+            drafts.quarantined(),
+            keybindings.quarantined(),
+            notifications.quarantined(),
+            topology_layout.quarantined(),
+            connections.quarantined(),
+            scm.quarantined(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(files.quarantined())
+        .cloned()
+        .collect();
 
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -360,6 +379,7 @@ impl DesktopController {
             active_auth_attempt: None,
             authenticated_sessions: BTreeMap::new(),
             connections,
+            profile_recoveries,
             connecting_environments: BTreeSet::new(),
             connect_request_gens: BTreeMap::new(),
             git_refresh_gen: 0,
@@ -405,7 +425,7 @@ impl DesktopController {
             terminal_placement: None,
             _terminal_poll_task: None,
             _active_stream_tasks: Vec::new(),
-            scm: ScmService::open(profile_dir_for_scm),
+            scm,
             workspace_repos: Vec::new(),
             selected_repo_id: None,
             repo_diffs: BTreeMap::new(),
@@ -3289,10 +3309,10 @@ impl DesktopController {
             .iter()
             .map(|r| (r.repository_id.clone(), r.label.clone(), r.path.clone()))
             .collect();
-        let review_drafts_path = self.profile_dir.join("review_drafts.json");
         let (tx, rx) = std::sync::mpsc::channel();
         self.runtime.spawn_blocking(move || {
-            let scm = ScmService::open(review_drafts_path);
+            // Git plumbing only: the review drafts file belongs to `self.scm`.
+            let scm = ScmService::new();
             let groups = scm.multi_repo_diffs(&specs);
             let mut statuses = BTreeMap::new();
             let mut branches = BTreeMap::new();

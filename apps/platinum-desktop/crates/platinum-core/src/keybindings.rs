@@ -6,10 +6,10 @@
 //! Context expressions prevent global single-key or workbench shortcuts from
 //! hijacking terminal TUIs, editors, or active IME composition.
 
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Focus context where a keybinding is permitted to trigger.
@@ -115,8 +115,7 @@ pub struct KeybindingStore {
     storage_path: Option<PathBuf>,
     defaults: Vec<KeybindingDefinition>,
     overrides: BTreeMap<String, KeybindingOverride>,
-    /// True if an unparseable file was encountered and safely fell back to defaults.
-    pub recovered_from_corrupt_file: bool,
+    quarantined: Option<QuarantinedFile>,
 }
 
 impl Default for KeybindingStore {
@@ -131,44 +130,41 @@ impl KeybindingStore {
             storage_path: None,
             defaults: builtin_keybinding_definitions(),
             overrides: BTreeMap::new(),
-            recovered_from_corrupt_file: false,
+            quarantined: None,
         }
     }
 
     /// Open `keybindings.json`. Invalid/corrupt files safely fall back to defaults
     /// without crashing (`T3-KEYS`).
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, KeybindingError> {
+    pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
+        let (parsed, quarantined) = load_or_quarantine::<PersistedKeybindings>(&path);
         let mut store = Self::new_in_memory();
-        store.storage_path = Some(path.clone());
-        if path.exists() {
-            let bytes = fs::read(&path).map_err(|e| KeybindingError::Io(e.to_string()))?;
-            match serde_json::from_slice::<PersistedKeybindings>(&bytes) {
-                Ok(parsed) => {
-                    // Retain only valid known action IDs and well-formed chords.
-                    for (action_id, ov) in parsed.overrides {
-                        let known = store.defaults.iter().any(|d| d.action_id == action_id);
-                        let valid_chord = ov
-                            .chord
-                            .as_deref()
-                            .is_none_or(|c| normalize_chord(c).is_some());
-                        if known && valid_chord {
-                            store.overrides.insert(
-                                action_id,
-                                KeybindingOverride {
-                                    chord: ov.chord.and_then(|c| normalize_chord(&c)),
-                                    context: ov.context,
-                                },
-                            );
-                        }
-                    }
-                }
-                Err(_) => {
-                    store.recovered_from_corrupt_file = true;
-                }
+        store.storage_path = Some(path);
+        store.quarantined = quarantined;
+        // Retain only valid known action IDs and well-formed chords.
+        for (action_id, ov) in parsed.overrides {
+            let known = store.defaults.iter().any(|d| d.action_id == action_id);
+            let valid_chord = ov
+                .chord
+                .as_deref()
+                .is_none_or(|c| normalize_chord(c).is_some());
+            if known && valid_chord {
+                store.overrides.insert(
+                    action_id,
+                    KeybindingOverride {
+                        chord: ov.chord.and_then(|c| normalize_chord(&c)),
+                        context: ov.context,
+                    },
+                );
             }
         }
-        Ok(store)
+        store
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     /// Resolve every bindable command with its effective chord and customization state.
@@ -602,13 +598,14 @@ pub fn builtin_keybinding_definitions() -> Vec<KeybindingDefinition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
     fn keybindings_persist_detect_conflicts_and_guard_ime_and_tui() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("keybindings.json");
-        let mut store = KeybindingStore::open(&path).expect("open");
+        let mut store = KeybindingStore::open(&path);
         assert!(store.conflicts().is_empty());
         assert_eq!(
             store.display_shortcut("app.command_palette").as_deref(),
@@ -629,7 +626,7 @@ mod tests {
         assert!(conflicts[0].action_ids.contains(&"view.files".to_string()));
 
         // Reopen from disk and confirm persistence.
-        let mut reopened = KeybindingStore::open(&path).expect("reopen");
+        let mut reopened = KeybindingStore::open(&path);
         assert_eq!(reopened.conflicts().len(), 1);
 
         // IME blocks all shortcuts; Terminal isolates non-Cmd bindings like Escape.
@@ -651,8 +648,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("keybindings.json");
         fs::write(&path, b"{corrupt json").expect("write");
-        let store = KeybindingStore::open(&path).expect("open fallback");
-        assert!(store.recovered_from_corrupt_file);
+        let store = KeybindingStore::open(&path);
+        assert!(store.quarantined().is_some());
         assert_eq!(
             store.display_shortcut("app.command_palette").as_deref(),
             Some("⌘K")

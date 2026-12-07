@@ -1,4 +1,6 @@
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
@@ -358,6 +360,13 @@ impl Render for WorkbenchView {
         let files_open = ctrl.files_panel_open && active_surface != ActiveSurface::Settings;
         let palette_open = ctrl.command_palette_open;
         let notifications_open = ctrl.notifications_open;
+        let profile_recovery = (!ctrl.profile_recoveries.is_empty()).then(|| {
+            ctrl.profile_recoveries
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
 
         let active_account = ctrl.active_account_id();
         let unread_notifications = ctrl.notifications.unread_count(active_account.as_ref());
@@ -857,6 +866,26 @@ impl Render for WorkbenchView {
                         ),
                 ),
             )
+            .when_some(profile_recovery, |el, message| {
+                let ctrl_dismiss = self.controller.clone();
+                el.child(
+                    div()
+                        .id("platinum-profile-recovered")
+                        .w_full()
+                        .child(
+                            Alert::warning("platinum-profile-recovered-alert", message)
+                                .title("Some saved settings could not be read")
+                                .banner()
+                                .on_close(move |_, _, cx| {
+                                    ctrl_dismiss.update(cx, |ctrl, cx| {
+                                        ctrl.profile_recoveries.clear();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .test_support(),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()

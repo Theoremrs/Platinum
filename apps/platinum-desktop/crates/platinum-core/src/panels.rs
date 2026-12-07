@@ -2,11 +2,11 @@
 //! lifetimes and preserving unknown future panel descriptors (`PTD-018`, `PTD-AT-10`, `PTD-P09`).
 
 use crate::ids::{EnvironmentId, PlacementId, ResourceRef};
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Known native Layer 1 panel kinds.
@@ -68,6 +68,7 @@ pub enum PanelLayoutError {
 #[derive(Debug, Clone)]
 pub struct PanelLayoutStore {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     placements: BTreeMap<PlacementId, PanelPlacement>,
     unknown_panels: BTreeMap<String, UnknownPanelRecord>,
     registered_extension_kinds: BTreeMap<String, String>,
@@ -84,34 +85,38 @@ impl PanelLayoutStore {
     pub fn new_in_memory() -> Self {
         Self {
             storage_path: None,
+            quarantined: None,
             placements: BTreeMap::new(),
             unknown_panels: BTreeMap::new(),
             registered_extension_kinds: BTreeMap::new(),
         }
     }
 
-    /// Open or initialize a disk-backed panel layout store.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, PanelLayoutError> {
+    /// Open or initialize a disk-backed panel layout store. A damaged file is kept aside
+    /// and the store starts empty (see [`load_or_quarantine`]).
+    pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
+        let (persisted, quarantined) = load_or_quarantine::<PersistedPanelLayout>(&path);
         let mut store = Self::new_in_memory();
-        store.storage_path = Some(path.clone());
-        if path.exists() {
-            let bytes = fs::read(&path).map_err(|err| PanelLayoutError::Io(err.to_string()))?;
-            let persisted: PersistedPanelLayout = serde_json::from_slice(&bytes)
-                .map_err(|err| PanelLayoutError::Json(err.to_string()))?;
-            for placement in persisted.placements {
-                store
-                    .placements
-                    .insert(placement.placement_id.clone(), placement);
-            }
-            for unknown in persisted.unknown_panels {
-                store.unknown_panels.insert(unknown.id.clone(), unknown);
-            }
-            for kind in persisted.registered_extensions {
-                store.registered_extension_kinds.insert(kind.clone(), kind);
-            }
+        store.storage_path = Some(path);
+        store.quarantined = quarantined;
+        for placement in persisted.placements {
+            store
+                .placements
+                .insert(placement.placement_id.clone(), placement);
         }
-        Ok(store)
+        for unknown in persisted.unknown_panels {
+            store.unknown_panels.insert(unknown.id.clone(), unknown);
+        }
+        for kind in persisted.registered_extensions {
+            store.registered_extension_kinds.insert(kind.clone(), kind);
+        }
+        store
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     /// Register a known panel placement or reopen it if closed.
@@ -272,13 +277,13 @@ mod tests {
             payload: json!({"resource": "object:scene", "custom": [1, {"x": "kept"}]}),
         };
 
-        let mut store = PanelLayoutStore::open(&path).expect("open");
+        let mut store = PanelLayoutStore::open(&path);
         store
             .upsert_unknown_panel(unknown.clone())
             .expect("save unknown");
         assert!(store.is_panel_unavailable("future-1"));
 
-        let mut reopened = PanelLayoutStore::open(&path).expect("reopen");
+        let mut reopened = PanelLayoutStore::open(&path);
         assert_eq!(reopened.unknown_panel("future-1"), Some(&unknown));
         assert!(reopened.is_panel_unavailable("future-1"));
 

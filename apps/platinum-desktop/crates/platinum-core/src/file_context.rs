@@ -8,10 +8,10 @@
 //!   or turning it into a Git repository)
 
 use crate::ids::EnvironmentId;
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Stable opaque identity for an admitted file root (never conflated with basename).
@@ -171,6 +171,7 @@ struct PersistedRoots {
 #[derive(Debug, Clone, Default)]
 pub struct FileRootCatalog {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     roots: BTreeMap<RootId, AdmittedRoot>,
     entries: BTreeMap<(RootId, String), CatalogEntry>,
     statuses: BTreeMap<RootId, CatalogRootStatus>,
@@ -184,17 +185,20 @@ impl FileRootCatalog {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let mut catalog = Self::new_in_memory();
-        catalog.storage_path = Some(path.clone());
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<PersistedRoots>(&bytes)
-        {
-            for root in parsed.roots {
-                if !root.revoked {
-                    catalog.roots.insert(root.root_id.clone(), root);
-                }
+        let (parsed, quarantined) = load_or_quarantine::<PersistedRoots>(&path);
+        catalog.storage_path = Some(path);
+        catalog.quarantined = quarantined;
+        for root in parsed.roots {
+            if !root.revoked {
+                catalog.roots.insert(root.root_id.clone(), root);
             }
         }
         catalog
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     /// Admit or update a root (idempotent by `(environment_id, canonical_path, domain)`).
@@ -301,6 +305,7 @@ impl FileRootCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]

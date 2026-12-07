@@ -10,10 +10,10 @@
 //!   of an account never exposes prior account text or routes to another account.
 
 use crate::ids::{AccountId, EnvironmentId, RequestId, RunId, ScopedThreadKey};
+use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Category of an owner-derived notification.
@@ -128,6 +128,7 @@ struct PersistedNotifications {
 #[derive(Debug, Clone)]
 pub struct NotificationCenter {
     storage_path: Option<PathBuf>,
+    quarantined: Option<QuarantinedFile>,
     preferences: NotificationPreferences,
     items: Vec<AttentionItem>,
     seen_keys: BTreeSet<NotificationEventKey>,
@@ -145,6 +146,7 @@ impl NotificationCenter {
     pub fn new_in_memory() -> Self {
         Self {
             storage_path: None,
+            quarantined: None,
             preferences: NotificationPreferences::default(),
             items: Vec::new(),
             seen_keys: BTreeSet::new(),
@@ -156,15 +158,18 @@ impl NotificationCenter {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let mut center = Self::new_in_memory();
-        center.storage_path = Some(path.clone());
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<PersistedNotifications>(&bytes)
-        {
-            center.preferences = parsed.preferences;
-            center.items = parsed.items;
-            center.seen_keys = parsed.seen_keys.into_iter().collect();
-        }
+        let (parsed, quarantined) = load_or_quarantine::<PersistedNotifications>(&path);
+        center.storage_path = Some(path);
+        center.quarantined = quarantined;
+        center.preferences = parsed.preferences;
+        center.items = parsed.items;
+        center.seen_keys = parsed.seen_keys.into_iter().collect();
         center
+    }
+
+    /// The damaged file this store could not read at open, if any.
+    pub fn quarantined(&self) -> Option<&QuarantinedFile> {
+        self.quarantined.as_ref()
     }
 
     pub fn preferences(&self) -> &NotificationPreferences {

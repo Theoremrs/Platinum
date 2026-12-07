@@ -269,16 +269,16 @@ impl FixtureManager {
             t3_replay_model: "showcase".to_string(),
             t3_native_visible_kinds: Vec::new(),
             t3_reference_visible_kinds: Vec::new(),
-            settings: SettingsStore::open(&settings_path)?,
+            settings: SettingsStore::open(&settings_path),
             settings_path,
             settings_fail_env: None,
-            appearance: AppearanceStore::open(&appearance_path)?,
+            appearance: AppearanceStore::open(&appearance_path),
             appearance_path,
             focus_target: "home".to_string(),
             drafts: DraftStore::new(),
             held_voice_capture_id: None,
             held_voice_text: None,
-            panels: PanelLayoutStore::open(&panels_path)?,
+            panels: PanelLayoutStore::open(&panels_path),
             panels_path,
             terminals: TerminalRegistry::new(),
             terminal_session_id: None,
@@ -291,7 +291,7 @@ impl FixtureManager {
             multi_repos: BTreeMap::new(),
             multi_repo_registered: Vec::new(),
             multi_repo_sibling: None,
-            onboarding: OnboardingStore::open(&onboarding_path)?,
+            onboarding: OnboardingStore::open(&onboarding_path),
             onboarding_path,
             server_ownership: HelperOwnership::AttachedExisting,
             leave_background: false,
@@ -1421,10 +1421,10 @@ impl FixtureManager {
 
         // Reload durable client stores fresh from disk and drop transient in-memory
         // stream projectors so post-restart reads come strictly from persisted owners!
-        f.settings = SettingsStore::open(&f.settings_path)?;
-        f.appearance = AppearanceStore::open(&f.appearance_path)?;
-        f.panels = PanelLayoutStore::open(&f.panels_path)?;
-        f.onboarding = OnboardingStore::open(&f.onboarding_path)?;
+        f.settings = SettingsStore::open(&f.settings_path);
+        f.appearance = AppearanceStore::open(&f.appearance_path);
+        f.panels = PanelLayoutStore::open(&f.panels_path);
+        f.onboarding = OnboardingStore::open(&f.onboarding_path);
         f.projectors.clear();
 
         // Reconnect fresh TheoremChatClient to any running servers and rehydrate catalog!
@@ -1817,7 +1817,7 @@ impl FixtureManager {
                 }
                 "settings" => {
                     // Read freshly from disk independently of in-memory UI SettingsStore!
-                    let disk_store = SettingsStore::open(&f.settings_path)?;
+                    let disk_store = SettingsStore::open(&f.settings_path);
                     let mut out = Map::new();
                     for env in ["A", "B"] {
                         let scope = SettingScope::Environment {
@@ -1935,7 +1935,7 @@ impl FixtureManager {
                     ("process-and-theorem", val)
                 }
                 "panel_records" => {
-                    let disk_panels = PanelLayoutStore::open(&f.panels_path)?;
+                    let disk_panels = PanelLayoutStore::open(&f.panels_path);
                     let unknown = disk_panels.unknown_panels().next().cloned();
                     let val = json!({ "unknown_panel": unknown });
                     ("layout-owner", val)
@@ -1966,7 +1966,7 @@ impl FixtureManager {
                     ("git-cli", val)
                 }
                 "onboarding" => {
-                    let disk = OnboardingStore::open(&f.onboarding_path)?;
+                    let disk = OnboardingStore::open(&f.onboarding_path);
                     let rec = disk.record();
                     let alive = f.helper_pid.is_some_and(process_is_alive);
                     let val = json!({
