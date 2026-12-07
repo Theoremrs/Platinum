@@ -584,6 +584,25 @@ mod local_server_fidelity {
             let status = response.status().as_u16();
             (status, response.json().await.unwrap_or(Value::Null))
         }
+
+        /// Post a run command under `key` (no `Idempotency-Key` header when `None`).
+        async fn command(&self, run: &str, key: Option<&str>, body: Value) -> (u16, Value) {
+            let mut request = self
+                .http
+                .post(format!(
+                    "{}/v1/theorem/agent/stream/{run}/commands",
+                    self.server.base_url()
+                ))
+                .bearer_auth(TOKEN)
+                .header("X-CSRF-Token", &self.csrf)
+                .json(&body);
+            if let Some(key) = key {
+                request = request.header("Idempotency-Key", key);
+            }
+            let response = request.send().await.expect("http");
+            let status = response.status().as_u16();
+            (status, response.json().await.unwrap_or(Value::Null))
+        }
     }
 
     fn problem_code(error: TheoremChatError) -> (u16, String) {
@@ -1096,6 +1115,191 @@ mod local_server_fidelity {
             (status, problem["code"].as_str()),
             (409, Some("approval_already_decided"))
         );
+    }
+
+    fn decision(id: &str, word: &str) -> Value {
+        json!({"command": "approval", "approvalId": id, "decision": word})
+    }
+
+    fn code(answer: &(u16, Value)) -> (u16, Option<&str>) {
+        (answer.0, answer.1["code"].as_str())
+    }
+
+    #[tokio::test]
+    async fn a_command_key_replays_its_answer_and_refuses_a_different_command() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-k", &["ap-k"]).await;
+
+        for key in [None, Some("   ")] {
+            let refused = fx.command("run-k", key, decision("ap-k", "allow")).await;
+            assert_eq!(
+                code(&refused),
+                (400, Some("idempotency_key_required")),
+                "{key:?}"
+            );
+        }
+        assert_eq!(admitted(&fx, "ap-k"), None);
+
+        let (status, first) = fx
+            .command("run-k", Some("key-1"), decision("ap-k", "allow"))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(first["sourceEventType"], "CHAT.APPROVAL.DECIDED");
+        let replayed = fx
+            .command("run-k", Some("key-1"), decision("ap-k", "allow"))
+            .await;
+        assert_eq!(
+            replayed,
+            (200, first),
+            "the same command replays its answer"
+        );
+
+        let changed = fx
+            .command("run-k", Some("key-1"), decision("ap-k", "reject"))
+            .await;
+        assert_eq!(code(&changed), (409, Some("chat_idempotency_conflict")));
+        // The run is part of the command, so the same body on another run conflicts too.
+        let elsewhere = fx
+            .command("run-elsewhere", Some("key-1"), decision("ap-k", "allow"))
+            .await;
+        assert_eq!(code(&elsewhere), (409, Some("chat_idempotency_conflict")));
+        assert_eq!(
+            fx.server.read_owner_state(None).admitted_approvals.len(),
+            1,
+            "replays and conflicts record nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_is_refused_by_run_kind_and_request_before_it_is_decided() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-n", &["ap-t", "ap-t2"]).await;
+
+        let csrf_refused = fx
+            .http
+            .post(format!(
+                "{}/v1/theorem/agent/stream/run-n/commands",
+                fx.server.base_url()
+            ))
+            .bearer_auth(TOKEN)
+            .header("Idempotency-Key", "k-auth")
+            .json(&decision("ap-t", "allow"))
+            .send()
+            .await
+            .expect("http");
+        assert_eq!(csrf_refused.status().as_u16(), 403);
+
+        let missing_run = fx
+            .command("run-missing", Some("k-run"), decision("ap-t", "allow"))
+            .await;
+        assert_eq!(code(&missing_run), (404, Some("chat_resource_not_found")));
+        for name in [
+            "message",
+            "cancel",
+            "workspace-receipt",
+            "client-operation-receipt",
+        ] {
+            let unmodelled = fx
+                .command(
+                    "run-n",
+                    Some(&format!("k-{name}")),
+                    json!({"command": name, "approvalId": "ap-t"}),
+                )
+                .await;
+            assert_eq!(
+                code(&unmodelled),
+                (501, Some("local_command_unmodelled")),
+                "{name}"
+            );
+        }
+        let no_request = fx
+            .command(
+                "run-n",
+                Some("k-none"),
+                json!({"command": "approval", "approvalId": " ", "decision": "allow"}),
+            )
+            .await;
+        assert_eq!(code(&no_request), (404, Some("chat_resource_not_found")));
+        assert!(
+            fx.server
+                .read_owner_state(None)
+                .admitted_approvals
+                .is_empty()
+        );
+
+        // A blank approval id falls through to the tool call id, under either name.
+        for (key, body, id) in [
+            (
+                "k-tool",
+                json!({"command": "permission-response", "approvalId": "  ",
+                       "toolCallId": "call-ap-t", "decision": "allow"}),
+                "ap-t",
+            ),
+            (
+                "k-call",
+                json!({"command": "approval", "callId": "call-ap-t2", "decision": "deny"}),
+                "ap-t2",
+            ),
+        ] {
+            let (status, event) = fx.command("run-n", Some(key), body).await;
+            assert_eq!(
+                (status, &event["payload"]["approvalId"]),
+                (200, &json!(id)),
+                "{key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_command_faults_refuse_or_drop_the_answer_after_recording_it() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-f", &["ap-f", "ap-f2"]).await;
+
+        for (status, expected) in [(503, 503), (42, 500)] {
+            fx.server.update_faults(|faults| {
+                faults.reject_commands_with =
+                    Some((status, "owner_busy".into(), "Try later".into()));
+            });
+            let (got, problem) = fx
+                .command(
+                    "run-f",
+                    Some(&format!("k-busy-{status}")),
+                    decision("ap-f", "allow"),
+                )
+                .await;
+            assert_eq!(
+                (got, &problem["code"], &problem["detail"]),
+                (expected, &json!("owner_busy"), &json!("Try later")),
+                "{status}"
+            );
+        }
+        assert_eq!(admitted(&fx, "ap-f"), None);
+
+        fx.server.update_faults(|faults| {
+            faults.reject_commands_with = None;
+            faults.drop_command_response_after_admit = true;
+        });
+        let dropped = fx
+            .command("run-f", Some("k-drop"), decision("ap-f", "allow"))
+            .await;
+        assert_eq!(code(&dropped), (503, Some("response_dropped_after_admit")));
+        assert_eq!(
+            admitted(&fx, "ap-f"),
+            Some(("decision".into(), "allow".into())),
+            "the owner recorded the decision before the response was lost"
+        );
+        let (status, retried) = fx
+            .command("run-f", Some("k-drop"), decision("ap-f", "allow"))
+            .await;
+        assert_eq!(
+            (status, &retried["payload"]["approvalId"]),
+            (200, &json!("ap-f"))
+        );
+        // The fault drops one response only.
+        let (status, _) = fx
+            .command("run-f", Some("k-next"), decision("ap-f2", "allow"))
+            .await;
+        assert_eq!(status, 200);
     }
 
     #[tokio::test]

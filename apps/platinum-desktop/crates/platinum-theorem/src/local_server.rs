@@ -2109,127 +2109,28 @@ async fn handle_run_command(
 ) -> Response {
     maybe_sleep_delay(&state, true).await;
     let mut guard = state.lock().expect("server lock poisoned");
-    if let Err(resp) = check_auth(&headers, &guard, true) {
-        return resp;
-    }
-    if let Some((status, ref code, ref detail)) = guard.faults.reject_commands_with {
-        let code_str = code.clone();
-        let detail_str = detail.clone();
-        let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        return problem(status_code, &code_str, &detail_str);
-    }
-    let Some(idem) = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
-    else {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "idempotency_key_required",
-            "Idempotency-Key header is required.",
-        );
+    let (idem, command) = match admit_command_request(&headers, &guard, &body) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refusal,
     };
-    let command: OwnerRunCommand = match serde_json::from_value(body.clone()) {
-        Ok(command) => command,
-        Err(error) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_chat_command",
-                &error.to_string(),
-            );
-        }
-    };
-
     let request_sig = format!(
         "cmd:{run_id}:{}",
         serde_json::to_string(&body).unwrap_or_default()
     );
-    if let Some((prev_sig, cached_resp)) = guard.state.idempotency_receipts.get(&idem) {
-        if prev_sig == &request_sig {
-            return (StatusCode::OK, Json(cached_resp.clone())).into_response();
-        }
-        return problem(
-            StatusCode::CONFLICT,
-            "chat_idempotency_conflict",
-            "Idempotency-Key reused with different command payload.",
-        );
+    if let Some(replayed) = replayed_command(&guard.state.idempotency_receipts, &idem, &request_sig)
+    {
+        return replayed;
     }
-
-    let Some(run) = guard.state.runs.get(&run_id) else {
-        return CommandRefusal::NotFound.into_response();
+    let response = match answer_on_run(&mut guard, &run_id, &idem, command) {
+        Ok(response) => response,
+        Err(refusal) => return refusal,
     };
-    match command.command.as_str() {
-        "approval" | "permission-response" => {}
-        known if UNMODELLED_OWNER_COMMANDS.contains(&known) => {
-            return problem(
-                StatusCode::NOT_IMPLEMENTED,
-                "local_command_unmodelled",
-                "The owner implements this command; the local server does not model it.",
-            );
-        }
-        _ => return CommandRefusal::Invalid("chat_command_unknown").into_response(),
-    }
-    let request = [&command.approval_id, &command.tool_call_id]
-        .into_iter()
-        .flatten()
-        .map(|id| id.trim())
-        .find(|id| !id.is_empty())
-        .and_then(|id| decision_on_run(&run.events, &run_id, id));
-    let Some(asked) = request else {
-        return CommandRefusal::NotFound.into_response();
-    };
-    let response = match decide_owner_approval(&asked, command) {
-        Err(refusal) => return refusal.into_response(),
-        Ok(ApprovalOutcome::AlreadyDecided(body)) => body,
-        Ok(ApprovalOutcome::Decided {
-            payload,
-            record_kind,
-            value,
-        }) => {
-            let request_id = payload["approvalId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            let seq = guard
-                .append_event(
-                    &run_id,
-                    "tool-call",
-                    "CHAT.APPROVAL.DECIDED",
-                    payload,
-                    Some(&idem),
-                )
-                .expect("verified run exists");
-            guard.state.admitted_approvals.push(AdmittedDecisionRecord {
-                run_id: run_id.clone(),
-                request_id,
-                kind: record_kind.into(),
-                value,
-                idempotency_key: idem.clone(),
-                seq,
-            });
-            let event = guard.state.runs[&run_id]
-                .events
-                .iter()
-                .find(|event| event.seq == seq)
-                .cloned()
-                .expect("the decision event was just appended");
-            serde_json::to_value(&event).unwrap_or(Value::Null)
-        }
-    };
-
     guard
         .state
         .idempotency_receipts
         .insert(idem, (request_sig, response.clone()));
-    let drop_response = if guard.faults.drop_command_response_after_admit {
-        guard.faults.drop_command_response_after_admit = false;
-        true
-    } else {
-        false
-    };
+    let drop_response = std::mem::take(&mut guard.faults.drop_command_response_after_admit);
     guard.flush();
-
     if drop_response {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2237,8 +2138,149 @@ async fn handle_run_command(
             "Transport dropped response after owner admitted the decision; retry with the same Idempotency-Key.",
         );
     }
-
     Json(response).into_response()
+}
+
+/// What the owner checks before it reads a command: authentication, an injected
+/// refusal, the `Idempotency-Key` and the command body.
+fn admit_command_request(
+    headers: &HeaderMap,
+    inner: &ServerInner,
+    body: &Value,
+) -> Result<(String, OwnerRunCommand), Response> {
+    check_auth(headers, inner, true)?;
+    if let Some((status, code, detail)) = &inner.faults.reject_commands_with {
+        let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(problem(status, code, detail));
+    }
+    let Some(idem) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+    else {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "Idempotency-Key header is required.",
+        ));
+    };
+    let command = serde_json::from_value(body.clone()).map_err(|error| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_chat_command",
+            &error.to_string(),
+        )
+    })?;
+    Ok((idem, command))
+}
+
+/// A key already used for a command: the same command on the same run replays its
+/// recorded answer, and anything else conflicts. `None` means the key is new.
+fn replayed_command(
+    receipts: &BTreeMap<String, (String, Value)>,
+    idem: &str,
+    request_sig: &str,
+) -> Option<Response> {
+    let (prev_sig, cached_resp) = receipts.get(idem)?;
+    if prev_sig == request_sig {
+        return Some((StatusCode::OK, Json(cached_resp.clone())).into_response());
+    }
+    Some(problem(
+        StatusCode::CONFLICT,
+        "chat_idempotency_conflict",
+        "Idempotency-Key reused with different command payload.",
+    ))
+}
+
+/// The owner's approval arms on one run: find the request the command answers, by its
+/// approval id or else its tool call id, decide it, and record a first decision.
+fn answer_on_run(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    command: OwnerRunCommand,
+) -> Result<Value, Response> {
+    let Some(run) = inner.state.runs.get(run_id) else {
+        return Err(CommandRefusal::NotFound.into_response());
+    };
+    admit_command_name(&command.command)?;
+    let asked = [&command.approval_id, &command.tool_call_id]
+        .into_iter()
+        .flatten()
+        .map(|id| id.trim())
+        .find(|id| !id.is_empty())
+        .and_then(|id| decision_on_run(&run.events, run_id, id))
+        .ok_or_else(|| CommandRefusal::NotFound.into_response())?;
+    match decide_owner_approval(&asked, command).map_err(CommandRefusal::into_response)? {
+        ApprovalOutcome::AlreadyDecided(body) => Ok(body),
+        ApprovalOutcome::Decided {
+            payload,
+            record_kind,
+            value,
+        } => Ok(record_decision(
+            inner,
+            run_id,
+            idem,
+            payload,
+            record_kind,
+            value,
+        )),
+    }
+}
+
+/// Only the approval arms are modelled: the owner's other commands are not implemented
+/// here, and any other name is unknown.
+fn admit_command_name(name: &str) -> Result<(), Response> {
+    match name {
+        "approval" | "permission-response" => Ok(()),
+        known if UNMODELLED_OWNER_COMMANDS.contains(&known) => Err(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "local_command_unmodelled",
+            "The owner implements this command; the local server does not model it.",
+        )),
+        _ => Err(CommandRefusal::Invalid("chat_command_unknown").into_response()),
+    }
+}
+
+/// Append a first decision as the run's `CHAT.APPROVAL.DECIDED` event, keep the owner's
+/// record of it, and answer with that event.
+fn record_decision(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    payload: Value,
+    record_kind: &'static str,
+    value: String,
+) -> Value {
+    let request_id = payload["approvalId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let seq = inner
+        .append_event(
+            run_id,
+            "tool-call",
+            "CHAT.APPROVAL.DECIDED",
+            payload,
+            Some(idem),
+        )
+        .expect("verified run exists");
+    inner.state.admitted_approvals.push(AdmittedDecisionRecord {
+        run_id: run_id.to_string(),
+        request_id,
+        kind: record_kind.into(),
+        value,
+        idempotency_key: idem.to_string(),
+        seq,
+    });
+    let event = inner.state.runs[run_id]
+        .events
+        .iter()
+        .find(|event| event.seq == seq)
+        .cloned()
+        .expect("the decision event was just appended");
+    serde_json::to_value(&event).unwrap_or(Value::Null)
 }
 
 #[derive(Deserialize)]
