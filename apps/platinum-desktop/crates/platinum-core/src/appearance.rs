@@ -509,16 +509,25 @@ pub fn builtin_theme_presets() -> Vec<BuiltinThemePreset> {
 /// Parse `#RRGGBB` (or `#RGB`) into `(r, g, b)` bytes.
 pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let trimmed = hex.trim();
-    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed).as_bytes();
-    // Read byte by byte: `to_digit(16)` accepts only ASCII hexadecimal, so a multi-byte
-    // character or a sign fails here instead of being sliced or parsed as a number.
-    let nibble = |i: usize| (digits[i] as char).to_digit(16).map(|d| d as u8);
-    let byte = |i: usize| Some((nibble(i)? << 4) | nibble(i + 1)?);
-    match digits.len() {
-        6 => Some((byte(0)?, byte(2)?, byte(4)?)),
-        3 => Some((nibble(0)? * 17, nibble(1)? * 17, nibble(2)? * 17)),
+    // Read byte by byte: a multi-byte character is several bytes, none of them a digit,
+    // so it fails instead of being sliced.
+    match *trimmed.strip_prefix('#').unwrap_or(trimmed).as_bytes() {
+        [r1, r2, g1, g2, b1, b2] => rgb_from_digit_pairs([(r1, r2), (g1, g2), (b1, b2)]),
+        // `#RGB` doubles each digit: `#abc` is `#aabbcc`.
+        [r, g, b] => rgb_from_digit_pairs([(r, r), (g, g), (b, b)]),
         _ => None,
     }
+}
+
+/// Each channel from two hexadecimal digits, high digit first.
+fn rgb_from_digit_pairs(pairs: [(u8, u8); 3]) -> Option<(u8, u8, u8)> {
+    let [r, g, b] = pairs.map(|(high, low)| Some((hex_digit(high)? << 4) | hex_digit(low)?));
+    Some((r?, g?, b?))
+}
+
+/// `to_digit(16)` accepts only ASCII hexadecimal, so a sign is not a digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
 fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
@@ -1421,6 +1430,19 @@ mod tests {
         assert_eq!(parse_hex_rgb("+1+2+3"), None);
         assert_eq!(parse_hex_rgb("#12345G"), None);
         assert_eq!(parse_hex_rgb("#1234"), None);
+    }
+
+    #[test]
+    fn every_digit_of_a_colour_is_read_and_must_be_hexadecimal() {
+        assert_eq!(parse_hex_rgb("0f8"), Some((0x00, 0xFF, 0x88)));
+        assert_eq!(parse_hex_rgb("#fedcba"), Some((0xFE, 0xDC, 0xBA)));
+        for valid in ["#123456", "#123"] {
+            for position in 1..valid.len() {
+                let mut digits = valid.to_string();
+                digits.replace_range(position..=position, "g");
+                assert_eq!(parse_hex_rgb(&digits), None, "{digits}");
+            }
+        }
     }
 
     #[test]
