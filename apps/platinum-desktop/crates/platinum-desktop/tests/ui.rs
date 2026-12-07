@@ -2308,6 +2308,574 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
     server.shutdown();
 }
 
+/// An approval asking `request_id` on `run`, awaiting the user.
+fn approval_part(request_id: &str, run: &str) -> MessagePart {
+    MessagePart::Approval {
+        part_id: PartId::new(format!("part-{request_id}")),
+        request_id: RequestId::new(request_id),
+        run_id: (!run.is_empty()).then(|| platinum_core::ids::RunId::new(run)),
+        action_summary: format!("Run {request_id}"),
+        status: "requires_action".to_string(),
+        delivery: RequestDeliveryState::Pending,
+    }
+}
+
+/// Show `parts` on `key`'s thread in one assistant message.
+fn show_decisions(
+    ctrl: &mut DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    parts: Vec<MessagePart>,
+) {
+    let thread = ctrl.catalog.thread_mut(key).expect("thread");
+    thread.messages.push(ThreadMessage::new(
+        MessageId::new(format!("msg-{}", thread.messages.len())),
+        MessageRole::Assistant,
+        None,
+        None,
+        1,
+        parts,
+    ));
+}
+
+/// The part asking `request_id` on `key`'s thread.
+fn decision_part(
+    ctrl: &DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    request_id: &str,
+) -> Option<MessagePart> {
+    let request = RequestId::new(request_id);
+    ctrl.catalog
+        .thread(key)?
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .find(|part| part.request_id() == Some(&request))
+        .cloned()
+}
+
+fn delivery_of(
+    ctrl: &DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    request_id: &str,
+) -> Option<RequestDeliveryState> {
+    decision_part(ctrl, key, request_id)?.effective_delivery()
+}
+
+/// A decision is sent only for a request on a thread, on a run, over a connection. A
+/// request without a run or a connection fails as retryable and says why, every retry of
+/// the same choice keeps the first attempt's idempotency key so the owner records it
+/// once, and a request in flight or answered is left alone.
+#[gpui_kit::test]
+fn a_decision_waits_for_its_run_and_connection_and_keeps_its_key_across_retries(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::{RunId, ScopedThreadKey, ThreadId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (_win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "decide-token", LocalProviderMode::default());
+    let env = EnvironmentId::new("local");
+    let key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env.clone(),
+                "Decisions",
+                server.base_url(),
+                Some("decide-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Decisions".into()), cx)
+                .expect("thread");
+            show_decisions(ctrl, &key, vec![approval_part("req-wait", "")]);
+            key
+        })
+    });
+    let request = RequestId::new("req-wait");
+    let decide = |cx: &mut TestAppContext, key: &ScopedThreadKey, request: &RequestId| {
+        cx.update(|cx| {
+            ctrl.update(cx, |ctrl, cx| {
+                ctrl.submit_decision(key, request, DecisionChoice::Allow, cx)
+                    .map_err(|err| err.to_string())
+            })
+        })
+    };
+
+    let missing = ScopedThreadKey::new(env.clone(), ThreadId::new("no-such-thread"));
+    let refused = decide(cx, &missing, &request).expect_err("no thread");
+    assert!(
+        refused.starts_with("thread `") && refused.ends_with("` not found"),
+        "{refused}"
+    );
+    assert_eq!(
+        decide(cx, &key, &RequestId::new("req-unknown")),
+        Err("decision request `req-unknown` not found".into())
+    );
+
+    let no_run = "No active Theorem run is bound to this decision request.";
+    assert_eq!(decide(cx, &key, &request), Err(no_run.into()));
+    let first_key = cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(ctrl.last_error.as_deref(), Some(no_run));
+        match delivery_of(ctrl, &key, "req-wait") {
+            Some(RequestDeliveryState::RetryableFailure {
+                attempted_value,
+                error,
+                idempotency_key,
+                attempt_count,
+            }) => {
+                assert_eq!(
+                    (attempted_value.as_str(), error.as_str(), attempt_count),
+                    ("allow", no_run, 1)
+                );
+                idempotency_key
+            }
+            other => panic!("expected a retryable failure, got {other:?}"),
+        }
+    });
+
+    // The thread's run is known now, but its environment is not connected.
+    server.seed_pending_approval(key.thread_id.as_str(), "run-wait", "req-wait", "cargo");
+    let entry = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.catalog.thread_mut(&key).expect("thread").active_run_id =
+                Some(RunId::new("run-wait"));
+            ctrl.environments.remove(&env)
+        })
+    });
+    let offline = "Environment `local` is not connected; the decision was not sent.";
+    assert_eq!(decide(cx, &key, &request), Err(offline.into()));
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(ctrl.last_error.as_deref(), Some(offline));
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-wait"),
+            Some(RequestDeliveryState::RetryableFailure {
+                attempted_value: "allow".into(),
+                error: offline.into(),
+                idempotency_key: first_key.clone(),
+                attempt_count: 2,
+            })
+        );
+    });
+
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.environments
+                .insert(env.clone(), entry.expect("connected environment"))
+        })
+    });
+    assert_eq!(decide(cx, &key, &request), Ok(()));
+    let submitting = Some(RequestDeliveryState::Submitting {
+        submitted_value: "allow".into(),
+        idempotency_key: first_key.clone(),
+    });
+    cx.update(|cx| assert_eq!(delivery_of(ctrl.read(cx), &key, "req-wait"), submitting));
+    assert_eq!(decide(cx, &key, &request), Ok(()), "a request in flight");
+    cx.update(|cx| assert_eq!(delivery_of(ctrl.read(cx), &key, "req-wait"), submitting));
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                delivery_of(ctrl.read(cx), &key, "req-wait"),
+                Some(RequestDeliveryState::Acknowledged { .. })
+            )
+        })
+    });
+    let answered = cx.update(|cx| delivery_of(ctrl.read(cx), &key, "req-wait"));
+    assert_eq!(decide(cx, &key, &request), Ok(()), "an answered request");
+    cx.update(|cx| assert_eq!(delivery_of(ctrl.read(cx), &key, "req-wait"), answered));
+    pump_gpui_for(cx, Duration::from_millis(200));
+
+    let admitted = server
+        .read_owner_state(Some(key.thread_id.as_str()))
+        .admitted_approvals;
+    assert_eq!(
+        admitted
+            .iter()
+            .map(|decision| (
+                decision.request_id.as_str(),
+                decision.idempotency_key.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("req-wait", first_key.as_str())],
+        "the owner recorded the decision once, under the first attempt's key"
+    );
+
+    // A request asked on an earlier run is answered on that run, not the thread's current one.
+    server.seed_pending_approval(
+        key.thread_id.as_str(),
+        "run-earlier",
+        "req-earlier",
+        "cargo",
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            show_decisions(
+                ctrl,
+                &key,
+                vec![approval_part("req-earlier", "run-earlier")],
+            );
+        })
+    });
+    assert_eq!(decide(cx, &key, &RequestId::new("req-earlier")), Ok(()));
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            !matches!(
+                delivery_of(ctrl.read(cx), &key, "req-earlier"),
+                Some(RequestDeliveryState::Submitting { .. })
+            )
+        })
+    });
+    cx.update(|cx| {
+        assert!(matches!(
+            delivery_of(ctrl.read(cx), &key, "req-earlier"),
+            Some(RequestDeliveryState::Acknowledged { .. })
+        ))
+    });
+    let answered_on = server
+        .read_owner_state(None)
+        .admitted_approvals
+        .into_iter()
+        .find(|decision| decision.request_id == "req-earlier")
+        .map(|decision| decision.run_id);
+    assert_eq!(answered_on.as_deref(), Some("run-earlier"));
+    server.shutdown();
+}
+
+/// A late reply changes only the request whose attempt sent it: not once the thread is
+/// gone, has moved to another account, has lost the request, or holds a newer state for
+/// it. A receipt without the decided part is acknowledged from the user's own choice at
+/// the receipt's sequence; an owner that already holds the same answer acknowledges it
+/// without one. Either clears the last error and says the owner recorded it.
+#[gpui_kit::test]
+fn a_decision_reply_lands_only_on_the_attempt_that_sent_it(cx: &mut TestAppContext) {
+    use platinum_core::ids::{AccountId, IdempotencyKey, RunId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (_win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "reply-token", LocalProviderMode::default());
+    let env = EnvironmentId::new("local");
+    let requests = [
+        "req-account",
+        "req-superseded",
+        "req-removed",
+        "req-allow",
+        "req-reject",
+        "req-repeat",
+        "req-recorded",
+        "req-failed",
+    ];
+    let (key, gone) = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env.clone(),
+                "Replies",
+                server.base_url(),
+                Some("reply-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Replies".into()), cx)
+                .expect("thread");
+            let gone = ctrl.create_thread(Some("Gone".into()), cx).expect("thread");
+            server.seed_pending_decision(
+                key.thread_id.as_str(),
+                "run-r",
+                "req-q",
+                "deploy",
+                &[
+                    ("deploy-now", "Deploy now", "allow_once"),
+                    ("hold", "Hold", "reject_once"),
+                ],
+            );
+            for request in requests {
+                server.emit_pending_decision("run-r", request, "cargo", &[]);
+            }
+            server.seed_pending_approval(gone.thread_id.as_str(), "run-g", "req-gone", "cargo");
+            let mut parts = vec![MessagePart::Question {
+                part_id: PartId::new("part-req-q"),
+                request_id: RequestId::new("req-q"),
+                run_id: Some(RunId::new("run-r")),
+                prompt: "Deploy?".to_string(),
+                options: vec![
+                    DecisionOption {
+                        option_id: "deploy-now".into(),
+                        name: "Deploy now".into(),
+                        kind: Some("allow_once".into()),
+                    },
+                    DecisionOption {
+                        option_id: "hold".into(),
+                        name: "Hold".into(),
+                        kind: Some("reject_once".into()),
+                    },
+                ],
+                answered: None,
+                delivery: RequestDeliveryState::Pending,
+            }];
+            parts.extend(requests.map(|request| approval_part(request, "run-r")));
+            show_decisions(ctrl, &key, parts);
+            show_decisions(ctrl, &gone, vec![approval_part("req-gone", "run-g")]);
+            ctrl.last_notice = None;
+            (key, gone)
+        })
+    });
+    let decide = |ctrl: &mut DesktopController,
+                  key: &platinum_core::ids::ScopedThreadKey,
+                  request: &str,
+                  choice: DecisionChoice,
+                  cx: &mut gpui_kit::Context<DesktopController>| {
+        ctrl.submit_decision(key, &RequestId::new(request), choice, cx)
+            .expect("submitted");
+    };
+
+    // Each change lands in the same update as its submission, before any reply can.
+    let bound_account = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            decide(ctrl, &gone, "req-gone", DecisionChoice::Allow, cx);
+            ctrl.catalog.remove_deleted_thread(&gone);
+
+            decide(ctrl, &key, "req-account", DecisionChoice::Allow, cx);
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            let bound = thread.selected_account_id.clone();
+            thread.selected_account_id = Some(AccountId::new("another-account"));
+
+            decide(ctrl, &key, "req-superseded", DecisionChoice::Reject, cx);
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            let superseded = RequestId::new("req-superseded");
+            let removed = RequestId::new("req-removed");
+            for part in &mut thread.messages[0].parts {
+                if part.request_id() == Some(&superseded) {
+                    *part.delivery_mut().expect("asks a decision") = RequestDeliveryState::Pending;
+                }
+            }
+
+            decide(ctrl, &key, "req-removed", DecisionChoice::Allow, cx);
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            thread.messages[0]
+                .parts
+                .retain(|part| part.request_id() != Some(&removed));
+            bound
+        })
+    });
+    // The owner records all four; their replies then come back to this workbench.
+    pump_gpui_until(cx, Duration::from_secs(3), |_| {
+        server.read_owner_state(None).admitted_approvals.len() == 4
+    });
+    pump_gpui_for(cx, Duration::from_millis(400));
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(ctrl.last_notice, None, "no late reply was applied");
+        assert!(
+            matches!(
+                delivery_of(ctrl, &key, "req-account"),
+                Some(RequestDeliveryState::Submitting { .. })
+            ),
+            "a reply for another account's view does not cross over"
+        );
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-superseded"),
+            Some(RequestDeliveryState::Pending),
+            "a reply for a replaced attempt changes nothing"
+        );
+        assert_eq!(decision_part(ctrl, &key, "req-removed"), None);
+    });
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.catalog
+                .thread_mut(&key)
+                .expect("thread")
+                .selected_account_id = bound_account;
+            ctrl.last_error = Some("an earlier failure".into());
+        })
+    });
+
+    // The owner records these decisions without their part.
+    server.update_faults(|faults| faults.decided_event_omits_part = true);
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            decide(
+                ctrl,
+                &key,
+                "req-q",
+                DecisionChoice::Option("deploy-now".into()),
+                cx,
+            );
+            decide(ctrl, &key, "req-allow", DecisionChoice::Allow, cx);
+            decide(ctrl, &key, "req-reject", DecisionChoice::Reject, cx);
+        })
+    });
+    let acknowledged = |cx: &mut TestAppContext, request: &str| {
+        cx.update(|cx| {
+            matches!(
+                delivery_of(ctrl.read(cx), &key, request),
+                Some(RequestDeliveryState::Acknowledged { .. })
+            )
+        })
+    };
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        ["req-q", "req-allow", "req-reject"]
+            .iter()
+            .all(|request| acknowledged(cx, request))
+    });
+    let seq_of = |request: &str| {
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .admitted_approvals
+            .into_iter()
+            .find(|decision| decision.request_id == request)
+            .map(|decision| decision.seq)
+    };
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        let outcome = |request: &str, outcome: &str| {
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: outcome.into(),
+                receipt_seq: seq_of(request),
+            })
+        };
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-q"),
+            outcome("req-q", "Deploy now")
+        );
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-allow"),
+            outcome("req-allow", "approved")
+        );
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-reject"),
+            outcome("req-reject", "denied")
+        );
+        assert!(matches!(
+            decision_part(ctrl, &key, "req-q"),
+            Some(MessagePart::Question { answered: Some(answer), .. }) if answer == "Deploy now"
+        ));
+        assert!(matches!(
+            decision_part(ctrl, &key, "req-reject"),
+            Some(MessagePart::Approval { status, .. }) if status == "complete"
+        ));
+        assert_eq!(ctrl.last_error, None);
+        assert!(
+            ctrl.last_notice.as_deref().is_some_and(
+                |notice| notice.starts_with("The owner recorded the decision for req-")
+            ),
+            "{:?}",
+            ctrl.last_notice
+        );
+    });
+
+    // Another client answered req-repeat first; the same answer from here is acknowledged.
+    server.update_faults(|faults| faults.decided_event_omits_part = false);
+    let client = cx.update(|cx| ctrl.read(cx).environments[&env].client.clone());
+    rt.block_on(client.decide_approval(
+        &RunId::new("run-r"),
+        "req-repeat",
+        &DecisionChoice::Allow,
+        &IdempotencyKey::new("answered-elsewhere"),
+    ))
+    .expect("decided elsewhere");
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.last_error = Some("an earlier failure".into());
+            ctrl.last_notice = None;
+            decide(ctrl, &key, "req-repeat", DecisionChoice::Allow, cx);
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        acknowledged(cx, "req-repeat")
+    });
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-repeat"),
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: None,
+            })
+        );
+        assert_eq!(ctrl.last_error, None);
+        assert_eq!(
+            ctrl.last_notice.as_deref(),
+            Some("The owner recorded the decision for req-repeat")
+        );
+    });
+
+    // A receipt carrying the decided part is folded in at the receipt's sequence.
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            decide(ctrl, &key, "req-recorded", DecisionChoice::Allow, cx);
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        acknowledged(cx, "req-recorded")
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            delivery_of(ctrl.read(cx), &key, "req-recorded"),
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: seq_of("req-recorded"),
+            })
+        );
+    });
+
+    // A refused decision stays retryable under its attempt's key and says why.
+    server.update_faults(|faults| {
+        faults.reject_commands_with = Some((
+            409,
+            "approval_conflict".into(),
+            "Run paused before decision".into(),
+        ));
+    });
+    let attempt_key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.last_error = None;
+            decide(ctrl, &key, "req-failed", DecisionChoice::Reject, cx);
+            match delivery_of(ctrl, &key, "req-failed") {
+                Some(RequestDeliveryState::Submitting {
+                    idempotency_key, ..
+                }) => idempotency_key,
+                other => panic!("expected the decision in flight, got {other:?}"),
+            }
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                delivery_of(ctrl.read(cx), &key, "req-failed"),
+                Some(RequestDeliveryState::RetryableFailure { .. })
+            )
+        })
+    });
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        match delivery_of(ctrl, &key, "req-failed") {
+            Some(RequestDeliveryState::RetryableFailure {
+                attempted_value,
+                error,
+                idempotency_key,
+                attempt_count,
+            }) => {
+                assert_eq!(
+                    (
+                        attempted_value.as_str(),
+                        idempotency_key.as_str(),
+                        attempt_count
+                    ),
+                    ("reject", attempt_key.as_str(), 1)
+                );
+                assert!(error.contains("Run paused before decision"), "{error}");
+                assert_eq!(ctrl.last_error.as_deref(), Some(error.as_str()));
+            }
+            other => panic!("expected a retryable failure, got {other:?}"),
+        }
+    });
+    server.shutdown();
+}
+
 #[gpui_kit::test]
 fn pass4_at_06_inline_queue_editor_and_active_draft_isolation(cx: &mut TestAppContext) {
     let tmp = TempDir::new().expect("temp dir");
