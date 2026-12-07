@@ -8,6 +8,8 @@ members = [
     "crates/platinum-t3-bridge",
     "crates/platinum-acceptance-driver",
 ]
+# The patched GPUI crates below are dependencies, not members (LB-01).
+exclude = ["vendor"]
 
 [workspace.package]
 version = "1.0.0"
@@ -42,6 +44,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 vt100 = "0.16"
+
+# THEOREM PATCH (LB-01): the shared-surface patch, carried on the exact 0.3.15
+# family above. See vendor/gpui-pre-apple/THEOREM-PATCH.md.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
