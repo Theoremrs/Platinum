@@ -2625,6 +2625,116 @@ fn pass4_at_10_12_theme_presets_preserve_distinct_surfaces_and_match_preview_tok
     }
 }
 
+/// More than four attachments collapse to three and a summary. The summary is a disclosure
+/// the keyboard can open, so every attachment can still be read and removed.
+#[gpui_kit::test]
+fn attachments_past_the_summary_can_be_opened_from_the_keyboard_and_removed(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::drafts::DraftAttachment;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (win, view, ctrl) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "att-token", LocalProviderMode::default());
+    let key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("att-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Attachments".into()), cx)
+                .expect("thread");
+            for i in 1..=5 {
+                ctrl.add_draft_attachment(
+                    &key,
+                    DraftAttachment::simple(
+                        format!("att-{i}"),
+                        format!("src/module_{i}.rs"),
+                        "text/plain",
+                        128,
+                    ),
+                    cx,
+                );
+            }
+            key
+        })
+    });
+    let attachment_ids = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            ctrl.read(cx)
+                .drafts
+                .draft(&key)
+                .map(|d| {
+                    d.attachments
+                        .iter()
+                        .map(|a| a.attachment_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    };
+
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("att-rm-att-3").is_some());
+        assert!(window.try_find("att-rm-att-4").is_none(), "collapsed");
+        let focus = view
+            .read(cx)
+            .composer(cx)
+            .read(cx)
+            .attachment_overflow_focus();
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("att-rm-att-5").is_some(),
+            "Enter on the summary shows every attachment"
+        );
+        window.click("att-rm-att-5", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        attachment_ids(cx),
+        ["att-1", "att-2", "att-3", "att-4"],
+        "only the fifth attachment is removed"
+    );
+
+    // Back to five, the disclosure collapses again from the keyboard.
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.add_draft_attachment(
+                &key,
+                DraftAttachment::simple("att-6", "src/module_6.rs", "text/plain", 128),
+                cx,
+            );
+        })
+    });
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("att-rm-att-6").is_some(), "still expanded");
+        let focus = view
+            .read(cx)
+            .composer(cx)
+            .read(cx)
+            .attachment_overflow_focus();
+        window.focus(&focus, cx);
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("att-rm-att-4").is_none(), "collapsed again");
+    })
+    .unwrap();
+
+    server.shutdown();
+}
+
 #[gpui_kit::test]
 fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
     cx: &mut TestAppContext,

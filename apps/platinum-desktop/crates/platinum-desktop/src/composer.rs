@@ -39,6 +39,10 @@ pub struct ComposerView {
     last_synced_text: String,
     editing_queue_id: Option<String>,
     queue_edit_notice: Option<String>,
+    /// Whether the attachment row shows every attachment instead of three and a summary.
+    attachments_expanded: bool,
+    /// Lets the attachment summary take keyboard focus and keep it across frames.
+    attachment_overflow_focus: FocusHandle,
     /// Mirrors the `composer.send_on_enter` setting into the textarea, so a plain Enter
     /// either submits (and inserts nothing) or inserts a newline, never both.
     submit_on_enter: bool,
@@ -238,6 +242,8 @@ impl ComposerView {
             last_synced_text: String::new(),
             editing_queue_id: None,
             queue_edit_notice: None,
+            attachments_expanded: false,
+            attachment_overflow_focus: cx.focus_handle(),
             submit_on_enter,
             _subscriptions: vec![speech_sub, input_sub, queue_edit_sub, ctrl_sub],
         }
@@ -245,6 +251,11 @@ impl ComposerView {
 
     pub fn textarea_state(&self) -> Entity<TextareaState> {
         self.textarea.clone()
+    }
+
+    /// Focus for the disclosure that shows attachments past the first three.
+    pub fn attachment_overflow_focus(&self) -> FocusHandle {
+        self.attachment_overflow_focus.clone()
     }
 
     pub fn queue_edit_input_state(&self) -> Entity<InputState> {
@@ -719,7 +730,9 @@ impl Render for ComposerView {
                     .when(!attachments.is_empty(), |el| {
                         // Flattened attachment tokens inside the single composer boundary (`F04`, `P4-AT-14`, `P4-AT-15`)
                         let total_att = attachments.len();
-                        let shown = if total_att > 4 { 3 } else { total_att };
+                        let overflows = total_att > 4;
+                        let expanded = overflows && self.attachments_expanded;
+                        let shown = if overflows && !expanded { 3 } else { total_att };
                         let hidden_count = total_att.saturating_sub(shown);
                         el.child(
                             h_flex()
@@ -779,12 +792,28 @@ impl Render for ComposerView {
                                             }),
                                         )
                                 }))
-                                .when(hidden_count > 0, |row| {
+                                .when(overflows, |row| {
+                                    let (label, spoken) = if expanded {
+                                        ("Show fewer".to_string(), "Show fewer attachments".to_string())
+                                    } else {
+                                        (
+                                            format!("+{hidden_count} more"),
+                                            format!("Show all {total_att} attachments"),
+                                        )
+                                    };
                                     row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("+{hidden_count} more")),
+                                        Button::new("att-overflow")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(label)
+                                            .accessibility_label(spoken)
+                                            .aria_expanded(expanded)
+                                            .track_focus(&self.attachment_overflow_focus)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.attachments_expanded =
+                                                    !this.attachments_expanded;
+                                                cx.notify();
+                                            })),
                                     )
                                 }),
                         )
