@@ -3420,8 +3420,10 @@ impl DesktopController {
         rel_path: &str,
         cx: &mut Context<Self>,
     ) {
-        let key = format!("{}::{rel_path}", repo_id.as_str());
+        let prefix = format!("{}::", repo_id.as_str());
+        let key = format!("{prefix}{rel_path}");
         if !self.selected_file_keys.remove(&key) {
+            self.selected_hunk_keys.retain(|k| !k.starts_with(&prefix));
             self.selected_file_keys.insert(key);
         }
         cx.notify();
@@ -3554,8 +3556,10 @@ impl DesktopController {
         hunk_idx: usize,
         cx: &mut Context<Self>,
     ) {
-        let key = format!("{}::{hunk_idx}", repo_id.as_str());
+        let prefix = format!("{}::", repo_id.as_str());
+        let key = format!("{prefix}{hunk_idx}");
         if !self.selected_hunk_keys.remove(&key) {
+            self.selected_file_keys.retain(|k| !k.starts_with(&prefix));
             self.selected_hunk_keys.insert(key);
         }
         cx.notify();

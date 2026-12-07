@@ -10,7 +10,8 @@ use platinum_core::ids::{AccountId, EnvironmentId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,20 +138,64 @@ impl MacOsKeychainStore {
     }
 }
 
+fn security_quote(value: &str) -> Result<String, AuthError> {
+    if value.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(AuthError::Keyring(
+            "keychain identifier contains forbidden control character".to_string(),
+        ));
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    Ok(out)
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn format_security_add_command(
+    service: &str,
+    account_key: &str,
+    token: &str,
+) -> Result<String, AuthError> {
+    let quoted_service = security_quote(service)?;
+    let quoted_account = security_quote(account_key)?;
+    let hex_token = hex_encode_bytes(token.as_bytes());
+    Ok(format!(
+        "add-generic-password -U -s {quoted_service} -a {quoted_account} -X \"{hex_token}\"\n"
+    ))
+}
+
 impl CredentialStore for MacOsKeychainStore {
     fn save_token(&self, account_key: &str, token: &str) -> Result<(), AuthError> {
-        let out = Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                &self.service,
-                "-a",
-                account_key,
-                "-w",
-                token,
-            ])
-            .output()
+        let cmd_line = format_security_add_command(&self.service, account_key, token)?;
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| AuthError::Keyring(e.to_string()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(cmd_line.as_bytes())
+                .map_err(|e| AuthError::Keyring(e.to_string()))?;
+        }
+        let out = child
+            .wait_with_output()
             .map_err(|e| AuthError::Keyring(e.to_string()))?;
         if out.status.success() {
             Ok(())
@@ -592,6 +637,24 @@ mod tests {
         let err = client
             .store_session_token(&s_a)
             .expect_err("keyring write error surfaced");
+        assert!(matches!(err, AuthError::Keyring(_)));
+    }
+
+    #[test]
+    fn security_stdin_command_hex_encodes_token_and_rejects_control_chars() {
+        let cmd = format_security_add_command(
+            PLATINUM_KEYCHAIN_SERVICE,
+            "env-a::travis",
+            "-tok \"quote\"",
+        )
+        .expect("valid command");
+        assert!(cmd.starts_with(
+            "add-generic-password -U -s \"platinum-desktop-theorem\" -a \"env-a::travis\" -X \"2d746f6b202271756f746522\"\n"
+        ));
+        assert!(!cmd.contains("-tok"));
+
+        let err = format_security_add_command("svc\ninject", "acct", "tok")
+            .expect_err("newline must be rejected");
         assert!(matches!(err, AuthError::Keyring(_)));
     }
 }
