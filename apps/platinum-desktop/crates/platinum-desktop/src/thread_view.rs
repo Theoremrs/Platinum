@@ -13,12 +13,13 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
-use platinum_core::ids::{EnvironmentId, RequestId, RunId, ScopedThreadKey};
+use platinum_core::ids::{EnvironmentId, RequestId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
 use platinum_core::stream::{
     MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
 };
 use platinum_theorem::auth::AuthFlowState;
+use platinum_theorem::chat_client::DecisionChoice;
 
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
@@ -793,7 +794,6 @@ impl ThreadWorkspaceView {
 
         let messages = thread.messages.clone();
         let thread_key = thread.key.clone();
-        let active_run_id = thread.active_run_id.clone();
         let uncertain_pending_send = thread.run_phase == RunPhase::UnknownOutcome
             && ctrl.connections.pending_send(&thread_key).is_some();
         let last_error = ctrl.last_error.clone();
@@ -1033,7 +1033,6 @@ impl ThreadWorkspaceView {
                                 ix,
                                 message,
                                 &key_for_rows,
-                                active_run_id.as_ref(),
                                 &expanded_parts,
                                 &ctrl_rows,
                                 cx,
@@ -1170,7 +1169,6 @@ fn render_message_row(
     ix: usize,
     message: &ThreadMessage,
     thread_key: &ScopedThreadKey,
-    active_run_id: Option<&RunId>,
     expanded_parts: &std::collections::BTreeSet<String>,
     controller: &Entity<DesktopController>,
     cx: &App,
@@ -1185,7 +1183,6 @@ fn render_message_row(
             part_ix,
             part,
             thread_key,
-            active_run_id,
             expanded_parts,
             controller,
             cx,
@@ -1270,13 +1267,11 @@ fn human_unknown_part_summary(unknown: &UnknownRichPart) -> (String, Option<Stri
     (title, object_name)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_message_part(
     msg_ix: usize,
     part_ix: usize,
     part: &MessagePart,
     thread_key: &ScopedThreadKey,
-    active_run_id: Option<&RunId>,
     expanded_parts: &std::collections::BTreeSet<String>,
     controller: &Entity<DesktopController>,
     cx: &App,
@@ -1580,11 +1575,7 @@ fn render_message_part(
             let ctrl_q = controller.clone();
             let is_submitting = delivery.is_submitting();
             let retry_info = match &delivery {
-                RequestDeliveryState::RetryableFailure {
-                    attempted_value,
-                    error,
-                    ..
-                } => Some((attempted_value.clone(), error.clone())),
+                RequestDeliveryState::RetryableFailure { error, .. } => Some(error.clone()),
                 _ => None,
             };
             let state_label = match &delivery {
@@ -1635,7 +1626,7 @@ fn render_message_part(
                                 ),
                         ),
                 )
-                .when_some(retry_info, |el, (attempted, err)| {
+                .when_some(retry_info, |el, err| {
                     let k_retry = key_q.clone();
                     let r_retry = req_q.clone();
                     let c_retry = ctrl_q.clone();
@@ -1660,10 +1651,9 @@ fn render_message_part(
                                 .outline()
                                 .label("Retry")
                                 .on_click(move |_, _, cx| {
-                                    let (k, r, a) =
-                                        (k_retry.clone(), r_retry.clone(), attempted.clone());
+                                    let (k, r) = (k_retry.clone(), r_retry.clone());
                                     c_retry.update(cx, |ctrl, cx| {
-                                        ctrl.answer_question(&k, &r, &a, cx)
+                                        let _ = ctrl.retry_decision(&k, &r, cx);
                                     });
                                 }),
                             ),
@@ -1677,9 +1667,9 @@ fn render_message_part(
                             let is_inflight_choice = matches!(
                                 &delivery,
                                 RequestDeliveryState::Submitting { submitted_value, .. }
-                                    if submitted_value == opt
+                                    if *submitted_value == opt.option_id
                             );
-                            let opt_str = opt.clone();
+                            let option_id = opt.option_id.clone();
                             let k = key_q.clone();
                             let r = req_q.clone();
                             let c = ctrl_q.clone();
@@ -1691,13 +1681,16 @@ fn render_message_part(
                             .when(!is_inflight_choice, |b| b.outline())
                             .disabled(is_submitting)
                             .label(if is_inflight_choice {
-                                format!("{opt} (Sending…)")
+                                format!("{} (Sending…)", opt.name)
                             } else {
-                                opt.clone()
+                                opt.name.clone()
                             })
                             .on_click(move |_, _, cx| {
-                                let (k, r, o) = (k.clone(), r.clone(), opt_str.clone());
-                                c.update(cx, |ctrl, cx| ctrl.answer_question(&k, &r, &o, cx));
+                                let (k, r) = (k.clone(), r.clone());
+                                let choice = DecisionChoice::Option(option_id.clone());
+                                c.update(cx, |ctrl, cx| {
+                                    let _ = ctrl.submit_decision(&k, &r, choice, cx);
+                                });
                             })
                         })),
                 )
@@ -1706,7 +1699,6 @@ fn render_message_part(
 
         MessagePart::Approval {
             request_id,
-            run_id: part_run_id,
             action_summary,
             ..
         } => {
@@ -1808,20 +1800,11 @@ fn render_message_part(
             let ctrl_deny = controller.clone();
             let key_a = thread_key.clone();
             let key_d = thread_key.clone();
-            let run_a = part_run_id
-                .clone()
-                .or_else(|| active_run_id.cloned())
-                .unwrap_or_else(|| RunId::new(""));
-            let run_d = run_a.clone();
             let req_a: RequestId = request_id.clone();
             let req_d: RequestId = request_id.clone();
             let is_submitting = delivery.is_submitting();
             let retry_info = match &delivery {
-                RequestDeliveryState::RetryableFailure {
-                    attempted_value,
-                    error,
-                    ..
-                } => Some((attempted_value.clone(), error.clone())),
+                RequestDeliveryState::RetryableFailure { error, .. } => Some(error.clone()),
                 _ => None,
             };
             let state_label = match &delivery {
@@ -1875,9 +1858,8 @@ fn render_message_part(
                         ),
                 )
                 .child(div().text_sm().child(action_summary.clone()))
-                .when_some(retry_info, |el, (attempted, err)| {
+                .when_some(retry_info, |el, err| {
                     let k_retry = key_a.clone();
-                    let r_retry = run_a.clone();
                     let q_retry = req_a.clone();
                     let c_retry = controller.clone();
                     el.child(
@@ -1901,14 +1883,9 @@ fn render_message_part(
                                 .outline()
                                 .label("Retry")
                                 .on_click(move |_, _, cx| {
-                                    let (k, r, q, dec) = (
-                                        k_retry.clone(),
-                                        r_retry.clone(),
-                                        q_retry.clone(),
-                                        attempted.clone(),
-                                    );
+                                    let (k, q) = (k_retry.clone(), q_retry.clone());
                                     c_retry.update(cx, |ctrl, cx| {
-                                        let _ = ctrl.respond_to_approval(&k, &r, &q, &dec, cx);
+                                        let _ = ctrl.retry_decision(&k, &q, cx);
                                     });
                                 }),
                             ),
@@ -1928,9 +1905,10 @@ fn render_message_part(
                                     "Approve"
                                 })
                                 .on_click(move |_, _, cx| {
-                                    let (k, r, q) = (key_a.clone(), run_a.clone(), req_a.clone());
+                                    let (k, q) = (key_a.clone(), req_a.clone());
                                     ctrl_allow.update(cx, |ctrl, cx| {
-                                        let _ = ctrl.respond_to_approval(&k, &r, &q, "allow", cx);
+                                        let _ =
+                                            ctrl.submit_decision(&k, &q, DecisionChoice::Allow, cx);
                                     });
                                 }),
                         )
@@ -1941,9 +1919,14 @@ fn render_message_part(
                                 .disabled(is_submitting)
                                 .label("Decline")
                                 .on_click(move |_, _, cx| {
-                                    let (k, r, q) = (key_d.clone(), run_d.clone(), req_d.clone());
+                                    let (k, q) = (key_d.clone(), req_d.clone());
                                     ctrl_deny.update(cx, |ctrl, cx| {
-                                        let _ = ctrl.respond_to_approval(&k, &r, &q, "deny", cx);
+                                        let _ = ctrl.submit_decision(
+                                            &k,
+                                            &q,
+                                            DecisionChoice::Reject,
+                                            cx,
+                                        );
                                     });
                                 }),
                         ),

@@ -8,18 +8,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use platinum_core::appearance::{AppearanceMode, AppearanceStore};
-use platinum_core::drafts::{DraftStore, TextSelection};
+use platinum_core::connections::TurnAdmission;
+use platinum_core::drafts::{DraftStore, ExecutionPermissionMode, ReasoningEffort, TextSelection};
 use platinum_core::ids::{
-    AccountId, EnvironmentId, IdempotencyKey, IntentScope, ModelId, PlacementId, PrincipalId,
-    ProjectId, ProviderDriverId, RepositoryId, ResourceRef, Revision, RunId, ScopedThreadKey,
-    TenantId, TerminalSessionId, ThreadId,
+    AccountId, EnvironmentId, IdempotencyKey, ModelId, PlacementId, PrincipalId, ProjectId,
+    RepositoryId, ResourceRef, RunId, ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
 use platinum_core::settings::{SettingScope, SettingsStore};
-use platinum_core::stream::{
-    ProjectRecord, StreamProjector, ThreadCatalog, ThreadRecord, UnknownRichPart,
-};
+use platinum_core::stream::{ProjectRecord, StreamProjector, ThreadCatalog, UnknownRichPart};
 use platinum_t3_bridge::{
     T3ExchangeTrace, project_trace_into_platinum_thread, projected_visible_kinds,
     run_dev_replay_exchange, verify_pinned_t3_checkout,
@@ -780,16 +778,8 @@ impl FixtureManager {
                         title,
                         &idem,
                     ))?;
-                    let env_id = EnvironmentId::new(env_name);
-                    let tid = ThreadId::new(created.record.thread_id);
-                    let mut rec = ThreadRecord::new(
-                        env_id.clone(),
-                        ProjectId::new("proj-default"),
-                        tid.clone(),
-                        created.record.title,
-                    );
-                    rec.revision = Revision(created.record.revision);
-                    let key = ScopedThreadKey::new(env_id, tid);
+                    let rec = created.record.into_domain(EnvironmentId::new(env_name));
+                    let key = rec.key.clone();
                     f.catalog.upsert_thread(rec);
                     f.active_thread = Some(key.clone());
                     f.drafts.set_active_thread(key);
@@ -943,35 +933,20 @@ impl FixtureManager {
                     }
 
                     let client = f.clients.get(&env_name).expect("client").clone();
-                    let thread_rec = f.catalog.thread(&key).cloned();
-                    let mut scope = IntentScope::capture(env_id.clone())
-                        .with_project(ProjectId::new("proj-default"), None);
-                    if let Some(acct) = f.active_account.clone().or_else(|| {
-                        thread_rec
-                            .as_ref()
-                            .and_then(|t| t.selected_account_id.as_ref().map(|a| a.to_string()))
-                    }) {
-                        scope = scope.with_provider(
-                            AccountId::new(acct),
-                            ProviderDriverId::new("theorem"),
-                            ModelId::new("theorem-default"),
-                        );
-                    }
-                    scope.thread_id = Some(key.thread_id.clone());
-                    scope.expected_revision = thread_rec.as_ref().map(|t| t.revision);
+                    let account = f.active_account.clone().map(AccountId::new);
+                    let admission =
+                        driver_admission(&rt, &client, &f.catalog, &key, account, text)?;
 
                     // If `send.hold` is active on this server (AT-09), spawn async so the driver
                     // returns promptly while the real HTTP request stays held at the server boundary!
                     if f.kind == "colliding_scopes" {
-                        let branch_id = format!("br-{}", key.thread_id.as_str());
                         let env_for_task = env_name.clone();
                         let tid_for_task = key.thread_id.to_string();
                         if f.servers.contains_key(&env_name) {
                             // Check if this is post-revocation synchronous check vs held send.
                             let handle: JoinHandle<Result<(String, String, RunId)>> =
                                 rt.spawn(async move {
-                                    let resp =
-                                        client.send_turn(&scope, &branch_id, &text, &[]).await?;
+                                    let resp = client.send_turn(&admission).await?;
                                     Ok((env_for_task, tid_for_task, RunId::new(resp.run.run_id)))
                                 });
                             // Give non-held/revoked calls a brief window to settle so post-revoke
@@ -1004,8 +979,7 @@ impl FixtureManager {
                             }
                         }
                     } else {
-                        let branch_id = format!("br-{}", key.thread_id.as_str());
-                        let turn = rt.block_on(client.send_turn(&scope, &branch_id, &text, &[]))?;
+                        let turn = rt.block_on(client.send_turn(&admission))?;
                         let run_id = RunId::new(turn.run.run_id);
                         f.last_run_id = Some(run_id.clone());
                         let proj = f
@@ -1169,10 +1143,9 @@ impl FixtureManager {
                 {
                     // Only executes if NOT composing IME preedit!
                     let client = f.clients.get(&f.active_env).expect("client").clone();
-                    let mut scope = IntentScope::capture(key.environment_id.clone());
-                    scope.thread_id = Some(key.thread_id.clone());
-                    let branch_id = format!("br-{}", key.thread_id.as_str());
-                    let _ = rt.block_on(client.send_turn(&scope, &branch_id, &text, &[]))?;
+                    let account = f.active_account.clone().map(AccountId::new);
+                    let admission = driver_admission(&rt, &client, &f.catalog, key, account, text)?;
+                    let _ = rt.block_on(client.send_turn(&admission))?;
                 }
             }
             "ime.commit" => {
@@ -2267,4 +2240,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn sha256_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path).with_context(|| format!("hash file {}", path.display()))?;
     Ok(sha256_hex(&bytes))
+}
+
+/// The turn a driver step sends, built like the desktop's admission from the thread as
+/// its owner last described it, so it names the owner's branch and revision.
+fn driver_admission(
+    rt: &Runtime,
+    client: &TheoremChatClient,
+    catalog: &ThreadCatalog,
+    key: &ScopedThreadKey,
+    account: Option<AccountId>,
+    text: String,
+) -> Result<TurnAdmission> {
+    let thread = match catalog.thread(key) {
+        Some(thread) => thread.clone(),
+        None => rt
+            .block_on(client.get_thread(&key.thread_id))?
+            .into_domain_thread(key.environment_id.clone()),
+    };
+    let branch_id = thread.selected_branch_id.clone().ok_or_else(|| {
+        anyhow!(
+            "thread `{}` has no branch from its owner",
+            key.thread_id.as_str()
+        )
+    })?;
+    Ok(TurnAdmission {
+        thread_key: key.clone(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        branch_id,
+        prompt_text: text,
+        expected_revision: thread.revision.0,
+        account_id: account.unwrap_or_else(|| AccountId::new("local")),
+        model_id: ModelId::new("theorem-default"),
+        effort: ReasoningEffort::default(),
+        permission_mode: ExecutionPermissionMode::default(),
+        context_receipts: Vec::new(),
+        upload_ids: Vec::new(),
+    })
 }

@@ -132,6 +132,10 @@ pub struct AdmittedContextReceipt {
     /// True if live resolution observed newer bytes than when the chip was originally created.
     pub resolved_newer_than_attached: bool,
     pub excerpt_preview: String,
+    /// The exact text admitted for the turn. The owner cannot read a client file, so this
+    /// travels as the context reference's excerpt; `excerpt_preview` is only for display.
+    #[serde(default)]
+    pub admitted_text: String,
 }
 
 /// One incrementally indexed file entry inside [`FileCatalogIndex`].

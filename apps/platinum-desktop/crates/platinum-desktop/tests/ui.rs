@@ -25,7 +25,8 @@ use platinum_core::ids::{
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+    DecisionOption, MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage,
+    UnknownRichPart,
 };
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState,
@@ -36,6 +37,7 @@ use platinum_desktop::{
     ActiveSurface, DesktopController, DesktopLaunchConfig, ReasoningEffort, WorkbenchView,
 };
 use platinum_theorem::auth::{CredentialStore, MemoryCredentialStore};
+use platinum_theorem::chat_client::DecisionChoice;
 use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
 use platinum_theorem::terminal::process_is_alive;
 use serde_json::{Map, json};
@@ -781,7 +783,16 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
             let key = ctrl
                 .create_thread(Some("Interactive Controls".to_string()), cx)
                 .expect("create thread");
-            server.seed_active_run(key.thread_id.as_str(), "run-rich-q1");
+            server.seed_pending_decision(
+                key.thread_id.as_str(),
+                "run-rich-q1",
+                "req-q1",
+                "theme",
+                &[
+                    ("asciinema", "Asciinema", "allow_once"),
+                    ("tokyo-dusk", "Tokyo Dusk", "allow_once"),
+                ],
+            );
             if let Some(thread) = ctrl.catalog.thread_mut(&key) {
                 thread.active_run_id = Some(platinum_core::ids::RunId::new("run-rich-q1"));
                 thread.messages.push(ThreadMessage::new(
@@ -802,7 +813,18 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
                             request_id: RequestId::new("req-q1"),
                             run_id: Some(platinum_core::ids::RunId::new("run-rich-q1")),
                             prompt: "Which theme preset should we default to?".to_string(),
-                            options: vec!["Asciinema".to_string(), "Tokyo Dusk".to_string()],
+                            options: vec![
+                                DecisionOption {
+                                    option_id: "asciinema".into(),
+                                    name: "Asciinema".into(),
+                                    kind: Some("allow_once".into()),
+                                },
+                                DecisionOption {
+                                    option_id: "tokyo-dusk".into(),
+                                    name: "Tokyo Dusk".into(),
+                                    kind: Some("allow_once".into()),
+                                },
+                            ],
                             answered: None,
                             delivery: RequestDeliveryState::Pending,
                         },
@@ -843,12 +865,13 @@ fn appearance_preview_cancel_commit_and_interactive_composer_controls(cx: &mut T
                 == Some("Tokyo Dusk")
         })
     });
+    let decided = server
+        .read_owner_state(Some(thread_key.thread_id.as_str()))
+        .admitted_approvals;
+    assert_eq!(decided.len(), 1);
     assert_eq!(
-        server
-            .read_owner_state(Some(thread_key.thread_id.as_str()))
-            .admitted_questions
-            .len(),
-        1
+        decided[0].value, "tokyo-dusk",
+        "the owner records the option id"
     );
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1127,14 +1150,13 @@ fn pass3_checkpoint_a_permission_mode_lifecycle_find_and_queued_draft_isolation(
         });
     });
 
+    // The owner's send body has no permission-mode field and refuses unknown keys, so the
+    // mode stays in Platinum's admission envelope; the owner admitting the turn shows the
+    // body carried nothing it does not define.
     let owner_t1 = server.read_owner_state(Some(t1.thread_id.as_str()));
     assert_eq!(
-        owner_t1
-            .admitted_permission_modes
-            .last()
-            .map(|(_, m)| m.as_str()),
-        Some("auto_accept_edits"),
-        "Theorem owner must observe admitted permission mode for t1"
+        owner_t1.user_messages.last().map(String::as_str),
+        Some("Inspect café metrics")
     );
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1554,26 +1576,25 @@ fn pass3_checkpoint_c_files_editor_context_admission_and_styled_terminal(cx: &mu
         });
     });
 
+    // The owner receives each file as a `contextReferences` entry carrying its excerpt: the
+    // pinned file keeps the text it was attached with, the live one resolves the update.
     let owner_state = server.read_owner_state(Some(thread_key.thread_id.as_str()));
+    let excerpts: Vec<&str> = owner_state
+        .admitted_context_references
+        .iter()
+        .filter_map(|reference| reference["excerpt"].as_str())
+        .collect();
     assert_eq!(
-        owner_state.admitted_context_receipts.len(),
+        excerpts.len(),
         2,
-        "Theorem owner must receive both pinned and live AdmittedContextReceipts"
+        "both files reach the owner: {excerpts:?}"
     );
-    let pinned_rec = owner_state
-        .admitted_context_receipts
-        .iter()
-        .find(|r| r.mode == FileContextMode::PinnedSnapshot)
-        .expect("pinned receipt");
-    let live_rec = owner_state
-        .admitted_context_receipts
-        .iter()
-        .find(|r| r.mode == FileContextMode::LiveReference)
-        .expect("live receipt");
-    assert!(pinned_rec.excerpt_preview.contains("Original Spec"));
-    assert!(live_rec.excerpt_preview.contains("Updated Live Spec"));
-    assert!(live_rec.resolved_newer_than_attached);
-    assert_ne!(pinned_rec.resolved_sha256, live_rec.resolved_sha256);
+    assert!(excerpts.iter().any(|text| text.contains("Original Spec")));
+    assert!(
+        excerpts
+            .iter()
+            .any(|text| text.contains("Updated Live Spec"))
+    );
 
     cx.update(|cx| {
         controller.read(cx).terminals.terminate_all();
@@ -1972,7 +1993,17 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
             let t2 = ctrl
                 .create_thread(Some("Other Thread B".to_string()), cx)
                 .expect("t2");
-            server.seed_active_run(t1.thread_id.as_str(), "run-p4-dec");
+            server.seed_pending_decision(
+                t1.thread_id.as_str(),
+                "run-p4-dec",
+                "req-q-p4",
+                "deploy",
+                &[
+                    ("deploy-now", "Deploy now", "allow_once"),
+                    ("hold", "Hold", "reject_once"),
+                ],
+            );
+            server.emit_pending_decision("run-p4-dec", "req-a-p4", "cargo", &[]);
             server.seed_active_run(t2.thread_id.as_str(), "run-p4-b");
             if let Some(thread) = ctrl.catalog.thread_mut(&t1) {
                 thread.active_run_id = Some(RunId::new("run-p4-dec"));
@@ -1988,7 +2019,18 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
                             request_id: RequestId::new("req-q-p4"),
                             run_id: Some(RunId::new("run-p4-dec")),
                             prompt: "Deploy staging build?".to_string(),
-                            options: vec!["Deploy now".to_string(), "Hold".to_string()],
+                            options: vec![
+                                DecisionOption {
+                                    option_id: "deploy-now".into(),
+                                    name: "Deploy now".into(),
+                                    kind: Some("allow_once".into()),
+                                },
+                                DecisionOption {
+                                    option_id: "hold".into(),
+                                    name: "Hold".into(),
+                                    kind: Some("reject_once".into()),
+                                },
+                            ],
                             answered: None,
                             delivery: RequestDeliveryState::Pending,
                         },
@@ -2054,7 +2096,7 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
     assert_eq!(
         server
             .read_owner_state(Some(t1.thread_id.as_str()))
-            .admitted_questions
+            .admitted_approvals
             .len(),
         0,
         "rejected question must not be admitted on owner"
@@ -2062,7 +2104,7 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
 
     // 2. P4-AT-03: Clear reject, inject delay + drop-response-after-admit.
     //    Retry reuses exact idempotency_key; double-click while Submitting is ignored;
-    //    second retry after dropped response deduplicates on owner -> admitted_questions == 1!
+    //    second retry after dropped response deduplicates on owner -> one admitted decision.
     server.update_faults(|f| {
         f.reject_commands_with = None;
         f.command_delay_ms = Some(60);
@@ -2074,7 +2116,8 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
         window.render_frame(cx);
         // Immediate second click while Submitting must be ignored (`P4-AT-03`).
         controller.update(cx, |ctrl, cx| {
-            ctrl.answer_question(&t1, &RequestId::new("req-q-p4"), "Deploy now", cx);
+            let choice = DecisionChoice::Option("deploy-now".into());
+            let _ = ctrl.submit_decision(&t1, &RequestId::new("req-q-p4"), choice, cx);
         });
     })
     .unwrap();
@@ -2102,7 +2145,7 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
     assert_eq!(
         server
             .read_owner_state(Some(t1.thread_id.as_str()))
-            .admitted_questions
+            .admitted_approvals
             .len(),
         1
     );
@@ -2136,14 +2179,15 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
     });
     let owner_after_q = server.read_owner_state(Some(t1.thread_id.as_str()));
     assert_eq!(
-        owner_after_q.admitted_questions.len(),
+        owner_after_q.admitted_approvals.len(),
         1,
         "idempotent retry after dropped response must execute exactly once on owner"
     );
     assert_eq!(
-        owner_after_q.admitted_questions[0].idempotency_key,
+        owner_after_q.admitted_approvals[0].idempotency_key,
         first_idem_key
     );
+    assert_eq!(owner_after_q.admitted_approvals[0].value, "deploy-now");
 
     // P4-AT-05: Resolved question collapses to receipt disclosure (no active submit controls, Details expands).
     cx.update_window(window_handle, |_, window, cx| {
@@ -2181,9 +2225,9 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
                     .and_then(|t| t.messages[0].parts.get(1)),
                 Some(MessagePart::Approval {
                     status,
-                    delivery: RequestDeliveryState::Acknowledged { .. },
+                    delivery: RequestDeliveryState::Acknowledged { outcome, .. },
                     ..
-                }) if status == "approved"
+                }) if status == "complete" && outcome == "approved"
             )
         })
     });
@@ -2199,9 +2243,17 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
             "originating Thread A approval completion must never mutate Thread B"
         );
     });
+    // The owner keeps one decision record per request: the question's and the approval's.
     let owner_final = server.read_owner_state(Some(t1.thread_id.as_str()));
-    assert_eq!(owner_final.admitted_approvals.len(), 1);
-    assert_eq!(owner_final.admitted_approvals[0].value, "allow");
+    let decided: Vec<(&str, &str)> = owner_final
+        .admitted_approvals
+        .iter()
+        .map(|d| (d.request_id.as_str(), d.value.as_str()))
+        .collect();
+    assert_eq!(
+        decided,
+        vec![("req-q-p4", "deploy-now"), ("req-a-p4", "allow")]
+    );
 
     server.shutdown();
 }
@@ -2854,9 +2906,9 @@ fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
         "cap-token",
         LocalProviderMode::FixedReply("Cap OK".into()),
     );
-    server.set_capabilities(
+    server.set_model_catalog(
         vec!["owner-model-alpha".into(), "owner-model-beta".into()],
-        vec!["acct-work".into(), "acct-personal".into()],
+        None,
     );
 
     let env_id = EnvironmentId::new("local");
@@ -2897,10 +2949,7 @@ fn pass4_at_20_owner_projected_capability_catalog_and_unavailable_saved_model(
         .unwrap();
 
     // Owner server drops `owner-model-beta` from advertised capabilities.
-    server.set_capabilities(
-        vec!["owner-model-alpha".into()],
-        vec!["acct-work".into(), "acct-personal".into()],
-    );
+    server.set_model_catalog(vec!["owner-model-alpha".into()], None);
 
     // Relaunch and recover via saved workspace connections.
     let (win2, _view2, ctrl2) =
@@ -3205,14 +3254,17 @@ fn pass4_at_25_26_active_run_cursor_reattach_and_uncertain_send_dedup(cx: &mut T
         })
     });
 
-    // Wait until partial seq 1 is applied and persisted to connections.json!
+    // Wait until the run is attached in connections.json and its first text shows in flight.
     pump_gpui_until(cx, Duration::from_secs(4), |cx| {
         cx.update(|cx| {
-            ctrl_b1
-                .read(cx)
-                .connections
-                .active_run(&key_b)
-                .is_some_and(|r| r.applied_cursor >= 1 && r.partial_assistant_text == "Part 1 ")
+            let ctrl = ctrl_b1.read(cx);
+            ctrl.connections.active_run(&key_b).is_some()
+                && ctrl.catalog.thread(&key_b).is_some_and(|thread| {
+                    thread
+                        .messages
+                        .iter()
+                        .any(|m| m.role == MessageRole::Assistant && message_text(m) == "Part 1 ")
+                })
         })
     });
     let active_run_id = cx.update(|cx| {
@@ -3320,12 +3372,14 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
                 "req-neg-appr",
                 "Run deploy",
             );
-            srv_neg.seed_pending_question(
-                k.thread_id.as_str(),
+            srv_neg.emit_pending_decision(
                 run_id.as_str(),
                 "req-neg-q",
-                "Pick target?",
-                vec!["Staging".into(), "Prod".into()],
+                "deploy",
+                &[
+                    ("staging", "Staging", "allow_once"),
+                    ("prod", "Prod", "allow_once"),
+                ],
             );
             if let Some(t) = c.catalog.thread_mut(&k) {
                 t.active_run_id = Some(run_id.clone());
@@ -3349,7 +3403,10 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
                             request_id: RequestId::new("req-neg-q"),
                             run_id: Some(run_id),
                             prompt: "Pick target?".into(),
-                            options: vec!["Staging".into(), "Prod".into()],
+                            options: vec![
+                                DecisionOption::named("Staging"),
+                                DecisionOption::named("Prod"),
+                            ],
                             answered: None,
                             delivery: RequestDeliveryState::Pending,
                         },
@@ -3397,10 +3454,10 @@ fn pass4_at_22_negative_disconnected_owner_and_property_invariants(cx: &mut Test
 
     // 2. Property test — stale-generation fencing for out-of-order async connect completions!
     let mut srv_slow = start_local_server(&rt, "tok-s", LocalProviderMode::FixedReply("s".into()));
-    srv_slow.set_capabilities(vec!["stale-model-v1".into()], vec!["acct-old".into()]);
+    srv_slow.set_model_catalog(vec!["stale-model-v1".into()], None);
     srv_slow.update_faults(|f| f.global_delay_ms = Some(600));
     let mut srv_fast = start_local_server(&rt, "tok-f", LocalProviderMode::FixedReply("f".into()));
-    srv_fast.set_capabilities(vec!["fresh-model-v2".into()], vec!["acct-new".into()]);
+    srv_fast.set_model_catalog(vec!["fresh-model-v2".into()], None);
 
     let race_env = EnvironmentId::new("env-race");
     cx.update(|cx| {

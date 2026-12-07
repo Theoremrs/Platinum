@@ -1549,7 +1549,8 @@ impl WorkspaceFileOwner {
                         "integrity mismatch for {blob_id}"
                     )));
                 }
-                let preview = String::from_utf8_lossy(&bytes).chars().take(200).collect();
+                let admitted_text = String::from_utf8_lossy(&bytes).into_owned();
+                let preview = admitted_text.chars().take(200).collect();
                 Ok(AdmittedContextReceipt {
                     attachment_id: attachment_id.to_string(),
                     environment_id: binding.environment_id.clone(),
@@ -1563,6 +1564,7 @@ impl WorkspaceFileOwner {
                     line_range: binding.line_range,
                     resolved_newer_than_attached: false,
                     excerpt_preview: preview,
+                    admitted_text,
                 })
             }
             FileContextMode::LiveReference => {
@@ -1605,6 +1607,7 @@ impl WorkspaceFileOwner {
                     line_range: binding.line_range,
                     resolved_newer_than_attached: newer,
                     excerpt_preview: slice_text.chars().take(200).collect(),
+                    admitted_text: slice_text,
                 })
             }
         }

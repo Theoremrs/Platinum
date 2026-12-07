@@ -44,6 +44,12 @@ impl RunPhase {
                 | Self::SettlementPending
         )
     }
+
+    /// Whether a run in this phase has ended, so its events will not change it further.
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        !self.is_active() && !matches!(self, Self::Idle)
+    }
 }
 
 /// Speaker/actor for a conversation message.
@@ -135,6 +141,31 @@ impl RequestDeliveryState {
     }
 }
 
+/// One choice an owner decision request offers.
+///
+/// The owner answers a choice by `option_id` (its ACP `optionId`); `name` is what the user
+/// reads and `kind` is the owner's classification (for example `allow_once`, `reject_once`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionOption {
+    pub option_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl DecisionOption {
+    /// A choice whose display name is its id, for sources that offer no separate label.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            option_id: name.clone(),
+            name,
+            kind: None,
+        }
+    }
+}
+
 /// Typed message parts supporting both T3-derived workflows and forward-compatible Theorem parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -177,7 +208,7 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<RunId>,
         prompt: String,
-        options: Vec<String>,
+        options: Vec<DecisionOption>,
         answered: Option<String>,
         #[serde(default)]
         delivery: RequestDeliveryState,
@@ -231,6 +262,167 @@ impl MessagePart {
         }
     }
 
+    /// Fold a later owner part with the same `part_id` over this one.
+    ///
+    /// The owner replaces a part by `partId`, except that it persists a decision by
+    /// extending the request's fields (`fold_decided_part`): what the decided part omits
+    /// survives. A decided part omits a question's `options`, so an option question stays
+    /// a question and its selected option id reads back as the option's name.
+    #[must_use]
+    pub fn fold(&self, later: MessagePart) -> MessagePart {
+        let (
+            Self::Question {
+                run_id: asked_run,
+                options,
+                ..
+            },
+            Self::Approval {
+                part_id,
+                request_id,
+                run_id,
+                action_summary,
+                delivery,
+                ..
+            },
+        ) = (self, &later)
+        else {
+            return later;
+        };
+        let delivery = match delivery {
+            RequestDeliveryState::Acknowledged {
+                outcome,
+                receipt_seq,
+            } => RequestDeliveryState::Acknowledged {
+                outcome: options
+                    .iter()
+                    .find(|option| option.option_id == *outcome)
+                    .map_or_else(|| outcome.clone(), |option| option.name.clone()),
+                receipt_seq: *receipt_seq,
+            },
+            other => other.clone(),
+        };
+        let answered = match &delivery {
+            RequestDeliveryState::Acknowledged { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        };
+        Self::Question {
+            part_id: part_id.clone(),
+            request_id: request_id.clone(),
+            run_id: run_id.clone().or_else(|| asked_run.clone()),
+            prompt: action_summary.clone(),
+            options: options.clone(),
+            answered,
+            delivery,
+        }
+    }
+
+    /// The request this part asks, with its delivery, for `Question` and `Approval` parts.
+    fn request(&self) -> Option<(&RequestId, &RequestDeliveryState)> {
+        match self {
+            Self::Question {
+                request_id,
+                delivery,
+                ..
+            }
+            | Self::Approval {
+                request_id,
+                delivery,
+                ..
+            } => Some((request_id, delivery)),
+            _ => None,
+        }
+    }
+
+    /// Mark this request as decided by its owner.
+    ///
+    /// The outcome reads as the selected option's name when the request offered options,
+    /// else as approved or denied. Parts that ask nothing are unchanged.
+    pub fn acknowledge(
+        &mut self,
+        approved: bool,
+        selected_option_id: Option<&str>,
+        receipt_seq: Option<u64>,
+    ) {
+        let verdict = if approved { "approved" } else { "denied" };
+        match self {
+            Self::Question {
+                options,
+                answered,
+                delivery,
+                ..
+            } => {
+                let outcome = selected_option_id.map_or_else(
+                    || verdict.to_string(),
+                    |id| {
+                        options
+                            .iter()
+                            .find(|option| option.option_id == id)
+                            .map_or(id, |option| option.name.as_str())
+                            .to_string()
+                    },
+                );
+                *answered = Some(outcome.clone());
+                *delivery = RequestDeliveryState::Acknowledged {
+                    outcome,
+                    receipt_seq,
+                };
+            }
+            Self::Approval {
+                status, delivery, ..
+            } => {
+                *status = "complete".into();
+                *delivery = RequestDeliveryState::Acknowledged {
+                    outcome: selected_option_id.unwrap_or(verdict).to_string(),
+                    receipt_seq,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// The request id this part asks, for `Question` and `Approval` parts.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&RequestId> {
+        self.request().map(|(request_id, _)| request_id)
+    }
+
+    /// This request's delivery, for `Question` and `Approval` parts.
+    pub fn delivery_mut(&mut self) -> Option<&mut RequestDeliveryState> {
+        match self {
+            Self::Question { delivery, .. } | Self::Approval { delivery, .. } => Some(delivery),
+            _ => None,
+        }
+    }
+
+    /// Note the owner sequence that recorded this request's decision.
+    pub fn record_receipt(&mut self, seq: u64) {
+        if let Some(RequestDeliveryState::Acknowledged { receipt_seq, .. }) = self.delivery_mut() {
+            *receipt_seq = Some(seq);
+        }
+    }
+
+    /// Keep a decision the user has in flight when the owner re-sends the same request
+    /// still undecided, so a live update cannot re-open a choice being submitted or retried.
+    #[must_use]
+    pub fn keep_local_delivery(mut self, previous: &MessagePart) -> MessagePart {
+        let Some((previous_request, local)) = previous.request() else {
+            return self;
+        };
+        if !matches!(
+            local,
+            RequestDeliveryState::Submitting { .. } | RequestDeliveryState::RetryableFailure { .. }
+        ) {
+            return self;
+        }
+        if self.request_id() == Some(previous_request)
+            && let Some(delivery) = self.delivery_mut()
+            && matches!(delivery, RequestDeliveryState::Pending)
+        {
+            *delivery = local.clone();
+        }
+        self
+    }
+
     /// Return the effective delivery state for interactive `Question` / `Approval` parts,
     /// upgrading legacy pre-Pass-4 answered/decided JSON payloads cleanly.
     pub fn effective_delivery(&self) -> Option<RequestDeliveryState> {
@@ -278,7 +470,55 @@ pub struct ThreadMessage {
     pub parts: Vec<MessagePart>,
 }
 
+/// The id of the message that shows a run in flight.
+fn in_flight_id(run_id: &RunId) -> MessageId {
+    MessageId::new(format!("stream-{}", run_id.as_str()))
+}
+
 impl ThreadMessage {
+    /// The assistant message a run shows before its owner persists it: the streamed
+    /// text, then the run's live parts.
+    ///
+    /// `shown` is the in-flight message already on screen; a choice the user is
+    /// submitting there survives the owner re-sending its request undecided.
+    #[must_use]
+    pub fn in_flight(
+        run_id: &RunId,
+        assistant_text: &str,
+        live_parts: Vec<MessagePart>,
+        shown: Option<&ThreadMessage>,
+    ) -> Option<Self> {
+        let mut parts = Vec::with_capacity(live_parts.len() + 1);
+        if !assistant_text.is_empty() {
+            parts.push(MessagePart::Text {
+                part_id: PartId::new("stream-text"),
+                text: assistant_text.to_string(),
+            });
+        }
+        parts.extend(live_parts.into_iter().map(|part| {
+            let previous = shown.and_then(|message| {
+                message.parts.iter().find(|earlier| {
+                    earlier.request_id().is_some() && earlier.request_id() == part.request_id()
+                })
+            });
+            match previous {
+                Some(previous) => part.keep_local_delivery(previous),
+                None => part,
+            }
+        }));
+        if parts.is_empty() {
+            return None;
+        }
+        Some(Self::new(
+            in_flight_id(run_id),
+            MessageRole::Assistant,
+            Some(run_id.clone()),
+            None,
+            0,
+            parts,
+        ))
+    }
+
     /// Construct a canonical thread message.
     pub fn new(
         message_id: MessageId,
@@ -376,6 +616,9 @@ pub struct ThreadRecord {
     pub selected_account_id: Option<AccountId>,
     pub selected_provider_driver: Option<ProviderDriverId>,
     pub selected_model_id: Option<ModelId>,
+    /// The owner branch new turns extend (`ChatThread.selectedBranchId`), once known.
+    #[serde(default)]
+    pub selected_branch_id: Option<String>,
     pub applied_cursor: SequenceCursor,
     pub messages: Vec<ThreadMessage>,
 }
@@ -403,8 +646,43 @@ impl ThreadRecord {
             selected_account_id: None,
             selected_provider_driver: None,
             selected_model_id: None,
+            selected_branch_id: None,
             applied_cursor: SequenceCursor(0),
             messages: Vec::new(),
+        }
+    }
+
+    /// The message showing `run_id` in flight, when one is on screen.
+    fn in_flight_message(&self, run_id: &RunId) -> Option<&ThreadMessage> {
+        let id = in_flight_id(run_id);
+        self.messages
+            .iter()
+            .find(|message| message.message_id == id)
+    }
+
+    /// Show `run_id` in flight as its projector now stands (see [`ThreadMessage::in_flight`]).
+    pub fn show_in_flight(
+        &mut self,
+        run_id: &RunId,
+        assistant_text: &str,
+        live_parts: Vec<MessagePart>,
+    ) {
+        let id = in_flight_id(run_id);
+        let at = self
+            .messages
+            .iter()
+            .position(|message| message.message_id == id);
+        let shown = at.map(|index| &self.messages[index]);
+        match (
+            at,
+            ThreadMessage::in_flight(run_id, assistant_text, live_parts, shown),
+        ) {
+            (Some(index), Some(message)) => self.messages[index] = message,
+            (None, Some(message)) => self.messages.push(message),
+            (Some(index), None) => {
+                self.messages.remove(index);
+            }
+            (None, None) => {}
         }
     }
 
@@ -487,7 +765,7 @@ pub fn fold_search_text(input: &str) -> String {
 }
 
 /// One ordered event delivered on a run stream (`PTD-010`, `PTD-AT-07`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamChunkEvent {
     /// 1-based monotonic stream sequence number owned by the server.
     pub sequence: u64,
@@ -496,20 +774,21 @@ pub struct StreamChunkEvent {
 }
 
 /// Semantic payload of a run stream event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamEventKind {
     AssistantDelta {
         text: String,
     },
-    ReasoningDelta {
-        text: String,
+    /// A rich owner part (tool activity, decision request, decision outcome, artifact)
+    /// created or replaced live; later events for the same `part_id` replace it.
+    PartUpserted {
+        part_id: PartId,
+        part: Box<MessagePart>,
     },
-    ToolStatus {
-        tool_name: String,
-        status: String,
-        detail: String,
-    },
+    /// A sequenced owner event with nothing to render. It still occupies its
+    /// sequence number, so the contiguous cursor must advance past it.
+    Sequenced,
     PhaseChanged {
         phase: RunPhase,
     },
@@ -532,7 +811,7 @@ pub struct StreamProjector {
     buffered: BTreeMap<u64, StreamChunkEvent>,
     seen_sequences: BTreeSet<u64>,
     assistant_text: String,
-    reasoning_text: String,
+    live_parts: Vec<(PartId, MessagePart)>,
     phase: RunPhase,
     generation: u64,
 }
@@ -546,32 +825,8 @@ impl StreamProjector {
             buffered: BTreeMap::new(),
             seen_sequences: BTreeSet::new(),
             assistant_text: String::new(),
-            reasoning_text: String::new(),
+            live_parts: Vec::new(),
             phase: RunPhase::Accepted,
-            generation,
-        }
-    }
-
-    /// Resume projection from a previously applied contiguous cursor after disconnect or
-    /// app relaunch without duplicating earlier sequence chunks (`P4-AT-25`).
-    pub fn resume_from_cursor(
-        run_id: RunId,
-        applied_cursor: SequenceCursor,
-        prior_assistant_text: String,
-        generation: u64,
-    ) -> Self {
-        let mut seen_sequences = BTreeSet::new();
-        for s in 1..=applied_cursor.0 {
-            seen_sequences.insert(s);
-        }
-        Self {
-            expected_run_id: Some(run_id),
-            applied_cursor,
-            buffered: BTreeMap::new(),
-            seen_sequences,
-            assistant_text: prior_assistant_text,
-            reasoning_text: String::new(),
-            phase: RunPhase::ProviderActive,
             generation,
         }
     }
@@ -599,9 +854,12 @@ impl StreamProjector {
         &self.assistant_text
     }
 
-    /// Return assembled reasoning text applied contiguously so far.
-    pub fn reasoning_text(&self) -> &str {
-        &self.reasoning_text
+    /// Rich parts received live, in first-arrival order, each at its latest state.
+    pub fn live_parts(&self) -> Vec<MessagePart> {
+        self.live_parts
+            .iter()
+            .map(|(_, part)| part.clone())
+            .collect()
     }
 
     /// Return current run phase.
@@ -651,13 +909,18 @@ impl StreamProjector {
                     self.phase = RunPhase::ProviderActive;
                     self.assistant_text.push_str(&text);
                 }
-                StreamEventKind::ReasoningDelta { text } => {
-                    self.phase = RunPhase::ProviderActive;
-                    self.reasoning_text.push_str(&text);
+                StreamEventKind::PartUpserted { part_id, part } => {
+                    match self.live_parts.iter_mut().find(|(id, _)| *id == part_id) {
+                        Some(slot) => slot.1 = slot.1.fold(*part),
+                        None => self.live_parts.push((part_id, *part)),
+                    }
+                    self.phase = if self.awaits_user() {
+                        RunPhase::WaitingForUser
+                    } else {
+                        RunPhase::ProviderActive
+                    };
                 }
-                StreamEventKind::ToolStatus { .. } => {
-                    self.phase = RunPhase::ProviderActive;
-                }
+                StreamEventKind::Sequenced => {}
                 StreamEventKind::PhaseChanged { phase } => {
                     self.phase = phase;
                 }
@@ -675,6 +938,13 @@ impl StreamProjector {
             applied += 1;
         }
         applied
+    }
+
+    fn awaits_user(&self) -> bool {
+        self.live_parts.iter().any(|(_, part)| {
+            part.effective_delivery()
+                .is_some_and(|delivery| !delivery.is_resolved())
+        })
     }
 }
 
@@ -718,13 +988,28 @@ impl ThreadCatalog {
         self.shell_visible_keys.clear();
         for thread in snapshot_threads {
             self.shell_visible_keys.insert(thread.key.clone());
-            self.threads.insert(thread.key.clone(), thread);
+            self.replace_thread(thread);
         }
     }
 
     /// Upsert a single thread fetched via search, open, or create.
     pub fn upsert_thread(&mut self, thread: ThreadRecord) {
         self.shell_visible_keys.insert(thread.key.clone());
+        self.replace_thread(thread);
+    }
+
+    /// Store a thread read from its owner. While the same run is still live, the run's
+    /// in-flight message stays: the owner's thread view names the live run but carries
+    /// none of its parts, which only the run's events deliver.
+    fn replace_thread(&mut self, mut thread: ThreadRecord) {
+        if let Some(run_id) = &thread.active_run_id
+            && let Some(previous) = self.threads.get(&thread.key)
+            && previous.active_run_id.as_ref() == Some(run_id)
+            && let Some(in_flight) = previous.in_flight_message(run_id)
+            && thread.in_flight_message(run_id).is_none()
+        {
+            thread.messages.push(in_flight.clone());
+        }
         self.threads.insert(thread.key.clone(), thread);
     }
 
@@ -848,6 +1133,175 @@ impl ThreadCatalog {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn decision_part(request: &str, status: &str, delivery: RequestDeliveryState) -> MessagePart {
+        MessagePart::Approval {
+            part_id: PartId::new(request),
+            request_id: RequestId::new(request),
+            run_id: Some(RunId::new("run-live")),
+            action_summary: "Allow shell to continue?".into(),
+            status: status.into(),
+            delivery,
+        }
+    }
+
+    fn decision_part_with_summary(
+        request: &str,
+        summary: &str,
+        delivery: RequestDeliveryState,
+    ) -> MessagePart {
+        MessagePart::Approval {
+            part_id: PartId::new(request),
+            request_id: RequestId::new(request),
+            run_id: Some(RunId::new("run-live")),
+            action_summary: summary.into(),
+            status: "complete".into(),
+            delivery,
+        }
+    }
+
+    fn live(seq: u64, kind: StreamEventKind) -> StreamChunkEvent {
+        StreamChunkEvent {
+            sequence: seq,
+            run_id: RunId::new("run-live"),
+            kind,
+        }
+    }
+
+    #[test]
+    fn invisible_sequenced_events_advance_the_cursor_between_visible_ones() {
+        let mut proj = StreamProjector::for_run(RunId::new("run-live"), 1);
+        proj.ingest(
+            1,
+            live(1, StreamEventKind::AssistantDelta { text: "a".into() }),
+        );
+        proj.ingest(1, live(2, StreamEventKind::Sequenced));
+        proj.ingest(
+            1,
+            live(3, StreamEventKind::AssistantDelta { text: "b".into() }),
+        );
+        assert_eq!(proj.assistant_text(), "ab");
+        assert_eq!(proj.applied_cursor(), SequenceCursor(3));
+        assert!(!proj.has_gap());
+    }
+
+    #[test]
+    fn live_decision_parts_upsert_by_part_id_and_drive_waiting_phase() {
+        let mut proj = StreamProjector::for_run(RunId::new("run-live"), 1);
+        proj.ingest(
+            1,
+            live(
+                1,
+                StreamEventKind::PartUpserted {
+                    part_id: PartId::new("ap-1"),
+                    part: Box::new(decision_part(
+                        "ap-1",
+                        "requires_action",
+                        RequestDeliveryState::Pending,
+                    )),
+                },
+            ),
+        );
+        assert_eq!(proj.phase(), RunPhase::WaitingForUser);
+        assert_eq!(proj.live_parts().len(), 1);
+
+        let decided = decision_part(
+            "ap-1",
+            "complete",
+            RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: Some(2),
+            },
+        );
+        proj.ingest(
+            1,
+            live(
+                2,
+                StreamEventKind::PartUpserted {
+                    part_id: PartId::new("ap-1"),
+                    part: Box::new(decided.clone()),
+                },
+            ),
+        );
+        assert_eq!(proj.live_parts(), vec![decided]);
+        assert_eq!(proj.phase(), RunPhase::ProviderActive);
+    }
+
+    #[test]
+    fn a_decided_outcome_folds_over_its_option_question_like_the_owner_persists_it() {
+        // The owner's CHAT.APPROVAL.DECIDED part omits `options`; it folds that part over
+        // the request by object extend (`fold_decided_part`), so the options survive and
+        // the selected id reads back as the option's name.
+        let mut proj = StreamProjector::for_run(RunId::new("run-live"), 1);
+        let asked = MessagePart::Question {
+            part_id: PartId::new("ap-opt"),
+            request_id: RequestId::new("ap-opt"),
+            run_id: Some(RunId::new("run-live")),
+            prompt: "Choose an option for deploy".into(),
+            options: vec![
+                DecisionOption {
+                    option_id: "allow-once".into(),
+                    name: "Allow once".into(),
+                    kind: Some("allow_once".into()),
+                },
+                DecisionOption {
+                    option_id: "reject-once".into(),
+                    name: "Reject".into(),
+                    kind: Some("reject_once".into()),
+                },
+            ],
+            answered: None,
+            delivery: RequestDeliveryState::Pending,
+        };
+        let upsert = |seq, part: MessagePart| {
+            live(
+                seq,
+                StreamEventKind::PartUpserted {
+                    part_id: PartId::new("ap-opt"),
+                    part: Box::new(part),
+                },
+            )
+        };
+        proj.ingest(1, upsert(1, asked));
+        proj.ingest(
+            1,
+            upsert(
+                2,
+                decision_part_with_summary(
+                    "ap-opt",
+                    "Allow deploy to continue?",
+                    RequestDeliveryState::Acknowledged {
+                        outcome: "allow-once".into(),
+                        receipt_seq: None,
+                    },
+                ),
+            ),
+        );
+        let parts = proj.live_parts();
+        let [
+            MessagePart::Question {
+                prompt,
+                options,
+                answered,
+                delivery,
+                ..
+            },
+        ] = parts.as_slice()
+        else {
+            panic!("the request must stay a question: {parts:?}");
+        };
+        assert_eq!(prompt, "Allow deploy to continue?");
+        assert_eq!(options.len(), 2);
+        assert_eq!(answered.as_deref(), Some("Allow once"));
+        assert_eq!(
+            delivery,
+            &RequestDeliveryState::Acknowledged {
+                outcome: "Allow once".into(),
+                receipt_seq: None
+            }
+        );
+        assert_eq!(proj.phase(), RunPhase::ProviderActive);
+    }
 
     #[test]
     fn stream_projector_handles_reordered_duplicate_chunks_and_cursor_lockstep() {
@@ -1000,5 +1454,167 @@ mod tests {
         let decoded: ThreadMessage = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded.known_text(), "Visible known text");
         assert_eq!(decoded.unknown_parts(), vec![&part]);
+    }
+
+    fn option_question(delivery: RequestDeliveryState) -> MessagePart {
+        MessagePart::Question {
+            part_id: PartId::new("ap-opt"),
+            request_id: RequestId::new("ap-opt"),
+            run_id: Some(RunId::new("run-live")),
+            prompt: "Choose an option for deploy".into(),
+            options: vec![DecisionOption {
+                option_id: "allow-once".into(),
+                name: "Allow once".into(),
+                kind: Some("allow_once".into()),
+            }],
+            answered: None,
+            delivery,
+        }
+    }
+
+    #[test]
+    fn an_acknowledged_request_reads_back_as_the_owner_recorded_it() {
+        let mut question = option_question(RequestDeliveryState::Pending);
+        question.acknowledge(true, Some("allow-once"), Some(7));
+        let MessagePart::Question {
+            answered, delivery, ..
+        } = &question
+        else {
+            panic!("still a question: {question:?}");
+        };
+        assert_eq!(answered.as_deref(), Some("Allow once"));
+        assert_eq!(
+            delivery,
+            &RequestDeliveryState::Acknowledged {
+                outcome: "Allow once".into(),
+                receipt_seq: Some(7),
+            }
+        );
+
+        let mut approval = decision_part("ap-1", "requires_action", RequestDeliveryState::Pending);
+        approval.acknowledge(false, None, None);
+        assert_eq!(
+            approval,
+            decision_part(
+                "ap-1",
+                "complete",
+                RequestDeliveryState::Acknowledged {
+                    outcome: "denied".into(),
+                    receipt_seq: None,
+                },
+            )
+        );
+    }
+
+    #[test]
+    fn a_recorded_decision_keeps_the_sequence_that_recorded_it() {
+        let mut approval = decision_part(
+            "ap-1",
+            "complete",
+            RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: None,
+            },
+        );
+        approval.record_receipt(12);
+        assert_eq!(
+            approval.effective_delivery(),
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: Some(12),
+            })
+        );
+    }
+
+    #[test]
+    fn a_live_update_cannot_reopen_a_decision_the_user_has_in_flight() {
+        let submitting = RequestDeliveryState::Submitting {
+            submitted_value: "allow-once".into(),
+            idempotency_key: "idem-1".into(),
+        };
+        let shown = option_question(submitting.clone());
+
+        let resent = option_question(RequestDeliveryState::Pending).keep_local_delivery(&shown);
+        assert_eq!(resent.effective_delivery(), Some(submitting));
+
+        let decided = RequestDeliveryState::Acknowledged {
+            outcome: "Allow once".into(),
+            receipt_seq: None,
+        };
+        let owner_answer = option_question(decided.clone()).keep_local_delivery(&shown);
+        assert_eq!(owner_answer.effective_delivery(), Some(decided));
+
+        let other_request = decision_part("ap-2", "requires_action", RequestDeliveryState::Pending)
+            .keep_local_delivery(&shown);
+        assert_eq!(
+            other_request.effective_delivery(),
+            Some(RequestDeliveryState::Pending)
+        );
+    }
+
+    #[test]
+    fn a_run_in_flight_shows_its_text_and_parts_and_keeps_a_choice_being_submitted() {
+        let run = RunId::new("run-live");
+        assert_eq!(ThreadMessage::in_flight(&run, "", Vec::new(), None), None);
+
+        let submitting = RequestDeliveryState::Submitting {
+            submitted_value: "allow-once".into(),
+            idempotency_key: "idem-1".into(),
+        };
+        let shown = ThreadMessage::in_flight(
+            &run,
+            "Working",
+            vec![option_question(submitting.clone())],
+            None,
+        )
+        .expect("text and a part make a message");
+
+        let next = ThreadMessage::in_flight(
+            &run,
+            "Working on it",
+            vec![option_question(RequestDeliveryState::Pending)],
+            Some(&shown),
+        )
+        .expect("message");
+        assert_eq!(next.message_id, MessageId::new("stream-run-live"));
+        assert_eq!(next.run_id, Some(run));
+        assert_eq!(next.known_text(), "Working on it");
+        assert_eq!(next.parts[1].effective_delivery(), Some(submitting));
+    }
+
+    #[test]
+    fn a_refreshed_thread_keeps_its_live_runs_in_flight_message_until_the_run_ends() {
+        let env = EnvironmentId::new("local");
+        let project = ProjectId::new("proj-1");
+        let run = RunId::new("run-live");
+        let live = |messages: Vec<ThreadMessage>, active: Option<RunId>| {
+            let mut thread =
+                ThreadRecord::new(env.clone(), project.clone(), ThreadId::new("t1"), "live");
+            thread.active_run_id = active;
+            thread.messages = messages;
+            thread
+        };
+        let mut catalog = ThreadCatalog::new();
+        let mut shown = live(Vec::new(), Some(run.clone()));
+        shown.show_in_flight(
+            &run,
+            "Working",
+            vec![option_question(RequestDeliveryState::Pending)],
+        );
+        let in_flight = shown.messages.clone();
+        assert_eq!(in_flight.len(), 1);
+        catalog.upsert_thread(shown);
+
+        // The owner's thread view names the live run but carries none of its parts.
+        catalog.upsert_thread(live(Vec::new(), Some(run.clone())));
+        let key = live(Vec::new(), None).key;
+        assert_eq!(catalog.thread(&key).expect("thread").messages, in_flight);
+
+        catalog.apply_partial_snapshot(vec![live(Vec::new(), Some(run.clone()))]);
+        assert_eq!(catalog.thread(&key).expect("thread").messages, in_flight);
+
+        // Once the run has ended, the owner's persisted messages are the whole story.
+        catalog.upsert_thread(live(Vec::new(), None));
+        assert!(catalog.thread(&key).expect("thread").messages.is_empty());
     }
 }

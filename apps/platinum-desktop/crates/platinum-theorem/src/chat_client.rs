@@ -9,13 +9,15 @@
 //! (`PTD-007`, `PTD-AT-02`).
 
 use futures::StreamExt as _;
+use platinum_core::connections::TurnAdmission;
+use platinum_core::file_context::AdmittedContextReceipt;
 use platinum_core::ids::{
-    AccountId, EnvironmentId, IdempotencyKey, IntentScope, MessageId, ModelId, PartId, PrincipalId,
-    ProjectId, RequestId, Revision, RunId, SequenceCursor, TenantId, ThreadId,
+    AccountId, EnvironmentId, IdempotencyKey, MessageId, ModelId, PartId, PrincipalId, ProjectId,
+    RequestId, Revision, RunId, TenantId, ThreadId,
 };
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, StreamChunkEvent, StreamEventKind,
-    ThreadMessage, ThreadRecord, UnknownRichPart,
+    DecisionOption, MessagePart, MessageRole, RequestDeliveryState, RunPhase, StreamChunkEvent,
+    StreamEventKind, ThreadMessage, ThreadRecord, UnknownRichPart,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -142,8 +144,6 @@ pub enum TheoremChatError {
     Decode(#[from] serde_json::Error),
     #[error("client must call bootstrap before mutating (missing CSRF token)")]
     MissingCsrfToken,
-    #[error("expected thread ID in captured IntentScope")]
-    MissingThreadScope,
 }
 
 /// Canonical stored part wire format (`ChatStoredPart` in Theorem `origin/main`).
@@ -157,6 +157,102 @@ pub struct WireStoredPart {
 }
 
 impl WireStoredPart {
+    /// Split a live owner part (`payload.part` on `CHAT.MESSAGE.PART` and
+    /// `CHAT.APPROVAL.DECIDED`) into the stored shape: the owner stores exactly the
+    /// live part with `type` and `partId` lifted out, so both decode through one path.
+    #[must_use]
+    pub fn from_live_part(part: &Value) -> Option<Self> {
+        let fields = part.as_object()?;
+        let part_type = fields.get("type")?.as_str()?.to_string();
+        let part_id = fields.get("partId")?.as_str()?.to_string();
+        let payload = fields
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "type" | "partId"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Some(Self {
+            part_id,
+            part_type,
+            payload: Value::Object(payload),
+        })
+    }
+
+    /// Decode an owner `tool_approval` part.
+    ///
+    /// The owner has one decision primitive: a part that offers `options` (an ACP
+    /// permission request) is answered by `optionId` and is a [`MessagePart::Question`];
+    /// one without options is answered allow/reject and is a [`MessagePart::Approval`].
+    /// Readback states are `requires_action`, `complete` with `approved`, and
+    /// `incomplete` (expired) with a `reason`.
+    fn into_decision_part(self) -> MessagePart {
+        let field = |key: &str| self.payload.get(key).and_then(Value::as_str);
+        let options: Vec<DecisionOption> = self
+            .payload
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|offered| offered.iter().filter_map(decision_option).collect())
+            .unwrap_or_default();
+        let status = field("status").unwrap_or("requires_action");
+        let selected_name = field("selectedOptionId").map(|id| {
+            options
+                .iter()
+                .find(|option| option.option_id == id)
+                .map_or(id, |option| option.name.as_str())
+                .to_string()
+        });
+        let delivery = match status {
+            "complete" => RequestDeliveryState::Acknowledged {
+                outcome: selected_name.clone().unwrap_or_else(|| {
+                    match self.payload.get("approved").and_then(Value::as_bool) {
+                        Some(true) => "approved".into(),
+                        Some(false) => "denied".into(),
+                        None => "decided".into(),
+                    }
+                }),
+                receipt_seq: None,
+            },
+            "incomplete" => RequestDeliveryState::Expired {
+                reason: field("reason")
+                    .unwrap_or("The request expired before it was answered.")
+                    .to_string(),
+            },
+            _ => RequestDeliveryState::Pending,
+        };
+        let request_id = RequestId::new(
+            field("approvalId")
+                .or_else(|| field("toolCallId"))
+                .unwrap_or(&self.part_id),
+        );
+        let run_id = field("runId").map(RunId::new);
+        let summary = field("summary")
+            .unwrap_or("Tool approval requested")
+            .to_string();
+        let status = status.to_string();
+        let part_id = PartId::new(self.part_id);
+        if options.is_empty() {
+            return MessagePart::Approval {
+                part_id,
+                request_id,
+                run_id,
+                action_summary: summary,
+                status,
+                delivery,
+            };
+        }
+        let answered = matches!(delivery, RequestDeliveryState::Acknowledged { .. })
+            .then_some(selected_name)
+            .flatten();
+        MessagePart::Question {
+            part_id,
+            request_id,
+            run_id,
+            prompt: summary,
+            options,
+            answered,
+            delivery,
+        }
+    }
+
     /// Convert a wire `ChatStoredPart` into a lossless [`MessagePart`].
     pub fn into_domain_part(self) -> MessagePart {
         match self.part_type.as_str() {
@@ -207,92 +303,7 @@ impl WireStoredPart {
                     .unwrap_or_default()
                     .to_string(),
             },
-            "question" | "user_question" => {
-                let answered = self
-                    .payload
-                    .get("answered")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let delivery = if let Some(ref ans) = answered {
-                    RequestDeliveryState::Acknowledged {
-                        outcome: ans.clone(),
-                        receipt_seq: self.payload.get("receiptSeq").and_then(Value::as_u64),
-                    }
-                } else {
-                    RequestDeliveryState::Pending
-                };
-                MessagePart::Question {
-                    part_id: PartId::new(self.part_id),
-                    request_id: RequestId::new(
-                        self.payload
-                            .get("requestId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("question"),
-                    ),
-                    run_id: self
-                        .payload
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .map(RunId::new),
-                    prompt: self
-                        .payload
-                        .get("prompt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Input requested")
-                        .to_string(),
-                    options: self
-                        .payload
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    answered,
-                    delivery,
-                }
-            }
-            "tool_approval" => {
-                let status = self
-                    .payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("requires_action")
-                    .to_string();
-                let delivery = if matches!(status.as_str(), "approved" | "denied" | "allowed") {
-                    RequestDeliveryState::Acknowledged {
-                        outcome: status.clone(),
-                        receipt_seq: self.payload.get("receiptSeq").and_then(Value::as_u64),
-                    }
-                } else {
-                    RequestDeliveryState::Pending
-                };
-                MessagePart::Approval {
-                    part_id: PartId::new(self.part_id),
-                    request_id: RequestId::new(
-                        self.payload
-                            .get("approvalId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("approval"),
-                    ),
-                    run_id: self
-                        .payload
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .map(RunId::new),
-                    action_summary: self
-                        .payload
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Tool approval requested")
-                        .to_string(),
-                    status,
-                    delivery,
-                }
-            }
+            "tool_approval" => self.into_decision_part(),
             "error" => MessagePart::ErrorNotice {
                 part_id: PartId::new(self.part_id),
                 code: self
@@ -403,6 +414,24 @@ impl WireStoredPart {
     }
 }
 
+/// One owner ACP option `{optionId, kind, name}`; an option without an id cannot be answered.
+fn decision_option(offered: &Value) -> Option<DecisionOption> {
+    let option_id = offered.get("optionId")?.as_str()?.to_string();
+    let name = offered
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&option_id)
+        .to_string();
+    Some(DecisionOption {
+        option_id,
+        name,
+        kind: offered
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    })
+}
+
 /// Wire project record from `/api/chat/v1/projects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -437,12 +466,51 @@ pub struct WireBootstrapResponse {
     pub projects: WireChatPage<WireChatProject>,
     #[serde(default)]
     pub upload_limits: Value,
-    /// Authoritative model catalog projected by the owning Theorem environment (`P4-04`, `F10`).
+}
+
+/// Owner model catalog from `GET /api/chat/v1/models` (`chat_model_catalog.rs`).
+///
+/// Rows are snake_case; the top-level `defaultRef` / `defaultError` are camelCase.
+/// The owner names each model by `ref` (`provider/model`) and has no account catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireModelCatalog {
+    pub models: Vec<WireCatalogModel>,
     #[serde(default)]
-    pub available_models: Vec<String>,
-    /// Authoritative account catalog projected by the owning Theorem environment (`P4-04`, `F10`).
+    pub default_ref: Option<String>,
     #[serde(default)]
-    pub available_accounts: Vec<String>,
+    pub default_error: Option<WireCatalogNotice>,
+}
+
+impl WireModelCatalog {
+    /// Model ids in owner order, each the owner's `ref`.
+    #[must_use]
+    pub fn model_ids(&self) -> Vec<ModelId> {
+        self.models
+            .iter()
+            .map(|model| ModelId::new(model.model_ref.clone()))
+            .collect()
+    }
+}
+
+/// One catalog row; fields Platinum does not read are ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireCatalogModel {
+    #[serde(rename = "ref")]
+    pub model_ref: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+}
+
+/// Why the owner has no default model (`chat_model_unconfigured`,
+/// `chat_model_directory_unavailable`, `chat_model_unknown`, `chat_model_credential_missing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCatalogNotice {
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 /// Wire thread summary (`ChatThread`).
@@ -461,6 +529,25 @@ pub struct WireChatThread {
     pub selected_account_id: Option<String>,
     #[serde(default)]
     pub selected_model: Option<String>,
+}
+
+impl WireChatThread {
+    /// Project a thread summary into a domain [`ThreadRecord`] with no messages yet.
+    pub fn into_domain(self, environment_id: EnvironmentId) -> ThreadRecord {
+        let mut record = ThreadRecord::new(
+            environment_id,
+            ProjectId::new(self.project_id),
+            ThreadId::new(self.thread_id),
+            self.title,
+        );
+        record.revision = Revision(self.revision);
+        record.archived = self.lifecycle == "archived";
+        record.selected_account_id = self.selected_account_id.map(AccountId::new);
+        record.selected_model_id = self.selected_model.map(ModelId::new);
+        record.selected_branch_id =
+            Some(self.selected_branch_id).filter(|branch| !branch.trim().is_empty());
+        record
+    }
 }
 
 /// Wire branch summary (`ChatBranch`).
@@ -510,14 +597,14 @@ impl WireChatMessage {
     }
 }
 
-/// Live run descriptor in `ThreadView`.
+/// Live run descriptor in `ThreadView` (`ChatThreadSnapshot.liveRun`). The owner sends it
+/// only while the run is active and carries no status: its presence is the status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireLiveRun {
     pub run_id: String,
+    /// The owner's latest sequence on the run, not a position this client has applied.
     pub cursor: u64,
-    #[serde(default)]
-    pub status: Option<String>,
 }
 
 /// Wire `ThreadView` from `GET /api/chat/v1/threads/:thread_id`.
@@ -536,31 +623,18 @@ pub struct WireThreadView {
 impl WireThreadView {
     /// Project into a domain [`ThreadRecord`] scoped to `environment_id`.
     pub fn into_domain_thread(self, environment_id: EnvironmentId) -> ThreadRecord {
-        let mut record = ThreadRecord::new(
-            environment_id,
-            ProjectId::new(self.thread.project_id),
-            ThreadId::new(self.thread.thread_id),
-            self.thread.title,
-        );
-        record.revision = Revision(self.thread.revision);
-        record.archived = self.thread.lifecycle == "archived";
-        record.selected_account_id = self.thread.selected_account_id.map(AccountId::new);
-        record.selected_model_id = self.thread.selected_model.map(ModelId::new);
+        let mut record = self.thread.into_domain(environment_id);
         record.messages = self
             .messages
             .into_iter()
             .map(WireChatMessage::into_domain)
             .collect();
+        // The thread view holds persisted messages only; the live run's text and parts so
+        // far exist only in its events, so nothing of it is applied yet (cursor stays 0)
+        // and attaching replays the run from its start.
         if let Some(live) = self.live_run {
             record.active_run_id = Some(RunId::new(live.run_id));
-            record.applied_cursor = SequenceCursor(live.cursor);
-            record.run_phase = match live.status.as_deref() {
-                Some("closed" | "completed") => RunPhase::Completed,
-                Some("failed") => RunPhase::Failed,
-                Some("cancelled") => RunPhase::Cancelled,
-                Some(_) => RunPhase::ProviderActive,
-                None => RunPhase::ProviderActive,
-            };
+            record.run_phase = RunPhase::ProviderActive;
         }
         record
     }
@@ -626,61 +700,25 @@ pub struct WireProjectedEvent {
 
 impl WireProjectedEvent {
     /// Translate a Theorem `ProjectedEvent` into a domain [`StreamChunkEvent`].
-    pub fn into_stream_chunk(self) -> Option<StreamChunkEvent> {
-        let run_id = RunId::new(self.run_id);
+    ///
+    /// Every sequenced owner event yields a chunk, so the projector's cursor stays
+    /// contiguous; an event with nothing to render is [`StreamEventKind::Sequenced`].
+    #[must_use]
+    pub fn into_stream_chunk(self) -> StreamChunkEvent {
         let kind = match self.source_event_type.as_str() {
-            "CHAT.MESSAGE.PART" => {
-                let part_type = self
-                    .payload
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("text");
-                match part_type {
-                    "text" => StreamEventKind::AssistantDelta {
-                        text: self
-                            .payload
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    },
-                    "reasoning" => StreamEventKind::ReasoningDelta {
-                        text: self
-                            .payload
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    },
-                    "tool_call" | "tool_result" => StreamEventKind::ToolStatus {
-                        tool_name: self
-                            .payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string(),
-                        status: self
-                            .payload
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("running")
-                            .to_string(),
-                        detail: self
-                            .payload
-                            .get("detail")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    },
-                    _ => StreamEventKind::PhaseChanged {
-                        phase: RunPhase::ProviderActive,
-                    },
+            "CHAT.MESSAGE.PART" => live_part_kind(&self.payload),
+            // The event that records a decision is that decision's receipt.
+            "CHAT.APPROVAL.DECIDED" => match self.payload.get("part").and_then(part_upsert) {
+                Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
+                    part.record_receipt(self.seq);
+                    StreamEventKind::PartUpserted { part_id, part }
                 }
-            }
+                _ => StreamEventKind::Sequenced,
+            },
             "RUN.CREATED" => StreamEventKind::PhaseChanged {
                 phase: RunPhase::Accepted,
             },
-            "RUN.CLOSED" | "CHAT.MESSAGE.PERSISTED" => StreamEventKind::Completed,
+            "RUN.CLOSED" => StreamEventKind::Completed,
             "RUN.FAILED" => StreamEventKind::Failed {
                 message: self
                     .payload
@@ -690,14 +728,212 @@ impl WireProjectedEvent {
                     .to_string(),
             },
             "RUN.CANCELLED" => StreamEventKind::Cancelled,
-            _ => return None,
+            _ => StreamEventKind::Sequenced,
         };
-        Some(StreamChunkEvent {
+        StreamChunkEvent {
             sequence: self.seq,
-            run_id,
+            run_id: RunId::new(self.run_id),
             kind,
+        }
+    }
+}
+
+/// Project a live `CHAT.MESSAGE.PART` payload `{part, streamPart}`.
+///
+/// Text arrives as a cumulative `part.text` plus a `text-delta` stream part; only the
+/// delta is appended. `text-start` / `text-end` carry nothing to render. Every other
+/// part type replaces its rendered part by `partId`, exactly as it will be stored.
+fn live_part_kind(payload: &Value) -> StreamEventKind {
+    let Some(part) = payload.get("part") else {
+        return StreamEventKind::Sequenced;
+    };
+    if part.get("type").and_then(Value::as_str) != Some("text") {
+        return part_upsert(part).unwrap_or(StreamEventKind::Sequenced);
+    }
+    let stream_part = payload.get("streamPart");
+    let delta = stream_part
+        .filter(|stream| stream.get("type").and_then(Value::as_str) == Some("text-delta"))
+        .and_then(|stream| stream.get("delta"))
+        .and_then(Value::as_str);
+    match delta {
+        Some(text) => StreamEventKind::AssistantDelta {
+            text: text.to_string(),
+        },
+        None => StreamEventKind::Sequenced,
+    }
+}
+
+fn part_upsert(part: &Value) -> Option<StreamEventKind> {
+    let wire = WireStoredPart::from_live_part(part)?;
+    Some(StreamEventKind::PartUpserted {
+        part_id: PartId::new(wire.part_id.clone()),
+        part: Box::new(wire.into_domain_part()),
+    })
+}
+
+/// How the user answers an owner decision request through the `approval` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionChoice {
+    Allow,
+    Reject,
+    /// One of the `optionId`s the request offered; required when it offered options.
+    Option(String),
+}
+
+/// Body for `POST /v1/theorem/agent/stream/:run_id/commands` answering a decision.
+///
+/// The owner's `RunCommandRequest` refuses unknown fields, and requires `optionId`
+/// exactly when the request offered options (`approval_option_id_required`).
+#[must_use]
+pub fn approval_command_body(approval_id: &str, choice: &DecisionChoice) -> Value {
+    let mut body = serde_json::json!({ "command": "approval", "approvalId": approval_id });
+    match choice {
+        DecisionChoice::Allow => body["decision"] = Value::String("allow".into()),
+        DecisionChoice::Reject => body["decision"] = Value::String("reject".into()),
+        DecisionChoice::Option(option_id) => body["optionId"] = Value::String(option_id.clone()),
+    }
+    body
+}
+
+/// What the owner recorded for a decision command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecisionReceipt {
+    /// A new decision: the projected `CHAT.APPROVAL.DECIDED` event at `seq`, carrying the
+    /// completed part.
+    Recorded {
+        seq: u64,
+        part: Option<Box<MessagePart>>,
+    },
+    /// The same decision was already recorded (a retry of an admitted command).
+    AlreadyDecided {
+        approved: bool,
+        selected_option_id: Option<String>,
+    },
+}
+
+impl DecisionReceipt {
+    /// Parse the owner's success body for the `approval` command.
+    pub fn from_owner_response(body: Value) -> Result<Self, serde_json::Error> {
+        if body.get("status").and_then(Value::as_str) == Some("already_decided") {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Repeated {
+                approved: bool,
+                #[serde(default)]
+                selected_option_id: Option<String>,
+            }
+            let repeated: Repeated = serde_json::from_value(body)?;
+            return Ok(Self::AlreadyDecided {
+                approved: repeated.approved,
+                selected_option_id: repeated.selected_option_id,
+            });
+        }
+        let event: WireProjectedEvent = serde_json::from_value(body)?;
+        let part = event
+            .payload
+            .get("part")
+            .and_then(WireStoredPart::from_live_part)
+            .map(|wire| Box::new(wire.into_domain_part()));
+        Ok(Self::Recorded {
+            seq: event.seq,
+            part,
         })
     }
+}
+
+/// Split a catalog `ref` into the owner's `ChatResolvedModel` `{provider, model}`.
+///
+/// The provider is everything before the first `/`; the model keeps any later slashes
+/// (`openrouter/thinkingmachines/inkling`). A ref without both halves is not a model the
+/// owner can resolve, so it is left off the request and the owner's default applies.
+fn resolved_model(model: &ModelId) -> Option<Value> {
+    let (provider, name) = model.as_str().split_once('/')?;
+    (!provider.is_empty() && !name.is_empty())
+        .then(|| serde_json::json!({ "provider": provider, "model": name }))
+}
+
+/// A located passage for one admitted client file (`contextReferences`, owner
+/// `conversation_work/inputs.rs`). The owner cannot read the file, so the admitted text
+/// travels as the excerpt; a selected range is sent as 0-based lines, end exclusive.
+fn file_reference(receipt: &AdmittedContextReceipt) -> Value {
+    let mut location = serde_json::json!({
+        "resource": {
+            "kind": "file",
+            "workspaceId": receipt.root_id.as_str(),
+            "path": receipt.relative_path,
+        }
+    });
+    let mut label = receipt.relative_path.clone();
+    if let Some(range) = receipt.line_range {
+        location["range"] = serde_json::json!({
+            "start": { "line": range.start_line.saturating_sub(1), "character": 0 },
+            "end": { "line": range.end_line.max(range.start_line), "character": 0 },
+            "unit": "utf8",
+        });
+        label = format!("{label}:{}-{}", range.start_line, range.end_line);
+    }
+    serde_json::json!({
+        "location": location,
+        "excerpt": receipt.admitted_text,
+        "label": label,
+    })
+}
+
+/// The owner send body for an admitted turn (`split_turn_request`): the route keys plus
+/// the `model`, `effort` and `contextReferences` options, and nothing else, because the
+/// owner refuses unknown keys. Account and permission mode stay in the admission record.
+/// A model ref the owner cannot resolve is left out so the owner applies its default.
+#[must_use]
+pub fn turn_request_body(admission: &TurnAdmission) -> Value {
+    let mut body = Map::new();
+    body.insert(
+        "branchId".into(),
+        Value::String(admission.branch_id.clone()),
+    );
+    body.insert("text".into(), Value::String(admission.prompt_text.clone()));
+    if !admission.upload_ids.is_empty() {
+        body.insert(
+            "uploadIds".into(),
+            Value::Array(
+                admission
+                    .upload_ids
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(model) = resolved_model(&admission.model_id) {
+        body.insert("model".into(), model);
+    }
+    body.insert(
+        "effort".into(),
+        Value::String(admission.effort.wire_name().into()),
+    );
+    if !admission.context_receipts.is_empty() {
+        body.insert(
+            "contextReferences".into(),
+            Value::Array(
+                admission
+                    .context_receipts
+                    .iter()
+                    .map(file_reference)
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(body)
+}
+
+/// What a connection reads from the owner at connect time
+/// ([`TheoremChatClient::environment_snapshot`]).
+#[derive(Debug)]
+pub struct EnvironmentSnapshot {
+    pub bootstrap: WireBootstrapResponse,
+    /// The model directory, or why it could not be read.
+    pub catalog: Result<WireModelCatalog, TheoremChatError>,
+    pub threads: Vec<ThreadRecord>,
 }
 
 /// Pull-based run snapshot from `GET /api/chat/v1/runs/:run_id`.
@@ -988,79 +1224,70 @@ impl TheoremChatClient {
     }
 
     /// Combined message + run send admission (`POST /api/chat/v1/threads/:thread_id/messages`
-    /// without `"parts"`), preserving captured `IntentScope` (`PTD-006`, `PTD-007`).
+    /// without `"parts"`, `PTD-006`, `PTD-007`), carrying the admission's own
+    /// `Idempotency-Key` and expected revision so a replay is the same request.
     pub async fn send_turn(
         &self,
-        scope: &IntentScope,
-        branch_id: &str,
-        text: &str,
-        upload_ids: &[String],
+        admission: &TurnAdmission,
     ) -> Result<WireTurnResponse, TheoremChatError> {
-        self.send_turn_with_options(scope, branch_id, text, upload_ids, None, &[])
-            .await
-    }
-
-    /// Combined message + run send admission carrying explicit execution permission mode
-    /// and admitted file context receipts (`P3-05 #10`, `P3-08 #6`, `P3-AT-12`, `P3-AT-18`).
-    pub async fn send_turn_with_options(
-        &self,
-        scope: &IntentScope,
-        branch_id: &str,
-        text: &str,
-        upload_ids: &[String],
-        permission_mode: Option<platinum_core::drafts::ExecutionPermissionMode>,
-        context_receipts: &[platinum_core::file_context::AdmittedContextReceipt],
-    ) -> Result<WireTurnResponse, TheoremChatError> {
-        let thread_id = scope
-            .thread_id
-            .as_ref()
-            .ok_or(TheoremChatError::MissingThreadScope)?;
+        let thread_id = &admission.thread_key.thread_id;
         let path = format!("/api/chat/v1/threads/{thread_id}/messages");
         self.record_path("/api/chat/v1/threads/:thread_id/messages");
-        let headers =
-            self.common_headers(Some(&scope.idempotency_key), scope.expected_revision, true)?;
-        let mut body = Map::new();
-        body.insert("branchId".into(), Value::String(branch_id.to_string()));
-        body.insert("text".into(), Value::String(text.to_string()));
-        if !upload_ids.is_empty() {
-            body.insert(
-                "uploadIds".into(),
-                Value::Array(upload_ids.iter().cloned().map(Value::String).collect()),
-            );
-        }
-        if let Some(model) = &scope.model_id {
-            body.insert("model".into(), Value::String(model.to_string()));
-        }
-        let mut surface = Map::new();
-        surface.insert("kind".into(), Value::String("platinum-desktop".into()));
-        if let Some(account) = &scope.account_id {
-            surface.insert("accountId".into(), Value::String(account.as_str().into()));
-        }
-        if let Some(driver) = &scope.provider_driver {
-            surface.insert(
-                "providerDriver".into(),
-                Value::String(driver.as_str().into()),
-            );
-        }
-        if let Some(mode) = permission_mode {
-            surface.insert(
-                "permissionMode".into(),
-                serde_json::to_value(mode).unwrap_or(Value::String("supervised".into())),
-            );
-        }
-        if !context_receipts.is_empty() {
-            surface.insert(
-                "admittedContextReceipts".into(),
-                serde_json::to_value(context_receipts).unwrap_or(Value::Array(Vec::new())),
-            );
-        }
-        body.insert("clientSurface".into(), Value::Object(surface));
+        let headers = self.common_headers(
+            Some(&IdempotencyKey::new(admission.idempotency_key.clone())),
+            Some(Revision(admission.expected_revision)),
+            true,
+        )?;
         let resp = self
             .http
             .post(format!("{}{path}", self.config.base_url))
             .headers(headers)
             .header(CONTENT_TYPE, "application/json")
-            .json(&Value::Object(body))
+            .json(&turn_request_body(admission))
+            .send()
+            .await?;
+        Self::decode_or_problem(resp).await
+    }
+
+    /// Everything a connection reads from the owner: bootstrap, the model directory and
+    /// each project's threads. A directory outage is carried as the catalog's error, not a
+    /// failed connection; a thread whose detail cannot be read falls back to its summary.
+    pub async fn environment_snapshot(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<EnvironmentSnapshot, TheoremChatError> {
+        let bootstrap = self.bootstrap().await?;
+        let catalog = self.list_models().await;
+        let mut threads = Vec::new();
+        for project in &bootstrap.projects.items {
+            let project_id = ProjectId::new(project.project_id.clone());
+            let Ok(page) = self.list_threads(&project_id, None).await else {
+                continue;
+            };
+            for summary in page.items {
+                let thread_id = ThreadId::new(summary.thread_id.clone());
+                threads.push(match self.get_thread(&thread_id).await {
+                    Ok(detail) => detail.into_domain_thread(environment_id.clone()),
+                    Err(_) => summary.into_domain(environment_id.clone()),
+                });
+            }
+        }
+        Ok(EnvironmentSnapshot {
+            bootstrap,
+            catalog,
+            threads,
+        })
+    }
+
+    /// Read the owner's model catalog via `GET /api/chat/v1/models`.
+    pub async fn list_models(&self) -> Result<WireModelCatalog, TheoremChatError> {
+        let path = "/api/chat/v1/models";
+        self.record_path(path);
+        let headers = self.common_headers(None, None, false)?;
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.config.base_url))
+            .headers(headers)
             .send()
             .await?;
         Self::decode_or_problem(resp).await
@@ -1168,62 +1395,28 @@ impl TheoremChatClient {
         Self::decode_or_problem(resp).await
     }
 
-    /// Answer a live tool approval via `POST /v1/theorem/agent/stream/:run_id/commands`.
+    /// Answer an owner decision request (approval or option question) via
+    /// `POST /v1/theorem/agent/stream/:run_id/commands` with the `approval` command.
     pub async fn decide_approval(
         &self,
         run_id: &RunId,
         approval_id: &str,
-        decision: &str,
-        option_id: Option<&str>,
+        choice: &DecisionChoice,
         idempotency_key: &IdempotencyKey,
-    ) -> Result<Value, TheoremChatError> {
+    ) -> Result<DecisionReceipt, TheoremChatError> {
         let path = format!("/v1/theorem/agent/stream/{run_id}/commands");
         self.record_path("/v1/theorem/agent/stream/:run_id/commands");
         let headers = self.common_headers(Some(idempotency_key), None, true)?;
-        let mut body = serde_json::json!({
-            "command": "approval",
-            "approvalId": approval_id,
-            "decision": decision,
-        });
-        if let Some(opt) = option_id {
-            body["optionId"] = Value::String(opt.to_string());
-        }
         let resp = self
             .http
             .post(format!("{}{path}", self.config.base_url))
             .headers(headers)
             .header(CONTENT_TYPE, "application/json")
-            .json(&body)
+            .json(&approval_command_body(approval_id, choice))
             .send()
             .await?;
-        Self::decode_or_problem(resp).await
-    }
-
-    /// Answer an interactive question request via `POST /v1/theorem/agent/stream/:run_id/commands` (`P4-01`, `F07`).
-    pub async fn answer_question(
-        &self,
-        run_id: &RunId,
-        request_id: &str,
-        answer: &str,
-        idempotency_key: &IdempotencyKey,
-    ) -> Result<WireProjectedEvent, TheoremChatError> {
-        let path = format!("/v1/theorem/agent/stream/{run_id}/commands");
-        self.record_path("/v1/theorem/agent/stream/:run_id/commands");
-        let headers = self.common_headers(Some(idempotency_key), None, true)?;
-        let body = serde_json::json!({
-            "command": "question",
-            "requestId": request_id,
-            "answer": answer,
-        });
-        let resp = self
-            .http
-            .post(format!("{}{path}", self.config.base_url))
-            .headers(headers)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await?;
-        Self::decode_or_problem(resp).await
+        let body: Value = Self::decode_or_problem(resp).await?;
+        Ok(DecisionReceipt::from_owner_response(body)?)
     }
 }
 
@@ -1240,5 +1433,5 @@ fn parse_sse_frame(frame: &str) -> Option<StreamChunkEvent> {
     }
     let joined = data_lines.join("\n");
     let projected: WireProjectedEvent = serde_json::from_str(&joined).ok()?;
-    projected.into_stream_chunk()
+    Some(projected.into_stream_chunk())
 }

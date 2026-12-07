@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::drafts::{ExecutionPermissionMode, ReasoningEffort};
+use crate::file_context::AdmittedContextReceipt;
 use crate::ids::{AccountId, EnvironmentId, ModelId, ProjectId, RunId, ScopedThreadKey};
 use crate::settings::atomic_write;
 
@@ -38,29 +40,56 @@ pub struct SavedEnvironmentDescriptor {
     pub principal_id: Option<String>,
 }
 
-/// Durable record of a turn send whose HTTP response was interrupted or uncertain (`P4-AT-26`).
+/// The immutable record of one turn as Platinum admitted it (`P4-AT-26`).
 ///
-/// Reusing the exact `idempotency_key` on retry or relaunch guarantees the owning Theorem
-/// server deduplicates cleanly and never invokes the provider a second time.
+/// It is written before the request leaves and kept until the owner's answer is known.
+/// A retry or relaunch replays exactly these values under the same `idempotency_key`, so
+/// the owner deduplicates the turn and never runs the provider twice, and nothing chosen
+/// after admission (another model, mode or attachment) can leak into the replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingSendAdmission {
+pub struct TurnAdmission {
     pub thread_key: ScopedThreadKey,
     pub idempotency_key: String,
+    /// The thread branch the turn extends (the owner requires one it knows).
+    pub branch_id: String,
     pub prompt_text: String,
     pub expected_revision: u64,
+    /// Local only: the owner takes no account; it acts as the bootstrap principal.
     pub account_id: AccountId,
     pub model_id: ModelId,
+    pub effort: ReasoningEffort,
+    /// Local only: recorded at admission; the owner neither receives nor enforces it.
+    pub permission_mode: ExecutionPermissionMode,
+    /// File context exactly as admitted, including the text sent as each excerpt.
+    pub context_receipts: Vec<AdmittedContextReceipt>,
+    pub upload_ids: Vec<String>,
 }
 
-/// Durable record of an in-flight Theorem run stream so disconnect/relaunch resumes
-/// strictly from `applied_cursor` without duplicating chunks (`P4-AT-25`).
+/// A thread already has an admitted turn whose outcome is not yet known. It names that
+/// turn by its idempotency key; the record itself stays on file, untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedAdmission {
+    pub idempotency_key: String,
+}
+
+impl std::fmt::Display for UnresolvedAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The last message's outcome is not known yet. Retry or resolve it before sending another.",
+        )
+    }
+}
+
+impl std::error::Error for UnresolvedAdmission {}
+
+/// Durable record of a run still in flight on a thread, so a relaunch reattaches to it
+/// (`P4-AT-25`). It holds no cursor: the run's text and parts so far exist only in its
+/// owner events, so a relaunch with no projection in memory replays the run from its
+/// first event, which rebuilds the same projection without duplicating anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRunAttachment {
     pub thread_key: ScopedThreadKey,
     pub run_id: RunId,
-    pub applied_cursor: u64,
-    #[serde(default)]
-    pub partial_assistant_text: String,
 }
 
 /// Complete persisted non-secret workspace connection and recovery state.
@@ -76,7 +105,7 @@ pub struct SavedWorkspaceState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_thread: Option<ScopedThreadKey>,
     #[serde(default)]
-    pub pending_sends: BTreeMap<String, PendingSendAdmission>,
+    pub pending_sends: BTreeMap<String, TurnAdmission>,
     #[serde(default)]
     pub active_runs: BTreeMap<String, ActiveRunAttachment>,
 }
@@ -163,11 +192,21 @@ impl WorkspaceConnectionsStore {
         self.flush();
     }
 
-    pub fn record_pending_send(&mut self, pending: PendingSendAdmission) {
-        self.state
-            .pending_sends
-            .insert(scoped_thread_storage_key(&pending.thread_key), pending);
+    /// Record a turn before it is sent. A thread holds one unresolved admission at a time:
+    /// while one is on file a new turn is refused and the existing record is untouched.
+    pub fn record_pending_send(
+        &mut self,
+        admission: TurnAdmission,
+    ) -> Result<(), UnresolvedAdmission> {
+        let key = scoped_thread_storage_key(&admission.thread_key);
+        if let Some(unresolved) = self.state.pending_sends.get(&key) {
+            return Err(UnresolvedAdmission {
+                idempotency_key: unresolved.idempotency_key.clone(),
+            });
+        }
+        self.state.pending_sends.insert(key, admission);
         self.flush();
+        Ok(())
     }
 
     pub fn clear_pending_send(&mut self, thread_key: &ScopedThreadKey) {
@@ -181,7 +220,7 @@ impl WorkspaceConnectionsStore {
         }
     }
 
-    pub fn pending_send(&self, thread_key: &ScopedThreadKey) -> Option<&PendingSendAdmission> {
+    pub fn pending_send(&self, thread_key: &ScopedThreadKey) -> Option<&TurnAdmission> {
         self.state
             .pending_sends
             .get(&scoped_thread_storage_key(thread_key))
@@ -199,27 +238,6 @@ impl WorkspaceConnectionsStore {
         self.state
             .active_runs
             .get(&scoped_thread_storage_key(thread_key))
-    }
-
-    pub fn update_active_run_cursor(
-        &mut self,
-        thread_key: &ScopedThreadKey,
-        run_id: &RunId,
-        applied_cursor: u64,
-        partial_assistant_text: &str,
-    ) {
-        if let Some(att) = self
-            .state
-            .active_runs
-            .get_mut(&scoped_thread_storage_key(thread_key))
-            && &att.run_id == run_id
-            && (applied_cursor > att.applied_cursor
-                || partial_assistant_text.len() > att.partial_assistant_text.len())
-        {
-            att.applied_cursor = applied_cursor;
-            att.partial_assistant_text = partial_assistant_text.to_string();
-            self.flush();
-        }
     }
 
     pub fn clear_active_run(&mut self, thread_key: &ScopedThreadKey) {
@@ -245,6 +263,7 @@ impl WorkspaceConnectionsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_context::{FileContextMode, FileRootDomain, RootId};
     use crate::ids::ThreadId;
     use tempfile::tempdir;
 
@@ -270,19 +289,12 @@ mod tests {
             Some(ProjectId::new("proj-1")),
             Some(thread_key.clone()),
         );
-        store.record_pending_send(PendingSendAdmission {
-            thread_key: thread_key.clone(),
-            idempotency_key: "idem-uncertain-1".into(),
-            prompt_text: "resume safely".into(),
-            expected_revision: 3,
-            account_id: AccountId::new("travis"),
-            model_id: ModelId::new("claude-sonnet-4"),
-        });
+        store
+            .record_pending_send(admission(&thread_key, "idem-uncertain-1"))
+            .expect("first admission");
         store.record_active_run(ActiveRunAttachment {
             thread_key: thread_key.clone(),
             run_id: RunId::new("run-live-1"),
-            applied_cursor: 2,
-            partial_assistant_text: "hello ".into(),
         });
 
         let raw = fs::read_to_string(&path).expect("read json");
@@ -301,8 +313,81 @@ mod tests {
             Some("idem-uncertain-1")
         );
         assert_eq!(
-            reopened.active_run(&thread_key).map(|r| r.applied_cursor),
-            Some(2)
+            reopened.active_run(&thread_key).map(|r| r.run_id.as_str()),
+            Some("run-live-1")
         );
+    }
+
+    fn admission(thread_key: &ScopedThreadKey, idempotency_key: &str) -> TurnAdmission {
+        TurnAdmission {
+            thread_key: thread_key.clone(),
+            idempotency_key: idempotency_key.into(),
+            branch_id: "br-1".into(),
+            prompt_text: "resume safely".into(),
+            expected_revision: 3,
+            account_id: AccountId::new("travis"),
+            model_id: ModelId::new("openrouter/anthropic/claude-sonnet-4"),
+            effort: ReasoningEffort::High,
+            permission_mode: ExecutionPermissionMode::AutoAcceptEdits,
+            context_receipts: vec![AdmittedContextReceipt {
+                attachment_id: "att-1".into(),
+                environment_id: thread_key.environment_id.clone(),
+                root_id: RootId::new("root-1"),
+                domain: FileRootDomain::ProjectCheckout,
+                relative_path: "src/lib.rs".into(),
+                mode: FileContextMode::PinnedSnapshot,
+                resolved_sha256: "abc".into(),
+                resolved_bytes_len: 12,
+                resolved_revision: Some(4),
+                line_range: None,
+                resolved_newer_than_attached: false,
+                excerpt_preview: "pub fn".into(),
+                admitted_text: "pub fn a() {}".into(),
+            }],
+            upload_ids: vec!["up-1".into()],
+        }
+    }
+
+    #[test]
+    fn an_admission_replays_every_value_it_was_admitted_with_after_a_relaunch() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let admitted = admission(&thread_key, "idem-1");
+
+        let mut store = WorkspaceConnectionsStore::open(&path);
+        store.record_pending_send(admitted.clone()).expect("admit");
+
+        let reopened = WorkspaceConnectionsStore::open(&path);
+        assert_eq!(reopened.pending_send(&thread_key), Some(&admitted));
+    }
+
+    #[test]
+    fn a_thread_admits_a_new_turn_only_once_its_last_admission_is_resolved() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let other = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-2"));
+        let first = admission(&thread_key, "idem-1");
+
+        let mut store = WorkspaceConnectionsStore::open(&path);
+        store.record_pending_send(first.clone()).expect("first");
+        let refused = store
+            .record_pending_send(admission(&thread_key, "idem-2"))
+            .expect_err("an unresolved admission blocks the next");
+        assert_eq!(refused.idempotency_key, "idem-1");
+        assert_eq!(
+            store.pending_send(&thread_key),
+            Some(&first),
+            "the first is untouched"
+        );
+        store
+            .record_pending_send(admission(&other, "idem-3"))
+            .expect("another thread is independent");
+
+        store.clear_pending_send(&thread_key);
+        store
+            .record_pending_send(admission(&thread_key, "idem-2"))
+            .expect("admits once resolved");
     }
 }

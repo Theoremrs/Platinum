@@ -10,8 +10,7 @@ use platinum_core::appearance::{
     ThemeImportOutcome,
 };
 use platinum_core::connections::{
-    ActiveRunAttachment, PendingSendAdmission, SavedEnvironmentDescriptor,
-    WorkspaceConnectionsStore,
+    ActiveRunAttachment, SavedEnvironmentDescriptor, TurnAdmission, WorkspaceConnectionsStore,
 };
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
@@ -21,9 +20,9 @@ use platinum_core::file_context::{
     AdmittedContextReceipt, AdmittedRoot, FileContextMode, FileLineRange, FileRootDomain, RootId,
 };
 use platinum_core::ids::{
-    AccountId, EnvironmentId, IdempotencyKey, IntentScope, MessageId, ModelId, PartId, PlacementId,
-    PrincipalId, ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision,
-    RunId, ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
+    AccountId, EnvironmentId, IdempotencyKey, IntentScope, ModelId, PlacementId, PrincipalId,
+    ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision, RunId,
+    ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
 use platinum_core::keybindings::{BindingContext, KeybindingStore};
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
@@ -35,9 +34,8 @@ use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
-    MessagePart, MessageRole, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase,
-    StreamProjector, ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage,
-    ThreadRecord,
+    MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
+    ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage, ThreadRecord,
 };
 use platinum_core::topology::{
     FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState, RouteKind,
@@ -48,8 +46,8 @@ use platinum_theorem::auth::{
     AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, TheoremAuthClient,
 };
 use platinum_theorem::chat_client::{
-    TheoremChatClient, TheoremChatConfig, TheoremChatError, TransportAuditSnapshot,
-    WireBootstrapResponse,
+    DecisionChoice, DecisionReceipt, EnvironmentSnapshot, TheoremChatClient, TheoremChatConfig,
+    TheoremChatError, TransportAuditSnapshot, WireBootstrapResponse,
 };
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
@@ -93,33 +91,7 @@ pub fn setting_display_name(key: &str) -> &str {
     }
 }
 
-/// Model reasoning effort tier surfaced in the T3-derived composer footer (`PTD-011`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningEffort {
-    Low,
-    #[default]
-    Medium,
-    High,
-}
-
-impl ReasoningEffort {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Low => Self::Medium,
-            Self::Medium => Self::High,
-            Self::High => Self::Low,
-        }
-    }
-}
+pub use platinum_core::drafts::ReasoningEffort;
 
 /// Curated native theme presets exposed in Settings -> Appearance (`PTD-013`, `P4-02`).
 pub type ThemePresetSpec = platinum_core::appearance::BuiltinThemePreset;
@@ -141,6 +113,8 @@ pub struct EnvironmentClientEntry {
     pub selected_model: ModelId,
     /// True when the saved/selected model is no longer in the owner's advertised catalog (`P4-AT-20`).
     pub selected_model_unavailable: bool,
+    /// Why the owner's model directory gave no usable choice, when it did not.
+    pub catalog_notice: Option<String>,
     pub available_accounts: Vec<AccountId>,
     pub selected_account: AccountId,
     pub selected_provider: ProviderDriverId,
@@ -613,11 +587,15 @@ impl DesktopController {
         token_str: String,
         client: TheoremChatClient,
         resources: TheoremResourcesClient,
-        resp: WireBootstrapResponse,
-        fetched_threads: Vec<ThreadRecord>,
+        snapshot: EnvironmentSnapshot,
         restore_saved_selection: bool,
         cx: &mut Context<Self>,
     ) {
+        let EnvironmentSnapshot {
+            bootstrap: resp,
+            catalog,
+            threads: fetched_threads,
+        } = snapshot;
         let tenant = TenantId::new(resp.tenant_id.clone());
         let principal = PrincipalId::new(resp.principal_id.clone());
         let default_account = AccountId::new(resp.principal_id.clone());
@@ -626,24 +604,25 @@ impl DesktopController {
         self.supervisor
             .mark_authenticated(&environment_id, tenant, principal);
 
-        // Real owner-projected capability catalog (`F10`, `P4-AT-20`): zero hardcoded fallback models!
-        let available_models: Vec<ModelId> = resp
-            .available_models
-            .iter()
-            .filter(|m| !m.trim().is_empty())
-            .cloned()
-            .map(ModelId::new)
-            .collect();
-        let mut available_accounts: Vec<AccountId> = resp
-            .available_accounts
-            .iter()
-            .filter(|a| !a.trim().is_empty())
-            .cloned()
-            .map(AccountId::new)
-            .collect();
-        if available_accounts.is_empty() {
-            available_accounts.push(default_account.clone());
-        }
+        // The owner's model directory (`GET /api/chat/v1/models`, `P4-AT-20`). An outage or an
+        // unconfigured default is a notice on the environment, not a failed connection.
+        let (available_models, default_model, catalog_notice) = match catalog {
+            Ok(catalog) => {
+                let notice = catalog
+                    .default_error
+                    .as_ref()
+                    .map(|notice| notice.message.clone());
+                let default_model = catalog.default_ref.clone().map(ModelId::new);
+                (catalog.model_ids(), default_model, notice)
+            }
+            Err(err) => (
+                Vec::new(),
+                None,
+                Some(format!("The model directory is unavailable: {err}")),
+            ),
+        };
+        // The owner has no account catalog: it acts as the bootstrap principal.
+        let available_accounts = vec![default_account.clone()];
 
         let saved_desc = self
             .connections
@@ -660,8 +639,8 @@ impl DesktopController {
                 let is_avail = available_models.contains(&saved);
                 (saved, !is_avail)
             }
-            None => match available_models.first() {
-                Some(first) => (first.clone(), false),
+            None => match default_model.or_else(|| available_models.first().cloned()) {
+                Some(model) => (model, false),
                 None => (ModelId::new("unavailable"), true),
             },
         };
@@ -687,6 +666,7 @@ impl DesktopController {
             available_models,
             selected_model,
             selected_model_unavailable,
+            catalog_notice,
             available_accounts,
             selected_account,
             selected_provider: driver,
@@ -756,13 +736,7 @@ impl DesktopController {
             .cloned()
             .collect();
         for att in attachments_to_resume {
-            self.reattach_active_run_async(
-                att.thread_key,
-                att.run_id,
-                att.applied_cursor,
-                att.partial_assistant_text,
-                cx,
-            );
+            self.reattach_active_run_async(att.thread_key, att.run_id, cx);
         }
 
         // Mark any persisted uncertain send admissions visibly so retry reuses the exact Idempotency-Key (`P4-AT-26`).
@@ -831,39 +805,7 @@ impl DesktopController {
         let env_bg = environment_id.clone();
         let client_bg = client.clone();
         self.runtime.spawn(async move {
-            let boot = client_bg.bootstrap().await;
-            match boot {
-                Ok(resp) => {
-                    let mut fetched_threads = Vec::new();
-                    for proj in &resp.projects.items {
-                        let pid = ProjectId::new(proj.project_id.clone());
-                        if let Ok(page) = client_bg.list_threads(&pid, None).await {
-                            for summary in page.items {
-                                let tid = ThreadId::new(summary.thread_id.clone());
-                                let rec = match client_bg.get_thread(&tid).await {
-                                    Ok(detail) => detail.into_domain_thread(env_bg.clone()),
-                                    Err(_) => {
-                                        let mut fallback = ThreadRecord::new(
-                                            env_bg.clone(),
-                                            pid.clone(),
-                                            tid,
-                                            summary.title.clone(),
-                                        );
-                                        fallback.revision = Revision(summary.revision);
-                                        fallback.archived = summary.lifecycle == "archived";
-                                        fallback
-                                    }
-                                };
-                                fetched_threads.push(rec);
-                            }
-                        }
-                    }
-                    let _ = tx.send(Ok((resp, fetched_threads)));
-                }
-                Err(err) => {
-                    let _ = tx.send(Err(err));
-                }
-            }
+            let _ = tx.send(client_bg.environment_snapshot(&env_bg).await);
         });
 
         let task = cx.spawn(async move |weak, cx| {
@@ -885,7 +827,7 @@ impl DesktopController {
                     return;
                 }
                 match outcome {
-                    Some(Ok((resp, fetched_threads))) => {
+                    Some(Ok(snapshot)) => {
                         ctrl.apply_bootstrap_result(
                             environment_id,
                             label,
@@ -893,8 +835,7 @@ impl DesktopController {
                             token_str,
                             client,
                             resources,
-                            resp,
-                            fetched_threads,
+                            snapshot,
                             restore_saved_selection,
                             cx,
                         );
@@ -920,6 +861,7 @@ impl DesktopController {
                                 .map(|d| d.selected_model.clone())
                                 .unwrap_or_else(|| ModelId::new("unavailable")),
                             selected_model_unavailable: true,
+                            catalog_notice: None,
                             available_accounts: Vec::new(),
                             selected_account: saved_desc
                                 .map(|d| d.selected_account)
@@ -1010,33 +952,12 @@ impl DesktopController {
             base_url.clone(),
         ));
 
-        let bootstrap = self.runtime.block_on(client.bootstrap());
-        match bootstrap {
-            Ok(resp) => {
-                let mut fetched_threads = Vec::new();
-                for project in &resp.projects.items {
-                    let pid = ProjectId::new(project.project_id.clone());
-                    if let Ok(page) = self.runtime.block_on(client.list_threads(&pid, None)) {
-                        for summary in page.items {
-                            let tid = ThreadId::new(summary.thread_id.clone());
-                            let rec = match self.runtime.block_on(client.get_thread(&tid)) {
-                                Ok(detail) => detail.into_domain_thread(environment_id.clone()),
-                                Err(_) => {
-                                    let mut fallback = ThreadRecord::new(
-                                        environment_id.clone(),
-                                        pid.clone(),
-                                        tid,
-                                        summary.title.clone(),
-                                    );
-                                    fallback.revision = Revision(summary.revision);
-                                    fallback.archived = summary.lifecycle == "archived";
-                                    fallback
-                                }
-                            };
-                            fetched_threads.push(rec);
-                        }
-                    }
-                }
+        match self
+            .runtime
+            .block_on(client.environment_snapshot(&environment_id))
+        {
+            Ok(snapshot) => {
+                let resp = snapshot.bootstrap.clone();
                 self.apply_bootstrap_result(
                     environment_id,
                     label,
@@ -1044,8 +965,7 @@ impl DesktopController {
                     token_str,
                     client,
                     resources,
-                    resp.clone(),
-                    fetched_threads,
+                    snapshot,
                     false,
                     cx,
                 );
@@ -1063,6 +983,7 @@ impl DesktopController {
                     available_models: Vec::new(),
                     selected_model: ModelId::new("unavailable"),
                     selected_model_unavailable: true,
+                    catalog_notice: None,
                     available_accounts: vec![AccountId::new("unauthenticated")],
                     selected_account: AccountId::new("unauthenticated"),
                     selected_provider: ProviderDriverId::new("theorem"),
@@ -1122,14 +1043,7 @@ impl DesktopController {
             let mut record = match self.runtime.block_on(client.get_thread(&thread_id)) {
                 Ok(detail) => detail.into_domain_thread(environment_id.clone()),
                 Err(_) => {
-                    let mut fallback = ThreadRecord::new(
-                        environment_id.clone(),
-                        project_id.clone(),
-                        thread_id,
-                        summary.title.clone(),
-                    );
-                    fallback.revision = Revision(summary.revision);
-                    fallback.archived = summary.lifecycle == "archived";
+                    let mut fallback = summary.into_domain(environment_id.clone());
                     if let Some(prev) = &existing {
                         fallback.messages = prev.messages.clone();
                         fallback.active_run_id = prev.active_run_id.clone();
@@ -1315,11 +1229,9 @@ impl DesktopController {
                 self.handle_chat_error(&env_id, err);
             })?;
 
-        let thread_id = ThreadId::new(created.record.thread_id);
-        let key = ScopedThreadKey::new(env_id.clone(), thread_id.clone());
-        let mut record = ThreadRecord::new(env_id, project_id, thread_id, created.record.title);
-        record.revision = Revision(created.record.revision);
-        record.archived = created.record.lifecycle == "archived";
+        // The owner's record carries the thread's branch, which every send names.
+        let record = created.record.into_domain(env_id);
+        let key = record.key.clone();
         self.catalog.upsert_thread(record);
 
         self.active_thread = Some(key.clone());
@@ -1402,16 +1314,8 @@ impl DesktopController {
                             repositories: ctrl.workspace_repos.clone(),
                         });
                     }
-                    let thread_id = ThreadId::new(created.record.thread_id);
-                    let key = ScopedThreadKey::new(env_id.clone(), thread_id.clone());
-                    let mut record = ThreadRecord::new(
-                        env_id.clone(),
-                        project_id.clone(),
-                        thread_id,
-                        created.record.title,
-                    );
-                    record.revision = Revision(created.record.revision);
-                    record.archived = created.record.lifecycle == "archived";
+                    let record = created.record.into_domain(env_id.clone());
+                    let key = record.key.clone();
                     ctrl.catalog.upsert_thread(record);
 
                     // Stale-selection guard (`P4-AT-21`): if user switched to another thread while
@@ -1706,391 +1610,217 @@ impl DesktopController {
         Ok(())
     }
 
-    /// Off-UI-thread non-blocking send + progressive SSE stream (`DOD-008`, `CON-001`, `PTD-022`).
+    /// Send the composer's message off the UI thread and follow its run (`DOD-008`, `CON-001`, `PTD-022`).
     ///
-    /// Captures immutable `IntentScope` synchronously on the UI thread, validates
-    /// IME composition and `ConnectionSupervisor::verify_authorized`, then runs
-    /// the real Theorem HTTP admission and SSE stream on the Tokio runtime while
-    /// coalescing live progress updates back into the GPUI entity.
+    /// The turn is admitted on the UI thread (see [`Self::admit_turn`]); sending it and
+    /// following its run happen on the Tokio runtime, and their updates are applied back
+    /// on the GPUI entity.
     pub fn send_prompt_async(
         &mut self,
         target: ScopedThreadKey,
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if let Some(draft) = self.drafts.draft(&target)
+        let admission = self.admit_turn(&target, explicit_text, cx)?;
+        self.spawn_turn(admission, cx)
+    }
+
+    /// Resend a turn whose outcome is unknown with exactly the envelope it was admitted
+    /// with, so its owner deduplicates it instead of starting a second run (`P4-AT-26`).
+    pub fn retry_pending_send_async(
+        &mut self,
+        target: &ScopedThreadKey,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let admission = self
+            .connections
+            .pending_send(target)
+            .cloned()
+            .ok_or_else(|| anyhow!("no uncertain pending send for `{target:?}`"))?;
+        self.spawn_turn(admission, cx)
+    }
+
+    /// Validate a send and seal the envelope that every attempt of it replays.
+    ///
+    /// The admission is persisted before anything is posted. A thread holds one unresolved
+    /// admission at a time, and a refused send leaves the draft as it was.
+    fn admit_turn(
+        &mut self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<TurnAdmission> {
+        if let Some(draft) = self.drafts.draft(target)
             && draft.ime_preedit.is_some()
         {
             return Err(anyhow!(
                 "cannot send while IME composition preedit is active"
             ));
         }
-
         let text = match explicit_text {
             Some(t) => t,
             None => self
                 .drafts
-                .draft(&target)
+                .draft(target)
                 .map(|d| d.text.clone())
                 .unwrap_or_default(),
         };
         if text.trim().is_empty() {
             return Err(anyhow!("message cannot be empty"));
         }
-
-        let thread_snapshot = self
-            .catalog
-            .thread(&target)
-            .cloned()
-            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
-        if !thread_snapshot.accepts_new_sends() {
-            let msg = "Thread is archived. Restore it before sending new messages.";
-            self.last_error = Some(msg.to_string());
-            cx.notify();
-            return Err(anyhow!(msg));
-        }
-
-        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
-            self.last_error = Some(reason.clone());
-            cx.notify();
-            return Err(anyhow!(reason));
-        }
-
-        let env = self
-            .environments
-            .get(&target.environment_id)
-            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
-
-        let admitted_mode = thread_snapshot
-            .permission_mode
-            .clamp_to_ceiling(self.permission_mode_ceiling);
-
-        // Resolve revision-bound file context attachments strictly against `target.environment_id`
-        // (`P3-08`, `P3-AT-18`, `P3-AT-20`: refuses mismatched environments & revoked roots cleanly).
-        let context_receipts = match self.resolve_draft_file_context_receipts(&target) {
-            Ok(receipts) => receipts,
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.notify();
-                return Err(err);
-            }
-        };
-
-        let mut scope = IntentScope::capture(target.environment_id.clone())
-            .with_project(thread_snapshot.project_id.clone(), None)
-            .with_provider(
-                env.selected_account.clone(),
-                env.selected_provider.clone(),
-                env.selected_model.clone(),
-            );
-        scope.thread_id = Some(target.thread_id.clone());
-        scope.expected_revision = Some(thread_snapshot.revision);
-
-        // Persist pending send admission BEFORE posting so uncertain/dropped responses
-        // safely retry with the exact same `Idempotency-Key` (`P4-AT-26`).
-        self.connections.record_pending_send(PendingSendAdmission {
-            thread_key: target.clone(),
-            idempotency_key: scope.idempotency_key.as_str().to_string(),
-            prompt_text: text.clone(),
-            expected_revision: thread_snapshot.revision.0,
-            account_id: env.selected_account.clone(),
-            model_id: env.selected_model.clone(),
-        });
-
-        self.spawn_turn_send_and_stream(target, scope, text, admitted_mode, context_receipts, cx)
-    }
-
-    /// Safely retry a send whose HTTP response was dropped/uncertain using the EXACT persisted
-    /// `Idempotency-Key` and `expected_revision` so Theorem never starts a second run (`P4-AT-26`).
-    pub fn retry_pending_send_async(
-        &mut self,
-        target: &ScopedThreadKey,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let pending = self
-            .connections
-            .pending_send(target)
-            .cloned()
-            .ok_or_else(|| anyhow!("no uncertain pending send for `{target:?}`"))?;
-        let thread_snapshot = self
+        let thread = self
             .catalog
             .thread(target)
             .cloned()
             .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread.accepts_new_sends() {
+            return Err(self.refuse_send(
+                anyhow!("Thread is archived. Restore it before sending new messages."),
+                cx,
+            ));
+        }
+        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
+            return Err(self.refuse_send(anyhow!(reason), cx));
+        }
+        let Some(branch_id) = thread.selected_branch_id.clone() else {
+            return Err(self.refuse_send(
+                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
+                cx,
+            ));
+        };
         let env = self
             .environments
             .get(&target.environment_id)
             .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
-
-        let mut scope = IntentScope::capture(target.environment_id.clone())
-            .with_project(thread_snapshot.project_id.clone(), None)
-            .with_provider(
-                pending.account_id.clone(),
-                env.selected_provider.clone(),
-                pending.model_id.clone(),
-            );
-        scope.thread_id = Some(target.thread_id.clone());
-        scope.expected_revision = Some(Revision(pending.expected_revision));
-        scope.idempotency_key = IdempotencyKey::new(pending.idempotency_key);
-
-        let admitted_mode = thread_snapshot
-            .permission_mode
-            .clamp_to_ceiling(self.permission_mode_ceiling);
-        self.spawn_turn_send_and_stream(
-            target.clone(),
-            scope,
-            pending.prompt_text,
-            admitted_mode,
-            Vec::new(),
-            cx,
-        )
+        let (account_id, model_id, effort) = (
+            env.selected_account.clone(),
+            env.selected_model.clone(),
+            env.reasoning_effort,
+        );
+        // Revision-bound file context, resolved strictly against the thread's environment
+        // (`P3-08`, `P3-AT-18`, `P3-AT-20`: mismatched environments and revoked roots refuse).
+        let context_receipts = self
+            .resolve_draft_file_context_receipts(target)
+            .map_err(|err| self.refuse_send(err, cx))?;
+        let admission = TurnAdmission {
+            thread_key: target.clone(),
+            idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
+                .as_str()
+                .to_string(),
+            branch_id,
+            prompt_text: text,
+            expected_revision: thread.revision.0,
+            account_id,
+            model_id,
+            effort,
+            permission_mode: thread
+                .permission_mode
+                .clamp_to_ceiling(self.permission_mode_ceiling),
+            context_receipts,
+            upload_ids: Vec::new(),
+        };
+        self.connections
+            .record_pending_send(admission.clone())
+            .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
+        Ok(admission)
     }
 
-    fn spawn_turn_send_and_stream(
-        &mut self,
-        target: ScopedThreadKey,
-        scope: IntentScope,
-        text: String,
-        admitted_mode: ExecutionPermissionMode,
-        context_receipts: Vec<AdmittedContextReceipt>,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let client = self
-            .environments
-            .get(&target.environment_id)
-            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?
-            .client
-            .clone();
-        let rt = Arc::clone(&self.runtime);
+    /// Show why a send was refused and hand the refusal back to the caller.
+    fn refuse_send(&mut self, err: anyhow::Error, cx: &mut Context<Self>) -> anyhow::Error {
+        self.last_error = Some(err.to_string());
+        cx.notify();
+        err
+    }
 
-        if let Some(thread) = self.catalog.thread_mut(&target) {
+    fn connected_client(&self, environment_id: &EnvironmentId) -> Result<TheoremChatClient> {
+        self.environments
+            .get(environment_id)
+            .map(|env| env.client.clone())
+            .ok_or_else(|| anyhow!("environment `{environment_id}` not connected"))
+    }
+
+    fn mark_turn_accepted(&mut self, target: &ScopedThreadKey) {
+        if let Some(thread) = self.catalog.thread_mut(target) {
             thread.run_phase = RunPhase::Accepted;
             if thread.lifecycle == ThreadLifecycleState::Settled {
                 thread.lifecycle = ThreadLifecycleState::Active;
             }
         }
+    }
+
+    /// Send an admitted turn and follow its run on the Tokio runtime.
+    fn spawn_turn(&mut self, admission: TurnAdmission, cx: &mut Context<Self>) -> Result<()> {
+        let client = self.connected_client(&admission.thread_key.environment_id)?;
+        self.mark_turn_accepted(&admission.thread_key);
         cx.notify();
-
-        let (tx, rx) = std::sync::mpsc::channel::<StreamUpdateMsg>();
-        let target_bg = target;
-        rt.spawn(async move {
-            let turn = match client
-                .send_turn_with_options(
-                    &scope,
-                    "main",
-                    &text,
-                    &[],
-                    Some(admitted_mode),
-                    &context_receipts,
-                )
-                .await
-            {
-                Ok(t) => t,
-                Err(err) => {
-                    let _ = tx.send(StreamUpdateMsg::Error {
-                        target: target_bg,
-                        err,
-                    });
-                    return;
-                }
-            };
-            let run_id = RunId::new(turn.run.run_id.clone());
-            let _ = tx.send(StreamUpdateMsg::Admitted {
-                target: target_bg.clone(),
-                user_msg: turn.record.into_domain(),
-                run_id: run_id.clone(),
-                thread_revision: Revision(turn.thread_revision),
-            });
-
-            let mut projector = StreamProjector::for_run(run_id.clone(), 1);
-            for attempt in 1..=4u64 {
-                let after_seq = projector.resume_after_seq();
-                match client.stream_run_events(&run_id, after_seq).await {
-                    Ok(mut sse_rx) => {
-                        while let Some(chunk) = sse_rx.recv().await {
-                            projector.ingest(1, chunk);
-                            let _ = tx.send(StreamUpdateMsg::Progress {
-                                target: target_bg.clone(),
-                                run_id: run_id.clone(),
-                                assistant_text: projector.assistant_text().to_string(),
-                                phase: projector.phase(),
-                                cursor: projector.applied_cursor(),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(StreamUpdateMsg::Error {
-                            target: target_bg.clone(),
-                            err,
-                        });
-                        break;
-                    }
-                }
-                if !projector.phase().is_active()
-                    && projector.phase() != RunPhase::Idle
-                    && !projector.has_gap()
-                {
-                    break;
-                }
-                if attempt == 4 {
-                    break;
-                }
-            }
-
-            let final_detail = client
-                .get_thread(&target_bg.thread_id)
-                .await
-                .ok()
-                .map(Box::new);
-            let _ = tx.send(StreamUpdateMsg::Finished {
-                target: target_bg,
-                run_id,
-                projector: Box::new(projector),
-                authoritative_detail: final_detail,
-            });
-        });
-
-        let task = cx.spawn(async move |this, cx| {
-            loop {
-                let mut drained_any = false;
-                let mut finished = false;
-                while let Ok(msg) = rx.try_recv() {
-                    drained_any = true;
-                    let is_terminal = matches!(
-                        msg,
-                        StreamUpdateMsg::Finished { .. } | StreamUpdateMsg::Error { .. }
-                    );
-                    let _ = this.update(cx, |ctrl, cx| {
-                        ctrl.apply_stream_update(msg, cx);
-                    });
-                    if is_terminal {
-                        finished = true;
-                    }
-                }
-                if finished {
-                    break;
-                }
-                let delay = if drained_any {
-                    Duration::from_millis(16)
-                } else {
-                    Duration::from_millis(25)
-                };
-                cx.background_executor().timer(delay).await;
-            }
-        });
-        if self._active_stream_tasks.len() > 8 {
-            self._active_stream_tasks.drain(..4);
-        }
-        self._active_stream_tasks.push(task);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.spawn(run_turn(client, admission, tx));
+        self.consume_stream_updates(rx, cx);
         Ok(())
     }
 
-    /// Reattach to an active Theorem run from its last contiguously applied cursor after
-    /// transport disconnect or normal app relaunch without duplicating messages (`P4-AT-25`).
+    /// Apply a background run's updates on the UI thread until it reports its end.
+    fn consume_stream_updates(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<StreamUpdateMsg>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut drained_any = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(msg) => {
+                            drained_any = true;
+                            let ends = msg.ends_stream();
+                            let applied =
+                                this.update(cx, |ctrl, cx| ctrl.apply_stream_update(msg, cx));
+                            if ends || applied.is_err() {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                let delay = if drained_any { 16 } else { 25 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Follow an active run again after a disconnect or relaunch (`P4-AT-25`).
+    ///
+    /// A projector still in memory resumes after its last applied event. Otherwise the run
+    /// is replayed from its first event: the owner's thread view carries none of a run's
+    /// in-flight parts, so only the run's events can show them again.
     pub fn reattach_active_run_async(
         &mut self,
         target: ScopedThreadKey,
         run_id: RunId,
-        applied_cursor: u64,
-        prior_assistant_text: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self
-            .environments
-            .get(&target.environment_id)
-            .map(|e| e.client.clone())
-        else {
+        let Some(env) = self.environments.get(&target.environment_id) else {
             return;
         };
-        let rt = Arc::clone(&self.runtime);
-        let (tx, rx) = std::sync::mpsc::channel::<StreamUpdateMsg>();
-        let target_bg = target.clone();
-        let run_bg = run_id.clone();
-
+        let client = env.client.clone();
+        let projector = env
+            .active_streams
+            .get(&run_id)
+            .cloned()
+            .unwrap_or_else(|| StreamProjector::for_run(run_id.clone(), 1));
         if let Some(thread) = self.catalog.thread_mut(&target) {
-            thread.active_run_id = Some(run_id);
+            thread.active_run_id = Some(run_id.clone());
             thread.run_phase = RunPhase::ProviderActive;
-            thread.applied_cursor = platinum_core::ids::SequenceCursor(applied_cursor);
         }
         cx.notify();
-
-        rt.spawn(async move {
-            let mut projector = StreamProjector::resume_from_cursor(
-                run_bg.clone(),
-                platinum_core::ids::SequenceCursor(applied_cursor),
-                prior_assistant_text,
-                1,
-            );
-            for attempt in 1..=4u64 {
-                let after_seq = projector.resume_after_seq();
-                match client.stream_run_events(&run_bg, after_seq).await {
-                    Ok(mut sse_rx) => {
-                        while let Some(chunk) = sse_rx.recv().await {
-                            projector.ingest(1, chunk);
-                            let _ = tx.send(StreamUpdateMsg::Progress {
-                                target: target_bg.clone(),
-                                run_id: run_bg.clone(),
-                                assistant_text: projector.assistant_text().to_string(),
-                                phase: projector.phase(),
-                                cursor: projector.applied_cursor(),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(StreamUpdateMsg::Error {
-                            target: target_bg.clone(),
-                            err,
-                        });
-                        return;
-                    }
-                }
-                if !projector.phase().is_active()
-                    && projector.phase() != RunPhase::Idle
-                    && !projector.has_gap()
-                {
-                    break;
-                }
-                if attempt == 4 {
-                    break;
-                }
-            }
-            let final_detail = client
-                .get_thread(&target_bg.thread_id)
-                .await
-                .ok()
-                .map(Box::new);
-            let _ = tx.send(StreamUpdateMsg::Finished {
-                target: target_bg,
-                run_id: run_bg,
-                projector: Box::new(projector),
-                authoritative_detail: final_detail,
-            });
-        });
-
-        let task = cx.spawn(async move |this, cx| {
-            loop {
-                let mut finished = false;
-                while let Ok(msg) = rx.try_recv() {
-                    let is_terminal = matches!(
-                        msg,
-                        StreamUpdateMsg::Finished { .. } | StreamUpdateMsg::Error { .. }
-                    );
-                    let _ = this.update(cx, |ctrl, cx| {
-                        ctrl.apply_stream_update(msg, cx);
-                    });
-                    if is_terminal {
-                        finished = true;
-                    }
-                }
-                if finished {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-            }
-        });
-        self._active_stream_tasks.push(task);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime
+            .spawn(follow_run(client, target, run_id, projector, tx));
+        self.consume_stream_updates(rx, cx);
     }
 
     fn apply_stream_update(&mut self, msg: StreamUpdateMsg, cx: &mut Context<Self>) {
@@ -2105,8 +1835,6 @@ impl DesktopController {
                 self.connections.record_active_run(ActiveRunAttachment {
                     thread_key: target.clone(),
                     run_id: run_id.clone(),
-                    applied_cursor: 0,
-                    partial_assistant_text: String::new(),
                 });
                 let _ = self.drafts.take_for_send(&target);
                 if let Some(thread) = self.catalog.thread_mut(&target) {
@@ -2127,43 +1855,14 @@ impl DesktopController {
                 target,
                 run_id,
                 assistant_text,
+                live_parts,
                 phase,
                 cursor,
             } => {
-                self.connections.update_active_run_cursor(
-                    &target,
-                    &run_id,
-                    cursor.0,
-                    &assistant_text,
-                );
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     thread.run_phase = phase;
                     thread.applied_cursor = cursor;
-                    let stream_msg_id = MessageId::new(format!("stream-{}", run_id.as_str()));
-                    if !assistant_text.is_empty() {
-                        if let Some(existing) = thread
-                            .messages
-                            .iter_mut()
-                            .find(|m| m.message_id == stream_msg_id)
-                        {
-                            existing.parts = vec![MessagePart::Text {
-                                part_id: PartId::new("stream-text"),
-                                text: assistant_text,
-                            }];
-                        } else {
-                            thread.messages.push(ThreadMessage::new(
-                                stream_msg_id,
-                                MessageRole::Assistant,
-                                Some(run_id),
-                                None,
-                                0,
-                                vec![MessagePart::Text {
-                                    part_id: PartId::new("stream-text"),
-                                    text: assistant_text,
-                                }],
-                            ));
-                        }
-                    }
+                    thread.show_in_flight(&run_id, &assistant_text, live_parts);
                 }
                 cx.notify();
             }
@@ -2174,17 +1873,9 @@ impl DesktopController {
                 authoritative_detail,
             } => {
                 let projector = *projector;
-                let is_terminal =
-                    !projector.phase().is_active() && projector.phase() != RunPhase::Idle;
+                let is_terminal = projector.phase().is_settled();
                 if is_terminal {
                     self.connections.clear_active_run(&target);
-                } else {
-                    self.connections.update_active_run_cursor(
-                        &target,
-                        &run_id,
-                        projector.applied_cursor().0,
-                        projector.assistant_text(),
-                    );
                 }
                 if let Some(detail) = authoritative_detail {
                     let mut updated = (*detail).into_domain_thread(target.environment_id.clone());
@@ -2196,22 +1887,9 @@ impl DesktopController {
                         updated.run_phase = projector.phase();
                         updated.active_run_id = None;
                     } else {
-                        // Preserve live partial stream message and active run state across non-terminal disconnect (`P4-AT-25`).
+                        // The run goes on at its owner, so it stays attached and in flight (`P4-AT-25`).
                         updated.run_phase = RunPhase::ProviderActive;
                         updated.active_run_id = Some(run_id.clone());
-                        if !projector.assistant_text().is_empty() {
-                            updated.messages.push(ThreadMessage::new(
-                                MessageId::new(format!("stream-{}", run_id.as_str())),
-                                MessageRole::Assistant,
-                                Some(run_id.clone()),
-                                None,
-                                0,
-                                vec![MessagePart::Text {
-                                    part_id: PartId::new("stream-text"),
-                                    text: projector.assistant_text().to_string(),
-                                }],
-                            ));
-                        }
                     }
                     self.catalog.upsert_thread(updated);
                 } else if let Some(thread) = self.catalog.thread_mut(&target) {
@@ -2220,6 +1898,13 @@ impl DesktopController {
                     if is_terminal {
                         thread.active_run_id = None;
                     }
+                }
+                if !is_terminal && let Some(thread) = self.catalog.thread_mut(&target) {
+                    thread.show_in_flight(
+                        &run_id,
+                        projector.assistant_text(),
+                        projector.live_parts(),
+                    );
                 }
                 let final_phase = projector.phase();
                 let final_title = self
@@ -2286,24 +1971,28 @@ impl DesktopController {
                 }
                 cx.notify();
             }
-            StreamUpdateMsg::Error { target, err } => {
+            StreamUpdateMsg::SendFailed { target, err } => {
                 self.handle_chat_error(&target.environment_id, &err);
-                let is_uncertain_admission = self.connections.pending_send(&target).is_some()
+                // Whether the owner admitted the turn is unknown: keep the admission so a
+                // retry replays it exactly (`P4-AT-26`). An idempotency conflict means the
+                // key is already bound on the owner, so the record must stay too.
+                let outcome_unknown = self.connections.pending_send(&target).is_some()
                     && matches!(
                         &err,
                         TheoremChatError::Transport(_)
+                            | TheoremChatError::IdempotencyConflict { .. }
                             | TheoremChatError::Problem {
                                 status: 502..=504,
                                 ..
                             }
                     );
+                if !outcome_unknown {
+                    self.connections.clear_pending_send(&target);
+                }
                 if let Some(thread) = self.catalog.thread_mut(&target) {
-                    if is_uncertain_admission {
-                        // Uncertain send admission (`P4-AT-26`): preserve PendingSendAdmission & exact
-                        // Idempotency-Key and show UnknownOutcome instead of pretending clean failure.
+                    if outcome_unknown {
                         thread.run_phase = RunPhase::UnknownOutcome;
                     } else {
-                        self.connections.clear_pending_send(&target);
                         thread.run_phase = RunPhase::Failed;
                         thread.active_run_id = None;
                     }
@@ -2311,167 +2000,44 @@ impl DesktopController {
                 self.last_error = Some(err.to_string());
                 cx.notify();
             }
+            StreamUpdateMsg::Interrupted { target, err } => {
+                self.handle_chat_error(&target.environment_id, &err);
+                self.last_error = Some(format!(
+                    "Lost the run's live updates; it continues on its owner and reattaches on reconnect: {err}"
+                ));
+                cx.notify();
+            }
         }
     }
 
-    /// Synchronous send + full SSE drain used by deterministic integration tests.
+    /// Send a turn and follow its run to the end before returning, for deterministic tests.
+    ///
+    /// It runs the same pipeline as [`Self::send_prompt_async`] and applies every update
+    /// through the same handler; only the waiting differs.
     pub fn send_prompt_for_thread(
         &mut self,
         target: &ScopedThreadKey,
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<RunId> {
-        if let Some(draft) = self.drafts.draft(target)
-            && draft.ime_preedit.is_some()
-        {
-            return Err(anyhow!(
-                "cannot send while IME composition preedit is active"
-            ));
-        }
-
-        let text = match explicit_text {
-            Some(t) => t,
-            None => self
-                .drafts
-                .draft(target)
-                .map(|d| d.text.clone())
-                .unwrap_or_default(),
-        };
-        if text.trim().is_empty() {
-            return Err(anyhow!("message cannot be empty"));
-        }
-
-        let thread_snapshot = self
-            .catalog
-            .thread(target)
-            .cloned()
-            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
-        if !thread_snapshot.accepts_new_sends() {
-            let msg = "Thread is archived. Restore it before sending new messages.";
-            self.last_error = Some(msg.to_string());
-            cx.notify();
-            return Err(anyhow!(msg));
-        }
-
-        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
-            self.last_error = Some(reason.clone());
-            cx.notify();
-            return Err(anyhow!(reason));
-        }
-
-        let env = self
-            .environments
-            .get(&target.environment_id)
-            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
-        let admitted_mode = thread_snapshot
-            .permission_mode
-            .clamp_to_ceiling(self.permission_mode_ceiling);
-
-        let context_receipts = match self.resolve_draft_file_context_receipts(target) {
-            Ok(receipts) => receipts,
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.notify();
-                return Err(err);
+        let admission = self.admit_turn(target, explicit_text, cx)?;
+        let client = self.connected_client(&target.environment_id)?;
+        self.mark_turn_accepted(target);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.block_on(run_turn(client, admission, tx));
+        let mut admitted = None;
+        let mut refusal = None;
+        for msg in rx.try_iter() {
+            match &msg {
+                StreamUpdateMsg::Admitted { run_id, .. } => admitted = Some(run_id.clone()),
+                StreamUpdateMsg::SendFailed { err, .. } => refusal = Some(err.to_string()),
+                _ => {}
             }
-        };
-
-        let mut scope = IntentScope::capture(target.environment_id.clone())
-            .with_project(thread_snapshot.project_id.clone(), None)
-            .with_provider(
-                env.selected_account.clone(),
-                env.selected_provider.clone(),
-                env.selected_model.clone(),
-            );
-        scope.thread_id = Some(target.thread_id.clone());
-        scope.expected_revision = Some(thread_snapshot.revision);
-
-        let client = env.client.clone();
-        let resp = match self.runtime.block_on(client.send_turn_with_options(
-            &scope,
-            "main",
-            &text,
-            &[],
-            Some(admitted_mode),
-            &context_receipts,
-        )) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.handle_chat_error(&target.environment_id, &err);
-                self.last_error = Some(err.to_string());
-                cx.notify();
-                return Err(err.into());
-            }
-        };
-
-        let _ = self.drafts.take_for_send(target);
-
-        let run_id = RunId::new(resp.run.run_id.clone());
-        let user_msg = resp.record.into_domain();
-        if let Some(thread) = self.catalog.thread_mut(target) {
-            thread.messages.push(user_msg);
-            thread.active_run_id = Some(run_id.clone());
-            thread.run_phase = RunPhase::ProviderActive;
-            thread.revision = Revision(resp.thread_revision);
+            self.apply_stream_update(msg, cx);
         }
-
-        let mut projector = StreamProjector::for_run(run_id.clone(), 1);
-        for attempt in 1..=4u64 {
-            let after_seq = projector.resume_after_seq();
-            match self
-                .runtime
-                .block_on(client.stream_run_events(&run_id, after_seq))
-            {
-                Ok(mut rx) => {
-                    self.runtime.block_on(async {
-                        while let Some(chunk) = rx.recv().await {
-                            projector.ingest(1, chunk);
-                        }
-                    });
-                }
-                Err(err) => {
-                    self.handle_chat_error(&target.environment_id, &err);
-                    self.last_error = Some(err.to_string());
-                    break;
-                }
-            }
-
-            if !projector.phase().is_active()
-                && projector.phase() != RunPhase::Idle
-                && !projector.has_gap()
-            {
-                break;
-            }
-            if attempt == 4 {
-                break;
-            }
-        }
-
-        if let Ok(detail) = self.runtime.block_on(client.get_thread(&target.thread_id)) {
-            let mut updated = detail.into_domain_thread(target.environment_id.clone());
-            if let Some(prev) = self.catalog.thread(target) {
-                updated.pinned = prev.pinned;
-            }
-            updated.applied_cursor = projector.applied_cursor();
-            if !projector.phase().is_active() && projector.phase() != RunPhase::Idle {
-                updated.run_phase = projector.phase();
-                updated.active_run_id = None;
-            }
-            self.catalog.upsert_thread(updated);
-        } else if let Some(thread) = self.catalog.thread_mut(target) {
-            thread.applied_cursor = projector.applied_cursor();
-            thread.run_phase = projector.phase();
-            if !projector.phase().is_active() {
-                thread.active_run_id = None;
-            }
-        }
-
-        if let Some(env_mut) = self.environments.get_mut(&target.environment_id) {
-            env_mut.active_streams.insert(run_id.clone(), projector);
-        }
-
-        cx.notify();
-        Ok(run_id)
+        admitted.ok_or_else(|| {
+            anyhow!(refusal.unwrap_or_else(|| "the owner did not admit the turn".into()))
+        })
     }
 
     pub fn cancel_active_run(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -2512,149 +2078,106 @@ impl DesktopController {
         cx.notify();
     }
 
-    /// Submit an interactive tool approval decision to the owning Theorem server off the UI thread (`P4-01`, `F06`).
+    /// Answer a run's decision request (an approval, or a question offering options) on
+    /// its owner, off the UI thread (`P4-01`, `F06`, `F07`).
     ///
-    /// Never marks the approval as resolved locally until the owner confirms the decision.
-    /// Guards against double submission while in flight, preserves the exact `Idempotency-Key`
-    /// on retryable failures (`P4-AT-03`), and fences completion strictly to the originating
-    /// `(environment, account, thread, run, request_id)` (`P4-AT-04`).
-    pub fn respond_to_approval(
+    /// The part shows the owner's answer only once the owner records it. A request already
+    /// being submitted or answered is left alone; a failed attempt keeps its idempotency
+    /// key, so retrying the same choice cannot record twice (`P4-AT-03`); and a late reply
+    /// applies only to the attempt that sent it, in the account that sent it (`P4-AT-04`).
+    pub fn submit_decision(
         &mut self,
         target: &ScopedThreadKey,
-        run_id: &RunId,
         request_id: &RequestId,
-        decision: &str,
+        choice: DecisionChoice,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let decision_owned = decision.to_string();
-        let resolved_label = if decision == "allow" {
-            "approved"
-        } else {
-            "denied"
-        };
-
-        let (origin_account, effective_run_id, idem_key, attempt_count) = {
-            let Some(thread) = self.catalog.thread_mut(target) else {
-                return Err(anyhow!("thread `{target:?}` not found"));
-            };
-            let origin_account = thread.selected_account_id.clone();
-            let thread_active_run = thread.active_run_id.clone();
-            let mut found = None;
-            for msg in &mut thread.messages {
-                let msg_run = msg.run_id.clone();
-                for part in &mut msg.parts {
-                    if let MessagePart::Approval {
-                        request_id: rid,
-                        run_id: part_run,
-                        delivery,
-                        ..
-                    } = part
-                        && rid == request_id
-                    {
-                        if delivery.is_submitting() || delivery.is_resolved() {
-                            return Ok(());
-                        }
-                        let key = delivery
-                            .retry_idempotency_key_for(&decision_owned)
-                            .map(IdempotencyKey::new)
-                            .unwrap_or_else(|| Self::fresh_idempotency_key(&target.environment_id));
-                        let attempts = delivery.failure_count() + 1;
-                        let bound_run = part_run.clone().or(msg_run).or_else(|| {
-                            if run_id.as_str().is_empty() || run_id.as_str() == "run-unknown" {
-                                thread_active_run.clone()
-                            } else {
-                                Some(run_id.clone())
-                            }
-                        });
-                        found = Some((delivery, bound_run, key, attempts));
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-
-            let Some((delivery, bound_run, idem_key, attempts)) = found else {
-                return Err(anyhow!(
-                    "approval request `{}` not found",
-                    request_id.as_str()
-                ));
-            };
-
-            let Some(effective_run) = bound_run else {
-                let err_msg =
-                    "No active Theorem run is bound to this approval request.".to_string();
-                *delivery = RequestDeliveryState::RetryableFailure {
-                    attempted_value: decision_owned,
-                    error: err_msg.clone(),
-                    idempotency_key: idem_key.as_str().to_string(),
-                    attempt_count: attempts,
-                };
-                self.last_error = Some(err_msg.clone());
-                cx.notify();
-                return Err(anyhow!(err_msg));
-            };
-
-            let Some(env) = self.environments.get(&target.environment_id) else {
-                let err_msg = format!(
-                    "Environment `{}` is not connected; approval was not confirmed.",
-                    target.environment_id
-                );
-                *delivery = RequestDeliveryState::RetryableFailure {
-                    attempted_value: decision_owned,
-                    error: err_msg.clone(),
-                    idempotency_key: idem_key.as_str().to_string(),
-                    attempt_count: attempts,
-                };
-                self.last_error = Some(err_msg.clone());
-                cx.notify();
-                return Err(anyhow!(err_msg));
-            };
-            let origin_account = origin_account.or_else(|| Some(env.selected_account.clone()));
-
-            *delivery = RequestDeliveryState::Submitting {
-                submitted_value: decision_owned.clone(),
-                idempotency_key: idem_key.as_str().to_string(),
-            };
-            (origin_account, effective_run, idem_key, attempts)
-        };
-
-        let client = self
+        let attempted_value = attempted_value(&choice);
+        let connected = self
             .environments
             .get(&target.environment_id)
-            .expect("verified environment exists")
-            .client
-            .clone();
-        let req_id_wire = request_id.as_str().to_string();
-        let run_for_http = effective_run_id;
-        let decision_for_http = decision_owned.clone();
-        let idem_for_http = idem_key.clone();
+            .map(|env| (env.client.clone(), env.selected_account.clone()));
+        let fresh_key = Self::fresh_idempotency_key(&target.environment_id);
+        let thread = self
+            .catalog
+            .thread_mut(target)
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        let origin_account = thread
+            .selected_account_id
+            .clone()
+            .or_else(|| connected.as_ref().map(|(_, account)| account.clone()));
+        let thread_run = thread.active_run_id.clone();
+        let Some((part, part_run)) = decision_part_mut(&mut thread.messages, request_id) else {
+            return Err(anyhow!(
+                "decision request `{}` not found",
+                request_id.as_str()
+            ));
+        };
+        let Some(delivery) = part.delivery_mut() else {
+            return Err(anyhow!("`{}` asks no decision", request_id.as_str()));
+        };
+        if delivery.is_submitting() || delivery.is_resolved() {
+            return Ok(());
+        }
+        let idempotency_key = delivery
+            .retry_idempotency_key_for(&attempted_value)
+            .map_or(fresh_key, IdempotencyKey::new);
+        let attempt_count = delivery.failure_count() + 1;
+        let sendable = match (part_run.or(thread_run), connected) {
+            (Some(run_id), Some((client, _))) => Ok((run_id, client)),
+            (None, _) => {
+                Err("No active Theorem run is bound to this decision request.".to_string())
+            }
+            (_, None) => Err(format!(
+                "Environment `{}` is not connected; the decision was not sent.",
+                target.environment_id
+            )),
+        };
+        let (run_id, client) = match sendable {
+            Ok(sendable) => sendable,
+            Err(error) => {
+                *delivery = RequestDeliveryState::RetryableFailure {
+                    attempted_value,
+                    error: error.clone(),
+                    idempotency_key: idempotency_key.as_str().to_string(),
+                    attempt_count,
+                };
+                self.last_error = Some(error.clone());
+                cx.notify();
+                return Err(anyhow!(error));
+            }
+        };
+        *delivery = RequestDeliveryState::Submitting {
+            submitted_value: attempted_value.clone(),
+            idempotency_key: idempotency_key.as_str().to_string(),
+        };
+        let attempt = DecisionAttempt {
+            target: target.clone(),
+            request_id: request_id.clone(),
+            origin_account,
+            choice: choice.clone(),
+            attempted_value,
+            idempotency_key: idempotency_key.as_str().to_string(),
+            attempt_count,
+        };
 
         let (tx, rx) = std::sync::mpsc::channel();
+        let wire_request = request_id.as_str().to_string();
         self.runtime.spawn(async move {
-            let res = client
-                .decide_approval(
-                    &run_for_http,
-                    &req_id_wire,
-                    &decision_for_http,
-                    None,
-                    &idem_for_http,
-                )
+            let reply = client
+                .decide_approval(&run_id, &wire_request, &choice, &idempotency_key)
                 .await;
-            let _ = tx.send(res);
+            let _ = tx.send(reply);
         });
-
-        let origin_target = target.clone();
-        let origin_req_id = request_id.clone();
-        let origin_idem = idem_key.as_str().to_string();
-        let resolved_status = resolved_label.to_string();
-
-        let task = cx.spawn(async move |weak, cx| {
-            let outcome = loop {
+        cx.spawn(async move |this, cx| {
+            let reply = loop {
                 match rx.try_recv() {
-                    Ok(res) => break Ok(res),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(()),
+                    Ok(reply) => break reply.map_err(|err| err.to_string()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err(
+                            "The decision was cancelled before its owner confirmed it.".into()
+                        );
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         cx.background_executor()
                             .timer(Duration::from_millis(16))
@@ -2662,283 +2185,102 @@ impl DesktopController {
                     }
                 }
             };
-            let _ = weak.update(cx, |ctrl, cx| {
-                let Some(thread) = ctrl.catalog.thread_mut(&origin_target) else {
-                    return;
-                };
-                // Scope fence (`P4-AT-04`): if the thread's bound account changed away from
-                // the originating account, do not cross-apply completion.
-                if let (Some(bound), Some(expected)) =
-                    (&thread.selected_account_id, &origin_account)
-                    && bound != expected
-                {
-                    return;
-                }
-                for msg in &mut thread.messages {
-                    for part in &mut msg.parts {
-                        if let MessagePart::Approval {
-                            request_id: rid,
-                            status,
-                            delivery,
-                            ..
-                        } = part
-                            && rid == &origin_req_id
-                        {
-                            let matches_inflight = matches!(
-                                delivery,
-                                RequestDeliveryState::Submitting { idempotency_key, .. }
-                                    if idempotency_key == &origin_idem
-                            );
-                            if !matches_inflight {
-                                return;
-                            }
-                            match outcome {
-                                Ok(Ok(val)) => {
-                                    let seq = val.get("seq").and_then(Value::as_u64);
-                                    *status = resolved_status.clone();
-                                    *delivery = RequestDeliveryState::Acknowledged {
-                                        outcome: resolved_status.clone(),
-                                        receipt_seq: seq,
-                                    };
-                                    ctrl.last_error = None;
-                                    ctrl.last_notice = Some(format!(
-                                        "Owner confirmed `{resolved_status}` for {}",
-                                        origin_req_id.as_str()
-                                    ));
-                                }
-                                Ok(Err(err)) => {
-                                    let msg = err.to_string();
-                                    *delivery = RequestDeliveryState::RetryableFailure {
-                                        attempted_value: decision_owned.clone(),
-                                        error: msg.clone(),
-                                        idempotency_key: origin_idem.clone(),
-                                        attempt_count,
-                                    };
-                                    ctrl.last_error = Some(msg);
-                                }
-                                Err(_) => {
-                                    let msg = "Approval submission task cancelled before owner confirmation.".to_string();
-                                    *delivery = RequestDeliveryState::RetryableFailure {
-                                        attempted_value: decision_owned.clone(),
-                                        error: msg.clone(),
-                                        idempotency_key: origin_idem.clone(),
-                                        attempt_count,
-                                    };
-                                    ctrl.last_error = Some(msg);
-                                }
-                            }
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-            });
-        });
-        self._active_stream_tasks.push(task);
+            let _ = this.update(cx, |ctrl, cx| ctrl.apply_decision_reply(attempt, reply, cx));
+        })
+        .detach();
         cx.notify();
         Ok(())
     }
 
-    /// Submit an interactive question answer to the owning Theorem server off the UI thread (`P4-01`, `F07`).
-    ///
-    /// Never marks the question as answered locally until the owner confirms receipt.
-    pub fn answer_question(
+    /// Retry a decision whose last attempt failed, replaying that attempt's choice and so
+    /// its idempotency key (`P4-AT-03`).
+    pub fn retry_decision(
         &mut self,
         target: &ScopedThreadKey,
         request_id: &RequestId,
-        option: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let choice = self
+            .catalog
+            .thread(target)
+            .and_then(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.parts)
+                    .find(|part| part.request_id() == Some(request_id))
+            })
+            .and_then(replayed_choice)
+            .ok_or_else(|| anyhow!("no failed decision to retry for `{}`", request_id.as_str()))?;
+        self.submit_decision(target, request_id, choice, cx)
+    }
+
+    /// Apply an owner's reply to the decision attempt that sent it (`P4-AT-03`, `P4-AT-04`).
+    fn apply_decision_reply(
+        &mut self,
+        attempt: DecisionAttempt,
+        reply: Result<DecisionReceipt, String>,
         cx: &mut Context<Self>,
     ) {
-        let option_owned = option.to_string();
-        let (origin_account, effective_run_id, idem_key, attempt_count) = {
-            let Some(thread) = self.catalog.thread_mut(target) else {
-                return;
-            };
-            let origin_account = thread.selected_account_id.clone();
-            let thread_active_run = thread.active_run_id.clone();
-            let mut found = None;
-            for msg in &mut thread.messages {
-                let msg_run = msg.run_id.clone();
-                for part in &mut msg.parts {
-                    if let MessagePart::Question {
-                        request_id: rid,
-                        run_id: part_run,
-                        delivery,
-                        ..
-                    } = part
-                        && rid == request_id
-                    {
-                        if delivery.is_submitting() || delivery.is_resolved() {
-                            return;
-                        }
-                        let key = delivery
-                            .retry_idempotency_key_for(&option_owned)
-                            .map(IdempotencyKey::new)
-                            .unwrap_or_else(|| Self::fresh_idempotency_key(&target.environment_id));
-                        let attempts = delivery.failure_count() + 1;
-                        let bound_run = part_run.clone().or(msg_run).or(thread_active_run.clone());
-                        found = Some((delivery, bound_run, key, attempts));
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-
-            let Some((delivery, bound_run, idem_key, attempts)) = found else {
-                return;
-            };
-
-            let Some(effective_run) = bound_run else {
-                let err_msg = "No active Theorem run is bound to this question.".to_string();
-                *delivery = RequestDeliveryState::RetryableFailure {
-                    attempted_value: option_owned,
-                    error: err_msg.clone(),
-                    idempotency_key: idem_key.as_str().to_string(),
-                    attempt_count: attempts,
-                };
-                self.last_error = Some(err_msg);
-                cx.notify();
-                return;
-            };
-
-            let Some(env) = self.environments.get(&target.environment_id) else {
-                let err_msg = format!(
-                    "Environment `{}` is not connected; answer was not confirmed.",
-                    target.environment_id
-                );
-                *delivery = RequestDeliveryState::RetryableFailure {
-                    attempted_value: option_owned,
-                    error: err_msg.clone(),
-                    idempotency_key: idem_key.as_str().to_string(),
-                    attempt_count: attempts,
-                };
-                self.last_error = Some(err_msg);
-                cx.notify();
-                return;
-            };
-            let origin_account = origin_account.or_else(|| Some(env.selected_account.clone()));
-
-            *delivery = RequestDeliveryState::Submitting {
-                submitted_value: option_owned.clone(),
-                idempotency_key: idem_key.as_str().to_string(),
-            };
-            (origin_account, effective_run, idem_key, attempts)
+        let Some(thread) = self.catalog.thread_mut(&attempt.target) else {
+            return;
         };
-
-        let client = self
-            .environments
-            .get(&target.environment_id)
-            .expect("verified environment exists")
-            .client
-            .clone();
-        let req_id_wire = request_id.as_str().to_string();
-        let run_for_http = effective_run_id;
-        let answer_for_http = option_owned.clone();
-        let idem_for_http = idem_key.clone();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.runtime.spawn(async move {
-            let res = client
-                .answer_question(
-                    &run_for_http,
-                    &req_id_wire,
-                    &answer_for_http,
-                    &idem_for_http,
-                )
-                .await;
-            let _ = tx.send(res);
-        });
-
-        let origin_target = target.clone();
-        let origin_req_id = request_id.clone();
-        let origin_idem = idem_key.as_str().to_string();
-
-        let task = cx.spawn(async move |weak, cx| {
-            let outcome = loop {
-                match rx.try_recv() {
-                    Ok(res) => break Ok(res),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(()),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
-                    }
-                }
-            };
-            let _ = weak.update(cx, |ctrl, cx| {
-                let Some(thread) = ctrl.catalog.thread_mut(&origin_target) else {
-                    return;
+        // A reply sent from another account's view of this thread does not cross over.
+        if let (Some(bound), Some(origin)) = (&thread.selected_account_id, &attempt.origin_account)
+            && bound != origin
+        {
+            return;
+        }
+        let Some((part, _)) = decision_part_mut(&mut thread.messages, &attempt.request_id) else {
+            return;
+        };
+        let sent_by_this_attempt = matches!(
+            part.effective_delivery(),
+            Some(RequestDeliveryState::Submitting { idempotency_key, .. })
+                if idempotency_key == attempt.idempotency_key
+        );
+        if !sent_by_this_attempt {
+            return;
+        }
+        match reply {
+            Ok(DecisionReceipt::Recorded {
+                seq,
+                part: Some(recorded),
+            }) => {
+                *part = part.fold(*recorded);
+                part.record_receipt(seq);
+            }
+            Ok(DecisionReceipt::Recorded { seq, part: None }) => {
+                let (approved, option_id) = match &attempt.choice {
+                    DecisionChoice::Allow => (true, None),
+                    DecisionChoice::Reject => (false, None),
+                    DecisionChoice::Option(option_id) => (true, Some(option_id.as_str())),
                 };
-                if let (Some(bound), Some(expected)) =
-                    (&thread.selected_account_id, &origin_account)
-                    && bound != expected
-                {
-                    return;
+                part.acknowledge(approved, option_id, Some(seq));
+            }
+            Ok(DecisionReceipt::AlreadyDecided {
+                approved,
+                selected_option_id,
+            }) => part.acknowledge(approved, selected_option_id.as_deref(), None),
+            Err(error) => {
+                if let Some(delivery) = part.delivery_mut() {
+                    *delivery = RequestDeliveryState::RetryableFailure {
+                        attempted_value: attempt.attempted_value,
+                        error: error.clone(),
+                        idempotency_key: attempt.idempotency_key,
+                        attempt_count: attempt.attempt_count,
+                    };
                 }
-                for msg in &mut thread.messages {
-                    for part in &mut msg.parts {
-                        if let MessagePart::Question {
-                            request_id: rid,
-                            answered,
-                            delivery,
-                            ..
-                        } = part
-                            && rid == &origin_req_id
-                        {
-                            let matches_inflight = matches!(
-                                delivery,
-                                RequestDeliveryState::Submitting { idempotency_key, .. }
-                                    if idempotency_key == &origin_idem
-                            );
-                            if !matches_inflight {
-                                return;
-                            }
-                            match outcome {
-                                Ok(Ok(ev)) => {
-                                    *answered = Some(option_owned.clone());
-                                    *delivery = RequestDeliveryState::Acknowledged {
-                                        outcome: option_owned.clone(),
-                                        receipt_seq: Some(ev.seq),
-                                    };
-                                    ctrl.last_error = None;
-                                    ctrl.last_notice = Some(format!(
-                                        "Owner confirmed `{option_owned}` for {}",
-                                        origin_req_id.as_str()
-                                    ));
-                                }
-                                Ok(Err(err)) => {
-                                    let msg = err.to_string();
-                                    *delivery = RequestDeliveryState::RetryableFailure {
-                                        attempted_value: option_owned.clone(),
-                                        error: msg.clone(),
-                                        idempotency_key: origin_idem.clone(),
-                                        attempt_count,
-                                    };
-                                    ctrl.last_error = Some(msg);
-                                }
-                                Err(_) => {
-                                    let msg =
-                                        "Question submission cancelled before owner confirmation."
-                                            .to_string();
-                                    *delivery = RequestDeliveryState::RetryableFailure {
-                                        attempted_value: option_owned.clone(),
-                                        error: msg.clone(),
-                                        idempotency_key: origin_idem.clone(),
-                                        attempt_count,
-                                    };
-                                    ctrl.last_error = Some(msg);
-                                }
-                            }
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-            });
-        });
-        self._active_stream_tasks.push(task);
+                self.last_error = Some(error);
+                cx.notify();
+                return;
+            }
+        }
+        self.last_error = None;
+        self.last_notice = Some(format!(
+            "The owner recorded the decision for {}",
+            attempt.request_id.as_str()
+        ));
         cx.notify();
     }
 
@@ -5521,6 +4863,7 @@ enum StreamUpdateMsg {
         target: ScopedThreadKey,
         run_id: RunId,
         assistant_text: String,
+        live_parts: Vec<MessagePart>,
         phase: RunPhase,
         cursor: platinum_core::ids::SequenceCursor,
     },
@@ -5530,10 +4873,169 @@ enum StreamUpdateMsg {
         projector: Box<StreamProjector>,
         authoritative_detail: Option<Box<platinum_theorem::chat_client::WireThreadView>>,
     },
-    Error {
+    /// The owner refused the turn, or its answer was lost before it arrived.
+    SendFailed {
         target: ScopedThreadKey,
         err: TheoremChatError,
     },
+    /// The run's event stream could not be opened; the run itself goes on at its owner.
+    Interrupted {
+        target: ScopedThreadKey,
+        err: TheoremChatError,
+    },
+}
+
+impl StreamUpdateMsg {
+    /// Whether no update follows this one.
+    const fn ends_stream(&self) -> bool {
+        matches!(self, Self::Finished { .. } | Self::SendFailed { .. })
+    }
+}
+
+/// How many times a run's event stream is opened before the run is left to reattach later.
+const RUN_STREAM_ATTEMPTS: u32 = 4;
+
+/// Send one admitted turn, then follow its run (see [`follow_run`]).
+///
+/// The live UI and the synchronous test path both run this, so both send the same
+/// envelope and project the same events.
+async fn run_turn(
+    client: TheoremChatClient,
+    admission: TurnAdmission,
+    tx: std::sync::mpsc::Sender<StreamUpdateMsg>,
+) {
+    let target = admission.thread_key.clone();
+    let turn = match client.send_turn(&admission).await {
+        Ok(turn) => turn,
+        Err(err) => {
+            let _ = tx.send(StreamUpdateMsg::SendFailed { target, err });
+            return;
+        }
+    };
+    let run_id = RunId::new(turn.run.run_id.clone());
+    let _ = tx.send(StreamUpdateMsg::Admitted {
+        target: target.clone(),
+        user_msg: turn.record.into_domain(),
+        run_id: run_id.clone(),
+        thread_revision: Revision(turn.thread_revision),
+    });
+    let projector = StreamProjector::for_run(run_id.clone(), 1);
+    follow_run(client, target, run_id, projector, tx).await;
+}
+
+/// Follow a run's ordered events from where `projector` stands until the run settles,
+/// opening its stream at most [`RUN_STREAM_ATTEMPTS`] times, then read the owner's thread.
+async fn follow_run(
+    client: TheoremChatClient,
+    target: ScopedThreadKey,
+    run_id: RunId,
+    mut projector: StreamProjector,
+    tx: std::sync::mpsc::Sender<StreamUpdateMsg>,
+) {
+    for _ in 0..RUN_STREAM_ATTEMPTS {
+        match client
+            .stream_run_events(&run_id, projector.resume_after_seq())
+            .await
+        {
+            Ok(mut events) => {
+                while let Some(chunk) = events.recv().await {
+                    projector.ingest(1, chunk);
+                    let _ = tx.send(StreamUpdateMsg::Progress {
+                        target: target.clone(),
+                        run_id: run_id.clone(),
+                        assistant_text: projector.assistant_text().to_string(),
+                        live_parts: projector.live_parts(),
+                        phase: projector.phase(),
+                        cursor: projector.applied_cursor(),
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(StreamUpdateMsg::Interrupted {
+                    target: target.clone(),
+                    err,
+                });
+                break;
+            }
+        }
+        if projector.phase().is_settled() && !projector.has_gap() {
+            break;
+        }
+    }
+    let authoritative_detail = client
+        .get_thread(&target.thread_id)
+        .await
+        .ok()
+        .map(Box::new);
+    let _ = tx.send(StreamUpdateMsg::Finished {
+        target,
+        run_id,
+        projector: Box::new(projector),
+        authoritative_detail,
+    });
+}
+
+/// The value a decision attempt records, which a retry of that attempt replays.
+fn attempted_value(choice: &DecisionChoice) -> String {
+    match choice {
+        DecisionChoice::Allow => "allow".into(),
+        DecisionChoice::Reject => "reject".into(),
+        DecisionChoice::Option(option_id) => option_id.clone(),
+    }
+}
+
+/// The choice a failed attempt on `part` made (the inverse of [`attempted_value`]).
+fn replayed_choice(part: &MessagePart) -> Option<DecisionChoice> {
+    let Some(RequestDeliveryState::RetryableFailure {
+        attempted_value, ..
+    }) = part.effective_delivery()
+    else {
+        return None;
+    };
+    match part {
+        MessagePart::Question { .. } => Some(DecisionChoice::Option(attempted_value)),
+        MessagePart::Approval { .. } if attempted_value == "allow" => Some(DecisionChoice::Allow),
+        MessagePart::Approval { .. } => Some(DecisionChoice::Reject),
+        _ => None,
+    }
+}
+
+/// One submission of a decision, as its reply must find it.
+struct DecisionAttempt {
+    target: ScopedThreadKey,
+    request_id: RequestId,
+    origin_account: Option<AccountId>,
+    choice: DecisionChoice,
+    attempted_value: String,
+    idempotency_key: String,
+    attempt_count: u32,
+}
+
+/// The decision request `request_id` among `messages`, with the run it belongs to: the
+/// part's own run, else its message's.
+fn decision_part_mut<'a>(
+    messages: &'a mut [ThreadMessage],
+    request_id: &RequestId,
+) -> Option<(&'a mut MessagePart, Option<RunId>)> {
+    messages.iter_mut().find_map(|message| {
+        let message_run = message.run_id.clone();
+        message.parts.iter_mut().find_map(|part| {
+            let part_run = match &*part {
+                MessagePart::Question {
+                    request_id: id,
+                    run_id,
+                    ..
+                }
+                | MessagePart::Approval {
+                    request_id: id,
+                    run_id,
+                    ..
+                } if id == request_id => run_id.clone().or_else(|| message_run.clone()),
+                _ => return None,
+            };
+            Some((part, part_run))
+        })
+    })
 }
 
 enum AuthFlowEvent {
