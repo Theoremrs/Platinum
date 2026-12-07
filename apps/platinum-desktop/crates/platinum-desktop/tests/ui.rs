@@ -4522,3 +4522,81 @@ fn pass4_r5_a_session_revoked_during_its_bootstrap_is_not_installed(cx: &mut Tes
     });
     slow.shutdown();
 }
+
+/// R6: a turn whose admission record cannot be saved is refused before it leaves, with a
+/// notice that says what to fix. Sent without a record, a relaunch could not replay it
+/// under the same key. Once the profile can be written again, the same turn sends.
+#[gpui_kit::test]
+fn pass4_r6_a_turn_that_cannot_be_recorded_is_not_sent(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = tmp.path().join("profile");
+    let creds: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let (_win, _view, ctrl) =
+        mount_workbench_with_credentials(cx, &profile, Vec::new(), Arc::clone(&creds));
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "r6-token",
+        LocalProviderMode::FixedReply("Saved.".into()),
+    );
+    let key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "R6 Server",
+                server.base_url(),
+                Some("r6-token".into()),
+                cx,
+            )
+            .expect("connect");
+            ctrl.create_project("R6 Proj", cx).expect("project");
+            ctrl.create_thread(Some("R6".into()), cx).expect("thread")
+        })
+    });
+    // The record file cannot be replaced: a folder stands where it goes.
+    let record = profile.join("connections.json");
+    let _ = std::fs::remove_file(&record);
+    std::fs::create_dir_all(record.join("occupied")).expect("block the record");
+
+    let refused = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.send_prompt_async(key.clone(), Some("Keep this safe".into()), cx)
+        })
+    });
+
+    assert!(refused.is_err(), "an unrecorded turn is not sent");
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        let notice = ctrl.last_error.clone().unwrap_or_default();
+        assert!(
+            notice.contains("not sent") && notice.contains("writable"),
+            "the notice says what happened and what to fix: {notice}"
+        );
+        assert_eq!(ctrl.connections.pending_send(&key), None);
+    });
+    assert!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages
+            .is_empty(),
+        "the owner never received it"
+    );
+
+    std::fs::remove_dir_all(&record).expect("unblock the record");
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.send_prompt_async(key.clone(), Some("Keep this safe".into()), cx)
+        })
+    })
+    .expect("a recorded turn sends");
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl, &key, cx) == Some(RunPhase::Completed))
+    });
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages,
+        vec!["Keep this safe".to_string()]
+    );
+    server.shutdown();
+}

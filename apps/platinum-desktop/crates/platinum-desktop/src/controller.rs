@@ -10,7 +10,7 @@ use platinum_core::appearance::{
     ThemeImportOutcome,
 };
 use platinum_core::connections::{
-    ActiveRunAttachment, SavedEnvironmentDescriptor, TurnAdmission, UnresolvedAdmission,
+    ActiveRunAttachment, AdmissionRefused, SavedEnvironmentDescriptor, TurnAdmission,
     WorkspaceConnectionsStore,
 };
 use platinum_core::drafts::{
@@ -472,7 +472,8 @@ impl DesktopController {
                 ),
                 _ => (None, None),
             };
-            self.connections
+            let saved = self
+                .connections
                 .upsert_environment(SavedEnvironmentDescriptor {
                     environment_id: env.environment_id.clone(),
                     label: env.label.clone(),
@@ -482,15 +483,27 @@ impl DesktopController {
                     tenant,
                     principal_id,
                 });
+            self.report_unsaved("it will not reconnect on the next launch", saved);
         }
     }
 
     fn persist_active_selection(&mut self) {
-        self.connections.set_active_selection(
+        let saved = self.connections.set_active_selection(
             self.active_environment.clone(),
             self.active_project.clone(),
             self.active_thread.clone(),
         );
+        self.report_unsaved("the next launch may open another thread", saved);
+    }
+
+    /// Tell the user a workspace record was not saved, and what that costs them.
+    fn report_unsaved(&mut self, consequence: &str, saved: std::io::Result<()>) {
+        if let Err(err) = saved {
+            self.last_error = Some(format!(
+                "Platinum could not save its workspace record ({err}), so {consequence}. \
+                 Make sure the profile folder is writable and the disk has space."
+            ));
+        }
     }
 
     /// Directly select a model by ID from the composer picker (`PTD-011`, `P4-AT-20`).
@@ -1732,13 +1745,22 @@ impl DesktopController {
         Ok(admission)
     }
 
-    /// The thread's admitted turn now has a known outcome: drop its record, and with it
-    /// the refusal notice it caused, which no longer holds.
+    /// The thread's admitted turn was refused: drop its record (see [`Self::pending_send_resolved`]).
     fn resolve_pending_send(&mut self, target: &ScopedThreadKey) {
-        self.connections.clear_pending_send(target);
-        if self.last_error.as_deref() == Some(UnresolvedAdmission::MESSAGE) {
+        let saved = self.connections.clear_pending_send(target);
+        self.pending_send_resolved(
+            saved,
+            "a relaunch may offer to retry the last message, which is safe",
+        );
+    }
+
+    /// The thread's admitted turn now has a known outcome, so the refusal notice it caused
+    /// no longer holds. `saved` is whether its record's removal reached the disk.
+    fn pending_send_resolved(&mut self, saved: std::io::Result<()>, consequence: &str) {
+        if self.last_error.as_deref() == Some(AdmissionRefused::UNRESOLVED_MESSAGE) {
             self.last_error = None;
         }
+        self.report_unsaved(consequence, saved);
     }
 
     /// Show why a send was refused and hand the refusal back to the caller.
@@ -1848,11 +1870,14 @@ impl DesktopController {
                 thread_revision,
                 sent_text,
             } => {
-                self.resolve_pending_send(&target);
-                self.connections.record_active_run(ActiveRunAttachment {
+                let saved = self.connections.admit_active_run(ActiveRunAttachment {
                     thread_key: target.clone(),
                     run_id: run_id.clone(),
                 });
+                self.pending_send_resolved(
+                    saved,
+                    "this reply will not reattach if Platinum relaunches before it ends",
+                );
                 let _ = self.drafts.take_for_send(&target, &sent_text);
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     if !thread
@@ -1892,7 +1917,8 @@ impl DesktopController {
                 let projector = *projector;
                 let is_terminal = projector.phase().is_settled();
                 if is_terminal {
-                    self.connections.clear_active_run(&target);
+                    let saved = self.connections.clear_active_run(&target);
+                    self.report_unsaved("a relaunch replays this finished reply once more", saved);
                 }
                 if let Some(detail) = authoritative_detail {
                     let mut updated = (*detail).into_domain_thread(target.environment_id.clone());

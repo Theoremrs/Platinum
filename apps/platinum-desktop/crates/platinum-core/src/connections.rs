@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -65,26 +66,37 @@ pub struct TurnAdmission {
     pub upload_ids: Vec<String>,
 }
 
-/// A thread already has an admitted turn whose outcome is not yet known. It names that
-/// turn by its idempotency key; the record itself stays on file, untouched.
+/// Why a turn was not admitted. Either way it is not sent and nothing new is on file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnresolvedAdmission {
-    pub idempotency_key: String,
+pub enum AdmissionRefused {
+    /// The thread already has an admitted turn whose outcome is not yet known. It names
+    /// that turn by its idempotency key; the record itself stays on file, untouched.
+    Unresolved { idempotency_key: String },
+    /// The record could not be saved. Sent without one, a relaunch could not replay the
+    /// turn under the same key, so its owner might run it twice.
+    NotSaved { reason: String },
 }
 
-impl UnresolvedAdmission {
-    /// What the user is told when a turn is refused for this reason.
-    pub const MESSAGE: &'static str =
+impl AdmissionRefused {
+    /// What the user is told when a turn is refused as [`Self::Unresolved`].
+    pub const UNRESOLVED_MESSAGE: &'static str =
         "The last message's outcome is not known yet. Retry or resolve it before sending another.";
 }
 
-impl std::fmt::Display for UnresolvedAdmission {
+impl std::fmt::Display for AdmissionRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(Self::MESSAGE)
+        match self {
+            Self::Unresolved { .. } => f.write_str(Self::UNRESOLVED_MESSAGE),
+            Self::NotSaved { reason } => write!(
+                f,
+                "This message was not sent: Platinum could not save its record ({reason}). \
+                 Make sure the profile folder is writable and the disk has space, then send again."
+            ),
+        }
     }
 }
 
-impl std::error::Error for UnresolvedAdmission {}
+impl std::error::Error for AdmissionRefused {}
 
 /// Durable record of a run still in flight on a thread, so a relaunch reattaches to it
 /// (`P4-AT-25`). It holds no cursor: the run's text and parts so far exist only in its
@@ -169,19 +181,19 @@ impl WorkspaceConnectionsStore {
         &self.state
     }
 
-    pub fn upsert_environment(&mut self, desc: SavedEnvironmentDescriptor) {
+    pub fn upsert_environment(&mut self, desc: SavedEnvironmentDescriptor) -> io::Result<()> {
         self.state
             .environments
             .insert(desc.environment_id.clone(), desc);
-        self.flush();
+        self.flush()
     }
 
-    pub fn remove_environment(&mut self, env_id: &EnvironmentId) {
+    pub fn remove_environment(&mut self, env_id: &EnvironmentId) -> io::Result<()> {
         self.state.environments.remove(env_id);
         if self.state.active_environment.as_ref() == Some(env_id) {
             self.state.active_environment = None;
         }
-        self.flush();
+        self.flush()
     }
 
     pub fn set_active_selection(
@@ -189,39 +201,56 @@ impl WorkspaceConnectionsStore {
         env_id: Option<EnvironmentId>,
         project_id: Option<ProjectId>,
         thread_key: Option<ScopedThreadKey>,
-    ) {
+    ) -> io::Result<()> {
         self.state.active_environment = env_id;
         self.state.active_project = project_id;
         self.state.active_thread = thread_key;
-        self.flush();
+        self.flush()
     }
 
     /// Record a turn before it is sent. A thread holds one unresolved admission at a time:
     /// while one is on file a new turn is refused and the existing record is untouched.
+    /// A record that cannot be saved is withdrawn, and the turn refused.
     pub fn record_pending_send(
         &mut self,
         admission: TurnAdmission,
-    ) -> Result<(), UnresolvedAdmission> {
+    ) -> Result<(), AdmissionRefused> {
         let key = scoped_thread_storage_key(&admission.thread_key);
         if let Some(unresolved) = self.state.pending_sends.get(&key) {
-            return Err(UnresolvedAdmission {
+            return Err(AdmissionRefused::Unresolved {
                 idempotency_key: unresolved.idempotency_key.clone(),
             });
         }
-        self.state.pending_sends.insert(key, admission);
-        self.flush();
-        Ok(())
+        self.state.pending_sends.insert(key.clone(), admission);
+        self.flush().map_err(|err| {
+            self.state.pending_sends.remove(&key);
+            AdmissionRefused::NotSaved {
+                reason: err.to_string(),
+            }
+        })
     }
 
-    pub fn clear_pending_send(&mut self, thread_key: &ScopedThreadKey) {
-        if self
+    pub fn clear_pending_send(&mut self, thread_key: &ScopedThreadKey) -> io::Result<()> {
+        match self
             .state
             .pending_sends
             .remove(&scoped_thread_storage_key(thread_key))
-            .is_some()
         {
-            self.flush();
+            Some(_) => self.flush(),
+            None => Ok(()),
         }
+    }
+
+    /// The owner admitted the thread's pending turn as `attachment`'s run: drop the turn's
+    /// record and attach the run in one save, so no moment on disk holds neither.
+    ///
+    /// When the save fails the run is still attached for this session, since the owner
+    /// is running it; the error tells the caller it will not reattach after a relaunch.
+    pub fn admit_active_run(&mut self, attachment: ActiveRunAttachment) -> io::Result<()> {
+        let key = scoped_thread_storage_key(&attachment.thread_key);
+        self.state.pending_sends.remove(&key);
+        self.state.active_runs.insert(key, attachment);
+        self.flush()
     }
 
     pub fn pending_send(&self, thread_key: &ScopedThreadKey) -> Option<&TurnAdmission> {
@@ -230,12 +259,12 @@ impl WorkspaceConnectionsStore {
             .get(&scoped_thread_storage_key(thread_key))
     }
 
-    pub fn record_active_run(&mut self, attachment: ActiveRunAttachment) {
+    pub fn record_active_run(&mut self, attachment: ActiveRunAttachment) -> io::Result<()> {
         self.state.active_runs.insert(
             scoped_thread_storage_key(&attachment.thread_key),
             attachment,
         );
-        self.flush();
+        self.flush()
     }
 
     pub fn active_run(&self, thread_key: &ScopedThreadKey) -> Option<&ActiveRunAttachment> {
@@ -244,23 +273,24 @@ impl WorkspaceConnectionsStore {
             .get(&scoped_thread_storage_key(thread_key))
     }
 
-    pub fn clear_active_run(&mut self, thread_key: &ScopedThreadKey) {
-        if self
+    pub fn clear_active_run(&mut self, thread_key: &ScopedThreadKey) -> io::Result<()> {
+        match self
             .state
             .active_runs
             .remove(&scoped_thread_storage_key(thread_key))
-            .is_some()
         {
-            self.flush();
+            Some(_) => self.flush(),
+            None => Ok(()),
         }
     }
 
-    pub fn flush(&self) {
-        if let Some(path) = &self.storage_path
-            && let Ok(bytes) = serde_json::to_vec_pretty(&self.state)
-        {
-            let _ = atomic_write(path, &bytes);
-        }
+    /// Save the whole state. An in-memory store has nothing to save.
+    pub fn flush(&self) -> io::Result<()> {
+        let Some(path) = &self.storage_path else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(&self.state).map_err(io::Error::other)?;
+        atomic_write(path, &bytes)
     }
 }
 
@@ -279,27 +309,33 @@ mod tests {
         let thread_key = ScopedThreadKey::new(env_id.clone(), ThreadId::new("thr-1"));
 
         let mut store = WorkspaceConnectionsStore::open(&path);
-        store.upsert_environment(SavedEnvironmentDescriptor {
-            environment_id: env_id.clone(),
-            label: "Local Mac".into(),
-            base_url: "http://127.0.0.1:4100".into(),
-            selected_account: AccountId::new("travis"),
-            selected_model: ModelId::new("claude-sonnet-4"),
-            tenant: Some("tenant-1".into()),
-            principal_id: Some("travis".into()),
-        });
-        store.set_active_selection(
-            Some(env_id),
-            Some(ProjectId::new("proj-1")),
-            Some(thread_key.clone()),
-        );
+        store
+            .upsert_environment(SavedEnvironmentDescriptor {
+                environment_id: env_id.clone(),
+                label: "Local Mac".into(),
+                base_url: "http://127.0.0.1:4100".into(),
+                selected_account: AccountId::new("travis"),
+                selected_model: ModelId::new("claude-sonnet-4"),
+                tenant: Some("tenant-1".into()),
+                principal_id: Some("travis".into()),
+            })
+            .expect("saved");
+        store
+            .set_active_selection(
+                Some(env_id),
+                Some(ProjectId::new("proj-1")),
+                Some(thread_key.clone()),
+            )
+            .expect("saved");
         store
             .record_pending_send(admission(&thread_key, "idem-uncertain-1"))
             .expect("first admission");
-        store.record_active_run(ActiveRunAttachment {
-            thread_key: thread_key.clone(),
-            run_id: RunId::new("run-live-1"),
-        });
+        store
+            .record_active_run(ActiveRunAttachment {
+                thread_key: thread_key.clone(),
+                run_id: RunId::new("run-live-1"),
+            })
+            .expect("saved");
 
         let raw = fs::read_to_string(&path).expect("read json");
         assert!(
@@ -379,7 +415,12 @@ mod tests {
         let refused = store
             .record_pending_send(admission(&thread_key, "idem-2"))
             .expect_err("an unresolved admission blocks the next");
-        assert_eq!(refused.idempotency_key, "idem-1");
+        assert_eq!(
+            refused,
+            AdmissionRefused::Unresolved {
+                idempotency_key: "idem-1".into()
+            }
+        );
         assert_eq!(
             store.pending_send(&thread_key),
             Some(&first),
@@ -389,9 +430,84 @@ mod tests {
             .record_pending_send(admission(&other, "idem-3"))
             .expect("another thread is independent");
 
-        store.clear_pending_send(&thread_key);
+        store.clear_pending_send(&thread_key).expect("saved");
         store
             .record_pending_send(admission(&thread_key, "idem-2"))
             .expect("admits once resolved");
+    }
+
+    /// A store whose file cannot be written: its folder is an ordinary file.
+    fn unwritable_store(dir: &Path) -> WorkspaceConnectionsStore {
+        let not_a_folder = dir.join("profile");
+        fs::write(&not_a_folder, b"not a folder").expect("blocker");
+        WorkspaceConnectionsStore::open(not_a_folder.join("connections.json"))
+    }
+
+    #[test]
+    fn a_turn_whose_record_cannot_be_saved_is_refused_and_leaves_no_record() {
+        let dir = tempdir().expect("tempdir");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let mut store = unwritable_store(dir.path());
+
+        let refused = store.record_pending_send(admission(&thread_key, "idem-1"));
+
+        assert!(
+            refused.is_err(),
+            "a turn whose record is not on disk could not be replayed after a relaunch"
+        );
+        assert_eq!(
+            store.pending_send(&thread_key),
+            None,
+            "a refused turn leaves nothing that would block the next attempt"
+        );
+    }
+
+    #[test]
+    fn an_admitted_turn_becomes_the_threads_active_run_in_one_saved_step() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let mut store = WorkspaceConnectionsStore::open(&path);
+        store
+            .record_pending_send(admission(&thread_key, "idem-1"))
+            .expect("admit");
+
+        store
+            .admit_active_run(ActiveRunAttachment {
+                thread_key: thread_key.clone(),
+                run_id: RunId::new("run-1"),
+            })
+            .expect("saved");
+
+        let reopened = WorkspaceConnectionsStore::open(&path);
+        assert_eq!(reopened.pending_send(&thread_key), None);
+        assert_eq!(
+            reopened
+                .active_run(&thread_key)
+                .map(|run| run.run_id.as_str()),
+            Some("run-1")
+        );
+    }
+
+    #[test]
+    fn an_admitted_run_that_cannot_be_saved_is_still_followed_and_reported() {
+        let dir = tempdir().expect("tempdir");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let mut store = unwritable_store(dir.path());
+
+        let unsaved = store.admit_active_run(ActiveRunAttachment {
+            thread_key: thread_key.clone(),
+            run_id: RunId::new("run-1"),
+        });
+
+        assert!(
+            unsaved.is_err(),
+            "the caller learns the run will not reattach after a relaunch"
+        );
+        assert_eq!(
+            store.active_run(&thread_key).map(|run| run.run_id.as_str()),
+            Some("run-1"),
+            "the owner admitted the run, so this session still follows it"
+        );
     }
 }
