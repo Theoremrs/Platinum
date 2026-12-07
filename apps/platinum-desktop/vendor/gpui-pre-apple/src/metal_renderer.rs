@@ -2,7 +2,7 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, PaintedPath,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, PaintedPath, Point,
     PrimitiveBatch, ScaledPixels, Scene, Size, SurfaceAlpha, SurfaceRowOrder, quad_depth,
     quad_depth_scale, size,
 };
@@ -1225,6 +1225,9 @@ impl MetalRenderer {
                 DevicePixels::from(width as i32),
                 DevicePixels::from(height as i32),
             );
+            // THEOREM PATCH: a content region outside the buffer fails the
+            // frame, as an unsupported format does; it is never clamped.
+            surface_content(surface)?;
 
             // THEOREM PATCH: the size is passed in, since a buffer with one
             // plane reports no plane sizes.
@@ -1457,6 +1460,29 @@ struct InstanceBindings {
     native_views: InstanceBinding,
 }
 
+/// THEOREM PATCH: the region of a surface's buffer that holds its frame: the
+/// producer's content region, or the whole buffer, refused when it does not
+/// lie inside the buffer or is empty.
+fn surface_content(surface: &PaintSurface) -> Result<Bounds<DevicePixels>> {
+    let width = CVPixelBufferGetWidth(&surface.image_buffer);
+    let height = CVPixelBufferGetHeight(&surface.image_buffer);
+    let Some(content) = surface.metadata.content else {
+        return Ok(Bounds {
+            origin: Point::default(),
+            size: size(DevicePixels(width as i32), DevicePixels(height as i32)),
+        });
+    };
+    let fits = |origin: DevicePixels, extent: DevicePixels, limit: usize| {
+        origin.0 >= 0 && extent.0 > 0 && i64::from(origin.0) + i64::from(extent.0) <= limit as i64
+    };
+    anyhow::ensure!(
+        fits(content.origin.x, content.size.width, width)
+            && fits(content.origin.y, content.size.height, height),
+        "surface content {content:?} is empty or lies outside its {width}x{height} buffer"
+    );
+    Ok(content)
+}
+
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
     let mut path_paints = Vec::with_capacity(scene.paths.len());
     let mut path_curves = Vec::new();
@@ -1479,6 +1505,8 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             corner_radii: surface.corner_radii,
             row_order: surface.metadata.row_order,
             alpha: surface.metadata.alpha,
+            // An invalid region is refused when the surface is drawn.
+            content: surface_content(surface).unwrap_or_default(),
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             SurfaceBounds {
@@ -1487,6 +1515,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 corner_radii: Corners::default(),
                 row_order: SurfaceRowOrder::default(),
                 alpha: SurfaceAlpha::default(),
+                content: Bounds::default(),
             }
         }))?,
     })
@@ -1684,6 +1713,8 @@ pub struct SurfaceBounds {
     pub corner_radii: Corners<ScaledPixels>,
     pub row_order: SurfaceRowOrder,
     pub alpha: SurfaceAlpha,
+    /// The region of the buffer to sample, in pixels.
+    pub content: Bounds<DevicePixels>,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1722,7 +1753,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Point, Quad, SurfaceMetadata};
+    use gpui::{Quad, SurfaceMetadata};
     use objc2_core_foundation::{CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
@@ -1854,6 +1885,7 @@ mod tests {
 
     const RED: [u8; 4] = [0, 0, 255, 255];
     const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
 
     /// An IOSurface-backed buffer of `format`, without contents.
     fn io_surface_buffer(width: usize, height: usize, format: u32) -> CFRetained<CVPixelBuffer> {
@@ -1961,7 +1993,11 @@ mod tests {
     }
 
     fn metadata(row_order: SurfaceRowOrder, alpha: SurfaceAlpha) -> SurfaceMetadata {
-        SurfaceMetadata { row_order, alpha }
+        SurfaceMetadata {
+            row_order,
+            alpha,
+            content: None,
+        }
     }
 
     #[test]
@@ -2123,6 +2159,63 @@ mod tests {
         assert_near(rgb(&image, 0, 0), [255, 255, 255], "rounded corner");
         assert_near(rgb(&image, 15, 0), [255, 0, 0], "square corner");
         assert_near(rgb(&image, 8, 8), [255, 0, 0], "middle");
+    }
+
+    #[test]
+    fn render_bgra_surface_samples_only_its_content() {
+        // A 32x24 buffer whose top-left 16x16 holds the frame: red rows
+        // first in memory, then green. Everything else is stale blue.
+        let render = |content: Bounds<DevicePixels>, row_order| {
+            let image_buffer = bgra_buffer(32, 24, |x, y| match (x < 16, y) {
+                (true, 0..8) => RED,
+                (true, 8..16) => GREEN,
+                _ => BLUE,
+            });
+            let bounds = square(0.0, 16.0);
+            let mut surface = paint_surface(
+                image_buffer,
+                bounds,
+                bounds,
+                metadata(row_order, SurfaceAlpha::Opaque),
+            );
+            surface.metadata.content = Some(content);
+            render_over_white(16, vec![surface])
+        };
+        let region = |x, y, side| Bounds {
+            origin: Point::new(DevicePixels(x), DevicePixels(y)),
+            size: size(DevicePixels(side), DevicePixels(side)),
+        };
+        let frame = region(0, 0, 16);
+        let top_down = render(frame, SurfaceRowOrder::TopDown).unwrap();
+        for (x, y, expected, at) in [
+            (1, 1, [255, 0, 0], "top-left"),
+            (14, 6, [255, 0, 0], "top-right"),
+            (1, 9, [0, 255, 0], "bottom-left"),
+            (14, 14, [0, 255, 0], "bottom-right"),
+        ] {
+            assert_near(rgb(&top_down, x, y), expected, at);
+        }
+        // Row order applies within the region: its last row is drawn first.
+        let bottom_up = render(frame, SurfaceRowOrder::BottomUp).unwrap();
+        assert_near(rgb(&bottom_up, 8, 2), [0, 255, 0], "bottom-up, top");
+        assert_near(rgb(&bottom_up, 8, 13), [255, 0, 0], "bottom-up, bottom");
+        // The region's origin selects where the frame is.
+        let elsewhere = render(region(16, 8, 16), SurfaceRowOrder::TopDown).unwrap();
+        assert_near(rgb(&elsewhere, 8, 8), [0, 0, 255], "offset region");
+        // A region outside the buffer, or empty, is refused, not clamped.
+        for outside in [
+            region(17, 0, 16),
+            region(0, 9, 16),
+            region(-1, 0, 16),
+            region(0, -1, 16),
+            region(0, 0, 0),
+        ] {
+            let error = render(outside, SurfaceRowOrder::TopDown).unwrap_err();
+            assert!(
+                error.to_string().contains("outside its 32x24 buffer"),
+                "{outside:?}: {error}"
+            );
+        }
     }
 
     #[test]

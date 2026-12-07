@@ -973,6 +973,14 @@ vertex SurfaceVertexOutput surface_vertex(
   if (surface.row_order == SurfaceRowOrder_BottomUp) {
     texture_position.y = 1.0 - texture_position.y;
   }
+  // THEOREM PATCH: only the producer's content region of the buffer is
+  // sampled; the row order above applies within it.
+  float2 content_origin =
+      float2(surface.content.origin.x, surface.content.origin.y);
+  float2 content_size =
+      float2(surface.content.size.width, surface.content.size.height);
+  texture_position = (content_origin + texture_position * content_size) /
+                     float2(texture_size->width, texture_size->height);
   return SurfaceVertexOutput{
       device_position,
       texture_position,

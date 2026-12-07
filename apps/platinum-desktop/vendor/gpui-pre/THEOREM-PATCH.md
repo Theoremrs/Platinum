@@ -18,8 +18,11 @@ The changes:
   - `PaintSurface::corner_radii`, `PaintSurface::metadata` and
     `PaintSurface::release`;
   - `SurfaceRowOrder` (`TopDown`, `BottomUp`) and `SurfaceAlpha` (`Opaque`,
-    `Premultiplied`, `Straight`), both `#[repr(C)]`, in `SurfaceMetadata`.
-    Nothing is inferred from the buffer: the default is top-down and opaque.
+    `Premultiplied`, `Straight`), both `#[repr(C)]`, and the content region
+    (`Option<Bounds<DevicePixels>>`, the frame's rectangle within its buffer
+    in memory coordinates; `None` is the whole buffer), in
+    `SurfaceMetadata`. Nothing is inferred from the buffer: the default is
+    the whole buffer, top-down and opaque.
   - `SurfaceRelease`, an `Arc<dyn Any + Send + Sync>` the scene holds and the
     renderer holds until the command buffer that read the buffer completes.
     Dropping the last clone is the producer's release signal.

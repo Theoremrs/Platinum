@@ -19,6 +19,10 @@ The changes:
   - `surface_vertex` flips the texture rows only when the surface says
     `SurfaceRowOrder_BottomUp`, and passes the surface's bounds, corner radii
     and alpha mode on.
+  - `surface_vertex` samples only the surface's content region (its pixel
+    rectangle within the buffer, from the metadata, or the whole buffer),
+    using the per-surface texture size; the row order applies within the
+    region. A producer may paint a frame into part of a larger buffer.
   - `surface_coverage` measures the bounds and radii with `quad_sdf`; both
     surface fragments scale their alpha by it, so a surface is clipped by its
     content mask and its own rounded corners.
@@ -35,8 +39,11 @@ The changes:
     the renderer.
   - `plane_texture` takes the texture size, since a one-plane buffer reports
     no plane sizes;
-  - `SurfaceBounds` carries `corner_radii`, `row_order` and `alpha`, filled
-    from the surface;
+  - `SurfaceBounds` carries `corner_radii`, `row_order`, `alpha` and
+    `content`, filled from the surface;
+  - `surface_content` decides a surface's content region in one place: the
+    producer's region, or the whole buffer. An empty region, or one outside
+    the buffer, fails the frame when it is drawn; it is never clamped;
   - each surface's `release` value is collected with the frame's
     `CVMetalTexture`s and dropped in the command buffer's completion handler,
     so a producer learns its buffer is free only after the GPU's last read.
@@ -46,6 +53,7 @@ The changes:
     `render_ycbcr_surface_clipped_by_its_corners`,
     `render_bgra_surface_alpha_as_the_producer_says`,
     `render_bgra_surface_clipped_by_its_mask_and_corners`,
+    `render_bgra_surface_samples_only_its_content`,
     `render_bgra_surface_at_one_and_two_device_pixels_per_pixel`,
     `render_refuses_an_unsupported_surface_format` and
     `surface_release_waits_for_the_gpu_to_finish_the_frame`. Upstream's

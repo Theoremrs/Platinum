@@ -5,9 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1215,6 +1215,12 @@ pub struct SurfaceMetadata {
     pub row_order: SurfaceRowOrder,
     /// What the buffer's alpha channel means.
     pub alpha: SurfaceAlpha,
+    /// The region of the buffer holding the frame, in the buffer's memory
+    /// coordinates (row zero first in memory), or `None` for the whole
+    /// buffer. A producer may paint a frame into part of a larger buffer;
+    /// only this region is drawn, and a region outside the buffer is
+    /// refused by the renderer.
+    pub content: Option<Bounds<DevicePixels>>,
 }
 
 /// THEOREM PATCH: a value a surface's producer hands over with its buffer.
