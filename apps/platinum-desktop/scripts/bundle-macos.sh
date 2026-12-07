@@ -13,6 +13,7 @@ set -euo pipefail
 #       [--profile release|debug] [--notarize --notary-profile <keychain-profile>]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENTITLEMENTS="${SCRIPT_DIR}/platinum.entitlements"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROFILE="release"
 SIGN_MODE=""
@@ -169,6 +170,21 @@ EOF
 
 plutil -lint "${CONTENTS_DIR}/Info.plist"
 
+# The microphone needs this entitlement under Hardened Runtime; the Info.plist purpose
+# string only explains the request to the user.
+verify_entitlements() {
+  local signed granted
+  signed="$(mktemp -t platinum-entitlements)"
+  codesign -d --entitlements - --xml "${APP_DIR}" > "${signed}" 2>/dev/null
+  granted="$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "${signed}" 2>/dev/null || true)"
+  rm -f "${signed}"
+  if [[ "${granted}" != "true" ]]; then
+    echo "[bundle-macos] ERROR: signed app lacks com.apple.security.device.audio-input (microphone under Hardened Runtime)." >&2
+    exit 1
+  fi
+  echo "[bundle-macos] Entitlements verified: com.apple.security.device.audio-input"
+}
+
 echo "[bundle-macos] Auditing dynamic libraries (must stay browser-free)..."
 OTOOL_OUT="$(otool -L "${MACOS_DIR}/platinum-desktop")"
 if printf '%s\n' "${OTOOL_OUT}" | grep -Eiq 'servo|gstreamer|ladybird|webkit|chromium'; then
@@ -180,13 +196,16 @@ printf '%s\n' "${OTOOL_OUT}" | head -n 25
 
 if [[ "${SIGN_MODE}" == "dev-adhoc" ]]; then
   echo "[bundle-macos] Signing ad-hoc development bundle (fatal on error)..."
-  codesign --force --deep --sign - "${APP_DIR}"
+  codesign --force --deep --entitlements "${ENTITLEMENTS}" --sign - "${APP_DIR}"
   codesign --verify --deep --strict "${APP_DIR}"
+  verify_entitlements
   echo "[bundle-macos] WARNING: Ad-hoc development bundle only — NOT Developer ID signed, NOT notarized, and does NOT satisfy P4-AT-24 distribution gate."
 else
   echo "[bundle-macos] Signing distribution bundle with Hardened Runtime + timestamp..."
-  codesign --force --deep --options runtime --timestamp --sign "${DEVELOPER_ID}" "${APP_DIR}"
+  codesign --force --deep --options runtime --timestamp --entitlements "${ENTITLEMENTS}" \
+    --sign "${DEVELOPER_ID}" "${APP_DIR}"
   codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+  verify_entitlements
   if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
     ZIP_PATH="${WORKSPACE_DIR}/target/bundle/Platinum-notarize.zip"
     rm -f "${ZIP_PATH}"
