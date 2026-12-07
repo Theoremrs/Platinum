@@ -132,6 +132,10 @@ pub struct LocalServerFaults {
     pub drop_send_response_after_admit: bool,
     /// Fail `GET /api/chat/v1/models` with 503, as when the owner's model directory is down.
     pub models_unavailable: bool,
+    /// Record each decision with a `CHAT.APPROVAL.DECIDED` event that carries no `part`, as
+    /// an owner that does not project the decided part, so the client acknowledges the
+    /// request from its own choice.
+    pub decided_event_omits_part: bool,
 }
 
 /// Authoritative owner record of an admitted decision (`P4-AT-01..04`).
@@ -2249,7 +2253,7 @@ fn record_decision(
     inner: &mut ServerInner,
     run_id: &str,
     idem: &str,
-    payload: Value,
+    mut payload: Value,
     record_kind: &'static str,
     value: String,
 ) -> Value {
@@ -2257,6 +2261,11 @@ fn record_decision(
         .as_str()
         .unwrap_or_default()
         .to_string();
+    if inner.faults.decided_event_omits_part
+        && let Some(fields) = payload.as_object_mut()
+    {
+        fields.remove("part");
+    }
     let seq = inner
         .append_event(
             run_id,
