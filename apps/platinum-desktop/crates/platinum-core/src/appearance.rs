@@ -576,6 +576,41 @@ fn accessible_on_color(bg_hex: &str) -> String {
 /// Resolve an [`AppearanceConfig`] into one complete, non-collapsing [`ResolvedPalette`].
 ///
 /// Used identically by both the live GPUI Kit theme bridge and Settings theme preview thumbnails (`P4-AT-12`).
+/// Builtin themes that are one design in a light and a dark variant.
+const PAIRED_PRESETS: [(&str, &str); 2] = [
+    ("Platinum Slate", "Platinum Paper"),
+    ("Tokyo Dusk", "Paper Warm"),
+];
+const DEFAULT_DARK_PRESET: &str = "Asciinema";
+const DEFAULT_LIGHT_PRESET: &str = "GitHub Sharp";
+
+/// The builtin theme to show for `name` on one side (dark or light): the named theme when it
+/// is already that side, otherwise its paired variant, otherwise that side's default.
+pub fn builtin_preset_for_side(name: &str, is_dark: bool) -> &'static str {
+    let presets = builtin_theme_presets();
+    if let Some(named) = presets.iter().find(|p| p.id.eq_ignore_ascii_case(name))
+        && named.palette.is_dark == is_dark
+    {
+        return named.id;
+    }
+    PAIRED_PRESETS
+        .iter()
+        .find_map(|&(dark, light)| {
+            if is_dark && light.eq_ignore_ascii_case(name) {
+                Some(dark)
+            } else if !is_dark && dark.eq_ignore_ascii_case(name) {
+                Some(light)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(if is_dark {
+            DEFAULT_DARK_PRESET
+        } else {
+            DEFAULT_LIGHT_PRESET
+        })
+}
+
 pub fn resolve_palette(config: &AppearanceConfig, system_is_dark: bool) -> ResolvedPalette {
     let is_dark = match config.mode {
         AppearanceMode::Dark => true,
@@ -583,29 +618,12 @@ pub fn resolve_palette(config: &AppearanceConfig, system_is_dark: bool) -> Resol
         AppearanceMode::System => system_is_dark,
     };
 
-    let presets = builtin_theme_presets();
-    let mut base = presets
-        .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(&config.theme_name))
-        .map(|p| p.palette.clone())
-        .unwrap_or_else(|| {
-            if is_dark {
-                presets
-                    .iter()
-                    .find(|p| p.id == "Asciinema")
-                    .expect("Asciinema preset")
-                    .palette
-                    .clone()
-            } else {
-                presets
-                    .iter()
-                    .find(|p| p.id == "GitHub Sharp")
-                    .expect("GitHub Sharp preset")
-                    .palette
-                    .clone()
-            }
-        });
-    base.is_dark = is_dark;
+    let shown = builtin_preset_for_side(&config.theme_name, is_dark);
+    let mut base = builtin_theme_presets()
+        .into_iter()
+        .find(|p| p.id == shown)
+        .expect("builtin_preset_for_side names a builtin preset")
+        .palette;
 
     let mut ov = config.semantic_overrides.clone();
     ov.migrate_legacy_v1();
@@ -1170,6 +1188,77 @@ mod tests {
             c.composer_inset_x_px < s.composer_inset_x_px
                 && s.composer_inset_x_px < f.composer_inset_x_px
         );
+    }
+
+    /// Each builtin theme belongs to one side. A side asks for the named theme when it is
+    /// already that side, otherwise its paired theme, otherwise that side's default.
+    #[test]
+    fn a_side_shows_the_named_theme_its_pair_or_the_side_default() {
+        for (name, is_dark, expected) in [
+            ("Platinum Slate", true, "Platinum Slate"),
+            ("Platinum Slate", false, "Platinum Paper"),
+            ("Platinum Paper", false, "Platinum Paper"),
+            ("Platinum Paper", true, "Platinum Slate"),
+            ("Tokyo Dusk", true, "Tokyo Dusk"),
+            ("Tokyo Dusk", false, "Paper Warm"),
+            ("Paper Warm", true, "Tokyo Dusk"),
+            ("Asciinema", true, "Asciinema"),
+            ("Asciinema", false, "GitHub Sharp"),
+            ("GitHub Sharp", false, "GitHub Sharp"),
+            ("GitHub Sharp", true, "Asciinema"),
+            ("My Imported Theme", false, "GitHub Sharp"),
+            ("My Imported Theme", true, "Asciinema"),
+        ] {
+            assert_eq!(
+                builtin_preset_for_side(name, is_dark),
+                expected,
+                "{name} on the {} side",
+                if is_dark { "dark" } else { "light" }
+            );
+        }
+        // Whatever is named, the theme shown is on the side asked for.
+        let presets = builtin_theme_presets();
+        for name in presets.iter().map(|p| p.id).chain(["My Imported Theme"]) {
+            for is_dark in [true, false] {
+                let shown = builtin_preset_for_side(name, is_dark);
+                let side = presets.iter().find(|p| p.id == shown).expect("builtin");
+                assert_eq!(side.palette.is_dark, is_dark, "{name} -> {shown}");
+            }
+        }
+    }
+
+    /// Match System resolves the system side first, then shows the named theme for that side:
+    /// a dark theme never paints a light system with dark colours labelled light.
+    #[test]
+    fn match_system_shows_the_named_themes_counterpart_for_the_system_side() {
+        let presets = builtin_theme_presets();
+        let preset = |id: &str| {
+            presets
+                .iter()
+                .find(|p| p.id == id)
+                .expect("builtin preset")
+                .palette
+                .clone()
+        };
+        for (name, system_is_dark, expected) in [
+            ("Platinum Slate", false, "Platinum Paper"),
+            ("Platinum Slate", true, "Platinum Slate"),
+            ("Platinum Paper", true, "Platinum Slate"),
+            ("Asciinema", false, "GitHub Sharp"),
+        ] {
+            let config = AppearanceConfig {
+                mode: AppearanceMode::System,
+                theme_name: name.to_string(),
+                semantic_overrides: SemanticTokenOverrides::default(),
+                ..AppearanceConfig::default()
+            };
+            assert_eq!(
+                config.resolved_palette(system_is_dark),
+                preset(expected),
+                "{name} under a {} system",
+                if system_is_dark { "dark" } else { "light" }
+            );
+        }
     }
 
     /// Static token relationships only: rest-state text on each surface token. Rendered

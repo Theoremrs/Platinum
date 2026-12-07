@@ -2654,7 +2654,8 @@ fn button_hover_and_pressed_colours_come_from_the_platinum_theme(cx: &mut TestAp
                 ctrl.apply_theme_preset(&preset, false, Some(window), cx)
                     .expect("apply preset");
             });
-            let palette = resolve_theme_palette(ctrl.read(cx).appearance.active(), Some(window));
+            let palette =
+                resolve_theme_palette(ctrl.read(cx).appearance.active(), Some(window), cx);
             let hex = |value: &str| try_parse_color(value).expect("palette colour");
             let theme = Theme::global(cx);
             let name = format!("{} ({pass})", preset.label);
@@ -2768,6 +2769,101 @@ fn button_hover_and_pressed_colours_come_from_the_platinum_theme(cx: &mut TestAp
         })
         .unwrap();
     }
+}
+
+/// Choosing Light, Dark or Match System keeps the chosen theme's design: an explicit side keeps
+/// a theme already on that side, otherwise takes its paired variant. Match System, chosen from
+/// Settings (which has no window to hand), follows the system's appearance (light on the test
+/// platform) and shows the named theme's variant for it.
+#[gpui_kit::test]
+fn light_dark_and_match_system_keep_the_chosen_themes_design(cx: &mut TestAppContext) {
+    use gpui_kit::component::theme::try_parse_color;
+    use platinum_desktop::builtin_theme_presets;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (win, _view, ctrl) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let presets = builtin_theme_presets();
+    let canvas_of = |id: &str| {
+        let preset = presets.iter().find(|p| p.id == id).expect("builtin preset");
+        try_parse_color(&preset.palette.canvas).expect("canvas colour")
+    };
+    let slate = presets
+        .iter()
+        .find(|p| p.id == "Platinum Slate")
+        .expect("Slate")
+        .clone();
+
+    cx.update_window(win, |_, window, cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.apply_theme_preset(&slate, false, Some(window), cx)
+                .expect("apply Slate");
+            ctrl.set_theme_mode(AppearanceMode::Dark, Some(window), cx)
+                .expect("dark");
+        });
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            ctrl.read(cx).appearance.active().theme_name,
+            "Platinum Slate"
+        );
+        assert!(Theme::global(cx).mode.is_dark());
+        assert_eq!(
+            Theme::global(cx).colors.background,
+            canvas_of("Platinum Slate")
+        );
+    });
+
+    // As Settings calls it: no window.
+    ctrl.update(cx, |ctrl, cx| {
+        ctrl.set_theme_mode(AppearanceMode::System, None, cx)
+            .expect("system");
+    });
+    cx.update(|cx| {
+        let theme = Theme::global(cx);
+        assert!(!theme.mode.is_dark(), "a light system shows a light theme");
+        assert_eq!(theme.colors.background, canvas_of("Platinum Paper"));
+        let active = ctrl.read(cx).appearance.active().clone();
+        assert_eq!(active.mode, AppearanceMode::System);
+        assert_eq!(
+            active.theme_name, "Platinum Slate",
+            "the choice itself is kept"
+        );
+    });
+
+    cx.update_window(win, |_, window, cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.set_theme_mode(AppearanceMode::Light, Some(window), cx)
+                .expect("light");
+        });
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            ctrl.read(cx).appearance.active().theme_name,
+            "Platinum Paper"
+        );
+        assert_eq!(
+            Theme::global(cx).colors.background,
+            canvas_of("Platinum Paper")
+        );
+    });
+
+    // Match System chosen from a light theme keeps that choice too.
+    ctrl.update(cx, |ctrl, cx| {
+        ctrl.set_theme_mode(AppearanceMode::System, None, cx)
+            .expect("system again");
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            ctrl.read(cx).appearance.active().theme_name,
+            "Platinum Paper"
+        );
+        assert_eq!(
+            Theme::global(cx).colors.background,
+            canvas_of("Platinum Paper")
+        );
+    });
 }
 
 /// More than four attachments collapse to three and a summary. The summary is a disclosure

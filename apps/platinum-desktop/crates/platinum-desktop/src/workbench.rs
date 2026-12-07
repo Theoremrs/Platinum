@@ -55,7 +55,7 @@ pub struct WorkbenchView {
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
     command_palette: Entity<CommandPaletteView>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl WorkbenchView {
@@ -64,8 +64,7 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_appearance = controller.read(cx).appearance.active().clone();
-        apply_appearance_to_theme(&initial_appearance, Some(window), cx);
+        Self::apply_active_appearance(&controller, window, cx);
 
         let sidebar = cx.new(|cx| SidebarView::new(controller.clone(), window, cx));
         let thread_workspace =
@@ -76,7 +75,13 @@ impl WorkbenchView {
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
-        let subscription = cx.observe(&controller, |_, _, cx| cx.notify());
+        let subscriptions = [
+            cx.observe(&controller, |_, _, cx| cx.notify()),
+            // Match System follows macOS when its light/dark appearance changes.
+            cx.observe_window_appearance(window, |this, window, cx| {
+                Self::apply_active_appearance(&this.controller, window, cx);
+            }),
+        ];
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -89,8 +94,17 @@ impl WorkbenchView {
             files_view,
             git_review_view,
             command_palette,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn apply_active_appearance(
+        controller: &Entity<DesktopController>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let active = controller.read(cx).appearance.active().clone();
+        apply_appearance_to_theme(&active, Some(window), cx);
     }
 
     pub fn controller(&self) -> Entity<DesktopController> {

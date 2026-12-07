@@ -8,14 +8,17 @@ use gpui_kit::{App, SharedString, Window, px};
 use platinum_core::appearance::{AppearanceConfig, ResolvedPalette};
 
 /// Resolve the exact [`ResolvedPalette`] that [`apply_appearance_to_theme`] applies for `config`.
+///
+/// Match System reads the window's appearance when there is a window, and the app's otherwise
+/// (as the kit's own `Theme::sync_system_appearance` does), so a caller without a window, such
+/// as Settings, still follows the system.
 pub fn resolve_theme_palette(
     config: &AppearanceConfig,
     window: Option<&Window>,
+    cx: &App,
 ) -> ResolvedPalette {
-    let system_is_dark = window
-        .map(|win| KitThemeMode::from(win.appearance()) == KitThemeMode::Dark)
-        .unwrap_or(true);
-    config.resolved_palette(system_is_dark)
+    let appearance = window.map_or_else(|| cx.window_appearance(), Window::appearance);
+    config.resolved_palette(KitThemeMode::from(appearance).is_dark())
 }
 
 /// Apply `AppearanceConfig` directly to the live GPUI Kit `Theme` global (`P4-02`, `F01`, `F02`).
@@ -30,7 +33,7 @@ pub fn apply_appearance_to_theme(
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    let palette = resolve_theme_palette(config, window.as_deref());
+    let palette = resolve_theme_palette(config, window.as_deref(), cx);
     let density = config.resolved_density();
 
     let mut theme_file = kit_theme_config(&palette);

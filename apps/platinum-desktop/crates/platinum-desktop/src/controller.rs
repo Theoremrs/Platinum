@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::{App, Context, Task, Window};
 use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
-    ThemeImportOutcome,
+    ThemeImportOutcome, builtin_preset_for_side,
 };
 use platinum_core::connections::{
     ActiveRunAttachment, AdmissionRefused, SavedEnvironmentDescriptor, TurnAdmission,
@@ -2584,20 +2584,15 @@ impl DesktopController {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let current = self.appearance.active().theme_name.as_str();
-        let preset_name = match (mode, current) {
-            (AppearanceMode::Dark, "Platinum Paper") => "Platinum Slate",
-            (AppearanceMode::Light, "Platinum Slate") => "Platinum Paper",
-            (AppearanceMode::Dark, "Paper Warm") => "Tokyo Dusk",
-            (AppearanceMode::Light, "Tokyo Dusk") => "Paper Warm",
-            (AppearanceMode::Dark, _) => "Asciinema",
-            (AppearanceMode::Light, _) => "GitHub Sharp",
-            (AppearanceMode::System, name) => name,
-        }
-        .to_string();
         let mut next = self.appearance.active().clone();
+        // An explicit side names the theme shown on it; Match System keeps the choice and
+        // resolves the side each time the theme is applied.
+        next.theme_name = match mode {
+            AppearanceMode::Dark => builtin_preset_for_side(&next.theme_name, true).to_string(),
+            AppearanceMode::Light => builtin_preset_for_side(&next.theme_name, false).to_string(),
+            AppearanceMode::System => next.theme_name,
+        };
         next.mode = mode;
-        next.theme_name = preset_name;
         next.semantic_overrides = SemanticTokenOverrides::default();
         self.appearance.commit(next.clone())?;
         apply_appearance_to_theme(&next, window, cx);
