@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::surface::SurfaceBridgeError;
@@ -532,6 +533,133 @@ impl<'a> IpcReader<'a> {
     }
 }
 
+/// Shared Mach send channel for `HubServer` IPC calls, tracking exact backing-store
+/// release telemetry and preventing sends after shutdown/drop.
+struct HubSendChannel {
+    send_lock: Mutex<()>,
+    remote_send: OwnedMachPort,
+    alive: AtomicBool,
+    releases_sent: AtomicU64,
+    duplicate_releases_suppressed: AtomicU64,
+}
+
+// SAFETY: Mach send-right port names are process-wide kernel handles and writes
+// are serialized through `send_lock`.
+unsafe impl Send for HubSendChannel {}
+unsafe impl Sync for HubSendChannel {}
+
+impl HubSendChannel {
+    fn new(remote_send: OwnedMachPort) -> Self {
+        Self {
+            send_lock: Mutex::new(()),
+            remote_send,
+            alive: AtomicBool::new(true),
+            releases_sent: AtomicU64::new(0),
+            duplicate_releases_suppressed: AtomicU64::new(0),
+        }
+    }
+
+    fn send_payload(&self, bytes: &[u8]) -> Result<(), SurfaceBridgeError> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(SurfaceBridgeError::NativeGpu(
+                "ladybird-hub Mach send channel is closed".into(),
+            ));
+        }
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(SurfaceBridgeError::NativeGpu(
+                "ladybird-hub Mach send channel is closed".into(),
+            ));
+        }
+        send_ipc_payload(&self.remote_send, bytes)
+    }
+
+    fn send_release_backing_store(&self, page_id: u64, bitmap_id: i32) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_RELEASE_BACKING_STORE);
+        req.u64(page_id);
+        req.i32(bitmap_id);
+        if self.send_payload(&req.bytes).is_ok() {
+            self.releases_sent.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_closed(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
+/// RAII exactly-once lease guard for a presented `ladybird-hub` backing store.
+///
+/// Guarantees `HubServer::release_backing_store(page_id, bitmap_id)` fires **at most once**
+/// across normal GPU completion, multi-reader release, frame discard/superseding, resize
+/// eviction, errors, and drop — preventing both backing-store leaks and duplicate releases.
+pub struct HubBackingStoreLease {
+    channel: Arc<HubSendChannel>,
+    pub view_id: u64,
+    pub page_id: u64,
+    pub bitmap_id: i32,
+    released: AtomicBool,
+}
+
+impl HubBackingStoreLease {
+    fn new(channel: Arc<HubSendChannel>, view_id: u64, page_id: u64, bitmap_id: i32) -> Self {
+        Self {
+            channel,
+            view_id,
+            page_id,
+            bitmap_id,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    /// Release this backing store back to `ladybird-hub` at most once.
+    /// Returns `true` on the first release and `false` on any subsequent duplicate call.
+    pub fn release_once(&self) -> bool {
+        if self
+            .released
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.channel
+                .duplicate_releases_suppressed
+                .fetch_add(1, Ordering::AcqRel);
+            return false;
+        }
+        self.channel
+            .send_release_backing_store(self.page_id, self.bitmap_id)
+    }
+
+    /// Whether this lease has already been released.
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for HubBackingStoreLease {
+    fn drop(&mut self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            let _ = self
+                .channel
+                .send_release_backing_store(self.page_id, self.bitmap_id);
+        }
+    }
+}
+
+/// Snapshot of backing-store release accounting from [`LadybirdHubClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HubReleaseStats {
+    pub releases_sent: u64,
+    pub duplicate_releases_suppressed: u64,
+    pub installed_backing_stores: usize,
+}
+
 /// Live zero-copy backing frame presented directly by `ladybird-hub`.
 pub struct PresentedHubFrame {
     pub view_id: u64,
@@ -542,6 +670,22 @@ pub struct PresentedHubFrame {
     pub device_pixel_ratio: f64,
     pub iosurface_id: u32,
     pub backing: IosurfaceBacking,
+    /// RAII exactly-once producer release guard; drop or transfer to [`crate::MetalIosurfaceBridge`]
+    /// so `release_backing_store` fires strictly once after final GPU reader completion.
+    pub release_lease: HubBackingStoreLease,
+}
+
+impl PresentedHubFrame {
+    /// Split into `(backing, release_lease)` for handoff into [`crate::MetalIosurfaceBridge`].
+    #[must_use]
+    pub fn into_parts(self) -> (IosurfaceBacking, HubBackingStoreLease) {
+        (self.backing, self.release_lease)
+    }
+
+    /// Explicitly release this frame's backing store at most once.
+    pub fn release_once(&self) -> bool {
+        self.release_lease.release_once()
+    }
 }
 
 /// Direct Mach-port client talking to `/Applications/Ladybird.app/Contents/MacOS/ladybird-hub`.
@@ -549,7 +693,8 @@ pub struct LadybirdHubClient {
     child: Child,
     _bootstrap_recv: OwnedMachPort,
     local_recv: OwnedMachPort,
-    remote_send: OwnedMachPort,
+    send_channel: Arc<HubSendChannel>,
+    view_pages: BTreeMap<u64, u64>,
     backing_stores: BTreeMap<(u64, i32), IosurfaceBacking>,
 }
 
@@ -621,7 +766,8 @@ impl LadybirdHubClient {
             child,
             _bootstrap_recv: bootstrap_recv,
             local_recv,
-            remote_send,
+            send_channel: Arc::new(HubSendChannel::new(remote_send)),
+            view_pages: BTreeMap::new(),
             backing_stores: BTreeMap::new(),
         };
         client.initialize(timeout)?;
@@ -634,9 +780,22 @@ impl LadybirdHubClient {
         self.child.id()
     }
 
+    /// Inspect backing-store release accounting (sent releases, suppressed duplicates, pool size).
+    #[must_use]
+    pub fn release_stats(&self) -> HubReleaseStats {
+        HubReleaseStats {
+            releases_sent: self.send_channel.releases_sent.load(Ordering::Acquire),
+            duplicate_releases_suppressed: self
+                .send_channel
+                .duplicate_releases_suppressed
+                .load(Ordering::Acquire),
+            installed_backing_stores: self.backing_stores.len(),
+        }
+    }
+
     fn initialize(&mut self, timeout: Duration) -> Result<(), SurfaceBridgeError> {
         let req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_INITIALIZE);
-        send_ipc_payload(&self.remote_send, &req.bytes)?;
+        self.send_channel.send_payload(&req.bytes)?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(frame) = recv_ipc_frame(&self.local_recv, 100)? {
@@ -646,7 +805,7 @@ impl LadybirdHubClient {
                     && msg_id == MSG_HUB_SERVER_INITIALIZE_RESPONSE
                 {
                     let started = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_UI_DID_START);
-                    send_ipc_payload(&self.remote_send, &started.bytes)?;
+                    self.send_channel.send_payload(&started.bytes)?;
                     return Ok(());
                 }
             }
@@ -677,7 +836,7 @@ impl LadybirdHubClient {
         req.bool(false); // owner_view_id = None
         req.bool(true); // websites_prefer_dark
         req.bool(true); // is_tab
-        send_ipc_payload(&self.remote_send, &req.bytes)?;
+        self.send_channel.send_payload(&req.bytes)?;
 
         let deadline = Instant::now() + timeout;
         let mut view_id = None;
@@ -704,7 +863,7 @@ impl LadybirdHubClient {
             IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_SET_HOSTS_REMOTE_LAYER);
         no_remote.u64(view_id);
         no_remote.bool(false);
-        send_ipc_payload(&self.remote_send, &no_remote.bytes)?;
+        self.send_channel.send_payload(&no_remote.bytes)?;
 
         let mut vis = IpcWriter::new(
             HUB_SERVER_MAGIC,
@@ -712,16 +871,26 @@ impl LadybirdHubClient {
         );
         vis.u64(view_id);
         vis.u8(0); // DocumentVisibilityState::Visible
-        send_ipc_payload(&self.remote_send, &vis.bytes)?;
+        self.send_channel.send_payload(&vis.bytes)?;
 
+        self.set_viewport(view_id, width, height, device_pixel_ratio)?;
+        Ok(view_id)
+    }
+
+    /// Resize the viewport of `view_id`.
+    pub fn set_viewport(
+        &self,
+        view_id: u64,
+        width: u32,
+        height: u32,
+        device_pixel_ratio: f64,
+    ) -> Result<(), SurfaceBridgeError> {
         let mut vp = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_SET_VIEWPORT);
         vp.u64(view_id);
         vp.i32(width as i32);
         vp.i32(height as i32);
         vp.f64(device_pixel_ratio);
-        send_ipc_payload(&self.remote_send, &vp.bytes)?;
-
-        Ok(view_id)
+        self.send_channel.send_payload(&vp.bytes)
     }
 
     /// Load an HTML document directly into `view_id`.
@@ -729,11 +898,11 @@ impl LadybirdHubClient {
         let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_LOAD_HTML);
         req.u64(view_id);
         req.byte_string(html);
-        send_ipc_payload(&self.remote_send, &req.bytes)
+        self.send_channel.send_payload(&req.bytes)
     }
 
-    /// Release a presented backing store back to `ladybird-hub` after Apple Metal
-    /// GPU rendering completes (`HubServer::release_backing_store`).
+    /// Explicitly release a backing store back to `ladybird-hub` (prefer [`HubBackingStoreLease`]
+    /// on [`PresentedHubFrame`] so release is guaranteed once-only across drop/error paths).
     pub fn release_backing_store(
         &self,
         page_id: u64,
@@ -742,12 +911,47 @@ impl LadybirdHubClient {
         let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_RELEASE_BACKING_STORE);
         req.u64(page_id);
         req.i32(bitmap_id);
-        send_ipc_payload(&self.remote_send, &req.bytes)
+        self.send_channel.send_payload(&req.bytes)?;
+        self.send_channel
+            .releases_sent
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn build_presented_frame(
+        &self,
+        view_id: u64,
+        page_id: u64,
+        bitmap_id: i32,
+        width: u32,
+        height: u32,
+        device_pixel_ratio: f64,
+    ) -> Option<PresentedHubFrame> {
+        // Retain (CFRetain, 0 copies) from the persistent per-page backing-store pool so
+        // `bitmap_id` remains valid when `ladybird-hub` reuses the same store after release!
+        let backing = self.backing_stores.get(&(page_id, bitmap_id))?.clone();
+        let release_lease =
+            HubBackingStoreLease::new(self.send_channel.clone(), view_id, page_id, bitmap_id);
+        Some(PresentedHubFrame {
+            view_id,
+            page_id,
+            bitmap_id,
+            width,
+            height,
+            device_pixel_ratio,
+            iosurface_id: backing.iosurface_id,
+            backing,
+            release_lease,
+        })
     }
 
     /// Wait until `ladybird-hub` installs a zero-copy `IOSurface` Mach port AND
-    /// presents a rendered frame for `view_id`. If `wait_for_load_finish` is true,
-    /// waits until after `view_load_finish` so the loaded document's pixels are painted.
+    /// presents a rendered frame for `view_id`.
+    ///
+    /// - Superseded pre-load frames and unowned other-view frames are immediately
+    ///   released once back to `ladybird-hub` so backing stores never leak or stall.
+    /// - The installed backing-store map retains each `IOSurface` until Ladybird
+    ///   retires it, supporting safe `bitmap_id` reuse across changing live frames.
     pub fn recv_next_presented_frame(
         &mut self,
         target_view_id: u64,
@@ -756,7 +960,7 @@ impl LadybirdHubClient {
     ) -> Result<PresentedHubFrame, SurfaceBridgeError> {
         let deadline = Instant::now() + timeout;
         let mut saw_load_finish = !wait_for_load_finish;
-        let mut latest_presented: Option<(u64, i32, u32, u32, f64)> = None;
+        let mut latest_pending: Option<PresentedHubFrame> = None;
 
         while Instant::now() < deadline {
             if let Some(frame) = recv_ipc_frame(&self.local_recv, 100)? {
@@ -777,68 +981,52 @@ impl LadybirdHubClient {
                 }
                 if magic == HUB_CLIENT_MAGIC && msg_id == MSG_HUB_CLIENT_VIEW_PRESENT_BACKING_STORE
                 {
-                    if let (Some(vid), Some(page_id), Some(bitmap_id), Some(w), Some(h), Some(dpr)) =
-                        (r.u64(), r.u64(), r.i32(), r.i32(), r.i32(), r.f64())
-                        && vid == target_view_id
-                        && w > 0
-                        && h > 0
+                    if let (
+                        Some(vid),
+                        Some(page_id),
+                        Some(bitmap_id),
+                        Some(w),
+                        Some(h),
+                        Some(dpr),
+                    ) = (r.u64(), r.u64(), r.i32(), r.i32(), r.i32(), r.f64())
                     {
-                        if saw_load_finish {
-                            if let Some(backing) = self.backing_stores.remove(&(page_id, bitmap_id))
-                            {
-                                return Ok(PresentedHubFrame {
-                                    view_id: vid,
-                                    page_id,
-                                    bitmap_id,
-                                    width: w as u32,
-                                    height: h as u32,
-                                    device_pixel_ratio: dpr,
-                                    iosurface_id: backing.iosurface_id,
-                                    backing,
-                                });
+                        self.view_pages.insert(vid, page_id);
+                        if vid != target_view_id || w <= 0 || h <= 0 {
+                            // Unowned other-view or degenerate frame: release immediately so it never stalls!
+                            let _ = self
+                                .send_channel
+                                .send_release_backing_store(page_id, bitmap_id);
+                            continue;
+                        }
+                        if let Some(presented) = self
+                            .build_presented_frame(vid, page_id, bitmap_id, w as u32, h as u32, dpr)
+                        {
+                            if saw_load_finish {
+                                // Drop any superseded pending frame (its RAII lease releases once cleanly).
+                                drop(latest_pending.take());
+                                return Ok(presented);
                             }
+                            // Replacing `latest_pending` automatically drops the older pre-load frame's
+                            // RAII lease, releasing it cleanly once back to `ladybird-hub`!
+                            latest_pending = Some(presented);
                         } else {
-                            // Release pre-load blank frame immediately so Ladybird can keep painting!
-                            if let Some((prev_page, prev_bmp, _, _, _)) = latest_presented.take() {
-                                let _ = self.release_backing_store(prev_page, prev_bmp);
-                            }
-                            latest_presented = Some((page_id, bitmap_id, w as u32, h as u32, dpr));
+                            // Unknown/retired bitmap_id: release back so producer never hangs.
+                            let _ = self
+                                .send_channel
+                                .send_release_backing_store(page_id, bitmap_id);
                         }
                     }
                     continue;
                 }
                 self.handle_client_message(magic, msg_id, &frame.payload, frame.ports)?;
-            } else if saw_load_finish
-                && let Some((page_id, bitmap_id, w, h, dpr)) = latest_presented.take()
-                && let Some(backing) = self.backing_stores.remove(&(page_id, bitmap_id))
-            {
-                return Ok(PresentedHubFrame {
-                    view_id: target_view_id,
-                    page_id,
-                    bitmap_id,
-                    width: w,
-                    height: h,
-                    device_pixel_ratio: dpr,
-                    iosurface_id: backing.iosurface_id,
-                    backing,
-                });
+            } else if saw_load_finish && let Some(presented) = latest_pending.take() {
+                return Ok(presented);
             }
         }
 
         // Fall back to latest presented backing store if load_finish arrived after paint.
-        if let Some((page_id, bitmap_id, w, h, dpr)) = latest_presented
-            && let Some(backing) = self.backing_stores.remove(&(page_id, bitmap_id))
-        {
-            return Ok(PresentedHubFrame {
-                view_id: target_view_id,
-                page_id,
-                bitmap_id,
-                width: w,
-                height: h,
-                device_pixel_ratio: dpr,
-                iosurface_id: backing.iosurface_id,
-                backing,
-            });
+        if let Some(presented) = latest_pending.take() {
+            return Ok(presented);
         }
 
         Err(SurfaceBridgeError::NativeGpu(format!(
@@ -861,12 +1049,13 @@ impl LadybirdHubClient {
             MSG_HUB_CLIENT_VIEW_INSTALL_BACKING_STORES => {
                 let mut r = IpcReader::new(payload);
                 let _ = (r.u32(), r.i32()); // header
-                let Some(_view_id) = r.u64() else {
+                let Some(view_id) = r.u64() else {
                     return Ok(());
                 };
                 let Some(page_id) = r.u64() else {
                     return Ok(());
                 };
+                self.view_pages.insert(view_id, page_id);
                 let Some(id_count) = r.u32() else {
                     return Ok(());
                 };
@@ -887,7 +1076,7 @@ impl LadybirdHubClient {
             MSG_HUB_CLIENT_VIEW_ADD_BACKING_STORES => {
                 let mut r = IpcReader::new(payload);
                 let _ = (r.u32(), r.i32());
-                let Some(_view_id) = r.u64() else {
+                let Some(view_id) = r.u64() else {
                     return Ok(());
                 };
                 let Some(id_count) = r.u32() else {
@@ -899,12 +1088,9 @@ impl LadybirdHubClient {
                         ids.push(bid);
                     }
                 }
-                let page_id = self
-                    .backing_stores
-                    .keys()
-                    .next()
-                    .map(|(pid, _)| *pid)
-                    .unwrap_or(0);
+                let Some(&page_id) = self.view_pages.get(&view_id) else {
+                    return Ok(());
+                };
                 for (bid, port) in ids.into_iter().zip(ports) {
                     if is_valid_port(port.name()) {
                         let backing = IosurfaceBacking::from_mach_port(port.name())?;
@@ -914,11 +1100,17 @@ impl LadybirdHubClient {
             }
             MSG_HUB_CLIENT_VIEW_RETIRE_BACKING_STORES => {
                 let mut r = IpcReader::new(payload);
-                let _ = (r.u32(), r.i32(), r.u64());
+                let _ = (r.u32(), r.i32());
+                let view_id = r.u64();
+                let target_page = view_id.and_then(|vid| self.view_pages.get(&vid).copied());
                 if let Some(count) = r.u32() {
                     for _ in 0..count {
                         if let Some(bid) = r.i32() {
-                            self.backing_stores.retain(|(_, id), _| *id != bid);
+                            if let Some(pid) = target_page {
+                                self.backing_stores.remove(&(pid, bid));
+                            } else {
+                                self.backing_stores.retain(|(_, id), _| *id != bid);
+                            }
                         }
                     }
                 }
@@ -932,12 +1124,13 @@ impl LadybirdHubClient {
     pub fn close_view(&self, view_id: u64) {
         let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_REQUEST_CLOSE);
         req.u64(view_id);
-        let _ = send_ipc_payload(&self.remote_send, &req.bytes);
+        let _ = self.send_channel.send_payload(&req.bytes);
     }
 }
 
 impl Drop for LadybirdHubClient {
     fn drop(&mut self) {
+        self.send_channel.mark_closed();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

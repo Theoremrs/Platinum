@@ -15,16 +15,22 @@ use std::thread;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
-use platinum_core::browser::{CoBrowseMode, DispatchRefusal, ReceiptOutcome};
+use platinum_core::browser::{
+    AlphaMode, CoBrowseMode, ColorSpace, DispatchRefusal, FrameGeneration, FrameOrientation,
+    FrameSurfaceDescriptor, FrameTransferTelemetry, PixelFormat, ProducerState, ReceiptOutcome,
+};
 use platinum_core::identity::{
-    AgentId, FigureExpressionRecord, ObjectRevision, PresentationId, ProgramId,
+    AgentId, FigureExpressionRecord, ObjectRevision, PresentationId, ProcessGeneration, ProgramId,
+    ResizeGeneration, ViewGeneration,
 };
 use platinum_core::ids::{ModelId, RunId, TenantId};
 use platinum_core::theo_presence::{DraftAdoptionOutcome, FormControlValue, ProgramCapability};
 use platinum_core::xanadu::ResponsibilityStatus;
 use platinum_desktop::actions::bind_keys_and_menus;
+use platinum_desktop::presence_browser::BrowserPresentationMode;
 use platinum_desktop::{DesktopController, DesktopLaunchConfig, WorkbenchView};
-use platinum_ladybird::BrowserInputEvent;
+use platinum_ladybird::{BrowserInputEvent, ImportedRgbaFrame};
+use platinum_theo::bridge_ipc::RuneBridgeResponse;
 use platinum_theo::session::{DEPENDENCY_EVIDENCE_COMPARE_JS, HardwareCapabilityStatus};
 use platinum_theorem::auth::MemoryCredentialStore;
 use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
@@ -166,10 +172,29 @@ fn ptl_at_18_integrated_product_witness_mounted_gpui_ladybird_theo_and_theorem(
     })
     .expect("render frame 1");
 
-    // Verify real Ladybird frame imported via IOSurface + W3C a11y + safe co-browse action + human takeover!
+    // Verify real Ladybird frame imported via IOSurface + truthful fallback telemetry + W3C a11y!
     presence.update(cx, |view, cx| {
         assert_eq!(view.page_title, "Ladybird 2026.49 Release Notes");
         assert!(view.rendered_frame.is_some());
+        assert_eq!(
+            view.presentation_mode,
+            BrowserPresentationMode::FallbackCpuRenderImage
+        );
+        let e2e = view
+            .end_to_end_telemetry
+            .as_ref()
+            .expect("end-to-end telemetry recorded");
+        assert_eq!(e2e.mode, BrowserPresentationMode::FallbackCpuRenderImage);
+        assert!(
+            !e2e.zero_copy,
+            "fallback CPU RenderImage path must never claim zero-copy"
+        );
+        assert!(e2e.total_cpu_copies >= 3);
+        assert!(e2e.total_gpu_copies >= 2);
+        assert!(e2e.summary_caption().contains("non-zero-copy"));
+        assert!(!view.rune_companion_connected());
+        assert!(view.rune_companion_status_label().contains("disconnected"));
+
         let a11y = view
             .inspect_accessibility("#expand-btn", cx)
             .expect("W3C a11y");
@@ -314,16 +339,83 @@ fn ptl_at_18_integrated_product_witness_mounted_gpui_ladybird_theo_and_theorem(
             Some(("audio.playback".into(), "boombox".into()))
         );
 
-        // Slice C: Move SAME live Ladybird page from pane -> detached without reload + attach mirror!
+        // Slice C: Move SAME live Ladybird page from pane -> REAL detached GPUI window without reload + attach independent mirror!
+        let page_id = view.cobrowse.page_id.clone();
         view.move_page_pane_detached(true, cx)
-            .expect("move pane -> detached");
+            .expect("move pane -> detached window");
+        assert!(view.has_detached_window());
+        assert_eq!(
+            view.continuity
+                .get(&page_id)
+                .unwrap()
+                .canonical_presentation,
+            Some(PresentationId::new("gpui-detached"))
+        );
+
         view.toggle_read_only_mirror(cx).expect("open mirror");
+        assert!(view.mirror_open);
+        assert!(view.mirror_frame.is_some());
+        assert!(view.mirror_lease_passes >= 1);
+        assert!(
+            view.continuity
+                .get(&page_id)
+                .unwrap()
+                .mirror_presentations
+                .contains(&PresentationId::new("gpui-mirror"))
+        );
+
         let live_state = view
             .eval_live_page_js(
                 "return document.getElementById('expanded').textContent + '|' + document.getElementById('scratch').value;",
             )
             .expect("live JS state preserved");
         assert_eq!(live_state, "1|audit:verified");
+    });
+
+    // Render BOTH the main workbench window AND the REAL detached native GPUI window!
+    let detached_handle = presence
+        .read_with(cx, |v, _| v.detached_window_handle())
+        .expect("detached GPUI window handle");
+    cx.update_window(detached_handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render detached GPUI window");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render docked workbench with detached indicator");
+
+    presence.update(cx, |view, cx| {
+        let page_id = view.cobrowse.page_id.clone();
+        // Closing mirror MUST unregister gpui-mirror in continuity and clear mirror_frame!
+        view.toggle_read_only_mirror(cx).expect("close mirror");
+        assert!(!view.mirror_open);
+        assert!(view.mirror_frame.is_none());
+        assert!(
+            view.continuity
+                .get(&page_id)
+                .unwrap()
+                .mirror_presentations
+                .is_empty()
+        );
+
+        // Docking back MUST close the detached GPUI window and return canonical ownership cleanly!
+        view.move_page_pane_detached(false, cx)
+            .expect("dock detached -> pane");
+        assert!(!view.has_detached_window());
+        assert_eq!(
+            view.continuity
+                .get(&page_id)
+                .unwrap()
+                .canonical_presentation,
+            Some(PresentationId::new("gpui-pane"))
+        );
+        let live_state_after_dock = view
+            .eval_live_page_js(
+                "return document.getElementById('expanded').textContent + '|' + document.getElementById('scratch').value;",
+            )
+            .expect("live JS state preserved after docking");
+        assert_eq!(live_state_after_dock, "1|audit:verified");
 
         // Model rebind preserves canonical AgentId + persisted FigureExpression on Theorem owner!
         let expr = FigureExpressionRecord {
@@ -351,6 +443,9 @@ fn ptl_at_18_integrated_product_witness_mounted_gpui_ladybird_theo_and_theorem(
         view.set_open(false, cx);
         assert!(!view.open);
         assert!(view.theo.audio.active, "hiding never stops ongoing audio");
+        // Hidden panel MUST skip async refresh (zero busy work while collapsed).
+        assert!(!view.request_async_frame_refresh(cx));
+        assert!(view.hidden_skipped_refreshes >= 1);
 
         let resp_id = view.responsibilities[0].responsibility_id.clone();
         let watched_ref = view.shared_object.as_ref().unwrap().resource_ref.clone();
@@ -364,6 +459,132 @@ fn ptl_at_18_integrated_product_witness_mounted_gpui_ladybird_theo_and_theorem(
 
         // Reopen panel -> draft preserved, genuine responsibility update visible, no duplicate agent!
         view.set_open(true, cx);
+
+        // Bounded capacity-1 mailbox overwrites unconsumed frames and refuses stale generations!
+        let stale_page_id = view.cobrowse.page_id.clone();
+        let make_stale_frame = |seq: u64| ImportedRgbaFrame {
+            descriptor: FrameSurfaceDescriptor {
+                page_id: stale_page_id.clone(),
+                format: PixelFormat::Bgra8Premultiplied,
+                alpha: AlphaMode::Premultiplied,
+                orientation: FrameOrientation::TopDown,
+                color_space: ColorSpace::Srgb,
+                physical_width: 4,
+                physical_height: 4,
+                device_scale: 1.0,
+                generation: FrameGeneration {
+                    view_generation: ViewGeneration(0),
+                    process_generation: ProcessGeneration(1),
+                    resize_generation: ResizeGeneration(1),
+                    frame_seq: seq,
+                },
+                producer_state: ProducerState::Ready,
+                telemetry: FrameTransferTelemetry {
+                    cpu_copies: 0,
+                    gpu_copies: 0,
+                    bytes_transferred: 64,
+                    decode_us: 0,
+                },
+            },
+            bgra_pixels: vec![0x80; 64],
+        };
+        view.enqueue_mailbox_frame(make_stale_frame(100));
+        view.enqueue_mailbox_frame(make_stale_frame(101));
+        assert!(view.mailbox_overwritten_frames() >= 1);
+        assert!(!view.drain_frame_mailbox());
+        assert!(view.dropped_stale_frames >= 1);
+
+        // Live mounted PresenceBrowserView <-> real standalone apps/theo-rune companion lifecycle!
+        let rune_state = view
+            .connect_standalone_rune_companion(None, profile_dir.path(), true, cx)
+            .expect("connect real standalone theo-rune binary");
+        assert!(matches!(rune_state, RuneBridgeResponse::Ack { .. }));
+        assert!(view.rune_companion_connected());
+        let rune_pid_1 = view.rune_companion_pid().expect("live theo-rune PID");
+        let rune_epoch_1 = view.rune_companion_epoch().expect("rune epoch");
+        assert_eq!(view.rune_companion_revision(), Some(1));
+        assert!(view.rune_companion_status_label().contains("connected"));
+
+        let rune_prog = ProgramId::new("dependency-evidence-compare");
+        let bad_reload = view
+            .hot_reload_rune_companion(
+                &rune_prog,
+                vec!["ReadBoundResource".into()],
+                "function render() { broken( ",
+                cx,
+            )
+            .expect("bad reload response");
+        assert!(matches!(
+            bad_reload,
+            RuneBridgeResponse::Rejected {
+                preserved_revision: 1,
+                ..
+            }
+        ));
+        assert_eq!(view.rune_companion_revision(), Some(1));
+
+        let good_v2 = r#"
+const ui = require("@rune/ui");
+const state = { weightPct: 92, verdict: "verified-from-gpui" };
+function render() {
+  return ui.col({ key: "v2-root", w: "full", pad: 12, gap: 6 }, [
+    ui.row({ w: "full", gap: 6 }, [
+      ui.text("Dependency Evidence Compare v2", { size: 13, weight: "semibold" }),
+      ui.text("rev 2", { size: 11 }),
+    ]),
+    ui.text("Verdict: " + state.verdict, { size: 12 }),
+  ]);
+}
+function saveHotState() { return state; }
+function loadHotState(saved) {
+  if (saved && typeof saved.weightPct === "number") state.weightPct = saved.weightPct;
+}
+function snapshotState() { return state; }
+module.exports = { render, saveHotState, loadHotState, snapshotState };
+"#;
+        let ok_reload = view
+            .hot_reload_rune_companion(
+                &rune_prog,
+                vec!["ReadBoundResource".into(), "UpdateBoundObject".into()],
+                good_v2,
+                cx,
+            )
+            .expect("v2 reload response");
+        match ok_reload {
+            RuneBridgeResponse::Applied {
+                revision,
+                snapshot_state,
+                ..
+            } => {
+                assert_eq!(revision, 2);
+                assert_eq!(
+                    snapshot_state
+                        .as_ref()
+                        .and_then(|v| v.get("verdict"))
+                        .and_then(|v| v.as_str()),
+                    Some("verified-from-gpui")
+                );
+            }
+            other => panic!("expected Applied rev 2 from live theo-rune VM, got {other:?}"),
+        }
+        assert_eq!(view.rune_companion_revision(), Some(2));
+
+        // Crash standalone theo-rune -> honest disconnect -> respawn & re-sync under advancing epoch!
+        view.simulate_rune_companion_crash(cx);
+        assert!(!view.rune_companion_connected());
+        let reconnected = view
+            .recover_rune_companion_after_crash(cx)
+            .expect("reconnect standalone theo-rune");
+        assert!(reconnected);
+        assert!(view.rune_companion_connected());
+        let rune_pid_2 = view.rune_companion_pid().expect("respawned theo-rune PID");
+        assert_ne!(rune_pid_1, rune_pid_2);
+        assert!(view.rune_companion_epoch().unwrap() > rune_epoch_1);
+        assert_eq!(view.identities.agent_count(), 1);
+
+        view.disconnect_rune_companion(cx);
+        assert!(!view.rune_companion_connected());
+
         view.sync_from_canonical_owner(cx)
             .expect("sync from canonical owner");
         assert_eq!(view.identities.agent_count(), 1);
