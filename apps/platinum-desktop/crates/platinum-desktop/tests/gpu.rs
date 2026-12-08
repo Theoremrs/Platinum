@@ -2765,7 +2765,7 @@ mod macos {
             "renderer_counters_after_captures": format!("{captures:?}"),
             "collage": record,
             "story_collage": story_record,
-            "limitation": "native-view (Ladybird) exclusion is enforced by the renderer's BackdropOverNativeView rule but not exercised here: no native view runs headless",
+            "limitation": "imported frames (LB-01 surfaces, such as Ladybird's BGRA frames) and native views are excluded from sampling, sample margin included, by the renderer's BackdropOverExternalSurface and BackdropOverNativeView rules; neither is exercised here: the imported-frame rule is tested in gpui-pre-apple's metal_renderer tests at the real IOSurface path, and no native view runs headless",
         }))
     }
 

@@ -1266,6 +1266,17 @@ impl MetalRenderer {
                 )
             }) {
                 Some(RenderDiagnosticKind::BackdropOverNativeView)
+            } else if scene.surfaces[..surface_index].iter().any(|earlier| {
+                // THEOREM PATCH (closeout step 4, LB-01): a CoreVideo frame
+                // comes from outside GPUI (a browser engine, a screen capture,
+                // protected media), and nothing marks one safe to read, so no
+                // material samples it. Surfaces earlier in the list are the
+                // ones already in the texture; the region includes the sample
+                // margin. Custom passes are GPUI's own and stay sampleable.
+                earlier.image_buffer.is_some()
+                    && region.overlaps(earlier.bounds.intersect(&earlier.content_mask.bounds))
+            }) {
+                Some(RenderDiagnosticKind::BackdropOverExternalSurface)
             } else {
                 None
             };
