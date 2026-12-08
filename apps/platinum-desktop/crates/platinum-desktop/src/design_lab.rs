@@ -41,7 +41,8 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
 use platinum_core::design::{
-    ActivationAuthority, DesignRefusal, PreviewScope, corner_radius, dl, resolve_recipe,
+    ActivationAuthority, ApplyReceipt, AuthorizedDesign, DesignRefusal, PreviewScope,
+    corner_radius, dl, resolve_recipe,
 };
 use platinum_core::design_editor::{
     DesignEditor, compose_role, number_param, param_range, pattern_from_role, set_number,
@@ -50,6 +51,7 @@ use platinum_core::design_editor::{
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
     CallReceipt, Capture, DesignRun, ImportedEvidence, PatternLanguageClient, PatternLanguageError,
+    WORKBENCH_SCOPE,
 };
 
 use dl::graph::{Node, ParamKind, ParamValue, Unit, operator};
@@ -329,6 +331,47 @@ async fn ask_service(
     })
 }
 
+/// The design Theorem's workbench scope selected, as the Lab read it (closeout step 3).
+#[derive(Debug, Clone)]
+pub struct SharedDesign {
+    pub desired: AuthorizedDesign,
+    /// This Mac's active revision when the selection was read: the base an apply is
+    /// checked against, so a design activated here since then is not silently replaced.
+    pub base: Option<String>,
+}
+
+/// Read the workbench scope's selection and the program its revision holds. The program
+/// is checked against the selection by the appearance store, not here.
+async fn read_shared(client: &PatternLanguageClient) -> Result<AuthorizedDesign, String> {
+    let scope = client
+        .scope_state(WORKBENCH_SCOPE)
+        .await
+        .map_err(describe_service_error)?
+        .result;
+    let selection = scope
+        .selection
+        .ok_or_else(|| "Theorem has no design selected for the workbench.".to_string())?;
+    let revision_id = selection.revision_id.ok_or_else(|| {
+        "Theorem cleared the workbench selection; it names no revision.".to_string()
+    })?;
+    let program_id = selection.program_id.ok_or_else(|| {
+        format!("Theorem's workbench selection names revision {revision_id} without its program.")
+    })?;
+    let program = client
+        .revision_program(&revision_id)
+        .await
+        .map_err(describe_service_error)?
+        .result;
+    Ok(AuthorizedDesign {
+        scope: selection.scope,
+        revision_id,
+        program_id,
+        receipt_id: selection.receipt_id,
+        approved_by: selection.approved_by,
+        recipe: program.recipe,
+    })
+}
+
 fn describe_service_error(err: PatternLanguageError) -> String {
     match err {
         PatternLanguageError::Refused {
@@ -407,6 +450,10 @@ pub struct DesignLabView {
     service: Option<Job<ServiceRun>>,
     /// Bumped per capture, so a result for an earlier capture is dropped.
     capture_serial: u64,
+    /// The workbench scope's design read from Theorem.
+    shared: Option<Job<SharedDesign>>,
+    /// The last apply of that design: its receipt, or why the store refused it.
+    shared_applied: Option<Result<ApplyReceipt, String>>,
     name_input: Entity<InputState>,
     canvas_input: Entity<InputState>,
     accent_input: Entity<InputState>,
@@ -529,6 +576,8 @@ impl DesignLabView {
             inference: None,
             service: None,
             capture_serial: 0,
+            shared: None,
+            shared_applied: None,
             name_input,
             canvas_input,
             accent_input,
@@ -633,6 +682,16 @@ impl DesignLabView {
     /// Pattern Language's run for the last capture.
     pub fn service_run(&self) -> Option<&Job<ServiceRun>> {
         self.service.as_ref()
+    }
+
+    /// The workbench scope's design as last read from Theorem.
+    pub fn shared_design(&self) -> Option<&Job<SharedDesign>> {
+        self.shared.as_ref()
+    }
+
+    /// The last apply of the shared design.
+    pub fn shared_applied(&self) -> Option<&Result<ApplyReceipt, String>> {
+        self.shared_applied.as_ref()
     }
 
     // ---- Store following ----
@@ -1439,6 +1498,100 @@ impl DesignLabView {
             });
         })
         .detach();
+    }
+
+    /// Read the design Theorem's workbench scope selected (closeout step 3). Nothing is
+    /// previewed or applied until the person chooses to.
+    pub fn read_shared_design(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.shared, Some(Job::Running)) {
+            return;
+        }
+        let (client, runtime) = {
+            let controller = self.controller.read(cx);
+            (
+                controller.pattern_language_client(),
+                controller.runtime_handle(),
+            )
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(err) => {
+                self.shared = Some(Job::Done(Err(format!(
+                    "Pattern Language is unavailable: {err}."
+                ))));
+                cx.notify();
+                return;
+            }
+        };
+        self.shared = Some(Job::Running);
+        self.shared_applied = None;
+        cx.notify();
+        let call = runtime.spawn(async move { read_shared(&client).await });
+        cx.spawn(async move |this, cx| {
+            let result = call
+                .await
+                .unwrap_or_else(|err| Err(format!("The Pattern Language call stopped: {err}")));
+            let _ = this.update(cx, |this, cx| {
+                let base = this
+                    .controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .clone();
+                this.shared = Some(Job::Done(
+                    result.map(|desired| SharedDesign { desired, base }),
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Preview the shared design on the whole workbench. The store refuses a recipe that
+    /// is not the program the scope selected.
+    pub fn preview_shared_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Job::Done(Ok(shared))) = &self.shared else {
+            return;
+        };
+        let desired = shared.desired.clone();
+        let result = self.controller.update(cx, |ctrl, cx| {
+            ctrl.preview_authorized_design(&desired, Some(window), cx)
+        });
+        match result {
+            Ok(()) => {
+                self.notice = Some(Notice::Info(format!(
+                    "Previewing the shared design \"{}\" on the workbench. Nothing is applied yet.",
+                    desired.recipe.name
+                )));
+                cx.notify();
+            }
+            Err(refusal) => self.refuse(refusal, cx),
+        }
+    }
+
+    /// Make the shared design this Mac's active design, against the base it was read with,
+    /// and keep the apply receipt with its readback.
+    pub fn apply_shared_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Job::Done(Ok(shared))) = &self.shared else {
+            return;
+        };
+        let SharedDesign { desired, base } = shared.clone();
+        let result = self.controller.update(cx, |ctrl, cx| {
+            ctrl.apply_authorized_design(&desired, base.as_deref(), Some(window), cx)
+        });
+        self.shared_applied = Some(match result {
+            Ok(receipt) => {
+                self.base_seen = Some(receipt.revision.clone());
+                Ok(receipt)
+            }
+            Err(DesignRefusal::StaleBase { .. }) => Err(
+                "This Mac's active design changed after Theorem was checked. Check again before applying."
+                    .to_string(),
+            ),
+            Err(refusal) => Err(refusal.to_string()),
+        });
+        cx.notify();
     }
 
     fn set_palette_text(
@@ -4153,6 +4306,215 @@ impl DesignLabView {
         section.test_support().into_any_element()
     }
 
+    /// The design Theorem's workbench scope selected, what this Mac paints, and the
+    /// controls to preview or apply it (closeout step 3).
+    fn render_shared_design(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let running = matches!(self.shared, Some(Job::Running));
+        let muted = |text: String| {
+            div()
+                .text_xs()
+                .text_color(chrome.muted)
+                .child(text.clone())
+                .test_text(text)
+        };
+        let mut section = v_flex()
+            .id("design-lab-shared")
+            .gap_1p5()
+            .child(div().text_sm().font_semibold().child("Shared design"))
+            .child(muted(
+                "The design Theorem selected for the workbench. Preview shows it here; Apply makes it this Mac's active design."
+                    .into(),
+            ))
+            .child(
+                h_flex().child(
+                    Button::new("design-lab-shared-read")
+                        .small()
+                        .outline()
+                        .label(if running {
+                            "Checking Theorem…"
+                        } else {
+                            "Check Theorem"
+                        })
+                        .loading(running)
+                        .disabled(running)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.read_shared_design(cx)),
+                        ),
+                ),
+            );
+        match &self.shared {
+            Some(Job::Done(Err(err))) => {
+                section = section.child(
+                    div()
+                        .w_full()
+                        .child(
+                            Alert::warning("design-lab-shared-error", err.clone())
+                                .title("Could not read the shared design")
+                                .small(),
+                        )
+                        .test_text(err.clone()),
+                );
+            }
+            Some(Job::Done(Ok(shared))) => {
+                let desired = &shared.desired;
+                section = section.child(
+                    div()
+                        .id("design-lab-shared-selection")
+                        .child(muted(format!(
+                            "\"{}\", revision {}, approved by {}.",
+                            desired.recipe.name,
+                            short_id(&desired.revision_id),
+                            desired.approved_by
+                        )))
+                        .test_support(),
+                );
+                match self
+                    .controller
+                    .read(cx)
+                    .appearance
+                    .desired_vs_effective(desired)
+                {
+                    Ok(compare) => {
+                        let shows = compare
+                            .effective_program
+                            .as_deref()
+                            .map(|p| format!("program {}", short_id(p)))
+                            .unwrap_or_else(|| "the built-in theme".to_string());
+                        section = section.child(
+                            v_flex()
+                                .id("design-lab-shared-compare")
+                                .gap_0p5()
+                                .child(muted(format!(
+                                    "Wants program {}.",
+                                    short_id(&compare.desired_program)
+                                )))
+                                .child(muted(format!("This Mac shows {shows}.")))
+                                .child(
+                                    h_flex()
+                                        .child(if compare.applied {
+                                            Tag::success().xsmall().child("Applied")
+                                        } else {
+                                            Tag::secondary().xsmall().child("Not applied")
+                                        })
+                                        .test_text(if compare.applied {
+                                            "Applied"
+                                        } else {
+                                            "Not applied"
+                                        }),
+                                )
+                                .children(compare.projected.iter().map(|p| {
+                                    muted(format!(
+                                        "{}: {} is drawn as {} here.",
+                                        role_label(p.role),
+                                        p.requested,
+                                        p.effective
+                                    ))
+                                }))
+                                .test_support(),
+                        );
+                        section = section.child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("design-lab-shared-preview")
+                                        .small()
+                                        .outline()
+                                        .label("Preview")
+                                        .tooltip("Preview the shared design on the workbench")
+                                        .disabled(compare.applied)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.preview_shared_design(window, cx)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("design-lab-shared-apply")
+                                        .small()
+                                        .primary()
+                                        .label("Apply")
+                                        .tooltip("Make the shared design this Mac's active design")
+                                        .disabled(compare.applied)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.apply_shared_design(window, cx)
+                                            },
+                                        )),
+                                ),
+                        );
+                    }
+                    Err(refusal) => {
+                        let text = refusal.to_string();
+                        section = section.child(
+                            div()
+                                .w_full()
+                                .child(
+                                    Alert::warning("design-lab-shared-refused", text.clone())
+                                        .title("This Mac will not use the shared design")
+                                        .small(),
+                                )
+                                .test_text(text),
+                        );
+                    }
+                }
+            }
+            Some(Job::Running) | None => {}
+        }
+        match &self.shared_applied {
+            Some(Ok(receipt)) if receipt.read_back_as_written => {
+                section = section.child(
+                    div()
+                        .id("design-lab-shared-receipt")
+                        .child(muted(format!(
+                            "Applied as revision {} (receipt {}). Storage reads back what was written.",
+                            short_id(&receipt.revision),
+                            receipt.local.sequence
+                        )))
+                        .test_support(),
+                );
+            }
+            Some(Ok(receipt)) => {
+                let text = format!(
+                    "Applied as revision {} (receipt {}), but storage reads back something else{}.",
+                    short_id(&receipt.revision),
+                    receipt.local.sequence,
+                    receipt
+                        .readback
+                        .error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                );
+                section = section.child(
+                    div()
+                        .id("design-lab-shared-receipt")
+                        .w_full()
+                        .child(
+                            Alert::warning("design-lab-shared-readback", text.clone())
+                                .title("Storage does not match the apply")
+                                .small(),
+                        )
+                        .test_text(text)
+                        .test_support(),
+                );
+            }
+            Some(Err(err)) => {
+                section = section.child(
+                    div()
+                        .w_full()
+                        .child(
+                            Alert::warning("design-lab-shared-apply-error", err.clone())
+                                .title("The shared design was not applied")
+                                .small(),
+                        )
+                        .test_text(err.clone()),
+                );
+            }
+            None => {}
+        }
+        section.test_support().into_any_element()
+    }
+
     fn render_library(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.controller.read(cx).appearance;
         let selection = store.design_selection().clone();
@@ -4272,6 +4634,7 @@ impl DesignLabView {
                     list.into_any_element()
                 },
             )
+            .child(self.render_shared_design(chrome, cx))
             .child(div().text_sm().font_semibold().child("Starters"))
             .child(
                 h_flex().child(

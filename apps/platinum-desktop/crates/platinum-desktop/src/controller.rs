@@ -14,7 +14,8 @@ use platinum_core::connections::{
     WorkspaceConnectionsStore,
 };
 use platinum_core::design::{
-    ActivationAuthority, ActivationReceipt, DesignRefusal, PreviewScope, dl,
+    ActivationAuthority, ActivationReceipt, ApplyReceipt, AuthorizedDesign, DesignRefusal,
+    PreviewScope, dl,
 };
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
@@ -3149,6 +3150,39 @@ impl DesktopController {
         let receipt = self
             .appearance
             .restore_design(target, expected_base, authority)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(receipt)
+    }
+
+    /// Preview, on the whole workbench, the design a shared scope selected in Theorem. The
+    /// store refuses it unless the recipe is the program that scope selected (closeout
+    /// step 3); nothing is committed.
+    pub fn preview_authorized_design(
+        &mut self,
+        desired: &AuthorizedDesign,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DesignRefusal> {
+        self.appearance.stage_authorized(desired)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Commit the design a shared scope selected, against the base the caller saw, and
+    /// read it back from storage. The store stays the only presentation owner; the receipt
+    /// says whether storage holds what was written.
+    pub fn apply_authorized_design(
+        &mut self,
+        desired: &AuthorizedDesign,
+        expected_base: Option<&str>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<ApplyReceipt, DesignRefusal> {
+        let receipt = self.appearance.apply_authorized(desired, expected_base)?;
         let active = self.appearance.active().clone();
         apply_appearance_to_theme(&active, window, cx);
         cx.notify();

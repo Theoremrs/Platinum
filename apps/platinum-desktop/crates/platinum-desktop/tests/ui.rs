@@ -8838,6 +8838,247 @@ mod design_lab_acceptance {
         .unwrap();
     }
 
+    /// Closeout step 3, through the mounted Lab and the native tool route: the Lab reads the
+    /// design Theorem's workbench scope selected, shows what it wants against what this Mac
+    /// paints (with the roles this host draws differently), previews it, applies it through
+    /// the appearance store and shows the readback. A selection whose program is not the
+    /// revision's, and an apply over a design activated here since the read, change nothing.
+    #[gpui_kit::test]
+    fn step_3_the_lab_previews_and_applies_the_workbench_scopes_design(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_core::design::dl::graph::{Node, ParamValue};
+        use platinum_core::design::dl::recipe::{Edit, Slot};
+        use platinum_desktop::design_lab::Job;
+
+        fn glass_composer(name: &str) -> dl::Recipe {
+            let limits = dl::Limits::default();
+            let mut recipe = dl::Recipe::calm()
+                .apply(
+                    &Edit::AddNode {
+                        node: "glass".into(),
+                        value: Node::new("material.glass").with("tint", ParamValue::text("panel")),
+                    },
+                    &limits,
+                )
+                .unwrap()
+                .apply(
+                    &Edit::Bind {
+                        role: dl::Role::Composer,
+                        slot: Slot::Material,
+                        node: Some("glass".into()),
+                    },
+                    &limits,
+                )
+                .unwrap();
+            recipe.name = name.into();
+            recipe
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        let shared = glass_composer("Shared glass");
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        let read = |cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("design-lab-shared-read", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+        };
+
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).shared_design() {
+                Some(Job::Done(Ok(read))) => {
+                    assert_eq!(read.desired.program_id, program);
+                    assert_eq!(read.desired.receipt_id, "service-receipt-1");
+                    assert_eq!(read.base, None, "the built-in theme was active");
+                }
+                other => panic!("expected the shared design, got {other:?}"),
+            }
+            assert!(painted_contains(window, "approved by user:travis"));
+            assert!(painted_contains(window, "Not applied"));
+            assert!(painted_contains(
+                window,
+                "This Mac shows the built-in theme."
+            ));
+            assert!(
+                painted_contains(window, "Composer: glass is drawn as frost here."),
+                "the projected role is shown"
+            );
+
+            // Preview stages the shared design on the workbench and commits nothing.
+            window.click("design-lab-shared-preview", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            let candidate = store.design_candidate().expect("a preview is staged");
+            assert_eq!(candidate.scope, PreviewScope::Workbench);
+            assert_eq!(candidate.design.recipe.program_id().unwrap(), program);
+            assert_eq!(store.design_selection().active, None, "nothing committed");
+
+            // Apply commits it through the store and shows the readback.
+            window.click("design-lab-shared-apply", cx);
+            window.render_frame(cx);
+            let receipt = match lab.read(cx).shared_applied() {
+                Some(Ok(receipt)) => receipt.clone(),
+                other => panic!("expected an apply receipt, got {other:?}"),
+            };
+            assert!(receipt.read_back_as_written, "{:?}", receipt.readback);
+            assert!(receipt.readback.persisted, "the profile is on disk");
+            assert_eq!(receipt.service_revision, "service-rev-1");
+            assert_eq!(receipt.service_receipt, "service-receipt-1");
+            assert_eq!(
+                receipt.local.authority,
+                ActivationAuthority::Service {
+                    scope: "workbench".into(),
+                    receipt: "service-receipt-1".into(),
+                    approved_by: "user:travis".into(),
+                }
+            );
+            let store = &controller.read(cx).appearance;
+            assert_eq!(
+                store.design_selection().active.as_deref(),
+                Some(receipt.revision.as_str())
+            );
+            assert!(
+                store.design_candidate().is_none(),
+                "the preview is committed"
+            );
+            assert!(painted_contains(
+                window,
+                "Storage reads back what was written."
+            ));
+            assert!(painted_contains(window, "Applied"));
+        })
+        .unwrap();
+
+        // A selection whose program is not its revision's is refused before anything is staged.
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-2",
+            &dl::Recipe::calm(),
+            &program,
+            "service-receipt-2",
+            "user:travis",
+        );
+        let applied = cx.update(|cx| controller.read(cx).appearance.design_selection().clone());
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "is not the program the workbench scope selected"
+            ));
+            assert!(
+                window.try_find("design-lab-shared-apply").is_none(),
+                "no apply for a mismatched program"
+            );
+            assert_eq!(
+                controller.read(cx).appearance.design_selection(),
+                &applied,
+                "nothing changed"
+            );
+        })
+        .unwrap();
+
+        // A design activated here after the read is not silently replaced.
+        let next = glass_composer("Next shared")
+            .apply(
+                &Edit::SetParam {
+                    node: dl::Recipe::calm().palette,
+                    param: "accent".into(),
+                    value: ParamValue::text("#1f6feb"),
+                },
+                &dl::Limits::default(),
+            )
+            .unwrap();
+        let next_program = next.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-3",
+            &next,
+            &next_program,
+            "service-receipt-3",
+            "user:travis",
+        );
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            let mine = controller.update(cx, |ctrl, cx| {
+                let base = ctrl.appearance.design_selection().active.clone();
+                let rev = ctrl
+                    .appearance
+                    .publish_design("Mine", dl::Recipe::calm(), None)
+                    .expect("publish");
+                ctrl.activate_design(
+                    &rev.id,
+                    base.as_deref(),
+                    ActivationAuthority::user("test.activate"),
+                    Some(window),
+                    cx,
+                )
+                .expect("activate mine");
+                rev.id
+            });
+            window.render_frame(cx);
+            window.click("design-lab-shared-apply", cx);
+            window.render_frame(cx);
+            match lab.read(cx).shared_applied() {
+                Some(Err(reason)) => {
+                    assert!(
+                        reason.contains("changed after Theorem was checked"),
+                        "{reason}"
+                    )
+                }
+                other => panic!("expected a stale-base refusal, got {other:?}"),
+            }
+            assert!(painted_contains(
+                window,
+                "changed after Theorem was checked"
+            ));
+            assert_eq!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .as_deref(),
+                Some(mine.as_str()),
+                "the design activated here stays"
+            );
+        })
+        .unwrap();
+        server.shutdown();
+    }
+
     /// Choosing a mode shows that mode's own controls without scrolling: a tab keeps its
     /// promise. In a 1440 x 900 window, with the library and inspector open, Make, Graph
     /// and Understand draw their panel beside the specimen stage, starting near the top.

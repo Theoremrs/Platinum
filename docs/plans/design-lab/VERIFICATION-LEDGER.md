@@ -21,6 +21,7 @@ Each row stands for what its test actually exercised, and nothing more.
 | P-PL | Platinum, `feat/design-lab-1.0`: the Lab's Pattern Language client and material inference | `7ea9c9f` |
 | P-GLASS | Platinum, `feat/design-lab-1.0`: the role renderer (closeout P0): outline-clipped backdrop (`a298c77`), role glass in the Lab and workbench composers (`37634f7`), its Metal cases and evidence | `f87029c` |
 | P-COMPOSE | Platinum, `feat/design-lab-1.0`: a result applied to its role (closeout step 6), the commit that adds this key | see `git log --grep "apply a capture to its role"` |
+| P-SHARED | Platinum, `feat/design-lab-1.0`: a shared scope's authorized design, desired against effective (closeout step 3). The store half is `0f2e352`; the Lab half is the commit that adds this key. | see `git log --grep "shared design"` |
 | T-PL | Theorem, `feat/pattern-language-1.0`: Pattern Language service, registry, reconstruction domain, native door (`6a048f485a`). The branch head `6f3539ea36` adds documentation only. | `50ef07de97` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 
@@ -108,6 +109,17 @@ Mutation controls, each run against a copy and then restored:
   then failed: the palette changed.
 - **M21:** the card's Replace composed instead. The same test failed at its last step: the design
   was not the result.
+- **M22 to M26** (closeout step 3, the store): no program check, no base check before the write, a
+  readback from memory instead of disk, a write silently skipped, and a user authority in place of
+  the service's. Each failed the new `design_store` tests at `0f2e352`, as that commit records; the
+  failure messages were not kept.
+- **M27:** the Lab's Apply took the store's current base at apply time instead of the base seen
+  when Theorem was read. `step_3_the_lab_previews_and_applies_the_workbench_scopes_design` failed
+  at its stale step: "expected a stale-base refusal, got Some(Ok(ApplyReceipt { ... }))", the
+  design activated here silently replaced.
+- **M28:** `read_shared` took the program id from the fetched revision instead of the selection.
+  The same test failed at its mismatch step: the refusal "is not the program the workbench scope
+  selected" was never shown, because the swapped program then matched itself.
 
 The first full evidence run at P-GLASS changed the committed `glass-grid`, `glass-grid-story` and
 `glass-fallback-reduced-transparency` collages (13,915, 27,559 and 55,129 pixels), all in text. Run
@@ -271,6 +283,7 @@ The Lab rows come from P-PL, from `apps/platinum-desktop` as in the Design Lab s
 | PL-AT-04 | PL-004, PL-005 | T-PL | `-p theorem-pattern-language --test it inference::pl_at_04` | in-process service | A known synthetic program is rendered, imported and inferred. Identifiable parameters come back within the frozen tolerances. A size, backing scale and scheme never shown to the fitter are rendered from the inferred program by the forward renderer and compared with the reference, by features and by pixel diff. Unidentifiable variables are logged, not invented. | pass | Synthetic program. The forward renderer is the design language's CPU rasterizer, not the Metal renderer. |
 | PL-AT-05 | PL-004 | T-PL, P-PL | T: `... material::pl_at_05` (2 tests).<br>P: `cargo test --locked -p platinum-core --lib design_infer`; `cargo test --locked -p platinum-desktop --test ui design_lab_understand_keeps_the_materials_one_capture_allows` | in-process service, unit/property, mounted native | T: one frame keeps the plausible materials and names the distinguishing observation. A registered grid frame narrows the material to frost at opacity 0.70, within 0.10, and the saved run names that frame. An authorized stylesheet fact narrows it with source provenance. Nothing claims motion or hidden state. The first run failed 2 of 19: one capture carried both `pigment (observed)` and the material inference's estimate. Fixed in `cc4f32a051`.<br>P: the Lab's Understand mode runs the material inference as well. A flat composer capture keeps pigment and frost as alternatives, each a recipe that resolves. The capture has one material estimate, marked unidentifiable, and asks for a high-frequency backdrop as the next evidence. Choosing frost stages a candidate whose composer material is frost. | pass | Narrowing is tested with a second registered still frame and a stylesheet fact. No video is decoded, so the video half is not run. The Lab narrows only through the service; on its own it shows the alternatives one frame allows.<br>M7 (the Lab returned the shape inference alone) failed both core tests, and the mounted test with `material: pigment, origin: Observed`. |
 | Apply a result to its role (closeout step 6) | DL-011, PL-004 | P-COMPOSE | `cargo test --locked -p platinum-core --lib design_editor` (3 composition tests); `cargo test --locked -p platinum-desktop --test ui design_lab_applies_a_capture_to_its_role_and_replaces_only_on_request` | unit/property, mounted native | An inferred result is built on its own prior: a palette, light and global pins fitted to the capture. Each result card now says what applying it to the captured role changes, before anything is applied ("Shape: Continuous rect, radius 13.75 px, smoothing 0.4 → Rounded rect, radius 14 px", role colors, the roles that inherit the change), and offers two commands. Apply composes the role's nodes and role pins onto the design as one undo step: in the mounted test the palette, the light and the global pins are unchanged, only the composer and the input (which draws its material from the composer) resolve differently, and the composer's shape is the result's. One Undo restores the design exactly. Replace design is a separate command and installs the result as it is. Core tests: composing a composer capture changes exactly the composer and input; a later popover capture with the same node ids leaves the composer alone; recomposing a role reuses its node and drops a parameter the new capture leaves out; a one-scheme pin keeps the other scheme; a result that sets nothing on the role is refused. M17 to M21 fail them. Suites after the change: `platinum-core` 67 lib and 5 `design_store` passed; `--test ui` 65 passed, 1 ignored; clippy on `platinum-core` and `platinum-desktop` with `--tests` reported no warnings. Screenshot `15b-design-lab-understand-capture-dark.png` (written by `--test screenshots`, not committed) shows a card's diff and its two commands. | pass | Local composition through the design language's edits, not the service's `compose`, which composes patterns (PL-AT-07 through the Lab stays not run). Inputs the design already has, such as the light, stay the design's own, so a capture's lighting does not come over. A role node shared with other roles is not edited; the role gets its own. The notice is checked through `notice_text`, because the kit's alert does not register its text with the test observer. |
+| Shared design, desired against effective (closeout step 3) | PL-008, PL-009, DL-011 | P-SHARED | `cargo test --locked -p platinum-core --test design_store step_3` (3 tests); `cargo test --locked -p platinum-desktop --test ui step_3_the_lab_previews_and_applies_the_workbench_scopes_design` | unit/property, mounted native over the local server's native tool route | The appearance store stays the only owner of what the workbench paints. The Lab's "Check Theorem" reads the workbench scope's selection and its revision's program through `POST /api/environment/v1/tools/pattern_language/call` (`scope_state`, then `revision_program`), from the local Theorem server the controller connected. The program id is the selection's, never recomputed from the fetched revision. The Lab then shows the approver, the program it wants, what this Mac paints, an Applied or Not applied tag, and each role this host draws differently ("Composer: glass is drawn as frost here." on a host without the backdrop capability). Preview stages the design on the workbench and commits nothing. Apply commits it through `apply_authorized` with the base seen when Theorem was read, then reads storage back: the mounted test asserts the receipt's Service authority (scope, service receipt, approver), `readback.persisted`, `read_back_as_written`, the committed revision as the active one, and the painted "Storage reads back what was written." A selection that names a program other than its revision's is refused with that reason before anything is staged, and no Apply is offered. A design activated here after the read is not replaced: Apply is refused as stale and the local design stays active. Store tests: preview then commit with a readback from disk; a different program, a missing approver and a stale base change nothing; the projection follows the host. Suites at the Lab commit: `platinum-core` 67 lib and 8 `design_store`; `platinum-desktop` 20 lib and `--test ui` 66 passed, 1 ignored; `platinum-theorem` 26 lib; clippy on the three packages with `--tests` reported no warnings. | pass | The selection is seeded into the local server's Pattern Language stand-in (`seed_shared_design`), not produced by the service's own approval and activation: PL-AT-09 over HTTP is still refused without a verifier. The service is read only when a person presses "Check Theorem"; nothing polls or pushes a new selection. Apply writes this Mac's appearance only and never calls the service's `activate`. The Lab's lines and tags are read through the kit's test observer (`test_text`), so the test checks what was registered for paint, not pixels. |
 | PL-AT-06 | PL-004, PL-005, PL-007 | T-PL | `... inference::pl_at_06`; `PL_AT_06_REPORT=<path>` keeps the report | in-process service | The reference is a recorded TheoremWeb voice-composer capture, checked byte for byte against its provenance record and fitted with the frozen defaults, untuned. The report gives the feature residuals and the ambiguities. Report sha256 `18be11aa97971698f419cdbb40d2e3eb64ba746572f7cffdbf4a4f42a427e0a2` (lane's run). | pass | One reference, from a first-party surface. Reported as ambiguity: border-only surfaces cannot be represented, material classification leans toward gradient on real captures, and four corner families can tie. The report is a scratch file and is not checked in. |
 | PL-AT-07 (service) | PL-006 | T-PL | `... composition::pl_at_07` | in-process service | Related-corners and raised-functional-surface are composed into a new pattern, then saved, generated and reused at another aspect and density without a rebuild. The sequence and the parameter lineage are recorded. | pass | In process. |
 | PL-AT-07 (through the Lab) | PL-006 | P | none | mounted native | Not run. | not run | The row asks for composition through the Lab. The Lab has no control that calls the service's `compose` yet (closeout step 6). |
@@ -339,8 +352,9 @@ the HTTP route, and a person running the sequence with captures of each step.
 - Theorem UI's Settings lists `surface-raised` but its schema rejects it. This predates this work.
   The projector no longer emits it.
 - The Lab's Pattern Language call has not reached a running Theorem server (PL-AT-01), and the Lab
-  has no control for the service's `compose` (PL-AT-07). The Lab stages the service's proposals; it
-  never activates through the service.
+  has no control for the service's `compose` (PL-AT-07). The Lab stages the service's proposals and
+  applies the design a shared scope selected (closeout step 3) to this Mac only; it never proposes
+  or activates through the service.
 - There is no terminal-UI or Rune consumer. `docs/plans/design-lab/projections.md` records their
   contracts only.
 - Thinking Sand is unpublished. GPU-001 is an independent implementation of the proposal's shape.
@@ -548,3 +562,57 @@ They block these tests:
 - **Formatting drift.** `metal_renderer.rs` and `custom_pass.rs` carried rustfmt drift from P's
   patches (34 and 6 lines). The lines added here added none. Fixed after integration: both are
   formatted in full (see the known gaps).
+
+### Combined with Ladybird presence (`09849ed`)
+
+Branch `integration/design-lab-ladybird-combined`, pushed to origin at `09849ed`. It merges P's
+`0f2e352` with `feat/platinum-theo-ladybird-presence` at `3636707` (the presence lane's
+published integration checkpoint, verified with `git ls-remote`). It is a checkpoint for
+reconciliation: nothing is merged to main, and the presence lane's branch is untouched. Commands run
+from `apps/platinum-desktop` with
+`CARGO_TARGET_DIR="/Volumes/SSD Samsung/cargo-target-platinum-combined"` and `--locked --offline`, on
+the resolved tree that was then committed unchanged as `09849ed`.
+
+Five files conflicted:
+
+- `workbench.rs`: the presence lane's chrome split is the base and P's changes are replayed on it.
+  The profile-recovery banner sits in the center column. The presence browser is hidden while a
+  focused surface (the Lab, settings) is open. The presence lane's "Devices" label is kept.
+- `local_server.rs`: both lanes' fields and routes.
+- `platinum-desktop/Cargo.toml`: both `[[test]]` targets; `presence_screenshots` requires the
+  `ladybird-presence` feature.
+- `Cargo.lock`: the union of both lanes' dependencies, checked with
+  `cargo metadata --offline --locked`.
+- `README.md`: both lanes' notes.
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| Default features, core and Theorem client | `cargo test --offline --locked -p platinum-core -p platinum-theorem` | 147 passed, 0 failed, over nine targets: 77 (the core library, P's 67 plus the presence lane's), 8 (`design_store`), 4, 26 (the Theorem client library), 1, 2, 29, 0, 0. The kept log has the totals without the target names past the first. |
+| Default features, desktop | `cargo test --offline --locked -p platinum-desktop` | lib 20; `ladybird_presence_ui` 0 (the feature is off); `--test ui` 65 passed, 1 ignored |
+| Presence feature | `cargo test --offline --locked --no-fail-fast -p platinum-desktop -p platinum-ladybird -p platinum-theo --features platinum-desktop/ladybird-presence` | desktop lib 20; `--test ui` 65 passed, 1 ignored; ladybird lib 4; `ladybird_live_and_metal` 2 passed, 2 failed; theo lib 2; `programmable_forms` 4 |
+
+The three failures are this Mac's, not the merge's. They are blocked, not passed:
+
+- `PTL-AT-02`: "Expected Ladybird 2026.49.1 hub binary at
+  /Applications/Ladybird.app/Contents/MacOS/ladybird-hub".
+- `PTL-AT-04/05/11/14`: "Real Ladybird driver must be installed at
+  /Applications/Ladybird.app/Contents/MacOS/ladybird-driver".
+- `PTL-AT-18`, the mounted witness: `BinaryMissing("/Applications/Ladybird.app/Contents/MacOS/ladybird-driver")`.
+
+The presence lane runs them on the Mac mini, where Ladybird is installed.
+
+Not run on the combined head: `--test gpu`, the vendored renderer's `backdrop_` tests, and the
+`cargo tree` production-dependency guard.
+
+**Open row: glass over a mounted browser frame.** The two lanes agreed one seam on GPUI 0.3.15:
+
+- External frames enter through `surface(CVPixelBuffer)`, which paints a `PaintSurface` with an
+  `image_buffer`.
+- The presence lane owns the IOSurface import and the lease release.
+- This lane owns `plan_backdrops` and `vendor/PATCHES.md`.
+
+At `3636707` the mounted `presence_browser.rs` still captures a frame, reads it back and paints it
+as `img(RenderImage)`. That is a sprite, not a buffer-backed surface, so the backdrop exclusion does
+not apply and a glass role over the presence browser can sample its pixels. The row stays open until
+the mounted path paints through `surface(CVPixelBuffer)`, with the readback kept only as a metered
+fallback.
