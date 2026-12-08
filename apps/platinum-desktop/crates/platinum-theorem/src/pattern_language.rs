@@ -744,11 +744,11 @@ fn decode_body<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_client::{WireInvokeRefusal, WireNativeInvocation};
+    use crate::chat_client::{NATIVE_INVOKE_SCHEMA, WireInvokeRefusal, WireNativeInvocation};
 
     fn envelope(ok: bool, result: Value) -> WireNativeInvocation {
         WireNativeInvocation {
-            schema: "theorem.native-invoke/1".into(),
+            schema: NATIVE_INVOKE_SCHEMA.into(),
             capability_id: Some("harness.design.pattern_language".into()),
             operation: PATTERN_LANGUAGE_TOOL.into(),
             ok,

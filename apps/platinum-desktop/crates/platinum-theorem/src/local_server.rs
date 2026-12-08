@@ -10,10 +10,10 @@
 
 use crate::auth::DeviceCodeChallenge;
 use crate::chat_client::{
-    THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch, WireChatMessage, WireChatMutation,
-    WireChatPage, WireChatProject, WireChatThread, WireLiveRun, WireMutationReceipt,
-    WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
-    WireTurnResponse,
+    NATIVE_INVOKE_SCHEMA, THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch,
+    WireChatMessage, WireChatMutation, WireChatPage, WireChatProject, WireChatThread, WireLiveRun,
+    WireMutationReceipt, WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart,
+    WireThreadView, WireTurnResponse,
 };
 use crate::pattern_language::{ActiveSelection, PATTERN_LANGUAGE_TOOL, TOOL_RESULT_FETCH_TOOL};
 use crate::resources::{ResolvedResource, ResourceState, TypedResourceRef};
@@ -238,6 +238,17 @@ struct ScriptedPatternLanguage {
     stored: BTreeMap<String, String>,
     /// Every `tool_result_fetch` page asked for, as (handle, offset), oldest first.
     fetches: Vec<(String, usize)>,
+    /// When set, the native door labels its envelopes with this schema instead of the one
+    /// Theorem's api writes, so a test can see what the client does with an unknown contract.
+    envelope_schema: Option<String>,
+}
+
+impl ScriptedPatternLanguage {
+    fn envelope_schema(&self) -> String {
+        self.envelope_schema
+            .clone()
+            .unwrap_or_else(|| NATIVE_INVOKE_SCHEMA.to_owned())
+    }
 }
 
 /// How the local owner stores Pattern Language answers too large to return inline, as the
@@ -846,6 +857,13 @@ impl LocalTheoremServer {
     pub fn spill_pattern_language(&self, spill: PatternLanguageSpill) {
         let mut guard = self.inner.lock().expect("server lock poisoned");
         guard.pattern_language.spill = Some(spill);
+    }
+
+    /// Label the native door's envelopes with `schema` instead of the api's own, as a server
+    /// speaking a later contract would.
+    pub fn answer_with_native_schema(&self, schema: &str) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.envelope_schema = Some(schema.to_owned());
     }
 
     /// Every `tool_result_fetch` page the owner served, as (handle, offset), oldest first.
@@ -2540,7 +2558,7 @@ async fn handle_native_tool_call(
         ),
     };
     Json(json!({
-        "schema": "theorem.native-invoke/1",
+        "schema": guard.pattern_language.envelope_schema(),
         "capability_id": "harness.design.pattern_language",
         "operation": PATTERN_LANGUAGE_TOOL,
         "ok": ok,
@@ -2598,9 +2616,10 @@ fn tool_result_fetch(script: &mut ScriptedPatternLanguage, request: &Value) -> R
         .and_then(Value::as_u64)
         .unwrap_or(16 * 1024) as usize;
     script.fetches.push((handle.clone(), offset));
+    let schema = script.envelope_schema();
     let envelope = |ok: bool, result: Value, refusal: Value| {
         Json(json!({
-            "schema": "theorem.native-invoke/1",
+            "schema": schema,
             "capability_id": Value::Null,
             "operation": TOOL_RESULT_FETCH_TOOL,
             "ok": ok,
