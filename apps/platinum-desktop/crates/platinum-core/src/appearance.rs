@@ -1,15 +1,29 @@
-//! Appearance, versioned semantic theme tokens (v2 with v1 compatibility migration),
+//! Appearance, versioned semantic theme tokens (v3 with v2 and v1 compatibility migration),
 //! real density layout geometry tokens, WCAG contrast verification, preview/cancel/commit,
-//! and lossless web-CSS import/export (`PTD-013`, `PTD-AT-05`, `P4-02`, `P4-AT-09`..`AT-13`).
+//! lossless web-CSS import/export (`PTD-013`, `PTD-AT-05`, `P4-02`, `P4-AT-09`..`AT-13`), and
+//! design recipes with named revisions, scoped previews, authorized activation, receipts and
+//! last-good recovery (SPEC-THEOREM-DESIGN-LAB-1.0 `DL-001`, `DL-010`, `DL-012`; see
+//! [`crate::design`]).
 
+use crate::design::{
+    ActivationAction, ActivationAuthority, ActivationReceipt, DesignCandidate, DesignLibrary,
+    DesignRecovery, DesignRefusal, DesignSelection, DesignSource, EffectiveDesign, LibraryFile,
+    MAX_RECEIPTS, PreviewScope, corner_radius, dl, resolve_recipe, resolve_revision,
+};
 use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Current durable appearance schema version (`v2` adds distinct semantic role tokens).
-pub const APPEARANCE_SCHEMA_VERSION: u32 = 2;
+/// Current durable appearance schema version (`v2` adds distinct semantic role tokens, `v3`
+/// the design recipe selection).
+pub const APPEARANCE_SCHEMA_VERSION: u32 = 3;
+
+/// File name of the design library, kept beside the appearance file.
+pub const DESIGN_LIBRARY_FILE: &str = "design-library.json";
 
 /// Light, dark, or system-following appearance preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +632,11 @@ pub fn resolve_palette(config: &AppearanceConfig, system_is_dark: bool) -> Resol
         AppearanceMode::System => system_is_dark,
     };
 
+    // A resolved design recipe is the palette's whole source; theme overrides do not mix in.
+    if let Some(design) = config.effective_design() {
+        return palette_from_design(design, is_dark);
+    }
+
     let shown = builtin_preset_for_side(&config.theme_name, is_dark);
     let mut base = builtin_theme_presets()
         .into_iter()
@@ -721,6 +740,54 @@ pub fn resolve_palette(config: &AppearanceConfig, system_is_dark: bool) -> Resol
     base
 }
 
+/// The workbench palette of a resolved design on one side. Corner radii come from the
+/// toolbar control shape (small) and the composer surface shape (large).
+#[must_use]
+pub fn palette_from_design(design: &EffectiveDesign, is_dark: bool) -> ResolvedPalette {
+    use dl::Role;
+    use dl::palette::{ColorRole as C, Scheme};
+    let scheme = design.resolved.palette.scheme(if is_dark {
+        Scheme::Dark
+    } else {
+        Scheme::Light
+    });
+    let hex = |role: C| scheme.hex(role).to_ascii_uppercase();
+    let radius = |role: Role, min: u16, max: u16, fallback: u16| {
+        design
+            .resolved
+            .roles
+            .get(&role)
+            .and_then(|r| corner_radius(&r.shape))
+            .filter(|r| r.is_finite())
+            .map_or(fallback, |r| {
+                // In range by the clamp, so the cast cannot truncate.
+                r.round().clamp(f64::from(min), f64::from(max)) as u16
+            })
+    };
+    ResolvedPalette {
+        is_dark,
+        canvas: hex(C::Canvas),
+        panel: hex(C::Panel),
+        elevated: hex(C::Elevated),
+        text_primary: hex(C::TextPrimary),
+        text_secondary: hex(C::TextSecondary),
+        separator: hex(C::Separator),
+        control_border: hex(C::ControlBorder),
+        selection: hex(C::Selection),
+        focus: hex(C::Focus),
+        action_accent: hex(C::ActionAccent),
+        action_accent_fg: hex(C::ActionAccentFg),
+        attention_fg: hex(C::AttentionFg),
+        attention_bg: hex(C::AttentionBg),
+        danger_fg: hex(C::DangerFg),
+        danger_bg: hex(C::DangerBg),
+        success_fg: hex(C::SuccessFg),
+        success_bg: hex(C::SuccessBg),
+        radius_sm_px: radius(Role::Toolbar, 2, 16, 6),
+        radius_lg_px: radius(Role::Composer, 4, 24, 10),
+    }
+}
+
 fn default_terminal_font_family() -> String {
     "Menlo".to_string()
 }
@@ -751,6 +818,13 @@ pub struct AppearanceConfig {
     /// Unsupported web/T3 CSS fields preserved verbatim for round-trip export (`PTD-013`).
     #[serde(default)]
     pub preserved_web_payload: Map<String, Value>,
+    /// Design recipe selection: active revision, last-good and receipts (`DL-001`, `DL-010`).
+    /// Only [`AppearanceStore`]'s design operations change it.
+    #[serde(default, skip_serializing_if = "DesignSelection::is_empty")]
+    pub design: DesignSelection,
+    /// The resolved design the store attached for painting. Never persisted.
+    #[serde(skip)]
+    effective_design: Option<Arc<EffectiveDesign>>,
 }
 
 impl Default for AppearanceConfig {
@@ -769,12 +843,21 @@ impl Default for AppearanceConfig {
             reduced_motion: false,
             semantic_overrides: SemanticTokenOverrides::default(),
             preserved_web_payload: Map::new(),
+            design: DesignSelection::default(),
+            effective_design: None,
         }
     }
 }
 
 impl AppearanceConfig {
-    /// Migrate any legacy `schema_version < 2` appearance record safely to `v2` (`P4-AT-11`).
+    /// The resolved design this config paints with, if the store attached one.
+    #[must_use]
+    pub fn effective_design(&self) -> Option<&EffectiveDesign> {
+        self.effective_design.as_deref()
+    }
+
+    /// Migrate any legacy appearance record safely to the current schema (`P4-AT-11`,
+    /// `DL-AT-01`). `v3` only adds the design selection, which defaults to empty.
     pub fn migrate_to_current(&mut self) {
         self.semantic_overrides.migrate_legacy_v1();
         if self.schema_version < APPEARANCE_SCHEMA_VERSION {
@@ -819,13 +902,20 @@ pub struct ThemeImportOutcome {
     pub preserved_unsupported_keys: Vec<String>,
 }
 
-/// Preview / cancel / commit controller around a durable [`AppearanceConfig`].
+/// Preview / cancel / commit controller around a durable [`AppearanceConfig`], and the one
+/// owner of design recipe revisions and activation (`DL-001`, `DL-010`).
 #[derive(Debug, Clone)]
 pub struct AppearanceStore {
     storage_path: Option<PathBuf>,
     quarantined: Option<QuarantinedFile>,
     committed: AppearanceConfig,
     preview: Option<AppearanceConfig>,
+    library: LibraryFile,
+    design_options: dl::ResolveOptions,
+    candidate: Option<DesignCandidate>,
+    /// The preview is the candidate's workbench preview, not a theme preview.
+    design_preview: bool,
+    recovery: Option<DesignRecovery>,
 }
 
 impl Default for AppearanceStore {
@@ -842,6 +932,11 @@ impl AppearanceStore {
             quarantined: None,
             committed: AppearanceConfig::default(),
             preview: None,
+            library: LibraryFile::default(),
+            design_options: dl::ResolveOptions::default(),
+            candidate: None,
+            design_preview: false,
+            recovery: None,
         }
     }
 
@@ -851,12 +946,20 @@ impl AppearanceStore {
         let (mut committed, quarantined) = load_or_quarantine::<AppearanceConfig>(&path);
         committed.semantic_overrides.drop_invalid_colors();
         committed.migrate_to_current();
-        Self {
+        let library = LibraryFile::open(&path.with_file_name(DESIGN_LIBRARY_FILE));
+        let mut store = Self {
             storage_path: Some(path),
             quarantined,
             committed,
             preview: None,
-        }
+            library,
+            design_options: dl::ResolveOptions::default(),
+            candidate: None,
+            design_preview: false,
+            recovery: None,
+        };
+        store.reattach();
+        store
     }
 
     /// The damaged file this store could not read at open, if any.
@@ -896,22 +999,32 @@ impl AppearanceStore {
     ) -> Result<(), AppearanceError> {
         candidate.migrate_to_current();
         validate_config(&candidate)?;
+        // A theme preview names its own design selection: clearing `design.active` previews
+        // the theme path even while a design is active.
+        let _ = self.attach(&mut candidate);
+        self.end_design_workbench_preview();
         self.preview = Some(candidate);
         Ok(())
     }
 
     /// Discard any active preview, reverting to the committed appearance.
     pub fn cancel_preview(&mut self) {
+        self.end_design_workbench_preview();
         self.preview = None;
     }
 
-    /// Commit the current preview (or an explicit config) durably to disk.
+    /// Commit the current preview (or an explicit config) durably to disk. The design
+    /// selection is not taken from `next`: only the design operations below change it.
     pub fn commit(&mut self, mut next: AppearanceConfig) -> Result<(), AppearanceError> {
         next.migrate_to_current();
         validate_config(&next)?;
+        next.design = self.committed.design.clone();
+        self.write_config(&next)?;
+        self.recovery = self.attach(&mut next);
         self.committed = next;
+        self.end_design_workbench_preview();
         self.preview = None;
-        self.flush()
+        Ok(())
     }
 
     /// Commit the currently active preview, if one exists.
@@ -1068,13 +1181,431 @@ impl AppearanceStore {
             .map_err(|err| AppearanceError::InvalidJson(err.to_string()))
     }
 
-    fn flush(&self) -> Result<(), AppearanceError> {
+    fn write_config(&self, config: &AppearanceConfig) -> Result<(), AppearanceError> {
         let Some(path) = &self.storage_path else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec_pretty(&self.committed)
+        let bytes = serde_json::to_vec_pretty(config)
             .map_err(|err| AppearanceError::Io(err.to_string()))?;
         atomic_write(path, &bytes).map_err(|err| AppearanceError::Io(err.to_string()))
+    }
+
+    // ---- Design recipes (SPEC-THEOREM-DESIGN-LAB-1.0) ----
+
+    /// Published revisions and saved patterns.
+    pub fn design_library(&self) -> &DesignLibrary {
+        &self.library.library
+    }
+
+    /// The damaged design library file this store could not read at open, if any.
+    pub fn design_library_quarantined(&self) -> Option<&QuarantinedFile> {
+        self.library.quarantined.as_ref()
+    }
+
+    /// The committed design selection.
+    pub fn design_selection(&self) -> &DesignSelection {
+        &self.committed.design
+    }
+
+    /// Activation and restore receipts, oldest first.
+    pub fn design_receipts(&self) -> &[ActivationReceipt] {
+        &self.committed.design.receipts
+    }
+
+    /// The design the workbench paints now (a workbench candidate, the active revision, or
+    /// the last-good revision), or `None` on the built-in theme path.
+    pub fn effective_design(&self) -> Option<&EffectiveDesign> {
+        self.active().effective_design()
+    }
+
+    /// The design the committed appearance paints, ignoring any preview.
+    pub fn committed_design(&self) -> Option<&EffectiveDesign> {
+        self.committed.effective_design()
+    }
+
+    /// The staged candidate, if any.
+    pub fn design_candidate(&self) -> Option<&DesignCandidate> {
+        self.candidate.as_ref()
+    }
+
+    /// Set when the active revision failed to resolve at load or commit.
+    pub fn design_recovery(&self) -> Option<&DesignRecovery> {
+        self.recovery.as_ref()
+    }
+
+    /// The host environment designs resolve against.
+    pub fn design_options(&self) -> &dl::ResolveOptions {
+        &self.design_options
+    }
+
+    /// Update host capabilities (for example `backdrop`) and the reduced-transparency
+    /// setting, and re-resolve what is shown.
+    pub fn set_design_environment(
+        &mut self,
+        capabilities: BTreeSet<String>,
+        reduced_transparency: bool,
+    ) {
+        if self.design_options.capabilities == capabilities
+            && self.design_options.reduced_transparency == reduced_transparency
+        {
+            return;
+        }
+        self.design_options.capabilities = capabilities;
+        self.design_options.reduced_transparency = reduced_transparency;
+        if let Some(candidate) = self.candidate.take() {
+            let scope = candidate.scope;
+            match resolve_recipe(&candidate.design.recipe, &self.design_options) {
+                Ok(resolved) => {
+                    let mut next = candidate;
+                    next.design.resolved = resolved;
+                    self.candidate = Some(next);
+                }
+                Err(_) if scope == PreviewScope::Workbench => {
+                    self.design_preview = false;
+                    self.preview = None;
+                }
+                Err(_) => {}
+            }
+        }
+        self.reattach();
+    }
+
+    /// Validate and resolve `recipe`, then stage it as the candidate in `scope`. A recipe
+    /// that does not compile is refused and the previous candidate and preview stay as they
+    /// were. Nothing is saved and nothing becomes active.
+    pub fn stage_design(
+        &mut self,
+        name: &str,
+        recipe: dl::Recipe,
+        scope: PreviewScope,
+    ) -> Result<&DesignCandidate, DesignRefusal> {
+        let resolved = resolve_recipe(&recipe, &self.design_options)?;
+        let design = EffectiveDesign {
+            revision: None,
+            name: name.to_string(),
+            source: DesignSource::Candidate,
+            recipe,
+            resolved,
+        };
+        match scope {
+            PreviewScope::Workbench => {
+                let mut preview = self.committed.clone();
+                preview.effective_design = Some(Arc::new(design.clone()));
+                self.preview = Some(preview);
+                self.design_preview = true;
+            }
+            PreviewScope::Specimen => {
+                if self.design_preview {
+                    self.preview = None;
+                    self.design_preview = false;
+                }
+            }
+        }
+        Ok(self.candidate.insert(DesignCandidate {
+            scope,
+            base: self.committed.design.active.clone(),
+            design,
+        }))
+    }
+
+    /// Drop the candidate and its workbench preview. The committed appearance is unchanged.
+    pub fn cancel_design_preview(&mut self) {
+        self.candidate = None;
+        if self.design_preview {
+            self.preview = None;
+            self.design_preview = false;
+        }
+    }
+
+    /// Publish `recipe` as an immutable named revision. It must compile. It does not become
+    /// active (`PL-008`).
+    pub fn publish_design(
+        &mut self,
+        name: &str,
+        recipe: dl::Recipe,
+        parent: Option<String>,
+    ) -> Result<dl::bundle::Revision, DesignRefusal> {
+        if name.trim().is_empty() {
+            return Err(DesignRefusal::Invalid("a revision needs a name".into()));
+        }
+        if let Some(parent) = &parent
+            && self.library.library.revision(parent).is_none()
+        {
+            return Err(DesignRefusal::UnknownRevision(parent.clone()));
+        }
+        let revision = dl::bundle::Revision::new(name, recipe, parent, &dl::Limits::default())
+            .map_err(|e| DesignRefusal::Invalid(e.to_string()))?;
+        resolve_revision(&revision, &self.design_options)?;
+        if self.library.library.revisions.contains_key(&revision.id) {
+            return Ok(revision);
+        }
+        let mut next = self.library.library.clone();
+        next.revisions.insert(revision.id.clone(), revision.clone());
+        next.history.push(revision.id.clone());
+        self.library.replace(next)?;
+        Ok(revision)
+    }
+
+    /// Save a pattern in the library, keyed by its content id.
+    pub fn save_pattern(&mut self, pattern: dl::pattern::Pattern) -> Result<String, DesignRefusal> {
+        pattern
+            .validate(&dl::Limits::default())
+            .map_err(|e| DesignRefusal::Invalid(e.to_string()))?;
+        let id = pattern
+            .content_id()
+            .map_err(|e| DesignRefusal::Invalid(e.to_string()))?;
+        if !self.library.library.patterns.contains_key(&id) {
+            let mut next = self.library.library.clone();
+            next.patterns.insert(id.clone(), pattern);
+            self.library.replace(next)?;
+        }
+        Ok(id)
+    }
+
+    /// Make a published revision active. `expected_base` must name the revision active now
+    /// (`None` for the built-in theme path); a different one is refused as stale. The revision
+    /// is checked and resolved first, and the selection and its receipt are written in one
+    /// atomic write; on any refusal nothing changes and no receipt exists.
+    pub fn activate_design(
+        &mut self,
+        revision: &str,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        self.change_selection(
+            Some(revision),
+            expected_base,
+            authority,
+            ActivationAction::Activate,
+        )
+    }
+
+    /// Return to a published revision, or to the built-in theme path with `None`. Works
+    /// whatever the active design is, including one that no longer resolves.
+    pub fn restore_design(
+        &mut self,
+        target: Option<&str>,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        self.change_selection(target, expected_base, authority, ActivationAction::Restore)
+    }
+
+    /// Pin the revision recovery falls back to (`None` pins the built-in theme path), or
+    /// `unpin` to let activation move it.
+    pub fn pin_last_good(&mut self, revision: Option<&str>, pinned: bool) -> Result<(), DesignRefusal> {
+        if let Some(id) = revision {
+            let rev = self
+                .library
+                .library
+                .revision(id)
+                .ok_or_else(|| DesignRefusal::UnknownRevision(id.to_string()))?;
+            resolve_revision(rev, &self.design_options)?;
+        }
+        let mut next = self.committed.clone();
+        next.design.last_good = revision.map(str::to_string);
+        next.design.last_good_pinned = pinned;
+        self.write_config(&next)
+            .map_err(|e| DesignRefusal::Io(e.to_string()))?;
+        self.committed = next;
+        self.reattach();
+        Ok(())
+    }
+
+    /// Export a revision as a portable bundle with the saved patterns it applied (`DL-012`).
+    pub fn export_design(&self, revision: &str) -> Result<Vec<u8>, DesignRefusal> {
+        let rev = self
+            .library
+            .library
+            .revision(revision)
+            .ok_or_else(|| DesignRefusal::UnknownRevision(revision.to_string()))?;
+        let patterns = self.library.library.patterns_for(&rev.recipe);
+        dl::bundle::export_bundle(&rev.recipe, &patterns, &dl::Limits::default())
+            .map_err(|e| DesignRefusal::Invalid(e.to_string()))
+    }
+
+    /// Import a bundle: check size, schema, hash, limits and capabilities, keep unsupported
+    /// data opaque, and publish it as a new revision named `name` (or the recipe's name).
+    /// The import does not become active.
+    pub fn import_design(
+        &mut self,
+        bytes: &[u8],
+        name: Option<&str>,
+    ) -> Result<(dl::bundle::Revision, dl::bundle::ImportReport), DesignRefusal> {
+        let report = dl::bundle::import_bundle(
+            bytes,
+            &dl::Limits::default(),
+            &self.design_options.capabilities,
+        )
+        .map_err(|e| DesignRefusal::Import(e.to_string()))?;
+        let name = name
+            .map(str::to_string)
+            .unwrap_or_else(|| report.recipe.name.clone());
+        let revision = dl::bundle::Revision::new(
+            &name,
+            report.recipe.clone(),
+            None,
+            &dl::Limits::default(),
+        )
+        .map_err(|e| DesignRefusal::Import(e.to_string()))?;
+        resolve_revision(&revision, &self.design_options)
+            .map_err(|e| DesignRefusal::Import(e.to_string()))?;
+        let mut next = self.library.library.clone();
+        for pattern in &report.patterns {
+            let id = pattern
+                .content_id()
+                .map_err(|e| DesignRefusal::Import(e.to_string()))?;
+            next.patterns.entry(id).or_insert_with(|| pattern.clone());
+        }
+        if !next.revisions.contains_key(&revision.id) {
+            next.revisions.insert(revision.id.clone(), revision.clone());
+            next.history.push(revision.id.clone());
+        }
+        self.library.replace(next)?;
+        Ok((revision, report))
+    }
+
+    fn change_selection(
+        &mut self,
+        target: Option<&str>,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+        action: ActivationAction,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        authority.check()?;
+        let current = self.committed.design.active.clone();
+        if expected_base != current.as_deref() {
+            return Err(DesignRefusal::StaleBase {
+                expected: expected_base.map(str::to_string),
+                current,
+            });
+        }
+        let (name, program_id) = match target {
+            Some(id) => {
+                let rev = self
+                    .library
+                    .library
+                    .revision(id)
+                    .ok_or_else(|| DesignRefusal::UnknownRevision(id.to_string()))?;
+                resolve_revision(rev, &self.design_options)?;
+                (Some(rev.name.clone()), Some(rev.program_id.clone()))
+            }
+            None => (None, None),
+        };
+
+        let mut next = self.committed.clone();
+        let selection = &mut next.design;
+        // The outgoing design becomes the fallback unless the person pinned one, or it is the
+        // revision that already failed to load.
+        let outgoing_failed = self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| Some(&r.failed) == current.as_ref());
+        if !selection.last_good_pinned && !outgoing_failed && current.as_deref() != target {
+            selection.last_good = current.clone();
+        }
+        selection.active = target.map(str::to_string);
+        let receipt = ActivationReceipt {
+            sequence: selection.receipts.last().map_or(1, |r| r.sequence + 1),
+            action,
+            revision: target.map(str::to_string),
+            name,
+            program_id,
+            base: current,
+            authority,
+        };
+        selection.receipts.push(receipt.clone());
+        let overflow = selection.receipts.len().saturating_sub(MAX_RECEIPTS);
+        selection.receipts.drain(..overflow);
+
+        self.write_config(&next)
+            .map_err(|e| DesignRefusal::Io(e.to_string()))?;
+        self.recovery = self.attach(&mut next);
+        self.committed = next;
+        self.candidate = None;
+        if self.design_preview {
+            self.preview = None;
+            self.design_preview = false;
+        }
+        Ok(receipt)
+    }
+
+    /// A workbench candidate preview ends; the candidate stays staged for the specimens.
+    fn end_design_workbench_preview(&mut self) {
+        if self.design_preview {
+            self.design_preview = false;
+            if let Some(candidate) = &mut self.candidate {
+                candidate.scope = PreviewScope::Specimen;
+            }
+        }
+    }
+
+    /// Re-resolve the committed design and any theme preview.
+    fn reattach(&mut self) {
+        let mut committed = std::mem::take(&mut self.committed);
+        self.recovery = self.attach(&mut committed);
+        self.committed = committed;
+        if self.design_preview {
+            if let Some(candidate) = &self.candidate {
+                let mut preview = self.committed.clone();
+                preview.effective_design = Some(Arc::new(candidate.design.clone()));
+                self.preview = Some(preview);
+            }
+        } else if let Some(mut preview) = self.preview.take() {
+            let _ = self.attach(&mut preview);
+            self.preview = Some(preview);
+        }
+    }
+
+    /// Attach the resolved design named by `config.design`, falling back to its last-good
+    /// revision and then to the built-in theme path. Returns the recovery when it fell back.
+    fn attach(&self, config: &mut AppearanceConfig) -> Option<DesignRecovery> {
+        config.effective_design = None;
+        let failed = config.design.active.clone()?;
+        let reason = match self.library_design(&failed, DesignSource::Active) {
+            Ok(design) => {
+                config.effective_design = Some(Arc::new(design));
+                return None;
+            }
+            Err(refusal) => refusal.to_string(),
+        };
+        let fallback = config
+            .design
+            .last_good
+            .clone()
+            .filter(|id| *id != failed)
+            .and_then(|id| {
+                self.library_design(&id, DesignSource::LastGood)
+                    .ok()
+                    .map(|design| (id, design))
+            });
+        let showing = fallback.as_ref().map(|(id, _)| id.clone());
+        config.effective_design = fallback.map(|(_, design)| Arc::new(design));
+        Some(DesignRecovery {
+            failed,
+            reason,
+            showing,
+        })
+    }
+
+    fn library_design(
+        &self,
+        id: &str,
+        source: DesignSource,
+    ) -> Result<EffectiveDesign, DesignRefusal> {
+        let rev = self
+            .library
+            .library
+            .revision(id)
+            .ok_or_else(|| DesignRefusal::UnknownRevision(id.to_string()))?;
+        let resolved = resolve_revision(rev, &self.design_options)?;
+        Ok(EffectiveDesign {
+            revision: Some(id.to_string()),
+            name: rev.name.clone(),
+            source,
+            recipe: rev.recipe.clone(),
+            resolved,
+        })
     }
 }
 

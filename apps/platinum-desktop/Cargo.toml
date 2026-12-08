@@ -24,6 +24,9 @@ gpui-kit = { version = "=0.12.0", features = ["syntect", "speech"] }
 platinum-core = { path = "crates/platinum-core" }
 platinum-theorem = { path = "crates/platinum-theorem" }
 platinum-t3-bridge = { path = "crates/platinum-t3-bridge" }
+# Renderer-neutral Design IR, vendored from Theorem at the commit in
+# vendor/theorem-design-language.pin (SPEC-THEOREM-DESIGN-LAB-1.0).
+theorem-design-language = { path = "vendor/theorem-design-language" }
 
 anyhow = "1"
 axum = "0.8"
