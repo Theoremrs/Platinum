@@ -7,7 +7,9 @@
 //! [`bundle`] immutable revisions and portable bundles; [`project`] the web
 //! and terminal projections; [`raster`] the CPU reference renderer used as a
 //! numerical oracle; [`infer`] the inverse fitter that turns evidence into
-//! candidate recipes.
+//! candidate recipes; [`material_infer`] keeps material alternatives that one
+//! frame cannot separate and narrows them with registered frames or source
+//! facts.
 //!
 //! The crate is pure: no I/O beyond byte buffers, no clocks, no randomness
 //! that is not seeded by the recipe.
@@ -22,6 +24,7 @@ pub mod graph;
 pub mod infer;
 pub mod limits;
 pub mod material;
+pub mod material_infer;
 pub mod motion;
 pub mod palette;
 pub mod pattern;

@@ -36,6 +36,9 @@ pub enum Origin {
     Prior,
     /// Several values fit equally; see `interval`.
     Unidentifiable,
+    /// Read from an authorized source fact (declared style, token or code),
+    /// not from pixels.
+    SourceVerified,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

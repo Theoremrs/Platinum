@@ -25,6 +25,7 @@ service and the Theorem UI web projection all consume the same values.
 | `bundle` | Canonical JSON bundles with `dl1-sha256` content ids, immutable named revisions, opaque preservation of unknown operators and fields. |
 | `raster` | CPU reference renderer, PNG in and out, pixel diff, heatmap and collage. It is the numerical oracle for GPU and inference work. |
 | `infer` | Evidence to candidate recipes by measurement and analysis by synthesis, with retained alternatives and unidentifiable parameters. |
+| `material_infer` | Material hypotheses (pigment, frost, glass, paper, gradient) retained when one frame cannot separate them, narrowed by registered frames or authorized source facts with provenance. |
 | `project` | Web projection into Theorem UI's appearance overrides and a terminal (truecolor and xterm-256) projection, each with an explicit unsupported list. |
 
 ## Use
@@ -47,6 +48,7 @@ From `rustyredcore_THG`, in the checkout's pooled cargo slot:
 cargo test -p theorem-design-language --lib
 cargo test -p theorem-design-language --test properties
 cargo test -p theorem-design-language --test inference
+cargo test -p theorem-design-language --test material
 ```
 
 ## Attribution

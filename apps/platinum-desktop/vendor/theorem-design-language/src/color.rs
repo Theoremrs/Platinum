@@ -33,7 +33,8 @@ pub struct Oklab {
     pub b: f64,
 }
 
-fn srgb_to_linear(c: f64) -> f64 {
+/// sRGB transfer function, encoded to linear light.
+pub fn srgb_to_linear(c: f64) -> f64 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -41,7 +42,8 @@ fn srgb_to_linear(c: f64) -> f64 {
     }
 }
 
-fn linear_to_srgb(c: f64) -> f64 {
+/// sRGB transfer function, linear light to encoded.
+pub fn linear_to_srgb(c: f64) -> f64 {
     if c <= 0.003_130_8 {
         12.92 * c
     } else {

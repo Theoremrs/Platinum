@@ -16,7 +16,7 @@
         "ink": "#211f1a",
         "ink-muted": "#605d57",
         "insight-container": "#fbe9c6",
-        "insight-ink": "#7e5e00",
+        "insight-ink": "#7d5d00",
         "line-control": "#898680",
         "line-separator": "#d7d4ce",
         "ochre-container": "#ffe7c8",
@@ -37,7 +37,6 @@
         "surface-composer": "#f9f6ef",
         "surface-hover": "#e9e6df",
         "surface-neutral": "#f5f2eb",
-        "surface-raised": "#f9f6ef",
         "surface-selected": "#cce0fb",
         "surface-sidebar": "#f5f2eb",
         "surface-user-message": "#edeae3",
@@ -76,7 +75,6 @@
         "surface-composer": "#322f2d",
         "surface-hover": "#252321",
         "surface-neutral": "#1d1b19",
-        "surface-raised": "#322f2d",
         "surface-selected": "#29394e",
         "surface-sidebar": "#1d1b19",
         "surface-user-message": "#282624",
@@ -174,6 +172,13 @@
       "from": "#3366aa",
       "to": "#3062a6",
       "reason": "4.5:1 against surface-neutral, surface-sidebar, surface-composer, surface-user-message, popover, surface-artifact, surface-hover, surface-selected"
+    },
+    {
+      "scheme": "light",
+      "token": "insight-ink",
+      "from": "#7e5e00",
+      "to": "#7d5d00",
+      "reason": "4.5:1 against insight-container, surface-neutral, surface-sidebar, surface-composer, surface-user-message, popover, surface-artifact, surface-hover, surface-selected"
     },
     {
       "scheme": "dark",

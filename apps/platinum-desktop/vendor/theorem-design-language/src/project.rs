@@ -94,9 +94,18 @@ fn role_color(design: &ResolvedDesign, scheme: Scheme, role: Role) -> Srgb {
     design.palette_for(role).scheme(scheme).srgb(r.effective_material.base_role())
 }
 
-/// Re-solve `start` until it meets `target` against every listed surface.
+/// The 8-bit color a consumer receives. Contrast is judged on it, as the
+/// consumer's own gate judges it, not on the unrounded value.
+fn emitted(c: Srgb) -> Srgb {
+    Srgb::from_hex(&c.to_hex()).unwrap_or(c)
+}
+
+/// Re-solve `start` until it meets `target` against every listed surface,
+/// judged on the emitted colors.
 fn solve_against(start: Srgb, surfaces: &[Srgb], target: f64) -> (Srgb, bool) {
-    let mut c = start;
+    let surfaces: Vec<Srgb> = surfaces.iter().map(|s| emitted(*s)).collect();
+    let surfaces = surfaces.as_slice();
+    let mut c = emitted(start);
     for _ in 0..6 {
         let worst = surfaces
             .iter()
@@ -107,7 +116,7 @@ fn solve_against(start: Srgb, surfaces: &[Srgb], target: f64) -> (Srgb, bool) {
             return (c, true);
         }
         match solve_contrast(c.to_oklch(), worst, target + 0.02) {
-            Some(s) => c = s.to_srgb(),
+            Some(s) => c = emitted(s.to_srgb()),
             None => return (c, false),
         }
     }
@@ -168,7 +177,6 @@ fn web_scheme(
     t.put("surface-neutral", role_color(design, scheme, Role::WorkspaceGround));
     t.put("surface-sidebar", role_color(design, scheme, Role::Navigation));
     t.put("surface-composer", role_color(design, scheme, Role::Composer));
-    t.put("surface-raised", c(ColorRole::Elevated));
     t.put("popover", role_color(design, scheme, Role::Popover));
     t.put("surface-user-message", c(ColorRole::Panel));
     t.put("surface-artifact", role_color(design, scheme, Role::Artifact));
@@ -184,9 +192,14 @@ fn web_scheme(
     // Accent family.
     let accent = c(ColorRole::ActionAccent);
     t.put("redwood", accent);
-    t.put("redwood-hover", shift_l(accent, if dark { 0.04 } else { -0.04 }));
-    t.put("redwood-pressed", shift_l(accent, if dark { 0.08 } else { -0.08 }));
-    t.ink("on-redwood", c(ColorRole::ActionAccentFg), &["redwood", "redwood-hover", "redwood-pressed"], 4.5);
+    // Hover and pressed step away from the text they carry, so a state never
+    // brings the fill closer to it: darker under light text, lighter under dark.
+    let on_accent = c(ColorRole::ActionAccentFg);
+    let (on_base, _) = solve_against(on_accent, &[accent], 4.5);
+    let away = if on_base.relative_luminance() > accent.relative_luminance() { -1.0 } else { 1.0 };
+    t.put("redwood-hover", shift_l(accent, away * 0.04));
+    t.put("redwood-pressed", shift_l(accent, away * 0.08));
+    t.ink("on-redwood", on_accent, &["redwood", "redwood-hover", "redwood-pressed"], 4.5);
     // Inks on readable surfaces.
     t.ink("ink", c(ColorRole::TextPrimary), READABLE, 4.5);
     t.ink("ink-muted", c(ColorRole::TextSecondary), READABLE, 4.5);
@@ -448,6 +461,125 @@ mod tests {
         }
         assert!(p.unsupported.iter().any(|u| u.role == "composer" && u.effect.starts_with("shape")));
         assert!(p.unsupported.iter().any(|u| u.role == "composer" && u.effect.starts_with("elevation")));
+    }
+
+    /// The tokens Theorem UI's custom palette accepts: the values of `COLOR_ROLES`
+    /// in its `src/lib/appearance-policy.ts` (main 90b21a3b). It refuses any other key.
+    const WEB_TOKENS: [&str; 36] = [
+        "surface-neutral", "surface-sidebar", "surface-composer", "surface-user-message", "popover",
+        "surface-artifact", "error-container", "surface-hover", "surface-selected", "ink", "ink-muted",
+        "attention-ink", "redwood-ink", "line-separator", "line-control", "redwood", "redwood-hover",
+        "redwood-pressed", "on-redwood", "focus", "error-ink", "error-solid", "on-error", "teal-ink",
+        "teal-container", "ochre-ink", "ochre-container", "action-ink", "action-container",
+        "insight-ink", "insight-container", "series-1", "series-2", "series-3", "series-4", "series-5",
+    ];
+
+    /// Theorem UI's contrast gate (`COLOR_PAIRS`, same file and revision) as token
+    /// pairs: the web refuses a custom palette when any of these misses its minimum.
+    fn web_gate() -> Vec<(&'static str, &'static str, f64)> {
+        let readable = [
+            "surface-neutral", "surface-sidebar", "surface-composer", "surface-user-message",
+            "popover", "surface-artifact", "surface-hover", "surface-selected",
+        ];
+        let mut pairs = Vec::new();
+        for bg in readable {
+            for fg in ["ink", "ink-muted", "redwood-ink", "attention-ink", "action-ink", "insight-ink"] {
+                pairs.push((fg, bg, 4.5));
+            }
+            for fg in ["series-1", "series-2", "series-3", "series-4", "series-5"] {
+                pairs.push((fg, bg, 3.0));
+            }
+        }
+        pairs.push(("ink-muted", "surface-composer", 4.5));
+        for bg in ["redwood", "redwood-hover", "redwood-pressed"] {
+            pairs.push(("on-redwood", bg, 4.5));
+        }
+        for (fg, bg) in [
+            ("on-error", "error-solid"),
+            ("error-ink", "error-container"),
+            ("teal-ink", "teal-container"),
+            ("ochre-ink", "ochre-container"),
+            ("action-ink", "action-container"),
+            ("insight-ink", "insight-container"),
+        ] {
+            pairs.push((fg, bg, 4.5));
+        }
+        for bg in ["surface-neutral", "surface-sidebar", "surface-composer", "popover", "surface-artifact"] {
+            pairs.push(("focus", bg, 3.0));
+            pairs.push(("line-control", bg, 3.0));
+        }
+        pairs
+    }
+
+    /// Every pair the web gate checks, judged as the web judges it: on the emitted
+    /// 8-bit colors. Returns the failures.
+    fn gate_failures(p: &WebProjection) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (name, scheme) in [("light", &p.overrides.custom_palette.light), ("dark", &p.overrides.custom_palette.dark)] {
+            let get = |t: &str| Srgb::from_hex(&scheme[t]).unwrap();
+            for (fg, bg, min) in web_gate() {
+                let ratio = contrast_ratio(get(fg), get(bg));
+                if ratio < min {
+                    failures.push(format!("{name}: {fg} on {bg} is {ratio:.3}:1, needs {min}:1"));
+                }
+            }
+        }
+        failures
+    }
+
+    fn with_accent(accent: &str) -> Recipe {
+        let mut recipe = Recipe::calm();
+        recipe.graph.get_mut("palette").unwrap().params.insert("accent".into(), crate::graph::ParamValue::text(accent));
+        recipe
+    }
+
+    /// The projection is a palette the web owner accepts: only its tokens, and
+    /// every pair of its contrast gate met, across accents a person can choose.
+    #[test]
+    fn web_palette_passes_the_web_owners_gate_across_accents() {
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for hue in (0..360).step_by(15) {
+            for (l, c) in [(0.45, 0.12), (0.6, 0.15), (0.75, 0.1)] {
+                let accent = Oklch::new(l, c, f64::from(hue)).to_hex();
+                for recipe in [with_accent(&accent), {
+                    // Refractive glass on the composer, as the Lab's material control sets it.
+                    let mut r = with_accent(&accent);
+                    let node = r.graph.get_mut("surface.material").unwrap();
+                    node.op = "material.glass".into();
+                    node.params.clear();
+                    node.params.insert("tint".into(), crate::graph::ParamValue::text("elevated"));
+                    r
+                }] {
+                    let design = recipe.resolve(&ResolveOptions::default(), &Limits::default()).unwrap();
+                    let p = web(&design, "Sweep");
+                    for scheme in [&p.overrides.custom_palette.light, &p.overrides.custom_palette.dark] {
+                        let keys: Vec<&str> = scheme.keys().map(String::as_str).collect();
+                        let mut expected = WEB_TOKENS.to_vec();
+                        expected.sort_unstable();
+                        assert_eq!(keys, expected, "only the web owner's tokens");
+                    }
+                    failures.extend(
+                        p.unresolved
+                            .iter()
+                            .map(|u| format!("{accent}: {:?} {} unresolved ({})", u.scheme, u.token, u.reason)),
+                    );
+                    failures.extend(gate_failures(&p).into_iter().map(|f| format!("{accent}: {f}")));
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 24 * 3 * 2);
+        assert!(failures.is_empty(), "{} gate failures:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// Positive control: the gate check sees a failure when one is there.
+    #[test]
+    fn the_gate_check_catches_a_failing_pair() {
+        let mut p = web(&calm(), "Calm");
+        let selected = p.overrides.custom_palette.light["surface-selected"].clone();
+        p.overrides.custom_palette.light.insert("insight-ink".into(), selected);
+        assert!(gate_failures(&p).iter().any(|f| f.starts_with("light: insight-ink on")));
     }
 
     #[test]

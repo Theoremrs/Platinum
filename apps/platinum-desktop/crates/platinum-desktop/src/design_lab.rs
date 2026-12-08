@@ -4341,6 +4341,7 @@ fn origin_label(origin: &Origin) -> &'static str {
         Origin::Fitted => "Fitted",
         Origin::Prior => "Prior",
         Origin::Unidentifiable => "Not identifiable",
+        Origin::SourceVerified => "From source",
     }
 }
 

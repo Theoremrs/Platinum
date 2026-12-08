@@ -4,5 +4,5 @@
 # re-vendor and update this pin. scripts/check-design-language-vendor.sh checks it.
 repository=https://github.com/Travis-Gilbert/Theorem
 path=rustyredcore_THG/crates/theorem-design-language
-commit=f64a0a68693bf361022794cc120b7cf887a2b2e7
+commit=732db3ee30e6e2433ef957953a784823eedf659b
 license=MIT
