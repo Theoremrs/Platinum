@@ -5726,10 +5726,11 @@ impl Window {
     /// THEOREM PATCH (GPU-005): paints a backdrop material that refracts the
     /// scene painted before it, at the current z-index.
     ///
-    /// Lengths in `material` are logical pixels; they are scaled to device
-    /// pixels and clamped to the renderer's bounds here. Renderers without a
-    /// backdrop capability skip the primitive, so callers choose a fallback
-    /// from the platform's reported capability rather than relying on it.
+    /// Lengths and the outline in `material` are logical pixels; they are
+    /// scaled to device pixels and clamped to the renderer's bounds here.
+    /// Renderers without a backdrop capability skip the primitive, so callers
+    /// choose a fallback from the platform's reported capability rather than
+    /// relying on it.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_backdrop(&mut self, bounds: Bounds<Pixels>, material: crate::BackdropMaterial) {
@@ -5738,6 +5739,12 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
+        let outline = material.outline.as_ref().map(|outline| {
+            outline
+                .iter()
+                .map(|p| crate::point(p.x * scale_factor, p.y * scale_factor))
+                .collect()
+        });
         let material = crate::BackdropMaterial {
             blur_radius: material.blur_radius * scale_factor,
             refraction: material.refraction * scale_factor,
@@ -5745,6 +5752,7 @@ impl Window {
             corner_radius: material.corner_radius * scale_factor,
             tint: material.tint,
             edge_light: material.edge_light,
+            outline,
         }
         .clamped();
         let bounds = self.snap_bounds(bounds);

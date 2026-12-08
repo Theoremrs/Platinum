@@ -1222,10 +1222,11 @@ impl Debug for CustomSurface {
 /// The renderer owns the sampling: it copies the eligible earlier scene
 /// prefix under the material (plus [`Self::sample_margin`]) into a bounded
 /// texture, blurs it, displaces it by a refraction derived from the normal of
-/// the material's rounded-rectangle distance field, tints it and composites
-/// it premultiplied before anything painted later. All lengths are in device
+/// the material's distance field (its rounded rectangle, or its exact
+/// [`Self::outline`] when one is given), tints it and composites it
+/// premultiplied before anything painted later. All lengths are in device
 /// pixels. Authored code never receives the sampled pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BackdropMaterial {
     /// Gaussian blur radius of the sampled backdrop.
     pub blur_radius: f32,
@@ -1239,6 +1240,16 @@ pub struct BackdropMaterial {
     pub tint: Hsla,
     /// Strength of the light along the rim, from 0 to 1.
     pub edge_light: f32,
+    /// THEOREM PATCH (DL-004, GPU-005): the material's exact outline, a closed
+    /// polygon in window coordinates (logical pixels when given to
+    /// `Window::paint_backdrop`, device pixels in the scene). When present the
+    /// renderer clips, refracts and edge-lights along this outline's signed
+    /// distance instead of the rounded rectangle, so the material covers
+    /// exactly the shape its fill, stroke and hit test use. An outline with
+    /// fewer than three or more than [`Self::MAX_OUTLINE_POINTS`] points, or a
+    /// non-finite point, is dropped by [`Self::clamped`] and the rounded
+    /// rectangle is used.
+    pub outline: Option<std::sync::Arc<[Point<f32>]>>,
 }
 
 impl BackdropMaterial {
@@ -1246,6 +1257,10 @@ impl BackdropMaterial {
     pub const MAX_BLUR_RADIUS: f32 = 64.0;
     /// The largest refraction displacement the renderer applies.
     pub const MAX_REFRACTION: f32 = 64.0;
+    /// THEOREM PATCH (DL-004): the most outline points the renderer accepts;
+    /// they travel with the draw call, so the bound keeps them in Metal's
+    /// inline argument limit.
+    pub const MAX_OUTLINE_POINTS: usize = 256;
 
     /// The material with every length finite and within the renderer's bounds.
     pub fn clamped(self) -> Self {
@@ -1263,12 +1278,17 @@ impl BackdropMaterial {
             corner_radius: finite(self.corner_radius, 4096.0),
             tint: self.tint,
             edge_light: finite(self.edge_light, 1.0),
+            outline: self.outline.filter(|outline| {
+                (3..=Self::MAX_OUTLINE_POINTS).contains(&outline.len())
+                    && outline.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+            }),
         }
     }
 
     /// How far outside its bounds the material reads the scene beneath it.
     pub fn sample_margin(&self) -> f32 {
-        let clamped = self.clamped();
+        // The outline is an Arc, so the clone is a reference count.
+        let clamped = self.clone().clamped();
         (clamped.blur_radius + clamped.refraction + 1.0).ceil()
     }
 }

@@ -87,6 +87,7 @@ impl GlassMaterial {
                 corner_radius,
                 tint,
                 edge_light,
+                outline: None,
             },
             Self::AlphaFrost { blur } => BackdropMaterial {
                 blur_radius: blur,
@@ -95,6 +96,7 @@ impl GlassMaterial {
                 corner_radius,
                 tint,
                 edge_light: 0.0,
+                outline: None,
             },
         }
     }
@@ -124,6 +126,9 @@ pub enum FallbackReason {
     DeviceError,
     /// Sampling would exceed the renderer's resource bounds.
     ResourceLimit,
+    /// The shape has no single outline (a boolean shape) the sample could be
+    /// clipped to, so glass would not cover exactly the shape's field.
+    NoOutline,
 }
 
 impl FallbackReason {
@@ -134,6 +139,7 @@ impl FallbackReason {
             Self::UnsupportedRenderer => "this renderer cannot sample the background",
             Self::DeviceError => "the graphics device reported an error",
             Self::ResourceLimit => "the panel exceeds the renderer's sampling limit",
+            Self::NoOutline => "the shape has no single outline to clip the sample to",
         }
     }
 }
@@ -343,7 +349,7 @@ impl ScaledMargin for BackdropMaterial {
         BackdropMaterial {
             blur_radius: self.blur_radius * scale,
             refraction: self.refraction * scale,
-            ..*self
+            ..self.clone()
         }
         .sample_margin()
     }
@@ -373,6 +379,23 @@ impl GlassPaint {
     /// `surface` over any backdrop. If even an opaque surface falls short the
     /// panel paints opaque and reports the shortfall in `worst_contrast`.
     pub fn new(resolved: Resolved, surface: Hsla, text: Hsla) -> Self {
+        let material_alpha = match resolved {
+            Resolved::Material { material } => material.base_alpha(),
+            Resolved::Fallback { .. } => 1.0,
+        };
+        Self::with_alphas(resolved, surface, text, material_alpha, 0.86)
+    }
+
+    /// As [`Self::new`], with the tint alphas a caller asks for: `material`
+    /// when the material resolves (a design's own tint opacity) and `frosted`
+    /// for the frosted-tint fallback. Contrast can only raise them.
+    pub fn with_alphas(
+        resolved: Resolved,
+        surface: Hsla,
+        text: Hsla,
+        material: f32,
+        frosted: f32,
+    ) -> Self {
         let surface = surface.alpha(1.0);
         let (tint_rgb, text_rgb) = (rgb(surface), rgb(text));
         let required = contrast::min_tint_alpha(
@@ -382,11 +405,11 @@ impl GlassPaint {
             TEXT_CONTRAST,
         );
         let wanted = match resolved {
-            Resolved::Material { material } => material.base_alpha(),
+            Resolved::Material { .. } => material.clamp(0.0, 1.0),
             Resolved::Fallback {
                 fallback: Fallback::FrostedTint,
                 ..
-            } => 0.86,
+            } => frosted.clamp(0.0, 1.0),
             Resolved::Fallback {
                 fallback: Fallback::Opaque,
                 ..

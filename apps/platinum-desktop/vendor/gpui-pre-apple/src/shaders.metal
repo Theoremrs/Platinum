@@ -1388,7 +1388,8 @@ fragment float4 custom_surface_fragment(
 // THEOREM PATCH (GPU-005): backdrop materials. The renderer copies the region
 // of the frame drawn so far under a material (plus its sample margin) into a
 // bounded texture, blurs it with these passes, and composites it refracted by
-// the normal of the material's rounded-rectangle distance field.
+// the normal of the material's distance field: its exact outline when it has
+// one (THEOREM PATCH DL-004), otherwise its rounded rectangle.
 struct BackdropFullscreenOutput {
   float4 position [[position]];
 };
@@ -1452,30 +1453,65 @@ float backdrop_sdf(float2 point, Bounds_ScaledPixels bounds, float radius) {
   return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - corner;
 }
 
+// THEOREM PATCH (DL-004): signed distance to a closed polygon, negative
+// inside (the standard exact polygon distance with an even-odd sign), so a
+// material follows the same outline its fill, stroke and hit test use.
+float backdrop_polygon_sdf(float2 point, constant float2 *outline, uint count) {
+  float best = dot(point - outline[0], point - outline[0]);
+  float side = 1.0;
+  for (uint i = 0, j = count - 1; i < count; j = i, i++) {
+    float2 edge = outline[j] - outline[i];
+    float2 to_point = point - outline[i];
+    float2 nearest =
+        to_point - edge * saturate(dot(to_point, edge) / max(dot(edge, edge), 1e-12));
+    best = min(best, dot(nearest, nearest));
+    bool3 crossing = bool3(point.y >= outline[i].y, point.y < outline[j].y,
+                           edge.x * to_point.y > edge.y * to_point.x);
+    if (all(crossing) || all(!crossing)) {
+      side = -side;
+    }
+  }
+  return side * sqrt(best);
+}
+
+float backdrop_shape_sdf(float2 point, constant BackdropCompositeParams *params,
+                         constant float2 *outline) {
+  if (params->outline_len >= 3u) {
+    return backdrop_polygon_sdf(point, outline, params->outline_len);
+  }
+  return backdrop_sdf(point, params->bounds, params->corner_radius);
+}
+
 fragment float4 backdrop_composite_fragment(
     BackdropCompositeOutput input [[stage_in]],
     constant BackdropCompositeParams *params [[buffer(BackdropInputIndex_Params)]],
+    constant float2 *outline [[buffer(BackdropInputIndex_Outline)]],
     texture2d<float> backdrop [[texture(BackdropInputIndex_Source)]]) {
   float2 point = input.position.xy;
-  float distance = backdrop_sdf(point, params->bounds, params->corner_radius);
+  float distance = backdrop_shape_sdf(point, params, outline);
   float coverage = saturate(0.5 - distance);
   if (coverage <= 0.0) {
     discard_fragment();
   }
 
-  // The outward normal is the distance field's gradient.
-  const float h = 0.5;
-  float2 gradient = float2(
-      backdrop_sdf(point + float2(h, 0.0), params->bounds, params->corner_radius) -
-          backdrop_sdf(point - float2(h, 0.0), params->bounds, params->corner_radius),
-      backdrop_sdf(point + float2(0.0, h), params->bounds, params->corner_radius) -
-          backdrop_sdf(point - float2(0.0, h), params->bounds, params->corner_radius));
-  float gradient_length = length(gradient);
-  float2 normal = gradient_length > 1e-5 ? gradient / gradient_length : float2(0.0);
+  // The outward normal is the distance field's gradient. Deeper than the
+  // bezel and the rim light, neither refraction nor light uses it, so the
+  // four extra field evaluations are skipped there.
+  float depth = max(-distance, 0.0);
+  float2 normal = float2(0.0);
+  if (depth < max(params->bezel, 1.5) + 1.0) {
+    const float h = 0.5;
+    float2 gradient = float2(
+        backdrop_shape_sdf(point + float2(h, 0.0), params, outline) -
+            backdrop_shape_sdf(point - float2(h, 0.0), params, outline),
+        backdrop_shape_sdf(point + float2(0.0, h), params, outline) -
+            backdrop_shape_sdf(point - float2(0.0, h), params, outline));
+    float gradient_length = length(gradient);
+    normal = gradient_length > 1e-5 ? gradient / gradient_length : float2(0.0);
+  }
 
   // Refraction is strongest at the rim and falls to zero `bezel` pixels in,
   // pulling the sample inward as a convex lens edge does.
-  float depth = max(-distance, 0.0);
   float rim = 1.0 - saturate(depth / max(params->bezel, 1.0));
   float displacement = params->refraction * rim * rim;
 

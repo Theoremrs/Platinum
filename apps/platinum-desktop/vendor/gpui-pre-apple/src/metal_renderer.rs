@@ -944,7 +944,7 @@ impl MetalRenderer {
                 PrimitiveBatch::Surfaces(range) => {
                     let mut start = range.start;
                     for index in range.clone() {
-                        let Some(material) = scene.surfaces[index].backdrop else {
+                        let Some(material) = scene.surfaces[index].backdrop.as_ref() else {
                             continue;
                         };
                         if let Err(error) = self.draw_surfaces(
@@ -968,7 +968,7 @@ impl MetalRenderer {
                         };
                         if let Some(region) = plan.capture {
                             command_encoder.endEncoding();
-                            self.capture_backdrop(&command_buffer, texture, region, &material)?;
+                            self.capture_backdrop(&command_buffer, texture, region, material)?;
                             *backdrop_captures += 1;
                             command_encoder = self.begin_segment(
                                 &command_buffer,
@@ -986,7 +986,7 @@ impl MetalRenderer {
                         self.draw_backdrop(
                             &command_encoder,
                             &scene.surfaces[index],
-                            &material,
+                            material,
                             plan.capture,
                         );
                     }
@@ -1205,7 +1205,7 @@ impl MetalRenderer {
         let mut captures = 0;
         let mut needed = (0, 0);
         for (surface_index, surface) in scene.surfaces.iter().enumerate() {
-            let Some(material) = surface.backdrop else {
+            let Some(material) = surface.backdrop.as_ref() else {
                 continue;
             };
             let Some(region) = capture_region(
@@ -1448,7 +1448,8 @@ impl MetalRenderer {
     }
 
     /// Draws a backdrop material: the captured, blurred scene refracted
-    /// through the material's rounded rectangle, or its tint alone.
+    /// through the material's exact outline (or its rounded rectangle), or its
+    /// tint alone.
     fn draw_backdrop(
         &self,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -1470,6 +1471,19 @@ impl MetalRenderer {
             sample_width: region.width as f32,
             sample_height: region.height as f32,
             sample_backdrop: capture.is_some() as u32,
+            outline_len: 0,
+        };
+        // THEOREM PATCH (DL-004): the outline travels inline with the draw.
+        // `clamped` bounds it to `MAX_OUTLINE_POINTS`, so it stays within
+        // Metal's 4 KiB inline argument limit; one placeholder point is bound
+        // when there is none, so the shader's argument is always valid.
+        let outline: Vec<[f32; 2]> = match material.outline.as_deref() {
+            Some(points) => points.iter().map(|p| [p.x, p.y]).collect(),
+            None => vec![[0.0, 0.0]],
+        };
+        let params = BackdropCompositeParams {
+            outline_len: material.outline.as_ref().map_or(0, |points| points.len() as u32),
+            ..params
         };
         let source = match (capture, &self.backdrop_textures) {
             (Some(_), Some(textures)) => &textures.capture,
@@ -1488,6 +1502,11 @@ impl MetalRenderer {
                 ptr::NonNull::from(&params).cast(),
                 mem::size_of_val(&params),
                 BackdropInputIndex::Params as usize,
+            );
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(outline.as_slice()).cast(),
+                mem::size_of_val(outline.as_slice()),
+                BackdropInputIndex::Outline as usize,
             );
             command_encoder
                 .setFragmentTexture_atIndex(Some(source), BackdropInputIndex::Source as usize);
@@ -2541,6 +2560,8 @@ enum CustomSurfaceInputIndex {
 enum BackdropInputIndex {
     Source = 0,
     Params = 2,
+    /// THEOREM PATCH (DL-004): the material's outline points.
+    Outline = 3,
 }
 
 /// One direction of the separable backdrop blur.
@@ -2571,6 +2592,10 @@ pub struct BackdropCompositeParams {
     pub sample_width: f32,
     pub sample_height: f32,
     pub sample_backdrop: u32,
+    /// THEOREM PATCH (DL-004): points in the outline bound at
+    /// `BackdropInputIndex::Outline`; fewer than three means the rounded
+    /// rectangle.
+    pub outline_len: u32,
 }
 
 #[repr(C)]
