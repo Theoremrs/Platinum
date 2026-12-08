@@ -23,12 +23,13 @@ use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CFDictionary, CFRetained, CFType};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
-    CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetIOSurface, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+    CVPixelBufferCreate, CVPixelBufferCreateWithIOSurface, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetIOSurface, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelFormatType_32BGRA, kCVReturnSuccess,
 };
 use objc2_foundation::NSString;
+use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
@@ -57,6 +58,7 @@ struct SurfaceUniforms {
     uint color_space;    // 0 = sRGB, 1 = DisplayP3
     float corner_radius; // physical pixels
     float2 target_size;  // physical pixels
+    float2 uv_scale;     // active content rect / IOSurface backing size (handles resize slack)
     float device_scale;
     float _pad;
 };
@@ -73,7 +75,8 @@ vertex VertexOut generalized_surface_vertex(
 ) {
     float2 unit = float2(float(vertex_id & 1u), float((vertex_id >> 1u) & 1u));
     float2 clip = float2(unit.x * 2.0 - 1.0, 1.0 - unit.y * 2.0);
-    float2 uv = float2(unit.x, u.flip_y != 0u ? (1.0 - unit.y) : unit.y);
+    float2 base_uv = float2(unit.x, u.flip_y != 0u ? (1.0 - unit.y) : unit.y);
+    float2 uv = base_uv * u.uv_scale;
     VertexOut out;
     out.position = float4(clip, 0.0, 1.0);
     out.uv = uv;
@@ -125,8 +128,18 @@ struct SurfaceUniforms {
     color_space: u32,
     corner_radius: f32,
     target_size: [f32; 2],
+    uv_scale: [f32; 2],
     device_scale: f32,
     _pad: f32,
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    fn IOSurfaceLookupFromMachPort(port: u32) -> *mut IOSurfaceRef;
+    fn IOSurfaceGetWidth(buffer: *const IOSurfaceRef) -> usize;
+    fn IOSurfaceGetHeight(buffer: *const IOSurfaceRef) -> usize;
+    fn IOSurfaceGetID(buffer: *const IOSurfaceRef) -> u32;
+    fn IOSurfaceGetPixelFormat(buffer: *const IOSurfaceRef) -> u32;
 }
 
 /// Real macOS `IOSurface`-backed `CVPixelBuffer` handle retained per frame slot.
@@ -134,7 +147,9 @@ pub struct IosurfaceBacking {
     pixel_buffer: CFRetained<CVPixelBuffer>,
     pub width: u32,
     pub height: u32,
+    pub iosurface_id: u32,
     pub iosurface_backed: bool,
+    pub zero_copy_imported: bool,
 }
 
 // SAFETY: `CVPixelBuffer` is an immutable reference-counted CoreFoundation object
@@ -249,11 +264,77 @@ impl IosurfaceBacking {
         }
         copy_res?;
 
+        let iosurface_id = CVPixelBufferGetIOSurface(Some(&pixel_buffer))
+            // SAFETY: `CVPixelBufferGetIOSurface` returned a valid retained `IOSurfaceRef`.
+            .map(|surf| unsafe { IOSurfaceGetID(CFRetained::as_ptr(&surf).as_ptr()) })
+            .unwrap_or(0);
+
         Ok(Self {
             pixel_buffer,
             width,
             height,
+            iosurface_id,
             iosurface_backed,
+            zero_copy_imported: false,
+        })
+    }
+
+    /// Adopt a cross-process macOS `IOSurface` directly from a Mach port send right
+    /// (`IOSurfaceLookupFromMachPort` -> `CVPixelBufferCreateWithIOSurface`) with
+    /// **ZERO CPU copies and ZERO GPU texture copies** (`LB-C1`, `TR-PTL-06`).
+    pub fn from_mach_port(mach_port: u32) -> Result<Self, SurfaceBridgeError> {
+        // SAFETY: `IOSurfaceLookupFromMachPort` validates the Mach port and returns
+        // either null or a +1 retained `IOSurfaceRef`.
+        let raw_surface = unsafe { IOSurfaceLookupFromMachPort(mach_port) };
+        let surface_ptr = NonNull::new(raw_surface).ok_or_else(|| {
+            SurfaceBridgeError::NativeGpu(format!(
+                "IOSurfaceLookupFromMachPort({mach_port}) returned null"
+            ))
+        })?;
+        // SAFETY: `IOSurfaceLookupFromMachPort` transferred +1 CoreFoundation ownership.
+        let surface: CFRetained<IOSurfaceRef> = unsafe { CFRetained::from_raw(surface_ptr) };
+
+        // SAFETY: `surface` is a valid retained `IOSurfaceRef`.
+        let (width, height, iosurface_id, pixel_format) = unsafe {
+            let ptr = CFRetained::as_ptr(&surface).as_ptr();
+            (
+                IOSurfaceGetWidth(ptr) as u32,
+                IOSurfaceGetHeight(ptr) as u32,
+                IOSurfaceGetID(ptr),
+                IOSurfaceGetPixelFormat(ptr),
+            )
+        };
+        if width == 0 || height == 0 {
+            return Err(SurfaceBridgeError::NativeGpu(format!(
+                "Imported IOSurface #{iosurface_id} has zero dimension ({width}x{height}, fmt=0x{pixel_format:08x})"
+            )));
+        }
+
+        let mut raw_buf: *mut CVPixelBuffer = ptr::null_mut();
+        // SAFETY: `surface` is a valid IOSurfaceRef and `raw_buf` is a writable output pointer.
+        let status = unsafe {
+            CVPixelBufferCreateWithIOSurface(None, &surface, None, NonNull::from(&mut raw_buf))
+        };
+        if status != kCVReturnSuccess {
+            return Err(SurfaceBridgeError::NativeGpu(format!(
+                "CVPixelBufferCreateWithIOSurface(IOSurface #{iosurface_id}, {width}x{height}, fmt=0x{pixel_format:08x}) failed with status {status}"
+            )));
+        }
+        let non_null = NonNull::new(raw_buf).ok_or_else(|| {
+            SurfaceBridgeError::NativeGpu(
+                "CVPixelBufferCreateWithIOSurface returned null buffer".into(),
+            )
+        })?;
+        // SAFETY: `CVPixelBufferCreateWithIOSurface` transferred +1 ownership (retaining `surface`).
+        let pixel_buffer = unsafe { CFRetained::from_raw(non_null) };
+
+        Ok(Self {
+            pixel_buffer,
+            width,
+            height,
+            iosurface_id,
+            iosurface_backed: true,
+            zero_copy_imported: true,
         })
     }
 
@@ -410,6 +491,52 @@ impl MetalIosurfaceBridge {
         Ok(slot_id)
     }
 
+    /// Zero-copy producer import: publishes an already-adopted cross-process
+    /// `IOSurface` (e.g. from Ladybird `HubClient::view_install_backing_stores`
+    /// Mach port) directly into `FrameLeasePool` with **0 CPU copies and 0 GPU copies**.
+    pub fn publish_zero_copy_iosurface(
+        &mut self,
+        descriptor: FrameSurfaceDescriptor,
+        backing: IosurfaceBacking,
+    ) -> Result<usize, SurfaceBridgeError> {
+        descriptor.validate()?;
+        // Ladybird intentionally over-allocates IOSurface backing stores with resize slack
+        // (e.g., +256px) and reports the active presented content rect in `descriptor`.
+        if backing.width < descriptor.physical_width || backing.height < descriptor.physical_height
+        {
+            return Err(SurfaceBridgeError::NativeGpu(format!(
+                "zero-copy IOSurface #{} dimensions {}x{} are smaller than presented rect {}x{}",
+                backing.iosurface_id,
+                backing.width,
+                backing.height,
+                descriptor.physical_width,
+                descriptor.physical_height
+            )));
+        }
+
+        let slot_id = {
+            let mut pool = self
+                .lease_pool
+                .lock()
+                .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
+            pool.begin_producer_write()?
+        };
+
+        let commit_res = {
+            let mut pool = self
+                .lease_pool
+                .lock()
+                .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
+            pool.commit_producer_frame(slot_id, descriptor)
+        };
+        if let Err(err) = commit_res {
+            return Err(SurfaceBridgeError::Contract(err));
+        }
+
+        self.slot_surfaces[slot_id] = Some(backing);
+        Ok(slot_id)
+    }
+
     /// Sample the latest leased `IOSurface` frame on the real Apple Metal GPU
     /// (`CVMetalTextureCache` -> zero extra GPU texture upload copies), composite
     /// onto an offscreen BGRA8Unorm Metal render target, release the reader lease
@@ -537,6 +664,10 @@ impl MetalIosurfaceBridge {
             },
             corner_radius: request.corner_radius_px,
             target_size: [request.target_width as f32, request.target_height as f32],
+            uv_scale: [
+                (descriptor.physical_width as f32 / backing.width.max(1) as f32).clamp(0.0, 1.0),
+                (descriptor.physical_height as f32 / backing.height.max(1) as f32).clamp(0.0, 1.0),
+            ],
             device_scale: descriptor.device_scale,
             _pad: 0.0,
         };

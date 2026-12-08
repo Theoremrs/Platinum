@@ -627,3 +627,101 @@ async fn ptl_at_04_05_11_14_real_ladybird_navigation_input_a11y_continuity_and_c
         .expect("navigate after relaunch");
     assert_eq!(nav2.title, "Ladybird Dependency Audit");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_02_direct_ladybird_hub_zero_copy_mach_iosurface() {
+    use platinum_ladybird::LadybirdHubClient;
+    use std::time::Duration;
+
+    let hub_path = LadybirdHubClient::default_hub_path();
+    assert!(
+        hub_path.exists(),
+        "Expected Ladybird 2026.49.1 hub binary at {}",
+        hub_path.display()
+    );
+
+    let mut hub =
+        LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10)).expect("spawn hub");
+    let view_id = hub
+        .create_view(320, 200, 2.0, Duration::from_secs(10))
+        .expect("create view in ladybird-hub");
+
+    // Vivid emerald solid document (#129944 -> R=18, G=153, B=68) to prove real
+    // cross-process Ladybird render pixels arrived zero-copy through Mach IOSurface!
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#129944\"></body></html>",
+    )
+    .expect("load_html");
+
+    let presented = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive zero-copy IOSurface frame from ladybird-hub");
+    assert!(
+        presented.iosurface_id > 0,
+        "expected real kernel IOSurface ID"
+    );
+    assert!(presented.backing.zero_copy_imported);
+    assert!(presented.backing.iosurface_backed);
+    assert!(presented.width >= 320 && presented.height >= 200);
+
+    let mut bridge = MetalIosurfaceBridge::new(2).expect("metal bridge");
+    let desc = FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new(format!("ladybird-hub-view-{view_id}")),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: presented.width,
+        physical_height: presented.height,
+        device_scale: presented.device_pixel_ratio as f32,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 1,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 0,
+            gpu_copies: 0,
+            bytes_transferred: 0,
+            decode_us: 0,
+        },
+    };
+    bridge
+        .publish_zero_copy_iosurface(desc, presented.backing)
+        .expect("publish zero-copy IOSurface into FrameLeasePool");
+
+    let gpu_out = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("hub-zero-copy-pane"),
+            GpuCompositeRequest {
+                target_width: 64,
+                target_height: 64,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("composite zero-copy Ladybird IOSurface on Apple Metal GPU");
+    assert!(gpu_out.gpu_completion_signaled);
+    assert_eq!(
+        bridge.lease_pool().lock().unwrap().total_active_readers(),
+        0
+    );
+
+    // Release backing store back to ladybird-hub after Apple Metal GPU completion!
+    hub.release_backing_store(presented.page_id, presented.bitmap_id)
+        .expect("release backing store to ladybird-hub");
+
+    // Verify center pixel matches vivid emerald #129944 (BGRA ~ [68, 153, 18, 255]).
+    let center = &gpu_out.readback_bgra[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
+    assert!(
+        center[1] >= 120 && center[0] >= 40 && center[2] <= 50 && center[3] == 255,
+        "Expected vivid emerald #129944 pixels from zero-copy Ladybird Mach IOSurface #{}, got BGRA {:?}",
+        presented.iosurface_id,
+        center
+    );
+    hub.close_view(view_id);
+}
