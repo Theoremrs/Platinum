@@ -15,7 +15,9 @@ use crate::chat_client::{
     WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
     WireTurnResponse,
 };
-use crate::resources::{ResolvedResource, ResourceState, TypedResourceRef};
+use crate::resources::{
+    CanonicalObjectRecord, KeepIngestionReceipt, ResolvedResource, ResourceState, TypedResourceRef,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,8 +25,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{StreamExt, stream};
+use platinum_core::browser::KeepProvenanceRecord;
+use platinum_core::identity::{FigureExpressionRecord, ObjectRevision};
+use platinum_core::ids::{RequestId, ResourceRef};
 use platinum_core::settings::atomic_write;
 use platinum_core::stream::UnknownRichPart;
+use platinum_core::xanadu::{MaintainedResponsibility, ResponsibilityInputBasis, XanaduFinding};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -136,6 +142,8 @@ pub struct LocalServerFaults {
     /// an owner that does not project the decided part, so the client acknowledges the
     /// request from its own choice.
     pub decided_event_omits_part: bool,
+    /// Deny `/api/resources/v1/keep` ingestion with HTTP 403 Forbidden (`PTL-AT-06`).
+    pub deny_keep: bool,
 }
 
 /// Authoritative owner record of an admitted decision (`P4-AT-01..04`).
@@ -202,6 +210,14 @@ struct PersistedOwnerState {
     admitted_approvals: Vec<AdmittedDecisionRecord>,
     #[serde(default)]
     model_catalog: LocalModelCatalog,
+    #[serde(default)]
+    canonical_objects: BTreeMap<String, CanonicalObjectRecord>,
+    #[serde(default)]
+    figure_expressions: BTreeMap<String, FigureExpressionRecord>,
+    #[serde(default)]
+    xanadu_findings: Vec<XanaduFinding>,
+    #[serde(default)]
+    responsibilities: BTreeMap<String, MaintainedResponsibility>,
 }
 
 struct ServerInner {
@@ -524,6 +540,31 @@ impl LocalTheoremServer {
                 post(handle_run_command),
             )
             .route("/api/resources/v1/resolve", post(handle_resolve_resource))
+            .route("/api/resources/v1/keep", post(handle_keep_resource))
+            .route(
+                "/api/resources/v1/objects/{object_id}",
+                get(handle_get_object).patch(handle_update_object),
+            )
+            .route(
+                "/api/agents/v1/{agent_id}/figure-expression",
+                get(handle_get_figure_expression).put(handle_put_figure_expression),
+            )
+            .route(
+                "/api/xanadu/v1/annotations",
+                get(handle_list_xanadu_findings).post(handle_post_xanadu_finding),
+            )
+            .route(
+                "/api/responsibilities/v1",
+                get(handle_list_responsibilities).post(handle_create_responsibility),
+            )
+            .route(
+                "/api/responsibilities/v1/{responsibility_id}/source-change",
+                post(handle_responsibility_source_change),
+            )
+            .route(
+                "/api/responsibilities/v1/{responsibility_id}/publish",
+                post(handle_responsibility_publish),
+            )
             .with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1272,6 +1313,7 @@ async fn handle_get_thread(
                 .get(&live.run_id)
                 .is_some_and(|run| !run.terminal)
         }),
+        figure_expression: None,
     })
     .into_response()
 }
@@ -2306,6 +2348,34 @@ async fn handle_resolve_resource(
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
+    if let TypedResourceRef::GraphObject { object_id, .. } = &body.resource {
+        if let Some(obj) = guard.state.canonical_objects.get(object_id) {
+            let mut preview = Map::new();
+            preview.insert(
+                "resolvedBy".into(),
+                Value::String("theorem-resources".into()),
+            );
+            preview.insert("body".into(), Value::String(obj.body.clone()));
+            preview.insert("revision".into(), Value::from(obj.revision.value()));
+            if let Some(prov) = &obj.provenance {
+                preview.insert("sourceUrl".into(), Value::String(prov.url.clone()));
+            }
+            return Json(ResolvedResource {
+                identity_key: format!("graph-object:{object_id}"),
+                state: ResourceState::Available,
+                title: Some(obj.title.clone()),
+                preview: Some(Value::Object(preview)),
+            })
+            .into_response();
+        }
+        return Json(ResolvedResource {
+            identity_key: format!("graph-object:{object_id}"),
+            state: ResourceState::NotFound,
+            title: None,
+            preview: None,
+        })
+        .into_response();
+    }
     let key = match &body.resource {
         TypedResourceRef::File { workspace_id, path } => format!("file:{workspace_id}:{path}"),
         TypedResourceRef::Artifact { artifact_id, .. } => format!("artifact:{artifact_id}"),
@@ -2340,6 +2410,303 @@ async fn handle_resolve_resource(
         preview: Some(Value::Object(preview)),
     })
     .into_response()
+}
+
+async fn handle_keep_resource(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(provenance): Json<KeepProvenanceRecord>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    if guard.faults.deny_keep {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "keep_denied",
+            "Canonical Theorem owner denied Keep ingestion for this scope.",
+        );
+    }
+    if provenance.selected_text.trim().is_empty() {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "empty_keep_content",
+            "Keep capture requires non-empty selected text or page content.",
+        );
+    }
+    let object_id = format!("keep-{}", uuid::Uuid::new_v4().simple());
+    let resource_ref = ResourceRef::new(format!("object:{object_id}"));
+    let typed_ref = TypedResourceRef::GraphObject {
+        object_id: object_id.clone(),
+        object_type: Some("captured_evidence".into()),
+    };
+    let object = CanonicalObjectRecord {
+        object_id: object_id.clone(),
+        resource_ref,
+        typed_ref,
+        title: if provenance.title.trim().is_empty() {
+            provenance.url.clone()
+        } else {
+            provenance.title.clone()
+        },
+        body: provenance.selected_text.clone(),
+        revision: ObjectRevision(1),
+        provenance: Some(provenance.clone()),
+        parameters: Value::Object(Map::new()),
+        updated_at_ms: provenance.captured_at_ms,
+    };
+    guard
+        .state
+        .canonical_objects
+        .insert(object_id, object.clone());
+    guard.flush();
+    Json(KeepIngestionReceipt {
+        receipt_id: RequestId::new(format!("keep-rcpt-{}", uuid::Uuid::new_v4().simple())),
+        object,
+    })
+    .into_response()
+}
+
+async fn handle_get_object(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(object_id): Path<String>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    match guard.state.canonical_objects.get(&object_id) {
+        Some(obj) => Json(obj.clone()).into_response(),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            "object_not_found",
+            &format!("Canonical object `{object_id}` does not exist."),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateObjectBody {
+    expected_revision: ObjectRevision,
+    body: String,
+    #[serde(default)]
+    parameters: Value,
+}
+
+async fn handle_update_object(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(object_id): Path<String>,
+    Json(patch): Json<UpdateObjectBody>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let Some(obj) = guard.state.canonical_objects.get_mut(&object_id) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "object_not_found",
+            &format!("Canonical object `{object_id}` does not exist."),
+        );
+    };
+    if obj.revision != patch.expected_revision {
+        return problem(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            &format!(
+                "Expected revision {}, but canonical owner is at revision {}.",
+                patch.expected_revision.value(),
+                obj.revision.value()
+            ),
+        );
+    }
+    obj.body = patch.body;
+    if !patch.parameters.is_null() {
+        obj.parameters = patch.parameters;
+    }
+    obj.revision = obj.revision.next();
+    obj.updated_at_ms = obj.updated_at_ms.saturating_add(1);
+    let updated = obj.clone();
+    guard.flush();
+    Json(updated).into_response()
+}
+
+async fn handle_put_figure_expression(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Json(expr): Json<FigureExpressionRecord>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let key = format!("{}:{agent_id}", guard.tenant_id);
+    guard.state.figure_expressions.insert(key, expr.clone());
+    guard.flush();
+    Json(expr).into_response()
+}
+
+async fn handle_get_figure_expression(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let key = format!("{}:{agent_id}", guard.tenant_id);
+    match guard.state.figure_expressions.get(&key) {
+        Some(expr) => Json(expr.clone()).into_response(),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            "expression_not_found",
+            &format!("No persisted figure expression for `{agent_id}`."),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListFindingsQuery {
+    thread_id: Option<String>,
+}
+
+async fn handle_post_xanadu_finding(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(finding): Json<XanaduFinding>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    guard.state.xanadu_findings.push(finding.clone());
+    guard.flush();
+    Json(finding).into_response()
+}
+
+async fn handle_list_xanadu_findings(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Query(query): Query<ListFindingsQuery>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let results: Vec<XanaduFinding> = guard
+        .state
+        .xanadu_findings
+        .iter()
+        .filter(|f| {
+            query
+                .thread_id
+                .as_deref()
+                .is_none_or(|tid| f.thread_id.as_str() == tid)
+        })
+        .cloned()
+        .collect();
+    Json(results).into_response()
+}
+
+async fn handle_create_responsibility(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(resp): Json<MaintainedResponsibility>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(err) = check_auth(&headers, &guard, false) {
+        return err;
+    }
+    guard
+        .state
+        .responsibilities
+        .insert(resp.responsibility_id.as_str().to_string(), resp.clone());
+    guard.flush();
+    Json(resp).into_response()
+}
+
+async fn handle_list_responsibilities(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(err) = check_auth(&headers, &guard, false) {
+        return err;
+    }
+    let list: Vec<MaintainedResponsibility> =
+        guard.state.responsibilities.values().cloned().collect();
+    Json(list).into_response()
+}
+
+#[derive(Deserialize)]
+struct SourceChangeBody {
+    source_ref: ResourceRef,
+    new_revision: ObjectRevision,
+}
+
+async fn handle_responsibility_source_change(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(responsibility_id): Path<String>,
+    Json(body): Json<SourceChangeBody>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(err) = check_auth(&headers, &guard, false) {
+        return err;
+    }
+    let Some(resp) = guard.state.responsibilities.get_mut(&responsibility_id) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "responsibility_not_found",
+            &format!("Responsibility `{responsibility_id}` not found."),
+        );
+    };
+    resp.on_source_changed(body.source_ref, body.new_revision);
+    let snapshot = resp.clone();
+    guard.flush();
+    Json(snapshot).into_response()
+}
+
+#[derive(Deserialize)]
+struct ResponsibilityPublishBody {
+    receipt_id: RequestId,
+    input_basis: ResponsibilityInputBasis,
+    summary: String,
+}
+
+async fn handle_responsibility_publish(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(responsibility_id): Path<String>,
+    Json(body): Json<ResponsibilityPublishBody>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(err) = check_auth(&headers, &guard, false) {
+        return err;
+    }
+    let Some(resp) = guard.state.responsibilities.get_mut(&responsibility_id) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "responsibility_not_found",
+            &format!("Responsibility `{responsibility_id}` not found."),
+        );
+    };
+    match resp.try_publish(body.receipt_id, body.input_basis, body.summary, 1_000) {
+        Ok(receipt) => {
+            guard.flush();
+            Json(receipt).into_response()
+        }
+        Err(err) => problem(
+            StatusCode::CONFLICT,
+            "stale_responsibility_basis",
+            &err.to_string(),
+        ),
+    }
 }
 
 async fn handle_oauth_device_code(

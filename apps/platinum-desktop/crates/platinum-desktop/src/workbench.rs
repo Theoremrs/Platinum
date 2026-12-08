@@ -4,13 +4,13 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, ResizableState, Sizable as _, StyledExt as _, TitleBar, h_flex, h_resizable,
-    resizable_panel, v_flex, v_resizable,
+    ActiveTheme as _, InteractiveElementExt as _, ResizableState, Sizable as _, StyledExt as _,
+    TitleBar, h_flex, h_resizable, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, WindowControlArea, div,
     prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::appearance::AppearanceMode;
@@ -31,6 +31,8 @@ use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
+#[cfg(feature = "ladybird-presence")]
+use crate::presence_browser::PresenceBrowserView;
 use crate::settings_view::SettingsView;
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
@@ -57,7 +59,12 @@ pub struct WorkbenchView {
     terminal_view: Entity<TerminalView>,
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
+    #[cfg(feature = "ladybird-presence")]
+    presence_browser: Entity<PresenceBrowserView>,
+    #[cfg(feature = "ladybird-presence")]
+    _presence_subscription: Subscription,
     command_palette: Entity<CommandPaletteView>,
+    should_move_window: bool,
     /// Split sizes owned by the workbench, not by the elements: focused surfaces (Settings,
     /// the Design Lab) unmount the sidebar split, and element-owned state would reset the
     /// person's sidebar width and terminal height, moving the composer, on every return.
@@ -86,6 +93,11 @@ impl WorkbenchView {
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
+        #[cfg(feature = "ladybird-presence")]
+        let presence_browser =
+            cx.new(|cx| PresenceBrowserView::new(controller.clone(), window, cx));
+        #[cfg(feature = "ladybird-presence")]
+        let _presence_subscription = cx.observe(&presence_browser, |_, _, cx| cx.notify());
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
         let shown_surface = controller.read(cx).active_surface;
         let subscriptions = [
@@ -131,7 +143,12 @@ impl WorkbenchView {
             terminal_view,
             files_view,
             git_review_view,
+            #[cfg(feature = "ladybird-presence")]
+            presence_browser,
+            #[cfg(feature = "ladybird-presence")]
+            _presence_subscription,
             command_palette,
+            should_move_window: false,
             sidebar_split: cx.new(|_| ResizableState::default()),
             terminal_split: cx.new(|_| ResizableState::default()),
             shown_surface,
@@ -146,6 +163,11 @@ impl WorkbenchView {
     ) {
         let active = controller.read(cx).appearance.active().clone();
         apply_appearance_to_theme(&active, Some(window), cx);
+    }
+
+    #[cfg(feature = "ladybird-presence")]
+    pub fn presence_browser(&self) -> Entity<PresenceBrowserView> {
+        self.presence_browser.clone()
     }
 
     pub fn controller(&self) -> Entity<DesktopController> {
@@ -512,68 +534,85 @@ impl Render for WorkbenchView {
                 .into_any_element()
         };
 
-        // Contextual left header slot inside the single integrated TitleBar.
-        let header_context = match active_surface {
-            ActiveSurface::Settings => h_flex()
-                .gap_1p5()
-                .items_center()
-                .child(
-                    Button::new("platinum-tb-back")
-                        .small()
-                        .ghost()
-                        .icon(app_icon_name(AppIcon::Back))
-                        .accessibility_label("Back to workspace")
-                        .tooltip("Back to workspace (Esc)")
-                        .on_click({
-                            move |_, window, cx| {
+        // Split top chrome: left sidebar top cap + open middle canvas + right tools top cap
+        // (zero full-width top bar or horizontal border cutting across the middle of the screen).
+        let (left_cap_context, middle_context) = match active_surface {
+            ActiveSurface::Settings => (
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Button::new("platinum-tb-back")
+                            .small()
+                            .ghost()
+                            .icon(app_icon_name(AppIcon::Back))
+                            .accessibility_label("Back to workspace")
+                            .tooltip("Back to workspace (Esc)")
+                            .on_click({
+                                let ctrl_back = ctrl_back.clone();
+                                move |_, window, cx| {
+                                    ctrl_back.update(cx, |ctrl, cx| {
+                                        ctrl.leave_focused_surface(Some(window), cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(div().text_sm().font_medium().child("Settings"))
+                    .into_any_element(),
+                None,
+            ),
+            ActiveSurface::DesignLab => (
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Button::new("platinum-tb-back")
+                            .small()
+                            .ghost()
+                            .icon(app_icon_name(AppIcon::Back))
+                            .accessibility_label("Back to workspace")
+                            .tooltip("Back to workspace (Esc)")
+                            .on_click(move |_, window, cx| {
                                 ctrl_back.update(cx, |ctrl, cx| {
                                     ctrl.leave_focused_surface(Some(window), cx);
                                 });
-                            }
-                        }),
-                )
-                .child(div().text_sm().font_medium().child("Settings"))
-                .into_any_element(),
-            ActiveSurface::DesignLab => h_flex()
-                .gap_1p5()
-                .items_center()
-                .child(
-                    Button::new("platinum-tb-back")
-                        .small()
-                        .ghost()
-                        .icon(app_icon_name(AppIcon::Back))
-                        .accessibility_label("Back to workspace")
-                        .tooltip("Back to workspace (Esc)")
-                        .on_click(move |_, window, cx| {
-                            ctrl_back.update(cx, |ctrl, cx| {
-                                ctrl.leave_focused_surface(Some(window), cx);
-                            });
-                        }),
-                )
-                .child(div().text_sm().font_medium().child("Design Lab"))
-                .into_any_element(),
-            ActiveSurface::Devices => h_flex()
-                .gap_2()
-                .items_center()
-                .child(app_icon(AppIcon::Devices).small())
-                .child(div().text_sm().font_medium().child("Devices & Runtimes"))
-                .into_any_element(),
-            ActiveSurface::Onboarding => h_flex()
-                .gap_2()
-                .items_center()
-                .child(div().text_sm().font_medium().child("Set up Theorem"))
-                .into_any_element(),
-            ActiveSurface::Home => h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme.foreground)
-                        .child("Home"),
-                )
-                .into_any_element(),
+                            }),
+                    )
+                    .child(div().text_sm().font_medium().child("Design Lab"))
+                    .into_any_element(),
+                None,
+            ),
+            ActiveSurface::Devices => (
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(app_icon(AppIcon::Devices).small())
+                    .child(div().text_sm().font_medium().child("Devices"))
+                    .into_any_element(),
+                None,
+            ),
+            ActiveSurface::Onboarding => (
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().font_medium().child("Set up Theorem"))
+                    .into_any_element(),
+                None,
+            ),
+            ActiveSurface::Home => (
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child("Home"),
+                    )
+                    .into_any_element(),
+                None,
+            ),
             ActiveSurface::Thread => {
                 let title = active_thread_rec
                     .as_ref()
@@ -599,25 +638,18 @@ impl Render for WorkbenchView {
                     )
                 });
                 let ctrl_thread_menu = self.controller.clone();
-                h_flex()
+                let left = div()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(theme.sidebar_foreground)
+                    .truncate()
+                    .child(active_project_title.unwrap_or_else(|| "Threads".to_string()))
+                    .into_any_element();
+                let mid = h_flex()
                     .min_w_0()
+                    .px_3()
                     .gap_1p5()
                     .items_center()
-                    .when_some(active_project_title, |row, proj| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(proj),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("/"),
-                        )
-                    })
                     .child(
                         div()
                             .text_sm()
@@ -757,9 +789,386 @@ impl Render for WorkbenchView {
                             )
                         },
                     )
-                    .into_any_element()
+                    .into_any_element();
+                (left, Some(mid))
             }
         };
+
+        let presence_panel_open = {
+            // Focused surfaces hide the presence pane as they hide Files and Review.
+            #[cfg(feature = "ladybird-presence")]
+            {
+                self.presence_browser.read(cx).open && !focused_surface
+            }
+            #[cfg(not(feature = "ladybird-presence"))]
+            {
+                false
+            }
+        };
+
+        let right_panel_open = files_open || diff_open || presence_panel_open;
+
+        // Left sidebar top cap: lives directly inside the sidebar column when visible so its width
+        // and right hairline always align 1:1 with the resizable sidebar below it. Avoids creating
+        // a second `TitleBar` (which would duplicate static `"title-bar"` IDs and non-macOS window
+        // controls) while preserving macOS traffic-light padding, window drag, and double-click
+        // zoom.
+        let left_cap_padding = if cfg!(target_os = "macos") {
+            px(80.0)
+        } else {
+            px(10.0)
+        };
+        let mut left_sidebar_cap = Some(
+            h_flex()
+                .id("platinum-left-sidebar-cap")
+                .flex_shrink_0()
+                .h(px(38.0))
+                .pl(left_cap_padding)
+                .pr_2p5()
+                .gap_1p5()
+                .items_center()
+                .bg(theme.sidebar)
+                .border_b_1()
+                .border_r_1()
+                .border_color(theme.sidebar_border)
+                .window_control_area(WindowControlArea::Drag)
+                .when(show_work_sidebar, |el| el.w_full())
+                .when(!show_work_sidebar, |el| el.rounded_br_md())
+                .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                    this.should_move_window = false;
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, _| {
+                        this.should_move_window = !window.default_prevented();
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.should_move_window = false;
+                    }),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, event: &gpui_kit::MouseMoveEvent, window, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            this.should_move_window = false;
+                            return;
+                        }
+                        if this.should_move_window {
+                            this.should_move_window = false;
+                            cx.stop_active_drag(window);
+                            window.start_window_move();
+                        }
+                    }),
+                )
+                .on_double_click(|_, window, _| {
+                    #[cfg(target_os = "macos")]
+                    window.titlebar_double_click();
+                    #[cfg(not(target_os = "macos"))]
+                    window.zoom_window();
+                })
+                .when(!focused_surface, |el| {
+                    el.child(
+                        Button::new("platinum-tb-sidebar")
+                            .small()
+                            .when(show_work_sidebar, |b| b.ghost())
+                            .when(!show_work_sidebar, |b| b.secondary())
+                            .icon(app_icon_name(AppIcon::Sidebar))
+                            .accessibility_label("Toggle Sidebar")
+                            .tooltip_with_action("Toggle Sidebar", &ToggleSidebar, None)
+                            .on_click(move |_, _, cx| {
+                                ctrl_sidebar.update(cx, |ctrl, cx| {
+                                    ctrl.sidebar_visible = !ctrl.sidebar_visible;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+                .child(left_cap_context),
+        );
+
+        // Right tools top cap: the window's single `TitleBar` (keeping native right-corner window
+        // controls on non-macOS and avoiding duplicate static element IDs). Lives directly above
+        // the open right-hand pane for exact 1:1 left-border alignment, or sits as a compact
+        // top-right tool cap when no right pane is open.
+        let mut right_tools_cap = Some(
+            TitleBar::new()
+                .h(px(38.0))
+                .pl_0()
+                .when(right_panel_open, |el| el.w_full())
+                .bg(if right_panel_open {
+                    theme.background
+                } else {
+                    theme.sidebar
+                })
+                .border_b_1()
+                .border_l_1()
+                .border_color(theme.border)
+                .when(!right_panel_open, |el| el.rounded_bl_md())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h_full()
+                        .px_2p5()
+                        .gap_0p5()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            Button::new("platinum-tb-cmd")
+                                .small()
+                                .when(palette_open, |b| b.secondary())
+                                .when(!palette_open, |b| b.ghost())
+                                .icon(app_icon_name(AppIcon::Commands))
+                                .accessibility_label("Command Palette")
+                                .tooltip_with_action("Command Palette", &OpenCommandPalette, None)
+                                .on_click(move |_, _, cx| {
+                                    ctrl_cmd.update(cx, |ctrl, cx| {
+                                        ctrl.toggle_command_palette(cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("platinum-tb-files")
+                                .small()
+                                .when(files_open, |b| b.secondary())
+                                .when(!files_open, |b| b.ghost())
+                                .icon(app_icon_name(AppIcon::Files))
+                                .accessibility_label("Files & Editor")
+                                .tooltip_with_action("Files & Editor", &ToggleFilesPanel, None)
+                                .on_click(move |_, _, cx| {
+                                    ctrl_files.update(cx, |ctrl, cx| {
+                                        ctrl.files_panel_open = !ctrl.files_panel_open;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("platinum-tb-terminal")
+                                .small()
+                                .when(terminal_open, |b| b.secondary())
+                                .when(!terminal_open, |b| b.ghost())
+                                .icon(app_icon_name(AppIcon::Terminal))
+                                .accessibility_label("Terminal")
+                                .tooltip_with_action("Terminal", &ToggleTerminalPanel, None)
+                                .on_click(move |_, _, cx| {
+                                    ctrl_term.update(cx, |ctrl, cx| {
+                                        if ctrl.terminal_drawer_open {
+                                            let _ = ctrl.detach_terminal_pane(cx);
+                                        } else if ctrl.active_terminal.is_some() {
+                                            let _ = ctrl.reattach_terminal_pane(cx);
+                                        } else {
+                                            let cwd = ctrl
+                                                .workspace_repos
+                                                .first()
+                                                .map(|r| r.path.clone())
+                                                .unwrap_or_else(|| {
+                                                    ctrl.profile_dir().to_path_buf()
+                                                });
+                                            let _ = ctrl.open_terminal(cwd, 24, 80, cx);
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("platinum-tb-diff")
+                                .small()
+                                .when(diff_open, |b| b.secondary())
+                                .when(!diff_open, |b| b.ghost())
+                                .icon(app_icon_name(AppIcon::Review))
+                                .accessibility_label("Code Review")
+                                .tooltip_with_action("Code Review", &ToggleDiffPanel, None)
+                                .on_click(move |_, _, cx| {
+                                    ctrl_diff.update(cx, |ctrl, cx| {
+                                        ctrl.diff_panel_open = !ctrl.diff_panel_open;
+                                        if ctrl.diff_panel_open {
+                                            ctrl.refresh_repo_diffs_async(cx);
+                                            cx.notify();
+                                        } else {
+                                            ctrl.diff_panel_expanded = false;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .when(cfg!(feature = "ladybird-presence"), |row| {
+                            #[cfg(feature = "ladybird-presence")]
+                            {
+                                let pb = self.presence_browser.clone();
+                                let pb_open = pb.read(cx).open;
+                                row.child(
+                                    Button::new("platinum-tb-presence")
+                                        .small()
+                                        .when(pb_open, |b| b.secondary())
+                                        .when(!pb_open, |b| b.ghost())
+                                        .icon(IconName::Globe)
+                                        .accessibility_label("Ladybird & Theo Presence")
+                                        .tooltip("Ladybird & Theo Presence")
+                                        .on_click(move |_, _, cx| {
+                                            pb.update(cx, |view, cx| {
+                                                view.set_open(!view.open, cx);
+                                            });
+                                        }),
+                                )
+                            }
+                            #[cfg(not(feature = "ladybird-presence"))]
+                            {
+                                row
+                            }
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .child(
+                                    Button::new("platinum-tb-notifications")
+                                        .small()
+                                        .when(notifications_open, |b| b.secondary())
+                                        .when(!notifications_open, |b| b.ghost())
+                                        .icon(app_icon_name(AppIcon::Notifications))
+                                        .accessibility_label("Notifications")
+                                        .tooltip(if unread_notifications > 0 {
+                                            format!("Notifications ({unread_notifications} unread)")
+                                        } else {
+                                            "Notifications".to_string()
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_notifs.update(cx, |ctrl, cx| {
+                                                ctrl.notifications_open = !ctrl.notifications_open;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .when(unread_notifications > 0, |wrap| {
+                                    wrap.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(4.0))
+                                            .right(px(4.0))
+                                            .size(px(7.0))
+                                            .rounded_full()
+                                            .bg(theme.primary),
+                                    )
+                                }),
+                        ),
+                ),
+        );
+
+        let left_cap_for_sidebar = if show_work_sidebar {
+            left_sidebar_cap.take()
+        } else {
+            None
+        };
+        let left_cap_for_center = if !show_work_sidebar {
+            left_sidebar_cap.take()
+        } else {
+            None
+        };
+        let right_cap_for_panel = if right_panel_open {
+            right_tools_cap.take()
+        } else {
+            None
+        };
+        let right_cap_for_center = if !right_panel_open {
+            right_tools_cap.take()
+        } else {
+            None
+        };
+
+        // Center column: open top drag region (ZERO bar fill, ZERO horizontal border across middle).
+        let center_column = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .items_stretch()
+                    .when_some(left_cap_for_center, |row, cap| row.child(cap))
+                    .child(
+                        h_flex()
+                            .id("platinum-open-center-drag")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .items_center()
+                            .bg(theme.background)
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                                this.should_move_window = false;
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, _| {
+                                    this.should_move_window = !window.default_prevented();
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.should_move_window = false;
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                |this, event: &gpui_kit::MouseMoveEvent, window, cx| {
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        this.should_move_window = false;
+                                        return;
+                                    }
+                                    if this.should_move_window {
+                                        this.should_move_window = false;
+                                        cx.stop_active_drag(window);
+                                        window.start_window_move();
+                                    }
+                                },
+                            ))
+                            .on_double_click(|_, window, _| {
+                                #[cfg(target_os = "macos")]
+                                window.titlebar_double_click();
+                                #[cfg(not(target_os = "macos"))]
+                                window.zoom_window();
+                            })
+                            .when_some(middle_context, |el, ctx| el.child(ctx)),
+                    )
+                    .when_some(right_cap_for_center, |row, cap| row.child(cap)),
+            )
+            .when_some(profile_recovery, |el, message| {
+                let ctrl_dismiss = self.controller.clone();
+                el.child(
+                    div()
+                        .id("platinum-profile-recovered")
+                        .w_full()
+                        .child(
+                            Alert::warning("platinum-profile-recovered-alert", message)
+                                .title("Some saved settings could not be read")
+                                .banner()
+                                .on_close(move |_, _, cx| {
+                                    ctrl_dismiss.update(cx, |ctrl, cx| {
+                                        ctrl.profile_recoveries.clear();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .test_support(),
+                )
+            })
+            .child(center_pane)
+            .into_any_element();
+
+        let sidebar_column = v_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .when_some(left_cap_for_sidebar, |col, cap| col.child(cap))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .child(self.sidebar.clone()),
+            );
 
         v_flex()
             .id("platinum-workbench")
@@ -789,224 +1198,67 @@ impl Render for WorkbenchView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                // Single integrated native TitleBar: macOS traffic lights + drag + zoom + contextual header
-                TitleBar::new().h(px(38.0)).child(
-                    h_flex()
-                        .w_full()
-                        .pr_2p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_1p5()
-                                .items_center()
-                                .when(!focused_surface, |el| {
-                                    el.child(
-                                        Button::new("platinum-tb-sidebar")
-                                            .small()
-                                            .when(show_work_sidebar, |b| b.ghost())
-                                            .when(!show_work_sidebar, |b| b.secondary())
-                                            .icon(app_icon_name(AppIcon::Sidebar))
-                                            .accessibility_label("Toggle Sidebar")
-                                            .tooltip_with_action(
-                                                "Toggle Sidebar",
-                                                &ToggleSidebar,
-                                                None,
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_sidebar.update(cx, |ctrl, cx| {
-                                                    ctrl.sidebar_visible = !ctrl.sidebar_visible;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                })
-                                .child(header_context),
-                        )
-                        .child(
-                            // Quiet icon-only toolbar actions with tooltips, shortcuts, accessible names,
-                            // pressed states, and full `small()` (28×28) hit targets (`P3-01 #2`).
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_0p5()
-                                .items_center()
-                                .child(
-                                    Button::new("platinum-tb-cmd")
-                                        .small()
-                                        .when(palette_open, |b| b.secondary())
-                                        .when(!palette_open, |b| b.ghost())
-                                        .icon(app_icon_name(AppIcon::Commands))
-                                        .accessibility_label("Command Palette")
-                                        .tooltip_with_action(
-                                            "Command Palette",
-                                            &OpenCommandPalette,
-                                            None,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_cmd.update(cx, |ctrl, cx| {
-                                                ctrl.toggle_command_palette(cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("platinum-tb-files")
-                                        .small()
-                                        .when(files_open, |b| b.secondary())
-                                        .when(!files_open, |b| b.ghost())
-                                        .icon(app_icon_name(AppIcon::Files))
-                                        .accessibility_label("Files & Editor")
-                                        .tooltip_with_action(
-                                            "Files & Editor",
-                                            &ToggleFilesPanel,
-                                            None,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_files.update(cx, |ctrl, cx| {
-                                                ctrl.files_panel_open = !ctrl.files_panel_open;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("platinum-tb-terminal")
-                                        .small()
-                                        .when(terminal_open, |b| b.secondary())
-                                        .when(!terminal_open, |b| b.ghost())
-                                        .icon(app_icon_name(AppIcon::Terminal))
-                                        .accessibility_label("Terminal")
-                                        .tooltip_with_action(
-                                            "Terminal",
-                                            &ToggleTerminalPanel,
-                                            None,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_term.update(cx, |ctrl, cx| {
-                                                if ctrl.terminal_drawer_open {
-                                                    let _ = ctrl.detach_terminal_pane(cx);
-                                                } else if ctrl.active_terminal.is_some() {
-                                                    let _ = ctrl.reattach_terminal_pane(cx);
-                                                } else {
-                                                    let cwd = ctrl
-                                                        .workspace_repos
-                                                        .first()
-                                                        .map(|r| r.path.clone())
-                                                        .unwrap_or_else(|| {
-                                                            ctrl.profile_dir().to_path_buf()
-                                                        });
-                                                    let _ = ctrl.open_terminal(cwd, 24, 80, cx);
-                                                }
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("platinum-tb-diff")
-                                        .small()
-                                        .when(diff_open, |b| b.secondary())
-                                        .when(!diff_open, |b| b.ghost())
-                                        .icon(app_icon_name(AppIcon::Review))
-                                        .accessibility_label("Code Review")
-                                        .tooltip_with_action(
-                                            "Code Review",
-                                            &ToggleDiffPanel,
-                                            None,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_diff.update(cx, |ctrl, cx| {
-                                                ctrl.diff_panel_open = !ctrl.diff_panel_open;
-                                                if ctrl.diff_panel_open {
-                                                    ctrl.refresh_repo_diffs_async(cx);
-                                                    cx.notify();
-                                                } else {
-                                                    ctrl.diff_panel_expanded = false;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .child(
-                                            Button::new("platinum-tb-notifications")
-                                                .small()
-                                                .when(notifications_open, |b| b.secondary())
-                                                .when(!notifications_open, |b| b.ghost())
-                                                .icon(app_icon_name(AppIcon::Notifications))
-                                                .accessibility_label("Notifications")
-                                                .tooltip(if unread_notifications > 0 {
-                                                    format!(
-                                                        "Notifications ({unread_notifications} unread)"
-                                                    )
-                                                } else {
-                                                    "Notifications".to_string()
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    ctrl_notifs.update(cx, |ctrl, cx| {
-                                                        ctrl.notifications_open =
-                                                            !ctrl.notifications_open;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                        .when(unread_notifications > 0, |wrap| {
-                                            wrap.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(4.0))
-                                                    .right(px(4.0))
-                                                    .size(px(7.0))
-                                                    .rounded_full()
-                                                    .bg(theme.primary),
-                                            )
-                                        }),
-                                ),
-                        ),
-                ),
-            )
-            .when_some(profile_recovery, |el, message| {
-                let ctrl_dismiss = self.controller.clone();
-                el.child(
-                    div()
-                        .id("platinum-profile-recovered")
-                        .w_full()
-                        .child(
-                            Alert::warning("platinum-profile-recovered-alert", message)
-                                .title("Some saved settings could not be read")
-                                .banner()
-                                .on_close(move |_, _, cx| {
-                                    ctrl_dismiss.update(cx, |ctrl, cx| {
-                                        ctrl.profile_recoveries.clear();
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .test_support(),
-                )
-            })
-            .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .items_stretch()
-                    .child(if show_work_sidebar {
-                        h_resizable("platinum-workbench-split")
-                            .with_state(&self.sidebar_split)
-                            .child(
-                                resizable_panel()
-                                    .size(px(248.0))
-                                    .size_range(px(200.0)..px(380.0))
-                                    .child(self.sidebar.clone()),
-                            )
-                            .child(resizable_panel().child(center_pane))
-                            .into_any_element()
-                    } else {
-                        center_pane
-                    })
-                    .when(files_open, |el| el.child(self.files_view.clone()))
-                    .when(diff_open, |el| el.child(self.git_review_view.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(if show_work_sidebar {
+                                px(280.0)
+                            } else {
+                                px(200.0)
+                            })
+                            .min_h_0()
+                            .h_full()
+                            .child(if show_work_sidebar {
+                                h_resizable("platinum-workbench-split")
+                                    .with_state(&self.sidebar_split)
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(248.0))
+                                            .size_range(px(200.0)..px(380.0))
+                                            .child(sidebar_column),
+                                    )
+                                    .child(resizable_panel().child(center_column))
+                                    .into_any_element()
+                            } else {
+                                center_column
+                            }),
+                    )
+                    .when(right_panel_open, |el| {
+                        el.child(
+                            v_flex()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .when_some(right_cap_for_panel, |col, cap| col.child(cap))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .items_stretch()
+                                        .when(files_open, |row| row.child(self.files_view.clone()))
+                                        .when(diff_open, |row| {
+                                            row.child(self.git_review_view.clone())
+                                        })
+                                        .when(presence_panel_open, |row| {
+                                            #[cfg(feature = "ladybird-presence")]
+                                            {
+                                                row.child(self.presence_browser.clone())
+                                            }
+                                            #[cfg(not(feature = "ladybird-presence"))]
+                                            {
+                                                row
+                                            }
+                                        }),
+                                ),
+                        )
+                    }),
             )
             .when(notifications_open, |el| {
                 el.child(
@@ -1033,10 +1285,7 @@ impl Render for WorkbenchView {
                                         .items_center()
                                         .justify_between()
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .child("Notifications"),
+                                            div().text_xs().font_semibold().child("Notifications"),
                                         )
                                         .child(
                                             Button::new("platinum-notifs-close")
@@ -1086,17 +1335,13 @@ impl Render for WorkbenchView {
                                             .w_full()
                                             .gap_2()
                                             .items_start()
-                                            .child(
-                                                div()
-                                                    .mt_1p5()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(if item.read {
-                                                        theme.muted_foreground
-                                                    } else {
-                                                        tone
-                                                    }),
-                                            )
+                                            .child(div().mt_1p5().size(px(6.0)).rounded_full().bg(
+                                                if item.read {
+                                                    theme.muted_foreground
+                                                } else {
+                                                    tone
+                                                },
+                                            ))
                                             .child(
                                                 v_flex()
                                                     .min_w_0()

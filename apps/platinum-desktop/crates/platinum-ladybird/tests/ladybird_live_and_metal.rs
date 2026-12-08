@@ -1,0 +1,727 @@
+//! Real macOS Apple Metal IOSurface GPU tests (`PTL-AT-02`, `PTL-AT-03`) and
+//! real multi-process Ladybird `2026.49.1` native browser tests (`PTL-AT-04`,
+//! `PTL-AT-05`, `PTL-AT-11`, `PTL-AT-14`).
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use platinum_core::browser::{
+    AlphaMode, BrowserContinuityError, BrowserContinuityRegistry, CoBrowseCoordinator,
+    CoBrowseMode, ColorSpace, DispatchRefusal, FrameGeneration, FrameImportError, FrameOrientation,
+    FrameSurfaceDescriptor, FrameTransferTelemetry, PagePresentationRole, PixelFormat,
+    ProducerState, ReceiptOutcome, TargetDescriptor, TelegraphedIntent,
+};
+use platinum_core::identity::{
+    AgentId, BrowserPageId, ContentSelector, PresentationId, ProcessGeneration, ResizeGeneration,
+    ViewGeneration,
+};
+use platinum_core::ids::{RequestId, RunId};
+use platinum_ladybird::{
+    BrowserInputEvent, GpuCompositeRequest, LadybirdConfig, LadybirdDriverError,
+    LadybirdSupervisor, SurfaceBridgeError,
+};
+
+#[cfg(target_os = "macos")]
+use platinum_ladybird::MetalIosurfaceBridge;
+
+/// Minimal deterministic local HTTP fixture server serving a stateful dependency
+/// research page (no external network dependency).
+struct LocalFixtureHttpServer {
+    url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LocalFixtureHttpServer {
+    fn start(html: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local fixture server");
+        let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            url: format!("http://127.0.0.1:{port}/dep-spec"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for LocalFixtureHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+const DEPENDENCY_FIXTURE_HTML: &str = r#"<!doctype html>
+<html>
+<head><title>Ladybird Dependency Audit</title></head>
+<body style="margin:0;padding:16px;background:#182430;color:#f0f4f8;font-family:sans-serif">
+  <h1 id="heading">Ladybird Hub IPC 2026.49</h1>
+  <p id="passage">SharedImageBuffer transfers backing surfaces across process boundaries with explicit generation fences.</p>
+  <input id="note-input" type="text" value="seed:" />
+  <button id="inc-btn" aria-label="Increment counter" onclick="const c = document.getElementById('counter'); c.textContent = String(Number(c.textContent) + 1);">Increment</button>
+  <span id="counter">0</span>
+</body>
+</html>"#;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_02_real_metal_iosurface_channels_orientation_alpha_clip_and_scale() {
+    let mut bridge = MetalIosurfaceBridge::new(3).expect("real Apple Metal device");
+
+    // Construct a 16x16 BGRA8Premultiplied image with:
+    // - Top half (rows 0..8): pure RED (B=0, G=0, R=255, A=255)
+    // - Bottom half (rows 8..16): pure BLUE (B=255, G=0, R=0, A=255)
+    let w = 16u32;
+    let h = 16u32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            if y < h / 2 {
+                // BGRA red
+                bgra[off] = 0;
+                bgra[off + 1] = 0;
+                bgra[off + 2] = 255;
+                bgra[off + 3] = 255;
+            } else {
+                // BGRA blue
+                bgra[off] = 255;
+                bgra[off + 1] = 0;
+                bgra[off + 2] = 0;
+                bgra[off + 3] = 255;
+            }
+        }
+    }
+
+    let make_desc = |orientation: FrameOrientation,
+                     format: PixelFormat,
+                     alpha: AlphaMode,
+                     seq: u64| FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new("gpu-test-page"),
+        format,
+        alpha,
+        orientation,
+        color_space: ColorSpace::Srgb,
+        physical_width: w,
+        physical_height: h,
+        device_scale: 2.0,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: seq,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 1,
+            gpu_copies: 0,
+            bytes_transferred: bgra.len() as u64,
+            decode_us: 10,
+        },
+    };
+
+    // 1. TopDown (Ladybird): top center pixel MUST be RED (B=0, G=0, R=255), bottom center MUST be BLUE.
+    bridge
+        .publish_bgra_frame(
+            make_desc(
+                FrameOrientation::TopDown,
+                PixelFormat::Bgra8Premultiplied,
+                AlphaMode::Premultiplied,
+                1,
+            ),
+            &bgra,
+        )
+        .expect("publish top-down");
+    let top_down = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("pane"),
+            GpuCompositeRequest {
+                target_width: 16,
+                target_height: 16,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("metal composite top-down");
+    assert!(top_down.gpu_completion_signaled);
+    let top_px = &top_down.readback_bgra[((2 * 16 + 8) * 4)..((2 * 16 + 8) * 4 + 4)];
+    let bot_px = &top_down.readback_bgra[((13 * 16 + 8) * 4)..((13 * 16 + 8) * 4 + 4)];
+    assert_eq!(
+        top_px,
+        &[0, 0, 255, 255],
+        "TopDown top must be pure RED in BGRA"
+    );
+    assert_eq!(
+        bot_px,
+        &[255, 0, 0, 255],
+        "TopDown bottom must be pure BLUE in BGRA"
+    );
+
+    // 2. BottomUp (legacy Servo/OpenGL compat): rows MUST flip -> top becomes BLUE, bottom becomes RED!
+    bridge
+        .publish_bgra_frame(
+            make_desc(
+                FrameOrientation::BottomUp,
+                PixelFormat::Bgra8Premultiplied,
+                AlphaMode::Premultiplied,
+                2,
+            ),
+            &bgra,
+        )
+        .expect("publish bottom-up");
+    let bottom_up = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("pane"),
+            GpuCompositeRequest {
+                target_width: 16,
+                target_height: 16,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("metal composite bottom-up");
+    let top_px_bu = &bottom_up.readback_bgra[((2 * 16 + 8) * 4)..((2 * 16 + 8) * 4 + 4)];
+    let bot_px_bu = &bottom_up.readback_bgra[((13 * 16 + 8) * 4)..((13 * 16 + 8) * 4 + 4)];
+    assert_eq!(
+        top_px_bu,
+        &[255, 0, 0, 255],
+        "BottomUp top must be flipped BLUE"
+    );
+    assert_eq!(
+        bot_px_bu,
+        &[0, 0, 255, 255],
+        "BottomUp bottom must be flipped RED"
+    );
+
+    // 3. Rounded-corner clipping & straight alpha blending over opaque green background.
+    let mut half_alpha_red = vec![0u8; (w * h * 4) as usize];
+    for px in half_alpha_red.as_chunks_mut::<4>().0 {
+        // Straight alpha red at 50% opacity (A=128)
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 255;
+        px[3] = 128;
+    }
+    bridge
+        .publish_bgra_frame(
+            make_desc(
+                FrameOrientation::TopDown,
+                PixelFormat::Bgra8Straight,
+                AlphaMode::Straight,
+                3,
+            ),
+            &half_alpha_red,
+        )
+        .expect("publish straight alpha");
+    let clipped = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("pane"),
+            GpuCompositeRequest {
+                target_width: 16,
+                target_height: 16,
+                corner_radius_px: 6.0,
+                background_rgba: [0.0, 1.0, 0.0, 1.0], // solid green background
+            },
+        )
+        .expect("metal composite clipped");
+    // Corner pixel (0,0) MUST be clipped away -> pure background GREEN (B=0, G=255, R=0, A=255)
+    let corner = &clipped.readback_bgra[0..4];
+    assert_eq!(
+        corner,
+        &[0, 255, 0, 255],
+        "Corner must be clipped to green background"
+    );
+    // Center pixel (8,8) MUST blend ~50% red over ~50% green (both R and G around 120..136)
+    let center = &clipped.readback_bgra[((8 * 16 + 8) * 4)..((8 * 16 + 8) * 4 + 4)];
+    assert!(
+        (115..=140).contains(&center[1]) && (115..=140).contains(&center[2]),
+        "Center must blend straight alpha red over green, got BGRA {:?}",
+        center
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_03_gpu_completion_releases_multi_reader_leases_and_rejects_stale_frames() {
+    let mut bridge = MetalIosurfaceBridge::new(1).expect("metal device");
+    let bgra = vec![255u8; 8 * 8 * 4];
+    let desc = FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new("lease-page"),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: 8,
+        physical_height: 8,
+        device_scale: 2.0,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 1,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 1,
+            gpu_copies: 0,
+            bytes_transferred: bgra.len() as u64,
+            decode_us: 5,
+        },
+    };
+    bridge
+        .publish_bgra_frame(desc.clone(), &bgra)
+        .expect("publish 1");
+
+    // Acquire TWO concurrent reader leases (pane + read-only mirror) on the 1-slot bridge.
+    let pool = bridge.lease_pool();
+    let (lease_pane, desc_pane) = pool
+        .lock()
+        .unwrap()
+        .acquire_reader_lease(PresentationId::new("pane"))
+        .expect("lease pane");
+    let (lease_mirror, desc_mirror) = pool
+        .lock()
+        .unwrap()
+        .acquire_reader_lease(PresentationId::new("mirror"))
+        .expect("lease mirror");
+    assert_eq!(pool.lock().unwrap().total_active_readers(), 2);
+
+    // Producer MUST be blocked while GPU readers hold leases.
+    assert!(matches!(
+        bridge.publish_bgra_frame(desc.clone(), &bgra),
+        Err(SurfaceBridgeError::Contract(
+            FrameImportError::AllSlotsLeased
+        ))
+    ));
+
+    // GPU renders reader 1 and releases lease 1 via Metal completion handler.
+    let res1 = bridge
+        .composite_with_existing_lease(
+            lease_pane,
+            &desc_pane,
+            GpuCompositeRequest {
+                target_width: 8,
+                target_height: 8,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            true,
+        )
+        .expect("gpu composite 1");
+    assert!(res1.gpu_completion_signaled);
+    assert_eq!(pool.lock().unwrap().total_active_readers(), 1);
+
+    // Producer STILL blocked while mirror holds its lease!
+    assert!(matches!(
+        bridge.publish_bgra_frame(desc.clone(), &bgra),
+        Err(SurfaceBridgeError::Contract(
+            FrameImportError::AllSlotsLeased
+        ))
+    ));
+
+    // GPU renders mirror and releases lease 2 via Metal completion handler.
+    let res2 = bridge
+        .composite_with_existing_lease(
+            lease_mirror,
+            &desc_mirror,
+            GpuCompositeRequest {
+                target_width: 8,
+                target_height: 8,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            true,
+        )
+        .expect("gpu composite 2");
+    assert!(res2.gpu_completion_signaled);
+    assert_eq!(pool.lock().unwrap().total_active_readers(), 0);
+
+    // Bump resize generation -> stale frame rejected!
+    pool.lock().unwrap().bump_resize_generation();
+    let stale_err = bridge
+        .publish_bgra_frame(desc, &bgra)
+        .expect_err("stale resize generation must fail");
+    assert!(matches!(
+        stale_err,
+        SurfaceBridgeError::Contract(FrameImportError::StaleGeneration { .. })
+    ));
+}
+
+#[tokio::test]
+async fn ptl_at_04_05_11_14_real_ladybird_navigation_input_a11y_continuity_and_crash_recovery() {
+    let config = LadybirdConfig::default();
+    assert!(
+        LadybirdSupervisor::binary_available(&config.driver_binary),
+        "Real Ladybird driver must be installed at {:?}",
+        config.driver_binary
+    );
+
+    let fixture = LocalFixtureHttpServer::start(DEPENDENCY_FIXTURE_HTML);
+    let mut supervisor = LadybirdSupervisor::launch(config)
+        .await
+        .expect("launch real multi-process Ladybird 2026.49.1");
+    let pid_before_crash = supervisor.child_pid().expect("live child pid");
+
+    // Refuse privileged local scheme (origin isolation).
+    assert!(matches!(
+        supervisor.navigate("file:///etc/hosts").await,
+        Err(LadybirdDriverError::OriginRefused(_))
+    ));
+
+    // Navigate to local HTTP dependency fixture.
+    let nav = supervisor
+        .navigate(&fixture.url)
+        .await
+        .expect("navigate to local fixture");
+    assert_eq!(nav.title, "Ladybird Dependency Audit");
+
+    // PTL-AT-04: Query real W3C accessibility + forward click, IME, selection, resize, and real IOSurface GPU import!
+    let a11y_btn = supervisor
+        .query_accessibility("#inc-btn")
+        .await
+        .expect("query W3C a11y");
+    assert_eq!(a11y_btn.role, "button");
+    assert_eq!(a11y_btn.label, "Increment counter");
+
+    // Co-browse Watch/Pair/Drive flow (`PTL-AT-05`) on real Ladybird page:
+    let page_handle = supervisor.page().expect("live page").clone();
+    let mut cobrowse = CoBrowseCoordinator::new(
+        page_handle.page_id.clone(),
+        PresentationId::new("pane-main"),
+        1_000,
+    );
+    cobrowse.set_mode(
+        CoBrowseMode::Pair,
+        Some((AgentId::new("theo"), Some(RunId::new("run-1")))),
+        PresentationId::new("pane-main"),
+        1_010,
+    );
+    let fence = cobrowse.observe_fresh();
+    let safe_intent = TelegraphedIntent {
+        intent_id: RequestId::new("click-inc"),
+        agent_id: AgentId::new("theo"),
+        page_id: page_handle.page_id.clone(),
+        target: TargetDescriptor {
+            target_id: "inc-btn".into(),
+            role: a11y_btn.role.clone(),
+            label: a11y_btn.label.clone(),
+            selector: ContentSelector::DomSelector {
+                css: "#inc-btn".into(),
+                text_offset: None,
+            },
+            bounding_box: None,
+        },
+        present_tense_summary: "Clicking Increment counter".into(),
+        requires_approval: false,
+        fence,
+        created_at_ms: 1_020,
+    };
+    cobrowse.telegraph_intent(safe_intent.clone());
+    cobrowse
+        .begin_agent_dispatch(&safe_intent.intent_id, 1_025)
+        .expect("agent safe dispatch allowed");
+
+    // Execute real click in Ladybird!
+    supervisor
+        .send_input(BrowserInputEvent::ClickSelector {
+            css: "#inc-btn".into(),
+        })
+        .await
+        .expect("real click");
+    let cnt1 = supervisor
+        .execute_js(
+            "return document.getElementById('counter').textContent;",
+            vec![],
+        )
+        .await
+        .expect("read counter");
+    assert_eq!(cnt1, "1");
+    let receipt = cobrowse
+        .finish_in_flight_effect(
+            &safe_intent.intent_id,
+            ReceiptOutcome::Succeeded,
+            "Incremented counter to 1",
+            None,
+            1_030,
+        )
+        .expect("receipt");
+    assert_eq!(receipt.outcome, ReceiptOutcome::Succeeded);
+
+    // Human takes over immediately with real IME composition + text selection!
+    cobrowse.human_input_interrupt(PresentationId::new("pane-main"), 1_040);
+    let ime_val = supervisor
+        .send_input(BrowserInputEvent::ImeComposeAndCommit {
+            css: "#note-input".into(),
+            marked_text: "kan".into(),
+            committed_text: "監査済み".into(),
+        })
+        .await
+        .expect("real IME commit");
+    assert_eq!(ime_val, "seed:監査済み");
+
+    let selected = supervisor
+        .send_input(BrowserInputEvent::SelectElementText {
+            css: "#passage".into(),
+        })
+        .await
+        .expect("real DOM selection");
+    assert!(selected.contains("SharedImageBuffer"));
+
+    // Stale agent dispatch MUST be rejected after human takeover!
+    cobrowse.set_mode(
+        CoBrowseMode::Pair,
+        Some((AgentId::new("theo"), Some(RunId::new("run-1")))),
+        PresentationId::new("pane-main"),
+        1_050,
+    );
+    cobrowse.telegraph_intent(safe_intent.clone());
+    assert_eq!(
+        cobrowse.begin_agent_dispatch(&safe_intent.intent_id, 1_055),
+        Err(DispatchRefusal::FreshObservationRequired)
+    );
+
+    // PTL-AT-11: Move SAME live page from docked pane to detached native presentation without reload!
+    let mut continuity = BrowserContinuityRegistry::default();
+    continuity.register_page(
+        page_handle.session_id.clone(),
+        page_handle.page_id.clone(),
+        page_handle.partition_id.clone(),
+        &fixture.url,
+        "Ladybird Dependency Audit",
+        PresentationId::new("pane-main"),
+        (1024, 700),
+    );
+    continuity
+        .attach_mirror(&page_handle.page_id, PresentationId::new("mirror-theo"))
+        .expect("attach mirror");
+    assert!(matches!(
+        continuity.request_resize(
+            &page_handle.page_id,
+            &PresentationId::new("mirror-theo"),
+            320,
+            240,
+        ),
+        Err(BrowserContinuityError::MirrorResizeForbidden { .. })
+    ));
+    continuity
+        .move_canonical_presentation(
+            &page_handle.page_id,
+            PresentationId::new("detached-win"),
+            PagePresentationRole::CanonicalDetached,
+        )
+        .expect("move pane -> detached");
+
+    // Verify stateful DOM/JS/form/selection persisted on the EXACT same live Ladybird page (no reload)!
+    let live_state = supervisor
+        .execute_js(
+            "return document.getElementById('counter').textContent + '|' + document.getElementById('note-input').value + '|' + window.getSelection().toString().slice(0, 17);",
+            vec![],
+        )
+        .await
+        .expect("verify live state after detach");
+    assert_eq!(live_state, "1|seed:監査済み|SharedImageBuffer");
+
+    // Capture REAL rendered Ladybird frame and import through real macOS IOSurface + Apple Metal GPU!
+    let resize_gen = supervisor
+        .resize_viewport(800, 600)
+        .await
+        .expect("canonical resize");
+    assert_eq!(resize_gen, ResizeGeneration(2));
+
+    let imported = supervisor
+        .capture_rendered_frame()
+        .await
+        .expect("capture real rendered Ladybird frame");
+    assert!(imported.descriptor.physical_width > 0);
+    assert!(imported.descriptor.physical_height > 0);
+    assert_eq!(imported.descriptor.telemetry.cpu_copies, 1);
+    assert_eq!(imported.descriptor.telemetry.gpu_copies, 0);
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut bridge = MetalIosurfaceBridge::new(2).expect("metal bridge");
+        bridge
+            .publish_bgra_frame(imported.descriptor.clone(), &imported.bgra_pixels)
+            .expect("publish live Ladybird frame to real IOSurface");
+        let gpu_out = bridge
+            .composite_leased_frame_on_gpu(
+                PresentationId::new("detached-win"),
+                GpuCompositeRequest {
+                    target_width: 64,
+                    target_height: 64,
+                    corner_radius_px: 4.0,
+                    background_rgba: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .expect("composite real Ladybird IOSurface on Apple Metal GPU");
+        assert!(gpu_out.gpu_completion_signaled);
+        assert_eq!(
+            bridge.lease_pool().lock().unwrap().total_active_readers(),
+            0
+        );
+        // Verify non-zero rendered pixels from real Ladybird (#182430 background -> B~48, G~36, R~24).
+        let center = &gpu_out.readback_bgra[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
+        assert!(
+            center[0] > 0 || center[1] > 0 || center[2] > 0,
+            "Real Ladybird Metal readback should contain rendered pixels, got {:?}",
+            center
+        );
+    }
+
+    // PTL-AT-14: Real OS SIGKILL crash isolation and clean relaunch!
+    supervisor.force_kill_for_crash_test().expect("kill child");
+    assert!(!supervisor.is_child_alive());
+    let crashed_err = supervisor
+        .current_title()
+        .await
+        .expect_err("post-crash query must fail explicitly");
+    assert!(matches!(
+        crashed_err,
+        LadybirdDriverError::ProcessCrashed(_)
+    ));
+
+    continuity
+        .mark_crashed(&page_handle.page_id)
+        .expect("mark crashed");
+    let relaunched = supervisor
+        .relaunch()
+        .await
+        .expect("clean relaunch after SIGKILL");
+    assert!(supervisor.is_child_alive());
+    assert_ne!(supervisor.child_pid(), Some(pid_before_crash));
+    assert!(relaunched.process_generation > page_handle.process_generation);
+    let nav2 = supervisor
+        .navigate(&fixture.url)
+        .await
+        .expect("navigate after relaunch");
+    assert_eq!(nav2.title, "Ladybird Dependency Audit");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_02_direct_ladybird_hub_zero_copy_mach_iosurface() {
+    use platinum_ladybird::LadybirdHubClient;
+    use std::time::Duration;
+
+    let hub_path = LadybirdHubClient::default_hub_path();
+    assert!(
+        hub_path.exists(),
+        "Expected Ladybird 2026.49.1 hub binary at {}",
+        hub_path.display()
+    );
+
+    let mut hub =
+        LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10)).expect("spawn hub");
+    let view_id = hub
+        .create_view(320, 200, 2.0, Duration::from_secs(10))
+        .expect("create view in ladybird-hub");
+
+    // Vivid emerald solid document (#129944 -> R=18, G=153, B=68) to prove real
+    // cross-process Ladybird render pixels arrived zero-copy through Mach IOSurface!
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#129944\"></body></html>",
+    )
+    .expect("load_html");
+
+    let presented = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive zero-copy IOSurface frame from ladybird-hub");
+    assert!(
+        presented.iosurface_id > 0,
+        "expected real kernel IOSurface ID"
+    );
+    assert!(presented.backing.zero_copy_imported);
+    assert!(presented.backing.iosurface_backed);
+    assert!(presented.width >= 320 && presented.height >= 200);
+
+    let mut bridge = MetalIosurfaceBridge::new(2).expect("metal bridge");
+    let desc = FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new(format!("ladybird-hub-view-{view_id}")),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: presented.width,
+        physical_height: presented.height,
+        device_scale: presented.device_pixel_ratio as f32,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 1,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 0,
+            gpu_copies: 0,
+            bytes_transferred: 0,
+            decode_us: 0,
+        },
+    };
+    bridge
+        .publish_zero_copy_iosurface(desc, presented.backing)
+        .expect("publish zero-copy IOSurface into FrameLeasePool");
+
+    let gpu_out = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("hub-zero-copy-pane"),
+            GpuCompositeRequest {
+                target_width: 64,
+                target_height: 64,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("composite zero-copy Ladybird IOSurface on Apple Metal GPU");
+    assert!(gpu_out.gpu_completion_signaled);
+    assert_eq!(
+        bridge.lease_pool().lock().unwrap().total_active_readers(),
+        0
+    );
+
+    // Release backing store back to ladybird-hub after Apple Metal GPU completion!
+    hub.release_backing_store(presented.page_id, presented.bitmap_id)
+        .expect("release backing store to ladybird-hub");
+
+    // Verify center pixel matches vivid emerald #129944 (BGRA ~ [68, 153, 18, 255]).
+    let center = &gpu_out.readback_bgra[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
+    assert!(
+        center[1] >= 120 && center[0] >= 40 && center[2] <= 50 && center[3] == 255,
+        "Expected vivid emerald #129944 pixels from zero-copy Ladybird Mach IOSurface #{}, got BGRA {:?}",
+        presented.iosurface_id,
+        center
+    );
+    hub.close_view(view_id);
+}

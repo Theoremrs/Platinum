@@ -1,0 +1,23 @@
+[package]
+name = "platinum-theo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Renderer-neutral programmable Theo runtime, sandboxed PsychoScript/JS form host, legacy Luau catalog preservation, and anchored Rune bridge (opt-in Layer 2/3)."
+
+[lints]
+workspace = true
+
+[dependencies]
+companion = { path = "../../../../crates/companion" }
+platinum-core.workspace = true
+presence = { path = "../../../../crates/presence" }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "9586ffb408eb21b8a6181c5296aa4acb6b5ec8f7", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+theo = { path = "../../../../crates/theo" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
