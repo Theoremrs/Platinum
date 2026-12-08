@@ -3085,16 +3085,17 @@ impl DesktopController {
     /// preview belongs to the Lab, so leaving the Lab keeps the candidate as a specimen
     /// preview and the workbench returns to the committed appearance.
     pub fn leave_focused_surface(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self.active_surface == ActiveSurface::DesignLab && self.workbench_preview_active() {
-            if let Some(candidate) = self.appearance.design_candidate().cloned() {
-                let _ = self.stage_design(
-                    &candidate.design.name,
-                    candidate.design.recipe,
-                    PreviewScope::Specimen,
-                    window,
-                    cx,
-                );
-            }
+        if self.active_surface == ActiveSurface::DesignLab
+            && self.workbench_preview_active()
+            && let Some(candidate) = self.appearance.design_candidate().cloned()
+        {
+            let _ = self.stage_design(
+                &candidate.design.name,
+                candidate.design.recipe,
+                PreviewScope::Specimen,
+                window,
+                cx,
+            );
         }
         self.active_surface = if self.active_thread.is_some() {
             ActiveSurface::Thread
@@ -3149,7 +3150,8 @@ impl DesktopController {
     }
 
     /// Tell the appearance owner which host capabilities designs can use (for example
-    /// `backdrop`) and whether reduced transparency is on.
+    /// `backdrop`) and whether reduced transparency is on. Nothing is re-applied when
+    /// both are unchanged, so the launcher can report the host as often as it checks it.
     pub fn set_design_environment(
         &mut self,
         capabilities: BTreeSet<String>,
@@ -3157,6 +3159,12 @@ impl DesktopController {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let current = self.appearance.design_options();
+        if current.capabilities == capabilities
+            && current.reduced_transparency == reduced_transparency
+        {
+            return;
+        }
         self.appearance
             .set_design_environment(capabilities, reduced_transparency);
         let active = self.appearance.active().clone();

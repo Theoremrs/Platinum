@@ -122,7 +122,7 @@ impl MetalPass for SkinSurface {
 
         let mut gpu = lock(&state.gpu);
         gpu.targets.prune(counters);
-        if !gpu.pipelines.contains_key(&device) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = gpu.pipelines.entry(device) {
             let pipeline = device_kit(frame.device)
                 .and_then(|kit| {
                     kit.render_pipeline("shader skin", "host_fullscreen_vertex", "skin_fragment")
@@ -133,7 +133,7 @@ impl MetalPass for SkinSurface {
                 })
                 .ok()?;
             PassCounters::bump(&counters.pipeline_builds);
-            gpu.pipelines.insert(device, pipeline);
+            slot.insert(pipeline);
         }
         let ensured = gpu
             .targets

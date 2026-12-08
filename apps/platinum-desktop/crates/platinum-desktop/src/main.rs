@@ -98,11 +98,42 @@ fn main() {
                 ..TitleBar::window_options()
             };
 
+            // The Design Lab's host passes (GPU-001): registered once, encoded only when a
+            // specimen is shown.
+            platinum_desktop::gpu::install();
+
             let ctrl_for_window = controller.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let (window, _) = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| WorkbenchView::new(ctrl_for_window.clone(), window, cx))
             })
             .expect("open platinum desktop window");
+
+            // Designs resolve against what this host draws: `backdrop` while the renderer
+            // samples the scene, and the system's Reduce Transparency. Checked again every
+            // two seconds, so a backdrop device error or a changed setting reaches designs.
+            let ctrl_for_host = controller.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    let host = platinum_desktop::gpu::design_host();
+                    let reported = cx.update_window(window, |_, window, cx| {
+                        ctrl_for_host.update(cx, |ctrl, cx| {
+                            ctrl.set_design_environment(
+                                host.capabilities,
+                                host.reduced_transparency,
+                                Some(window),
+                                cx,
+                            )
+                        })
+                    });
+                    if reported.is_err() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                }
+            })
+            .detach();
 
             cx.activate(true);
 

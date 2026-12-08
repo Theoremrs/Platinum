@@ -7422,6 +7422,257 @@ mod design_lab_acceptance {
         }
     }
 
+    /// Every text painted in the window's last frame.
+    fn painted(window: &Window) -> Vec<String> {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|snapshot| snapshot.text().to_string())
+            .collect()
+    }
+
+    fn painted_contains(window: &Window, needle: &str) -> bool {
+        painted(window).iter().any(|text| text.contains(needle))
+    }
+
+    /// GPU-003 to GPU-006 and GPU-008 in the native Lab: the host-pass specimens are
+    /// mounted beside ordinary controls that stay operable, the bench is built only
+    /// when its mode first opens, the SDF recipe is edited live with a refused edit
+    /// keeping the drawn generation, and the Lab's conditions reach the specimens.
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn gpu_003_lab_gpu_mode_mounts_specimens_beside_working_controls(cx: &mut TestAppContext) {
+        use platinum_desktop::design_lab::GpuSpecimen;
+        use platinum_desktop::gpu::specimens::SDF_PARAMETER_SETS;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            // GPU-008: nothing of the GPU mode exists until it opens.
+            assert_eq!(lab.read(cx).gpu_specimen(), None);
+            assert!(window.try_find("design-lab-gpu-specimen").is_none());
+
+            window.click("design-lab-mode-gpu", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).mode(), LabMode::Gpu);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Particles));
+            let stage = window.find("design-lab-gpu-specimen").bounds();
+            assert!(f32::from(stage.size.width) >= 400.0, "{stage:?}");
+            // The mode leads with its specimens: the component stage is not drawn above them.
+            assert!(window.try_find("design-lab-motion-puck").is_none());
+            assert!(
+                f32::from(stage.origin.y) < 400.0,
+                "the GPU stage is below the fold: {stage:?}"
+            );
+            assert!(painted_contains(
+                window,
+                "Drawn by host passes on the Metal renderer"
+            ));
+
+            // Particles: the person's pause and the Lab's reduced motion both stop the field.
+            assert!(painted_contains(
+                window,
+                "Running while this window is active."
+            ));
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Paused."));
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Running while this window is active."
+            ));
+            window.click("design-lab-reduced-motion", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Paused: Reduce motion is on in the Lab."
+            ));
+            // The pause control is disabled while motion is reduced: a click changes nothing.
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            window.click("design-lab-reduced-motion", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(window, "Running while this window is active."),
+                "the disabled pause did not latch: {:?}",
+                painted(window)
+            );
+
+            // Skin: an ordinary button laid on the shader stays operable.
+            window.click("design-lab-gpu-skin", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Skin));
+            window.click("design-lab-gpu-skin-action", cx);
+            window.render_frame(cx);
+            window.click("design-lab-gpu-skin-action", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "The action has run 2 times."));
+
+            // Counters are read on request, for the specimen shown.
+            window.click("design-lab-gpu-counters", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Pass: "), "{:?}", painted(window));
+
+            window.click("design-lab-gpu-sdf", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Sdf));
+            assert!(
+                !painted_contains(window, "Pass: "),
+                "counters belong to the specimen read"
+            );
+        })
+        .unwrap();
+
+        // SDF: a refused recipe keeps the drawn generation; a preset applies live.
+        let (generation, status) = cx
+            .update(|cx| lab.read(cx).gpu_sdf_status())
+            .expect("bench");
+        assert_eq!(generation, 1);
+        assert!(status.contains("as edit 1."), "{status}");
+        let source = cx
+            .update(|cx| lab.read(cx).gpu_sdf_source())
+            .expect("bench");
+        cx.update_window(win, |_, window, cx| {
+            source.update(cx, |state, cx| {
+                state.set_value("{ not a recipe", window, cx)
+            });
+            window.render_frame(cx);
+            window.click("design-lab-gpu-sdf-apply", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (generation, status) = cx.update(|cx| lab.read(cx).gpu_sdf_status()).unwrap();
+        assert_eq!(generation, 1, "a refused recipe installs nothing");
+        assert!(
+            status.starts_with("Not applied: ") && status.ends_with("Edit 1 is still drawn."),
+            "{status}"
+        );
+        let (name, recipe) = SDF_PARAMETER_SETS[1];
+        cx.update_window(win, |_, window, cx| {
+            window.click(format!("design-lab-gpu-sdf-recipe-{name}"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // Edits are numbered as requested: the refused one used 2.
+        let (generation, status) = cx.update(|cx| lab.read(cx).gpu_sdf_status()).unwrap();
+        assert_eq!(generation, 3, "{status}");
+        assert_eq!(status, "Applied as edit 3.");
+        cx.update_window(win, |_, window, _| {
+            assert!(
+                painted_contains(window, "Applied as edit 3."),
+                "{:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| source.read(cx).value().to_string()), recipe);
+
+        // Glass: the Lab's reduced transparency and the Lab's own choice name the fallback.
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-gpu-glass", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Glass));
+            window.click("design-lab-reduced-transparency", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(
+                    window,
+                    "Fallback: opaque, because reduce transparency is on"
+                ),
+                "{:?}",
+                painted(window)
+            );
+            window.click("design-lab-reduced-transparency", cx);
+            window.render_frame(cx);
+            window.click("design-lab-gpu-glass-frosted-tint", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Fallback: frosted tint, because you chose it"
+            ));
+            window.click("design-lab-gpu-glass-opaque", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Fallback: opaque, because you chose it"
+            ));
+            assert!(
+                painted_contains(window, "Refractive glass"),
+                "{:?}",
+                painted(window)
+            );
+            window.click("design-lab-gpu-glass-frost", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(window, "Alpha frost"),
+                "{:?}",
+                painted(window)
+            );
+            assert!(!painted_contains(window, "Refractive glass"));
+        })
+        .unwrap();
+        // The Lab's choice is the Lab's: the app-wide glass choice is untouched.
+        assert_eq!(
+            platinum_desktop::gpu::glass::user_override(),
+            platinum_desktop::gpu::glass::GlassOverride::Auto
+        );
+    }
+
+    /// The appearance owner resolves designs against what the host can draw: a glass
+    /// material falls back while `backdrop` is missing and draws as glass once the
+    /// renderer reports it, in the Lab's inspector as well as the workbench.
+    #[gpui_kit::test]
+    fn design_host_backdrop_capability_reaches_the_lab(cx: &mut TestAppContext) {
+        use std::collections::BTreeSet;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-role-composer", cx);
+            window.render_frame(cx);
+            window.click("design-lab-material-glass", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(window, "Drawn as a fallback"),
+                "without backdrop the glass composer falls back: {:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+
+        let set = |names: &[&str], cx: &mut TestAppContext| {
+            let names: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
+            cx.update_window(win, |_, window, cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.set_design_environment(names, false, Some(window), cx)
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        };
+        set(&["backdrop"], cx);
+        cx.update_window(win, |_, window, cx| {
+            assert!(
+                !painted_contains(window, "Drawn as a fallback"),
+                "with backdrop the glass composer draws as glass: {:?}",
+                painted(window)
+            );
+            let _ = cx;
+        })
+        .unwrap();
+        set(&[], cx);
+        cx.update_window(win, |_, window, _| {
+            assert!(painted_contains(window, "Drawn as a fallback"));
+        })
+        .unwrap();
+    }
+
     fn lab_name(lab: &Entity<DesignLabView>, cx: &mut TestAppContext) -> String {
         cx.update(|cx| lab.read(cx).editor().name().to_string())
     }

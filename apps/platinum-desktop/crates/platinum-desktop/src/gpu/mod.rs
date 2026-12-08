@@ -50,6 +50,30 @@ pub fn capabilities() -> Capabilities {
     }
 }
 
+/// What designs may require of this host, as the appearance owner reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignHost {
+    /// Capability names the renderer provides now: `backdrop` while it can
+    /// sample the scene behind a glass surface.
+    pub capabilities: std::collections::BTreeSet<String>,
+    pub reduced_transparency: bool,
+}
+
+/// The host as it is now. Drains the renderer's diagnostics first, so a
+/// backdrop device error reported since the last call drops `backdrop`.
+pub fn design_host() -> DesignHost {
+    #[cfg(target_os = "macos")]
+    glass::note_diagnostics(&gpui_apple::custom_pass::take_diagnostics());
+    let mut names = std::collections::BTreeSet::new();
+    if capabilities().backdrop {
+        names.insert("backdrop".to_string());
+    }
+    DesignHost {
+        capabilities: names,
+        reduced_transparency: accessibility::effective().reduce_transparency,
+    }
+}
+
 /// Registers the Lab's pass types with the renderer, once. Nothing else
 /// executes: a surface of any other type is dropped with a diagnostic.
 pub fn install() {

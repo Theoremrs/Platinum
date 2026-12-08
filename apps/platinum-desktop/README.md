@@ -53,6 +53,34 @@ python3 /path/to/acceptance/run_acceptance.py \
   --output /path/to/acceptance-evidence/run-001
 ```
 
+## Design Lab (`SPEC-THEOREM-DESIGN-LAB-1.0`)
+
+The Design Lab (`crates/platinum-desktop/src/design_lab.rs`) is mounted in the workbench. Open it with `alt-cmd-,`, the command palette's "Open Design Lab", the app menu, or Settings > Appearance.
+
+- **Owner.** Designs are recipes held by `platinum-core`'s `AppearanceStore`: named immutable revisions, an isolated candidate, explicit workbench preview, activation and restore. The Lab edits the candidate; the workbench changes only when a person previews or activates.
+- **Design IR.** `vendor/theorem-design-language` is a byte-exact copy of Theorem's `rustyredcore_THG/crates/theorem-design-language` at the commit in `vendor/theorem-design-language.pin`. Change it in Theorem, re-vendor, and check with `scripts/check-design-language-vendor.sh <theorem checkout>`.
+- **Modes.**
+  - Make, Graph and Understand edit the candidate shown on the component stage.
+  - GPU (`src/design_lab/gpu_bench.rs`) shows the host-pass specimens: particles, shader skin, the SDF material with a live recipe editor, and glass with named fallbacks.
+  - The GPU bench is built the first time its mode opens, and a specimen encodes only while it is shown.
+  - The GPU specimens draw in the app's current appearance, so that mode does not show the component stage.
+- **GPU host.** `src/gpu/` runs custom passes on GPUI's own Metal device through the vendored `gpui-pre-apple` patch (`vendor/PATCHES.md`).
+  - At launch, `main.rs` registers the pass types (`gpu::install`).
+  - It then reports `gpu::design_host()` to the appearance owner every 2 s. That is `backdrop` while glass can sample the scene, plus the system's Reduce transparency setting.
+  - `DesktopController::set_design_environment` re-resolves only when either changes.
+  - The Lab re-resolves its specimens whenever the store's resolve options change.
+- **Theorem UI.** "Export for Theorem UI" writes the projection described in `docs/plans/design-lab/projections.md`.
+- **Tests.**
+  - `cargo test --locked -p platinum-desktop --test ui design_lab_acceptance`: mounted workbench on GPUI's test platform. It proves routes, element state, controls and painted text, not pixels.
+  - `cargo test --locked -p platinum-desktop --test gpu`: real Metal renderer in offscreen windows. It checks pixels, GPU counters and readbacks. `PLATINUM_GPU_EVIDENCE=1` writes `evidence/gpu/acceptance.json` and `evidence/collages/`.
+  - `cargo test --locked -p platinum-core --test design_store`: the owner's migration, staging, failure and bundle contracts.
+- **Evidence.**
+  - `evidence/LEDGER.md`: sources, licenses and reference hashes.
+  - `docs/plans/design-lab/VERIFICATION-LEDGER.md`: one row per acceptance test, with its status and limits.
+- **Limits.**
+  - The workbench composer takes the design's palette only. Its material, geometry and elevation are drawn on the Lab's specimens.
+  - The kit's `Button::selected` state is not exposed to accessibility, so the Lab's segmented choices announce their label but not their selection.
+
 ## Explicit Scope, Operational Contracts & Deferred Boundaries
 
 - **Layer 1 (implemented):** Browser-free native GPUI Kit `0.12.0` workbench on current typed Theorem HTTP+SSE, owner-confirmed approvals & questions, resolved semantic theme v2 with density layout geometry, normal launch workspace recovery (`connections.json` non-secret descriptors + OS Keychain tokens), owner-projected model/account capabilities, async non-blocking network/Git operations, active-run cursor resume, uncertain-send idempotent retry, scoped Settings, multi-repository Git/hunk/review workflows, lossless unknown rich parts & unknown panel preservation, resumable onboarding, and idempotent legacy preference migration.

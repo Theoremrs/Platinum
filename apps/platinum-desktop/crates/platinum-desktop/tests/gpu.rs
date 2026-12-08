@@ -76,6 +76,8 @@ mod macos {
         run.case("GPU-AT-02a", "particles animate beside working controls", at02_particles_motion_and_controls);
         run.case("GPU-AT-02b", "bounds, clipping, transparent edges, z-order", at02_bounds_clipping_zorder);
         run.case("GPU-AT-02c", "resize and backing-scale changes", at02_resize_and_scale);
+        run.case("GPU-AT-02-lab", "the native Lab's GPU mode draws with host passes beside working controls", at02_lab_gpu_mode);
+        run.case("GPU-HOST", "the host reports backdrop and reduce transparency to the appearance owner", design_host_reports_renderer);
         run.case("GPU-AT-03", "two windows, close and reopen", at03_two_windows);
         run.case("GPU-AT-03-ladybird", "external Ladybird frame lease regression", at03_ladybird);
         run.case("GPU-AT-05", "glass refracts only the earlier prefix, inside the material", at05_glass_grid);
@@ -918,6 +920,209 @@ mod macos {
             "after_controls": stats,
             "collage": record,
             "sequence": sequence,
+        }))
+    }
+
+    /// GPU-003 in the native Lab: the real `DesignLabView`, mounted on the
+    /// Metal renderer, draws its particle field and shader skin with host
+    /// passes beside ordinary controls. Nothing is encoded before the GPU
+    /// mode opens or after it is left (GPU-008), and pausing stops the work.
+    fn at02_lab_gpu_mode(driver: &mut Driver) -> Outcome {
+        use gpui_apple::custom_pass;
+        use platinum_desktop::design_lab::{DesignLabView, GpuSpecimen, LabMode};
+        use platinum_desktop::{DesktopController, DesktopLaunchConfig};
+        use platinum_theorem::auth::MemoryCredentialStore;
+
+        let profile = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+        let launch = DesktopLaunchConfig {
+            profile_dir: profile.path().to_path_buf(),
+            legacy_profile_dir: None,
+            workspace_roots: Vec::new(),
+        };
+        let controller = driver.cx.update(|cx| {
+            cx.new(|_| {
+                DesktopController::load_with_credentials(
+                    launch,
+                    Arc::new(MemoryCredentialStore::new()),
+                )
+                .expect("load platinum controller")
+            })
+        });
+        // An ordinary laptop window: the mode's specimen and its controls fit
+        // without scrolling.
+        let fixture = Fixture::new(1280.0, 800.0);
+        let (handle, view) = driver.open(&fixture, move |_, window, cx| {
+            cx.new(|cx| DesignLabView::new(controller, window, cx)).into()
+        });
+        let lab = view
+            .downcast::<DesignLabView>()
+            .map_err(|_| "not a DesignLabView")?;
+        // Bring the window forward as the system does for a launched window:
+        // the live field runs only while its window is active.
+        driver.with_window(handle, |window, _| window.activate_window());
+        driver.cx.run_until_parked();
+        let scale = fixture.scale;
+        let present = |driver: &mut Driver, frames: usize| {
+            let before = custom_pass::stats();
+            for _ in 0..frames {
+                driver.with_window(handle, |window, cx| {
+                    window.refresh();
+                    window.render_frame(cx);
+                    window.present_if_needed();
+                });
+            }
+            custom_pass::stats().since(&before)
+        };
+
+        // GPU-008: the Lab encodes no custom work before its GPU mode opens.
+        let unopened = present(driver, 4);
+        ensure!(
+            driver.cx.update(|cx| lab.read(cx).gpu_specimen()).is_none(),
+            "the GPU bench exists before its mode opened"
+        );
+        ensure!(
+            (unopened.frames_with_custom, unopened.custom_command_buffers) == (0, 0),
+            "custom work before the GPU mode opened: {unopened:?}"
+        );
+
+        driver.with_window(handle, |window, cx| {
+            window.click("design-lab-mode-gpu", cx);
+            window.render_frame(cx);
+        });
+        ensure!(
+            driver.cx.update(|cx| lab.read(cx).mode()) == LabMode::Gpu,
+            "the GPU tab did not open the mode"
+        );
+        let stage = driver.with_window(handle, |window, _| {
+            window.find("design-lab-gpu-specimen").bounds()
+        });
+        let active = driver.with_window(handle, |window, _| window.is_window_active());
+
+        // Particles move on the GPU: frames ~400 ms apart differ in the stage,
+        // and the only readbacks are this test's captures.
+        let before = custom_pass::stats();
+        let mut frames = Vec::new();
+        for step in 0..3 {
+            if step > 0 {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            frames.push(crop(&driver.shot(handle), stage, scale));
+        }
+        let running = custom_pass::stats().since(&before);
+        let motion: Vec<usize> = frames
+            .windows(2)
+            .map(|pair| differing_pixels(&pair[0], &pair[1]))
+            .collect();
+        ensure!(active, "the offscreen Lab window is not active, so the live field cannot run");
+        ensure!(motion.iter().all(|&d| d > 500), "Lab particle frames 400 ms apart barely differ: {motion:?}");
+        ensure!(running.custom_command_buffers >= 3, "the Lab's particles encoded {} GPU command buffers in 3 frames", running.custom_command_buffers);
+        ensure!(running.readbacks == 3, "{} readbacks for 3 captures", running.readbacks);
+
+        // The pause beside the specimen stops both the motion and the work.
+        driver.with_window(handle, |window, cx| {
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+        });
+        let first = crop(&driver.shot(handle), stage, scale);
+        let before = custom_pass::stats();
+        std::thread::sleep(Duration::from_millis(400));
+        let paused_frame = crop(&driver.shot(handle), stage, scale);
+        let paused = custom_pass::stats().since(&before);
+        let paused_motion = differing_pixels(&first, &paused_frame);
+        ensure!(paused_motion == 0, "a paused field still moved: {paused_motion} pixels");
+        ensure!(paused.custom_command_buffers == 0, "a paused field encoded {} command buffers", paused.custom_command_buffers);
+        ensure!(paused.custom_surfaces_composited >= 1, "the paused field stopped being drawn");
+
+        // The static skin draws once and is reused; the button on it works.
+        driver.with_window(handle, |window, cx| {
+            window.click("design-lab-gpu-skin", cx);
+            window.render_frame(cx);
+        });
+        ensure!(
+            driver.cx.update(|cx| lab.read(cx).gpu_specimen()) == Some(GpuSpecimen::Skin),
+            "the skin tab did not switch the specimen"
+        );
+        let skin = crop(&driver.shot(handle), stage, scale);
+        let distinct = {
+            let mut colors: Vec<[u8; 3]> = skin.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
+            colors.sort_unstable();
+            colors.dedup();
+            colors.len()
+        };
+        ensure!(distinct > 64, "the skin stage has only {distinct} colors; the shader did not draw");
+        let steady = present(driver, 4);
+        ensure!(steady.custom_command_buffers == 0, "the static skin re-encoded {} command buffers", steady.custom_command_buffers);
+        ensure!(steady.custom_surfaces_composited == 4, "the skin composited {} times in 4 frames", steady.custom_surfaces_composited);
+        let pressed = driver.with_window(handle, |window, cx| {
+            window.click("design-lab-gpu-skin-action", cx);
+            window.render_frame(cx);
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|t| t.text().contains("The action has run 1 times."))
+        });
+        ensure!(pressed, "the button on the skin did not run");
+
+        // Leaving the mode leaves no custom work behind.
+        driver.with_window(handle, |window, cx| {
+            window.click("design-lab-mode-make", cx);
+            window.render_frame(cx);
+        });
+        let left = present(driver, 4);
+        driver.close(handle);
+        ensure!(
+            (left.frames_with_custom, left.custom_command_buffers) == (0, 0),
+            "custom work after leaving the GPU mode: {left:?}"
+        );
+
+        let heat = diff(&frames[0], &frames[1], 0).heatmap;
+        let particles = save_collage("lab/gpu-particles", &collage(&frames[0], &frames[1], &heat));
+        let skin_record = save_collage("lab/gpu-skin", &skin);
+        Ok(json!({
+            "window_active": active,
+            "stage_bounds_pt": format!("{stage:?}"),
+            "differing_pixels_between_400ms_frames": motion,
+            "while_running": format!("{running:?}"),
+            "paused_differing_pixels": paused_motion,
+            "while_paused": format!("{paused:?}"),
+            "skin_distinct_colors": distinct,
+            "skin_steady": format!("{steady:?}"),
+            "before_mode_opened": format!("{unopened:?}"),
+            "after_mode_left": format!("{left:?}"),
+            "collages": [particles, skin_record],
+        }))
+    }
+
+    /// What the app tells the appearance owner (`gpu::design_host`) follows
+    /// the renderer and the display setting: `backdrop` only while glass can
+    /// sample the scene, and a reported device error drops it.
+    fn design_host_reports_renderer(_driver: &mut Driver) -> Outcome {
+        reset_controls();
+        let real = gpu::design_host();
+        glass::simulate_renderer(Some(RendererState::Unsupported));
+        let unsupported = gpu::design_host();
+        glass::simulate_renderer(Some(RendererState::DeviceError));
+        let device_error = gpu::design_host();
+        glass::simulate_renderer(None);
+        accessibility::set_override(Some(accessibility::DisplaySettings {
+            reduce_transparency: true,
+            ..Default::default()
+        }));
+        let reduced = gpu::design_host();
+        reset_controls();
+        let after = gpu::design_host();
+
+        let backdrop = |host: &gpu::DesignHost| host.capabilities.contains("backdrop");
+        ensure!(backdrop(&real), "the Metal renderer did not report backdrop: {real:?}");
+        ensure!(real.capabilities.len() == 1, "unexpected capability names: {real:?}");
+        ensure!(!backdrop(&unsupported), "an unsupported renderer reported backdrop");
+        ensure!(!backdrop(&device_error), "a device error kept backdrop");
+        ensure!(reduced.reduced_transparency && backdrop(&reduced), "reduce transparency: {reduced:?}");
+        ensure!(after == real, "the host did not return to the real renderer: {after:?}");
+        Ok(json!({
+            "real": format!("{real:?}"),
+            "unsupported": format!("{unsupported:?}"),
+            "device_error": format!("{device_error:?}"),
+            "reduced_transparency": format!("{reduced:?}"),
         }))
     }
 

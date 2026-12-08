@@ -130,7 +130,7 @@ impl FallbackReason {
     fn describe(&self) -> &'static str {
         match self {
             Self::ReducedTransparency => "reduce transparency is on",
-            Self::UserOverride => "chosen in settings",
+            Self::UserOverride => "you chose it",
             Self::UnsupportedRenderer => "this renderer cannot sample the background",
             Self::DeviceError => "the graphics device reported an error",
             Self::ResourceLimit => "the panel exceeds the renderer's sampling limit",
@@ -522,7 +522,12 @@ impl RenderOnce for GlassPanel {
                     .border_1()
                     .border_color(border)
                     .text_color(paint.text)
-                    .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(self.title))
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(self.title.clone())
+                            .test_text(self.title),
+                    )
                     // Status in words, announced by assistive technology when
                     // it changes; the material never carries it alone.
                     .child(

@@ -504,7 +504,6 @@ impl Render for WorkbenchView {
                         .accessibility_label("Back to workspace")
                         .tooltip("Back to workspace (Esc)")
                         .on_click({
-                            let ctrl_back = ctrl_back.clone();
                             move |_, window, cx| {
                                 ctrl_back.update(cx, |ctrl, cx| {
                                     ctrl.leave_focused_surface(Some(window), cx);

@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -54,6 +55,11 @@ use dl::{Limits, Recipe, ResolveOptions, ResolvedDesign, Role};
 
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::design_paint;
+
+#[cfg(target_os = "macos")]
+mod gpu_bench;
+#[cfg(target_os = "macos")]
+pub use gpu_bench::GpuSpecimen;
 
 actions!(
     design_lab,
@@ -116,6 +122,8 @@ pub enum LabMode {
     Graph,
     /// Inference from a screenshot and saving a role as a pattern.
     Understand,
+    /// The host-pass specimens: particles, shader skin, SDF material, glass.
+    Gpu,
 }
 
 /// Conditions the specimens are shown under. They change only the Lab's specimens.
@@ -181,6 +189,9 @@ pub struct DesignLabView {
     puck_focus: FocusHandle,
     editor: DesignEditor,
     resolved: Result<ResolvedDesign, DesignRefusal>,
+    /// The store's resolve options at the last resolve: what the host can draw
+    /// and its reduced-transparency setting. A change re-resolves the specimens.
+    host_options: ResolveOptions,
     program_id: Option<String>,
     /// The active revision this editing session is based on (`None`: built-in theme).
     base_seen: Option<String>,
@@ -208,6 +219,9 @@ pub struct DesignLabView {
     search_input: Entity<InputState>,
     /// Whether the Lab was the workbench's surface at the last controller change.
     was_open: bool,
+    /// The GPU mode's specimens, built the first time the mode opens.
+    #[cfg(target_os = "macos")]
+    gpu: Option<gpu_bench::GpuBench>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -284,6 +298,7 @@ impl DesignLabView {
             puck_focus: cx.focus_handle(),
             editor,
             resolved: Err(DesignRefusal::Invalid("not resolved yet".into())),
+            host_options: ResolveOptions::default(),
             program_id: None,
             base_seen,
             selected_role: Role::Composer,
@@ -315,6 +330,8 @@ impl DesignLabView {
             composer_input,
             search_input,
             was_open: false,
+            #[cfg(target_os = "macos")]
+            gpu: None,
             _subscriptions: subscriptions,
         };
         this.conditions.dark = this.controller.read(cx).appearance.active().mode
@@ -338,6 +355,27 @@ impl DesignLabView {
 
     pub fn selected_role(&self) -> Role {
         self.selected_role
+    }
+
+    /// The GPU mode's shown specimen, once the mode has been opened.
+    #[cfg(target_os = "macos")]
+    pub fn gpu_specimen(&self) -> Option<GpuSpecimen> {
+        self.gpu.as_ref().map(|bench| bench.specimen())
+    }
+
+    /// The GPU mode's SDF recipe editor, once the mode has been opened.
+    #[cfg(target_os = "macos")]
+    pub fn gpu_sdf_source(&self) -> Option<Entity<gpui_kit::component::input::TextareaState>> {
+        self.gpu.as_ref().map(|bench| bench.sdf_source())
+    }
+
+    /// The SDF material's installed edit number and the last edit's outcome. Edits
+    /// are numbered as they are requested, so a refused edit uses a number too.
+    #[cfg(target_os = "macos")]
+    pub fn gpu_sdf_status(&self) -> Option<(u64, String)> {
+        self.gpu
+            .as_ref()
+            .map(|bench| (bench.sdf_generation(), bench.sdf_status().to_string()))
     }
 
     pub fn mode(&self) -> LabMode {
@@ -414,11 +452,16 @@ impl DesignLabView {
             self.base_seen = base;
             self.refresh(cx);
             self.sync_inputs(window, cx);
+        } else if self.controller.read(cx).appearance.design_options() != &self.host_options {
+            // The host gained or lost a capability (glass `backdrop`) or changed its
+            // reduced-transparency setting: the same recipe resolves differently.
+            self.refresh(cx);
         }
         cx.notify();
     }
 
     fn refresh(&mut self, cx: &App) {
+        self.host_options = self.controller.read(cx).appearance.design_options().clone();
         let options = self.specimen_options(cx);
         self.resolved = resolve_recipe(self.editor.recipe(), &options);
         self.program_id = self.editor.recipe().program_id().ok();
@@ -434,7 +477,7 @@ impl DesignLabView {
             .contexts
             .get(&Role::Composer)
             .cloned()
-            .unwrap_or_else(|| options.default_context.clone());
+            .unwrap_or(options.default_context);
         context.width = f64::from(w);
         context.height = f64::from(h);
         options.contexts.insert(Role::Composer, context);
@@ -756,9 +799,9 @@ impl DesignLabView {
         let Some(revision) = revision else {
             return;
         };
-        if self.replace_recipe(revision.recipe.clone(), window, cx) {
-            self.editor.set_parent(Some(revision.id.clone()));
-            self.editor.set_name(revision.name.clone());
+        if self.replace_recipe(revision.recipe, window, cx) {
+            self.editor.set_parent(Some(revision.id));
+            self.editor.set_name(revision.name);
             self.refresh(cx);
             self.sync_inputs(window, cx);
         }
@@ -1359,7 +1402,7 @@ impl DesignLabView {
             .as_ref()
             .ok()
             .and_then(|d| d.roles.get(&Role::Composer))
-            .map(|r| r.motion.clone())
+            .map(|r| r.motion)
             .unwrap_or_default()
     }
 
@@ -1722,6 +1765,7 @@ impl DesignLabView {
                 "Understand",
                 LabMode::Understand,
             ))
+            .child(tab("design-lab-mode-gpu", "GPU", LabMode::Gpu))
             .into_any_element()
     }
 
@@ -1769,7 +1813,7 @@ impl DesignLabView {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let fallback = fill.clone();
+                        let fallback = fill;
                         if !design_paint::paint_shape(&shape, bounds, fill, window) {
                             window.paint_quad(
                                 gpui_kit::fill(bounds, fallback).corner_radii(px(radius)),
@@ -1894,7 +1938,7 @@ impl DesignLabView {
                 canvas(
                     move |bounds, _, _| bounds_cell.set(Some(bounds)),
                     move |bounds, _, window, _| {
-                        let fallback = fill.clone();
+                        let fallback = fill;
                         if !design_paint::paint_shape(&shape, bounds, fill, window) {
                             window.paint_quad(
                                 gpui_kit::fill(bounds, fallback).corner_radii(px(radius_visual)),
@@ -2553,6 +2597,23 @@ impl DesignLabView {
         )
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn render_gpu(
+        &mut self,
+        chrome: Chrome,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Self::section("GPU specimens", chrome)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome.muted)
+                    .child("The GPU specimens need the Metal renderer."),
+            )
+            .into_any_element()
+    }
+
     fn section(title: &str, chrome: Chrome) -> gpui_kit::Div {
         v_flex()
             .gap_2()
@@ -2812,11 +2873,13 @@ impl DesignLabView {
                 )
                 .child(row);
             if let Some((SlotOrigin::Fallback { reason, .. }, _)) = effective {
+                let note = format!("Drawn as a fallback: {reason}");
                 section = section.child(
                     div()
                         .text_xs()
                         .text_color(chrome.muted)
-                        .child(format!("Drawn as a fallback: {reason}")),
+                        .child(note.clone())
+                        .test_text(note),
                 );
             }
             for (param, label) in [
@@ -3175,7 +3238,7 @@ impl DesignLabView {
                     )))
                     .xsmall()
                     .ghost()
-                    .label(id.clone())
+                    .label(id)
                     .selected(selected)
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
@@ -3932,11 +3995,15 @@ impl Render for DesignLabView {
         let (stage, panel, inspector) = match &self.resolved {
             Ok(design) => {
                 let design = design.clone();
-                let stage = self.render_stage(&design, chrome, window, cx);
+                // The GPU specimens draw in the app's appearance, not the candidate's,
+                // so that mode leads with them instead of the component stage.
+                let stage = (self.mode != LabMode::Gpu)
+                    .then(|| self.render_stage(&design, chrome, window, cx));
                 let panel = match self.mode {
                     LabMode::Make => self.render_make(&design, chrome, cx),
                     LabMode::Graph => self.render_graph(chrome, cx),
                     LabMode::Understand => self.render_understand(chrome, cx),
+                    LabMode::Gpu => self.render_gpu(chrome, window, cx),
                 };
                 let inspector = self
                     .inspector_open
@@ -3944,9 +4011,11 @@ impl Render for DesignLabView {
                 (stage, panel, inspector)
             }
             Err(refusal) => (
-                Alert::warning("design-lab-unresolved", refusal.to_string())
-                    .title("The candidate does not resolve")
-                    .into_any_element(),
+                Some(
+                    Alert::warning("design-lab-unresolved", refusal.to_string())
+                        .title("The candidate does not resolve")
+                        .into_any_element(),
+                ),
                 self.render_graph(chrome, cx),
                 None,
             ),
@@ -3998,7 +4067,7 @@ impl Render for DesignLabView {
                             .p_4()
                             .child(h_flex().flex_wrap().gap_3().child(modes).child(conditions))
                             .children(notice)
-                            .child(stage)
+                            .children(stage)
                             .child(panel),
                     )
                     .children(inspector),
