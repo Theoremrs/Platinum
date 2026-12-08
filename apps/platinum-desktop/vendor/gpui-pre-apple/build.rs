@@ -64,6 +64,11 @@ mod apple_build {
             "PolychromeSprite".into(),
             "SurfaceInputIndex".into(),
             "SurfaceBounds".into(),
+            // THEOREM PATCH (GPU-001, GPU-005)
+            "CustomSurfaceInputIndex".into(),
+            "BackdropInputIndex".into(),
+            "BackdropBlurParams".into(),
+            "BackdropCompositeParams".into(),
             "TransformationMatrix".into(),
         ]);
         config.no_includes = true;

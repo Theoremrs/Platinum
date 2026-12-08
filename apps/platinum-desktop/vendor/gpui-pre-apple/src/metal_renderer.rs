@@ -1,13 +1,17 @@
+use crate::custom_pass::{
+    self, COUNTERS, FrameTiming, LIMITS, MetalFrame, MetalPass, MetalSurface, PresentEvent,
+    RenderDiagnosticKind, RendererIdentity, bump,
+};
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BackdropMaterial, Bounds, ContentMask, DevicePixels, Hsla, PaintSurface,
+    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
-use objc2::{Message, rc::Retained, runtime::ProtocolObject};
+use objc2::{Message, msg_send, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
@@ -28,11 +32,24 @@ use objc2_metal::{
     MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::MTLRegion;
+use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLResource, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -133,6 +150,16 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    // THEOREM PATCH (GPU-001, GPU-005): custom pass compositing and backdrop materials.
+    custom_surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_blur_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_composite_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Bound in place of a backdrop texture when a material draws its tint only.
+    backdrop_placeholder: Retained<ProtocolObject<dyn MTLTexture>>,
+    /// Capture and blur targets, grown on demand up to the backdrop limit.
+    backdrop_textures: Option<BackdropTextures>,
+    renderer_id: u64,
+    frame_index: u64,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -359,10 +386,57 @@ impl MetalRenderer {
             false,
         )?;
 
+        // THEOREM PATCH (GPU-001, GPU-005): custom pass textures and backdrop
+        // composites hold premultiplied color.
+        let custom_surfaces_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "custom_surfaces",
+            "custom_surface_vertex",
+            "custom_surface_fragment",
+            true,
+        )?;
+        let backdrop_blur_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "backdrop_blur",
+            "backdrop_fullscreen_vertex",
+            "backdrop_blur_fragment",
+            false,
+        )?;
+        let backdrop_composite_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "backdrop_composite",
+            "backdrop_composite_vertex",
+            "backdrop_composite_fragment",
+            true,
+        )?;
+        let backdrop_placeholder = {
+            let descriptor = MTLTextureDescriptor::new();
+            // SAFETY: A 1x1 2D texture is within every device's limits.
+            unsafe {
+                descriptor.setWidth(1);
+                descriptor.setHeight(1);
+            }
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            descriptor.setUsage(MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating backdrop placeholder texture")?
+        };
+
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
+        let renderer_id = custom_pass::next_renderer_id();
+        custom_pass::record_identity(RendererIdentity {
+            renderer_id,
+            device: Retained::as_ptr(&device) as *const () as usize,
+            command_queue: Retained::as_ptr(&command_queue) as *const () as usize,
+        });
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
         #[expect(
             clippy::arc_with_non_send_sync,
@@ -400,6 +474,13 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
+            custom_surfaces_pipeline_state,
+            backdrop_blur_pipeline_state,
+            backdrop_composite_pipeline_state,
+            backdrop_placeholder,
+            backdrop_textures: None,
+            renderer_id,
+            frame_index: 0,
             depth_write_state,
             depth_test_state,
             depth_texture: None,
@@ -454,6 +535,12 @@ impl MetalRenderer {
         // nothing to do
     }
 
+    /// THEOREM PATCH (GPU-002): identifies this renderer in custom pass frames,
+    /// diagnostics, timings and [`custom_pass::renderer_identity`].
+    pub fn renderer_id(&self) -> u64 {
+        self.renderer_id
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
@@ -470,6 +557,19 @@ impl MetalRenderer {
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
+        }
+        // THEOREM PATCH (GPU-005): a backdrop material copies from the drawable,
+        // which must then be readable. Only frames that draw one give up the
+        // framebuffer-only fast path. Debug test builds keep it readable always.
+        #[cfg(not(all(feature = "test-support", debug_assertions)))]
+        {
+            let framebuffer_only = !scene
+                .surfaces
+                .iter()
+                .any(|surface| surface.backdrop.is_some());
+            if layer.framebufferOnly() != framebuffer_only {
+                layer.setFramebufferOnly(framebuffer_only);
+            }
         }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
@@ -494,6 +594,27 @@ impl MetalRenderer {
             }
         };
 
+        // THEOREM PATCH (GPU-008): record when the frame reached the display.
+        if custom_pass::frame_timing_enabled() {
+            let renderer_id = self.renderer_id;
+            let frame_index = self.frame_index;
+            let block = RcBlock::new(
+                move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal passes the live drawable; `presentedTime`
+                    // returns a CFTimeInterval (f64) and has no side effects.
+                    let presented_time: f64 =
+                        unsafe { msg_send![drawable.as_ref(), presentedTime] };
+                    custom_pass::push_present(PresentEvent {
+                        renderer_id,
+                        frame_index,
+                        presented_time,
+                    });
+                },
+            );
+            // SAFETY: Metal copies the block and calls it once after presentation.
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&block)) };
+        }
+
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
@@ -510,6 +631,13 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        // THEOREM PATCH (GPU-002, GPU-008): count the frame and run custom passes
+        // in their own command buffer, committed before this frame's.
+        let encode_start = Instant::now();
+        self.frame_index += 1;
+        bump(&COUNTERS.frames, 1);
+        let custom = self.encode_custom_passes(scene)?;
+
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -528,20 +656,45 @@ impl MetalRenderer {
             )
         })?;
         let mut surface_textures = Vec::new();
+        let mut backdrop_captures = 0;
         let command_buffer = self.draw_primitives_to_texture(
             scene,
             &instance_bindings,
             texture,
             viewport_size,
             &mut surface_textures,
+            &custom,
+            &mut backdrop_captures,
         )?;
 
+        let timing = custom_pass::frame_timing_enabled().then(|| FrameTiming {
+            renderer_id: self.renderer_id,
+            frame_index: self.frame_index,
+            cpu_encode_seconds: encode_start.elapsed().as_secs_f64(),
+            custom_surfaces: custom.textures.len() as u32,
+            backdrop_captures,
+            device_allocated_bytes: self.device.currentAllocatedSize() as u64,
+            ..FrameTiming::default()
+        });
+        let custom_span = custom.span.clone();
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
+        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, custom.textures)));
         let block = RcBlock::new(
-            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some((instance_buffer, _surface_textures, _custom_textures)) =
+                    frame_resources.take()
+                {
                     instance_buffer_pool.lock().release(instance_buffer);
+                }
+                if let Some(mut timing) = timing {
+                    // SAFETY: Metal passes the completed command buffer.
+                    let (gpu_start, gpu_end) = gpu_span(unsafe { command_buffer.as_ref() });
+                    timing.gpu_start = gpu_start;
+                    timing.gpu_end = gpu_end;
+                    if let Some(span) = &custom_span {
+                        (timing.custom_gpu_start, timing.custom_gpu_end) = span.get();
+                    }
+                    custom_pass::push_timing(timing);
                 }
             },
         );
@@ -691,6 +844,7 @@ impl MetalRenderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_primitives_to_texture(
         &mut self,
         scene: &Scene,
@@ -698,6 +852,8 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+        custom: &CustomPassFrame,
+        backdrop_captures: &mut u32,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
@@ -706,56 +862,47 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
-        let command_encoder = new_command_encoder_for_texture(
+        // THEOREM PATCH (GPU-005): each sampled backdrop splits the frame into
+        // segments. A segment's opaque pre-pass draws only that segment's
+        // quads, so a backdrop never samples anything painted after it.
+        let backdrops = self.plan_backdrops(scene, texture);
+        let quad_count = scene.quads.len();
+        let mut segment_ends = backdrops
+            .iter()
+            .filter(|backdrop| backdrop.capture.is_some())
+            .map(|backdrop| backdrop.quads_before)
+            .chain([quad_count]);
+        let depth_scale = quad_depth_scale(quad_count);
+
+        let mut command_encoder = self.begin_segment(
             &command_buffer,
             texture,
             &depth_texture,
             viewport_size,
-            MTLClearColor {
+            Some(MTLClearColor {
                 red: 0.,
                 green: 0.,
                 blue: 0.,
                 alpha,
-            },
+            }),
+            depth_scale,
+            quad_count,
+            0..segment_ends.next().unwrap_or(quad_count),
+            instance_bindings,
         )?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
-
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+            let depth_range = if matches!(&batch, PrimitiveBatch::Quads(_)) {
                 (0.0, 1.0)
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale) as f64;
                 (depth, depth)
             };
-            command_encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: i32::from(viewport_size.width) as f64,
-                height: i32::from(viewport_size.height) as f64,
-                znear,
-                zfar,
-            });
+            set_viewport(&command_encoder, viewport_size, depth_range);
 
             match batch {
                 PrimitiveBatch::Shadows(range) => {
@@ -795,12 +942,61 @@ impl MetalRenderer {
                         &command_encoder,
                     ),
                 PrimitiveBatch::Surfaces(range) => {
+                    let mut start = range.start;
+                    for index in range.clone() {
+                        let Some(material) = scene.surfaces[index].backdrop else {
+                            continue;
+                        };
+                        if let Err(error) = self.draw_surfaces(
+                            &scene.surfaces[start..index],
+                            start,
+                            instance_bindings,
+                            &command_encoder,
+                            surface_textures,
+                            custom,
+                        ) {
+                            command_encoder.endEncoding();
+                            return Err(error);
+                        }
+                        start = index + 1;
+                        let Some(plan) = backdrops
+                            .iter()
+                            .find(|backdrop| backdrop.surface_index == index)
+                        else {
+                            // Entirely clipped away.
+                            continue;
+                        };
+                        if let Some(region) = plan.capture {
+                            command_encoder.endEncoding();
+                            self.capture_backdrop(&command_buffer, texture, region, &material)?;
+                            *backdrop_captures += 1;
+                            command_encoder = self.begin_segment(
+                                &command_buffer,
+                                texture,
+                                &depth_texture,
+                                viewport_size,
+                                None,
+                                depth_scale,
+                                quad_count,
+                                quad_cursor as usize..segment_ends.next().unwrap_or(quad_count),
+                                instance_bindings,
+                            )?;
+                            set_viewport(&command_encoder, viewport_size, depth_range);
+                        }
+                        self.draw_backdrop(
+                            &command_encoder,
+                            &scene.surfaces[index],
+                            &material,
+                            plan.capture,
+                        );
+                    }
                     if let Err(error) = self.draw_surfaces(
-                        &scene.surfaces[range.clone()],
-                        range.start,
+                        &scene.surfaces[start..range.end],
+                        start,
                         instance_bindings,
                         &command_encoder,
                         surface_textures,
+                        custom,
                     ) {
                         command_encoder.endEncoding();
                         return Err(error);
@@ -816,6 +1012,487 @@ impl MetalRenderer {
         command_encoder.endEncoding();
 
         Ok(command_buffer)
+    }
+
+    /// THEOREM PATCH (GPU-005): starts a render pass over `texture` that
+    /// clears it, or loads what earlier segments drew when `clear` is `None`,
+    /// then draws the opaque quads in `quads` front to back.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_segment(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        depth_texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        clear: Option<MTLClearColor>,
+        depth_scale: f32,
+        quad_count: usize,
+        quads: Range<usize>,
+        instance_bindings: &InstanceBindings,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        let command_encoder = new_command_encoder_for_texture(
+            command_buffer,
+            texture,
+            depth_texture,
+            viewport_size,
+            clear,
+        )?;
+        // SAFETY: Metal copies both values, which match every vertex shader's
+        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+        unsafe {
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                GlobalInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&depth_scale).cast(),
+                mem::size_of_val(&depth_scale),
+                GlobalInputIndex::DepthScale as usize,
+            );
+        }
+        self.draw_opaque_quads(quad_count, quads, instance_bindings, &command_encoder);
+        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        Ok(command_encoder)
+    }
+
+    /// THEOREM PATCH (GPU-002): runs the frame's registered custom passes in
+    /// one extra command buffer on this renderer's queue and commits it, so
+    /// the frame's own command buffer, committed later, reads finished
+    /// textures. Encodes nothing, and creates no command buffer, when the
+    /// scene has no custom surface.
+    fn encode_custom_passes(&self, scene: &Scene) -> Result<CustomPassFrame> {
+        let mut frame = CustomPassFrame::default();
+        if !scene.surfaces.iter().any(|surface| surface.custom.is_some()) {
+            return Ok(frame);
+        }
+        bump(&COUNTERS.frames_with_custom, 1);
+        let reject = |kind| {
+            custom_pass::report(self.renderer_id, self.frame_index, kind);
+            bump(&COUNTERS.custom_rejected, 1);
+        };
+
+        let mut accepted: Vec<(usize, Arc<dyn MetalPass>, Size<DevicePixels>)> = Vec::new();
+        for (index, surface) in scene.surfaces.iter().enumerate() {
+            let Some(payload) = &surface.custom else {
+                continue;
+            };
+            let Some(MetalSurface(pass)) = (*payload.0).downcast_ref::<MetalSurface>() else {
+                reject(RenderDiagnosticKind::UnsupportedPayload);
+                continue;
+            };
+            if !custom_pass::is_registered(&**pass) {
+                reject(RenderDiagnosticKind::UnregisteredPass {
+                    label: pass.label(),
+                });
+                continue;
+            }
+            let surface_size = size(
+                DevicePixels(surface.bounds.size.width.0.ceil() as i32),
+                DevicePixels(surface.bounds.size.height.0.ceil() as i32),
+            );
+            if let Err(kind) = LIMITS.check_surface(surface_size) {
+                reject(kind);
+                continue;
+            }
+            if accepted.len() == LIMITS.max_passes_per_frame {
+                reject(RenderDiagnosticKind::TooManyPasses);
+                continue;
+            }
+            accepted.push((index, pass.clone(), surface_size));
+        }
+        if accepted.is_empty() {
+            return Ok(frame);
+        }
+
+        let command_buffer = self
+            .command_queue
+            .commandBuffer()
+            .context("creating custom pass command buffer")?;
+        command_buffer.setLabel(Some(&NSString::from_str("custom passes")));
+        let mut encoded: Vec<Arc<dyn MetalPass>> = Vec::new();
+        for (_, pass, surface_size) in &accepted {
+            if encoded.iter().any(|done| Arc::ptr_eq(done, pass)) {
+                continue;
+            }
+            pass.encode(&MetalFrame {
+                device: &self.device,
+                command_buffer: &command_buffer,
+                size: *surface_size,
+                renderer_id: self.renderer_id,
+                frame_index: self.frame_index,
+            });
+            bump(&COUNTERS.custom_passes_encoded, 1);
+            encoded.push(pass.clone());
+        }
+        for (index, pass, _) in &accepted {
+            match pass.texture() {
+                None => reject(RenderDiagnosticKind::MissingTexture {
+                    label: pass.label(),
+                }),
+                Some(texture)
+                    if !matches!(
+                        texture.pixelFormat(),
+                        MTLPixelFormat::BGRA8Unorm
+                            | MTLPixelFormat::RGBA8Unorm
+                            | MTLPixelFormat::RGBA16Float
+                    ) =>
+                {
+                    reject(RenderDiagnosticKind::UnsupportedTextureFormat {
+                        label: pass.label(),
+                    })
+                }
+                Some(texture) => {
+                    frame.textures.insert(*index, texture);
+                }
+            }
+        }
+
+        let span = Arc::new(GpuSpan::default());
+        frame.span = Some(span.clone());
+        let passes = Cell::new(Some(encoded));
+        let block = RcBlock::new(
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the completed command buffer.
+                span.set(gpu_span(unsafe { command_buffer.as_ref() }));
+                // The passes, and the resources they hold, outlive the GPU work.
+                drop(passes.take());
+            },
+        );
+        // SAFETY: Metal copies the live block and invokes it once after completion.
+        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
+        command_buffer.commit();
+        bump(&COUNTERS.custom_command_buffers, 1);
+        Ok(frame)
+    }
+
+    /// THEOREM PATCH (GPU-005, GPU-007): decides, before anything is encoded,
+    /// which backdrop materials sample the scene and which draw their tint
+    /// only, and makes sure the capture textures exist.
+    fn plan_backdrops(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+    ) -> Vec<BackdropPlan> {
+        let mut plans = Vec::new();
+        if !scene
+            .surfaces
+            .iter()
+            .any(|surface| surface.backdrop.is_some())
+        {
+            return plans;
+        }
+
+        let mut quads_before = vec![0; scene.surfaces.len()];
+        let mut quad_cursor = 0;
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Quads(range) => quad_cursor += range.len(),
+                PrimitiveBatch::Surfaces(range) => quads_before[range].fill(quad_cursor),
+                _ => {}
+            }
+        }
+
+        let texture_size = (texture.width() as f32, texture.height() as f32);
+        let readable =
+            !texture.isFramebufferOnly() && texture.pixelFormat() == MTLPixelFormat::BGRA8Unorm;
+        let mut captures = 0;
+        let mut needed = (0, 0);
+        for (surface_index, surface) in scene.surfaces.iter().enumerate() {
+            let Some(material) = surface.backdrop else {
+                continue;
+            };
+            let Some(region) = capture_region(
+                surface.bounds,
+                surface.content_mask.bounds,
+                material.sample_margin(),
+                texture_size,
+            ) else {
+                continue;
+            };
+            let fallback = if !readable {
+                Some(RenderDiagnosticKind::BackdropFramebufferOnly)
+            } else if region.width > LIMITS.max_backdrop_dimension as usize
+                || region.height > LIMITS.max_backdrop_dimension as usize
+            {
+                Some(RenderDiagnosticKind::BackdropOversized {
+                    width: region.width as u64,
+                    height: region.height as u64,
+                })
+            } else if captures == LIMITS.max_backdrops_per_frame {
+                Some(RenderDiagnosticKind::BackdropBudgetExhausted)
+            } else if scene.native_views.iter().any(|view| {
+                region.overlaps(
+                    view.bounds.intersect(&view.content_mask.bounds),
+                )
+            }) {
+                Some(RenderDiagnosticKind::BackdropOverNativeView)
+            } else {
+                None
+            };
+            let capture = match fallback {
+                Some(kind) => {
+                    custom_pass::report(self.renderer_id, self.frame_index, kind);
+                    bump(&COUNTERS.backdrop_fallbacks, 1);
+                    None
+                }
+                None => {
+                    captures += 1;
+                    needed = (needed.0.max(region.width), needed.1.max(region.height));
+                    Some(region)
+                }
+            };
+            plans.push(BackdropPlan {
+                surface_index,
+                quads_before: quads_before[surface_index],
+                capture,
+            });
+        }
+
+        if captures > 0
+            && let Err(error) = self.ensure_backdrop_textures(needed.0, needed.1)
+        {
+            log::error!("allocating backdrop textures: {error:#}");
+            for plan in plans.iter_mut().filter(|plan| plan.capture.is_some()) {
+                plan.capture = None;
+                custom_pass::report(
+                    self.renderer_id,
+                    self.frame_index,
+                    RenderDiagnosticKind::BackdropResourceError,
+                );
+                bump(&COUNTERS.backdrop_fallbacks, 1);
+            }
+        }
+        plans
+    }
+
+    /// Grows the cached capture and blur targets to hold `width` x `height`.
+    fn ensure_backdrop_textures(&mut self, width: usize, height: usize) -> Result<()> {
+        let (current_width, current_height) = self
+            .backdrop_textures
+            .as_ref()
+            .map_or((0, 0), |textures| (textures.width, textures.height));
+        if current_width >= width && current_height >= height {
+            return Ok(());
+        }
+        // Round up so a slowly growing material does not reallocate every frame.
+        let limit = LIMITS.max_backdrop_dimension as usize;
+        let width = width.max(current_width).next_multiple_of(256).min(limit);
+        let height = height.max(current_height).next_multiple_of(256).min(limit);
+        let new_texture = |label: &str| -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+            let descriptor = MTLTextureDescriptor::new();
+            // SAFETY: Both dimensions are positive and at most the backdrop limit.
+            unsafe {
+                descriptor.setWidth(width);
+                descriptor.setHeight(height);
+            }
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            let texture = self
+                .device
+                .newTextureWithDescriptor(&descriptor)
+                .with_context(|| format!("allocating {width}x{height} backdrop {label} texture"))?;
+            texture.setLabel(Some(&NSString::from_str(label)));
+            Ok(texture)
+        };
+        let textures = BackdropTextures {
+            capture: new_texture("capture")?,
+            scratch: new_texture("blur")?,
+            width,
+            height,
+        };
+        let old_bytes = self
+            .backdrop_textures
+            .as_ref()
+            .map_or(0, BackdropTextures::bytes);
+        custom_pass::add_resident_backdrop_bytes(textures.bytes() as i64 - old_bytes as i64);
+        // In-flight command buffers retain the textures they reference.
+        self.backdrop_textures = Some(textures);
+        Ok(())
+    }
+
+    /// Copies `region` of what the frame has drawn so far and blurs it in place.
+    fn capture_backdrop(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        region: CaptureRegion,
+        material: &BackdropMaterial,
+    ) -> Result<()> {
+        let textures = self
+            .backdrop_textures
+            .as_ref()
+            .context("backdrop textures were not allocated")?;
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .context("creating backdrop blit encoder")?;
+        // SAFETY: The region lies inside the readable source texture, the
+        // destination is at least as large, and both are BGRA8Unorm.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                texture,
+                0,
+                0,
+                MTLOrigin {
+                    x: region.x,
+                    y: region.y,
+                    z: 0,
+                },
+                MTLSize {
+                    width: region.width,
+                    height: region.height,
+                    depth: 1,
+                },
+                &textures.capture,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+            );
+        }
+        blit.endEncoding();
+        bump(&COUNTERS.backdrop_captures, 1);
+        bump(&COUNTERS.backdrop_encoder_splits, 1);
+        bump(
+            &COUNTERS.backdrop_captured_bytes,
+            (region.width * region.height * 4) as u64,
+        );
+
+        let radius = material.blur_radius;
+        if radius >= 0.5 {
+            let taps = ((radius / 2.0).ceil() as u32).clamp(1, LIMITS.max_blur_taps);
+            self.blur_backdrop(
+                command_buffer,
+                &textures.capture,
+                &textures.scratch,
+                region,
+                radius,
+                taps,
+                (1.0, 0.0),
+            )?;
+            self.blur_backdrop(
+                command_buffer,
+                &textures.scratch,
+                &textures.capture,
+                region,
+                radius,
+                taps,
+                (0.0, 1.0),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blur_backdrop(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        source: &ProtocolObject<dyn MTLTexture>,
+        destination: &ProtocolObject<dyn MTLTexture>,
+        region: CaptureRegion,
+        radius: f32,
+        taps: u32,
+        (direction_x, direction_y): (f32, f32),
+    ) -> Result<()> {
+        let descriptor = MTLRenderPassDescriptor::new();
+        // SAFETY: Index zero is within the render pass's color attachment array.
+        let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        color_attachment.setTexture(Some(destination));
+        color_attachment.setLoadAction(MTLLoadAction::DontCare);
+        color_attachment.setStoreAction(MTLStoreAction::Store);
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .context("creating backdrop blur encoder")?;
+        set_viewport(
+            &encoder,
+            size(
+                DevicePixels(region.width as i32),
+                DevicePixels(region.height as i32),
+            ),
+            (0.0, 1.0),
+        );
+        encoder.setRenderPipelineState(&self.backdrop_blur_pipeline_state);
+        let params = BackdropBlurParams {
+            width: region.width as f32,
+            height: region.height as f32,
+            direction_x,
+            direction_y,
+            radius,
+            taps,
+        };
+        // SAFETY: Metal copies the parameters, which match the shader's layout,
+        // and the source texture outlives the command buffer.
+        unsafe {
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of_val(&params),
+                BackdropInputIndex::Params as usize,
+            );
+            encoder.setFragmentTexture_atIndex(Some(source), BackdropInputIndex::Source as usize);
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::Triangle,
+                0,
+                3,
+                1,
+                0,
+            );
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    /// Draws a backdrop material: the captured, blurred scene refracted
+    /// through the material's rounded rectangle, or its tint alone.
+    fn draw_backdrop(
+        &self,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        surface: &PaintSurface,
+        material: &BackdropMaterial,
+        capture: Option<CaptureRegion>,
+    ) {
+        let region = capture.unwrap_or_default();
+        let params = BackdropCompositeParams {
+            bounds: surface.bounds,
+            content_mask: surface.content_mask,
+            tint: material.tint,
+            corner_radius: material.corner_radius,
+            bezel: material.bezel,
+            refraction: material.refraction,
+            edge_light: material.edge_light,
+            sample_origin_x: region.x as f32,
+            sample_origin_y: region.y as f32,
+            sample_width: region.width as f32,
+            sample_height: region.height as f32,
+            sample_backdrop: capture.is_some() as u32,
+        };
+        let source = match (capture, &self.backdrop_textures) {
+            (Some(_), Some(textures)) => &textures.capture,
+            _ => &self.backdrop_placeholder,
+        };
+        command_encoder.setRenderPipelineState(&self.backdrop_composite_pipeline_state);
+        // SAFETY: Metal copies the parameters, which match both shaders'
+        // layout, and the source texture outlives the command buffer.
+        unsafe {
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of_val(&params),
+                BackdropInputIndex::Params as usize,
+            );
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of_val(&params),
+                BackdropInputIndex::Params as usize,
+            );
+            command_encoder
+                .setFragmentTexture_atIndex(Some(source), BackdropInputIndex::Source as usize);
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+                0,
+            );
+        }
     }
 
     fn depth_texture_matching(
@@ -851,13 +1528,17 @@ impl MetalRenderer {
         Ok(depth_texture)
     }
 
+    /// Draws the opaque rectangles among `quads` (indices into the scene's
+    /// quads) front to back, writing depth. THEOREM PATCH (GPU-005): takes a
+    /// range so a backdrop segment never pre-draws quads painted after it.
     fn draw_opaque_quads(
         &self,
         quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
         let quad_count_value = quad_count as u32;
@@ -877,12 +1558,13 @@ impl MetalRenderer {
                 mem::size_of_val(&quad_count_value),
                 QuadInputIndex::QuadCount as usize,
             );
+            // Instance `i` draws quad `quad_count - 1 - i`.
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
-                0,
+                quads.len(),
+                quad_count - quads.end,
             );
         }
     }
@@ -1176,12 +1858,12 @@ impl MetalRenderer {
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+        custom: &CustomPassFrame,
     ) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
         }
 
-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
         unsafe {
@@ -1193,7 +1875,36 @@ impl MetalRenderer {
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            // THEOREM PATCH (GPU-001): a custom surface composites its pass's
+            // texture; one whose pass was rejected draws nothing.
+            if surface.custom.is_some() {
+                if let Some(texture) = custom.textures.get(&(first_surface + index)) {
+                    command_encoder.setRenderPipelineState(&self.custom_surfaces_pipeline_state);
+                    // SAFETY: The texture matches the shader slot and is retained
+                    // by the frame's completion handler; the instance is in range.
+                    unsafe {
+                        command_encoder.setFragmentTexture_atIndex(
+                            Some(texture),
+                            CustomSurfaceInputIndex::Texture as usize,
+                        );
+                        command_encoder
+                            .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                                MTLPrimitiveType::TriangleStrip,
+                                0,
+                                4,
+                                1,
+                                first_surface + index,
+                            );
+                    }
+                    bump(&COUNTERS.custom_surfaces_composited, 1);
+                }
+                continue;
+            }
+            let Some(image_buffer) = surface.image_buffer.as_deref() else {
+                continue;
+            };
+            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+            bump(&COUNTERS.image_buffer_surfaces, 1);
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1278,7 +1989,7 @@ fn new_command_encoder_for_texture(
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    clear_color: Option<MTLClearColor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1289,8 +2000,15 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    // THEOREM PATCH (GPU-005): a pass after a backdrop split keeps what the
+    // frame drew before it.
+    match clear_color {
+        Some(clear_color) => {
+            color_attachment.setLoadAction(MTLLoadAction::Clear);
+            color_attachment.setClearColor(clear_color);
+        }
+        None => color_attachment.setLoadAction(MTLLoadAction::Load),
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
@@ -1315,6 +2033,8 @@ fn new_command_encoder_for_texture(
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
+    // THEOREM PATCH (GPU-002): screenshots are the only CPU readback.
+    bump(&COUNTERS.readbacks, 1);
     let width = texture.width() as u32;
     let height = texture.height() as u32;
     let bytes_per_row = width as usize * 4;
@@ -1392,6 +2112,191 @@ fn build_depth_stencil_state(
     device
         .newDepthStencilStateWithDescriptor(&descriptor)
         .context("creating depth stencil state")
+}
+
+/// THEOREM PATCH (GPU-001, GPU-005): a pipeline whose fragment output is
+/// premultiplied (One, OneMinusSourceAlpha), with or without the frame's
+/// depth attachment.
+fn build_premultiplied_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    in_frame_pass: bool,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
+        .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    // Passes outside the frame (the backdrop blur) replace their target.
+    color_attachment.setBlendingEnabled(in_frame_pass);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    if in_frame_pass {
+        descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+    }
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
+}
+
+fn set_viewport(
+    command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    viewport_size: Size<DevicePixels>,
+    (znear, zfar): (f64, f64),
+) {
+    command_encoder.setViewport(MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: i32::from(viewport_size.width) as f64,
+        height: i32::from(viewport_size.height) as f64,
+        znear,
+        zfar,
+    });
+}
+
+/// A completed command buffer's GPU start and end, in host seconds.
+fn gpu_span(command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> (f64, f64) {
+    // SAFETY: Both properties return a CFTimeInterval (f64) and have no side
+    // effects. They are read through `msg_send!` so this crate need not enable
+    // objc2-metal's Core Foundation feature.
+    unsafe {
+        (
+            msg_send![command_buffer, GPUStartTime],
+            msg_send![command_buffer, GPUEndTime],
+        )
+    }
+}
+
+/// THEOREM PATCH (GPU-002): what a frame's custom passes produced.
+#[derive(Default)]
+struct CustomPassFrame {
+    /// The texture to composite for each accepted custom surface, by scene
+    /// surface index. The frame's completion handler retains them.
+    textures: HashMap<usize, Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// GPU timing of the custom pass command buffer, when one was committed.
+    span: Option<Arc<GpuSpan>>,
+}
+
+#[derive(Default)]
+struct GpuSpan {
+    start: AtomicU64,
+    end: AtomicU64,
+}
+
+impl GpuSpan {
+    fn set(&self, (start, end): (f64, f64)) {
+        self.start.store(start.to_bits(), Ordering::Relaxed);
+        self.end.store(end.to_bits(), Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (f64, f64) {
+        (
+            f64::from_bits(self.start.load(Ordering::Relaxed)),
+            f64::from_bits(self.end.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+/// THEOREM PATCH (GPU-005): how one backdrop material is drawn this frame.
+struct BackdropPlan {
+    surface_index: usize,
+    /// Quads painted before the material; its segment's pre-pass starts here.
+    quads_before: usize,
+    /// The area of the frame copied for it, or `None` to draw its tint only.
+    capture: Option<CaptureRegion>,
+}
+
+/// A rectangle of device pixels within the frame's texture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CaptureRegion {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl CaptureRegion {
+    fn overlaps(&self, bounds: Bounds<ScaledPixels>) -> bool {
+        let (left, top) = (self.x as f32, self.y as f32);
+        let (right, bottom) = (left + self.width as f32, top + self.height as f32);
+        bounds.size.width.0 > 0.0
+            && bounds.size.height.0 > 0.0
+            && bounds.origin.x.0 < right
+            && bounds.origin.x.0 + bounds.size.width.0 > left
+            && bounds.origin.y.0 < bottom
+            && bounds.origin.y.0 + bounds.size.height.0 > top
+    }
+}
+
+/// The pixels a material can sample: its visible area grown by its sample
+/// margin, within the texture. `None` when nothing of it is visible.
+fn capture_region(
+    bounds: Bounds<ScaledPixels>,
+    mask: Bounds<ScaledPixels>,
+    margin: f32,
+    (texture_width, texture_height): (f32, f32),
+) -> Option<CaptureRegion> {
+    let left = bounds.origin.x.0.max(mask.origin.x.0);
+    let top = bounds.origin.y.0.max(mask.origin.y.0);
+    let right = (bounds.origin.x.0 + bounds.size.width.0).min(mask.origin.x.0 + mask.size.width.0);
+    let bottom =
+        (bounds.origin.y.0 + bounds.size.height.0).min(mask.origin.y.0 + mask.size.height.0);
+    if !(right > left && bottom > top) {
+        return None;
+    }
+    let left = (left - margin).floor().max(0.0);
+    let top = (top - margin).floor().max(0.0);
+    let right = (right + margin).ceil().min(texture_width);
+    let bottom = (bottom + margin).ceil().min(texture_height);
+    if !(right > left && bottom > top) {
+        return None;
+    }
+    Some(CaptureRegion {
+        x: left as usize,
+        y: top as usize,
+        width: (right - left) as usize,
+        height: (bottom - top) as usize,
+    })
+}
+
+/// The renderer's backdrop capture target and blur scratch target.
+struct BackdropTextures {
+    capture: Retained<ProtocolObject<dyn MTLTexture>>,
+    scratch: Retained<ProtocolObject<dyn MTLTexture>>,
+    width: usize,
+    height: usize,
+}
+
+impl BackdropTextures {
+    fn bytes(&self) -> u64 {
+        2 * (self.width * self.height * 4) as u64
+    }
+}
+
+impl Drop for MetalRenderer {
+    fn drop(&mut self) {
+        custom_pass::forget_identity(self.renderer_id);
+        if let Some(textures) = &self.backdrop_textures {
+            custom_pass::add_resident_backdrop_bytes(-(textures.bytes() as i64));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1618,6 +2523,50 @@ enum SurfaceInputIndex {
     CbCrTexture = 5,
 }
 
+/// THEOREM PATCH (GPU-001): the custom surface pipeline's texture slot.
+#[repr(C)]
+enum CustomSurfaceInputIndex {
+    Texture = 0,
+}
+
+/// THEOREM PATCH (GPU-005): backdrop blur and composite slots. `Params` is a
+/// buffer slot, `Source` a texture slot.
+#[repr(C)]
+enum BackdropInputIndex {
+    Source = 0,
+    Params = 2,
+}
+
+/// One direction of the separable backdrop blur.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct BackdropBlurParams {
+    pub width: f32,
+    pub height: f32,
+    pub direction_x: f32,
+    pub direction_y: f32,
+    pub radius: f32,
+    pub taps: u32,
+}
+
+/// A backdrop material in device pixels, as the composite shaders read it.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct BackdropCompositeParams {
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub tint: Hsla,
+    pub corner_radius: f32,
+    pub bezel: f32,
+    pub refraction: f32,
+    pub edge_light: f32,
+    pub sample_origin_x: f32,
+    pub sample_origin_y: f32,
+    pub sample_width: f32,
+    pub sample_height: f32,
+    pub sample_backdrop: u32,
+}
+
 #[repr(C)]
 enum PathTileInputIndex {
     Tiles = 2,
@@ -1736,7 +2685,9 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            image_buffer: Some(image_buffer.clone()),
+            custom: None,
+            backdrop: None,
         });
         drop(image_buffer);
         scene.finish();

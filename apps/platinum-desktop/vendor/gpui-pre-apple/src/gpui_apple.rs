@@ -5,6 +5,7 @@
 //! owns GPU resources, text rendering, Keychain access, and thermal notifications
 //! while leaving application lifecycle, windowing, and input to each platform backend.
 
+pub mod custom_pass;
 mod dispatcher;
 pub mod display_link;
 pub mod keychain;
@@ -20,6 +21,8 @@ mod text_system;
 use objc2::MainThreadMarker;
 
 pub use dispatcher::{AppleActivity, AppleDispatcher};
+// THEOREM PATCH (GPU-001, GPU-002): the custom pass contract.
+pub use custom_pass::{MetalFrame, MetalPass, MetalSurface, register_metal_pass};
 #[cfg(feature = "font-kit")]
 pub use text_system::AppleTextSystem;
 

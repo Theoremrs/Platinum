@@ -46,7 +46,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 vt100 = "0.16"
 
 # THEOREM PATCH (LB-01): the shared-surface patch, carried on the exact 0.3.15
-# family above. See vendor/gpui-pre-apple/THEOREM-PATCH.md.
+# family above. See vendor/PATCHES.md.
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }

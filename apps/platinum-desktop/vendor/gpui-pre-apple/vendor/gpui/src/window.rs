@@ -5688,7 +5688,74 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            image_buffer: Some(image_buffer),
+            custom: None,
+            backdrop: None,
+        });
+    }
+
+    /// THEOREM PATCH (GPU-001): paints a custom surface whose payload the
+    /// platform renderer downcasts, at the current z-index.
+    ///
+    /// The surface is clipped by the current content mask and ordered like any
+    /// other surface. The renderer draws it only if the host registered the
+    /// payload's pass type with the platform backend; otherwise the payload is
+    /// dropped with a diagnostic and never executed. Contract after the public
+    /// Thinking Sand proposal (<https://github.com/zed-industries/zed/discussions/66371>).
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_custom(&mut self, bounds: Bounds<Pixels>, surface: crate::CustomSurface) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            image_buffer: None,
+            custom: Some(surface),
+            backdrop: None,
+        });
+    }
+
+    /// THEOREM PATCH (GPU-005): paints a backdrop material that refracts the
+    /// scene painted before it, at the current z-index.
+    ///
+    /// Lengths in `material` are logical pixels; they are scaled to device
+    /// pixels and clamped to the renderer's bounds here. Renderers without a
+    /// backdrop capability skip the primitive, so callers choose a fallback
+    /// from the platform's reported capability rather than relying on it.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop(&mut self, bounds: Bounds<Pixels>, material: crate::BackdropMaterial) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let material = crate::BackdropMaterial {
+            blur_radius: material.blur_radius * scale_factor,
+            refraction: material.refraction * scale_factor,
+            bezel: material.bezel * scale_factor,
+            corner_radius: material.corner_radius * scale_factor,
+            tint: material.tint,
+            edge_light: material.edge_light,
+        }
+        .clamped();
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            image_buffer: None,
+            custom: None,
+            backdrop: Some(material),
         });
     }
 

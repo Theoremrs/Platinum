@@ -1352,3 +1352,150 @@ bool has_border(Edges_ScaledPixels border_widths) {
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
+
+// THEOREM PATCH (GPU-001, GPU-002): composites the texture a host-registered
+// custom pass rendered this frame. The texture holds premultiplied color,
+// first row at the top of the surface; the pipeline blends One /
+// OneMinusSourceAlpha. Clipping uses the surface's content mask, exactly as
+// CoreVideo surfaces do.
+struct CustomSurfaceVertexOutput {
+  float4 position [[position]];
+  float2 texture_position;
+};
+
+vertex CustomSurfaceVertexOutput custom_surface_vertex(
+    uint vertex_id [[vertex_id]], uint surface_id [[instance_id]],
+    constant SurfaceBounds *surfaces [[buffer(SurfaceInputIndex_Surfaces)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  SurfaceBounds surface = surfaces[surface_id];
+  ClippedVertex clipped =
+      clip_to_mask(unit_vertex, surface.bounds, surface.content_mask.bounds);
+  return CustomSurfaceVertexOutput{
+      to_device_position_impl(clipped.position, viewport_size),
+      clipped.unit_vertex};
+}
+
+fragment float4 custom_surface_fragment(
+    CustomSurfaceVertexOutput input [[stage_in]],
+    texture2d<float> pass_texture [[texture(CustomSurfaceInputIndex_Texture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear,
+                                    address::clamp_to_edge);
+  return pass_texture.sample(texture_sampler, input.texture_position);
+}
+
+// THEOREM PATCH (GPU-005): backdrop materials. The renderer copies the region
+// of the frame drawn so far under a material (plus its sample margin) into a
+// bounded texture, blurs it with these passes, and composites it refracted by
+// the normal of the material's rounded-rectangle distance field.
+struct BackdropFullscreenOutput {
+  float4 position [[position]];
+};
+
+vertex BackdropFullscreenOutput backdrop_fullscreen_vertex(uint vertex_id
+                                                           [[vertex_id]]) {
+  float2 corner = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+  return BackdropFullscreenOutput{float4(corner * 2.0 - 1.0, 0.0, 1.0)};
+}
+
+// One direction of a separable Gaussian, with at most 2 * taps + 1 samples.
+fragment float4 backdrop_blur_fragment(
+    BackdropFullscreenOutput input [[stage_in]],
+    constant BackdropBlurParams *params [[buffer(BackdropInputIndex_Params)]],
+    texture2d<float> source [[texture(BackdropInputIndex_Source)]]) {
+  constexpr sampler pixel_sampler(coord::pixel, filter::linear,
+                                  address::clamp_to_edge);
+  float2 position = input.position.xy;
+  float2 limit = float2(params->width, params->height) - 0.5;
+  float radius = params->radius;
+  int taps = int(params->taps);
+  if (taps == 0 || radius < 0.5) {
+    return source.sample(pixel_sampler, clamp(position, float2(0.5), limit));
+  }
+  float2 direction = float2(params->direction_x, params->direction_y);
+  float sigma = max(radius * 0.5, 0.5);
+  float4 sum = float4(0.0);
+  float weight_sum = 0.0;
+  for (int index = -taps; index <= taps; index++) {
+    float offset = float(index) * radius / float(taps);
+    float weight = exp(-(offset * offset) / (2.0 * sigma * sigma));
+    float2 point = clamp(position + direction * offset, float2(0.5), limit);
+    sum += source.sample(pixel_sampler, point) * weight;
+    weight_sum += weight;
+  }
+  return sum / weight_sum;
+}
+
+struct BackdropCompositeOutput {
+  float4 position [[position]];
+};
+
+vertex BackdropCompositeOutput backdrop_composite_vertex(
+    uint vertex_id [[vertex_id]],
+    constant BackdropCompositeParams *params [[buffer(BackdropInputIndex_Params)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  ClippedVertex clipped =
+      clip_to_mask(unit_vertex, params->bounds, params->content_mask.bounds);
+  return BackdropCompositeOutput{
+      to_device_position_impl(clipped.position, viewport_size)};
+}
+
+// Signed distance to the material's rounded rectangle: negative inside.
+float backdrop_sdf(float2 point, Bounds_ScaledPixels bounds, float radius) {
+  float2 half_size = float2(bounds.size.width, bounds.size.height) * 0.5;
+  float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
+  float corner = min(radius, min(half_size.x, half_size.y));
+  float2 q = abs(point - center) - (half_size - corner);
+  return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+}
+
+fragment float4 backdrop_composite_fragment(
+    BackdropCompositeOutput input [[stage_in]],
+    constant BackdropCompositeParams *params [[buffer(BackdropInputIndex_Params)]],
+    texture2d<float> backdrop [[texture(BackdropInputIndex_Source)]]) {
+  float2 point = input.position.xy;
+  float distance = backdrop_sdf(point, params->bounds, params->corner_radius);
+  float coverage = saturate(0.5 - distance);
+  if (coverage <= 0.0) {
+    discard_fragment();
+  }
+
+  // The outward normal is the distance field's gradient.
+  const float h = 0.5;
+  float2 gradient = float2(
+      backdrop_sdf(point + float2(h, 0.0), params->bounds, params->corner_radius) -
+          backdrop_sdf(point - float2(h, 0.0), params->bounds, params->corner_radius),
+      backdrop_sdf(point + float2(0.0, h), params->bounds, params->corner_radius) -
+          backdrop_sdf(point - float2(0.0, h), params->bounds, params->corner_radius));
+  float gradient_length = length(gradient);
+  float2 normal = gradient_length > 1e-5 ? gradient / gradient_length : float2(0.0);
+
+  // Refraction is strongest at the rim and falls to zero `bezel` pixels in,
+  // pulling the sample inward as a convex lens edge does.
+  float depth = max(-distance, 0.0);
+  float rim = 1.0 - saturate(depth / max(params->bezel, 1.0));
+  float displacement = params->refraction * rim * rim;
+
+  float4 tint = hsla_to_rgba(params->tint);
+  float4 color = float4(tint.rgb * tint.a, tint.a);
+  if (params->sample_backdrop != 0u) {
+    constexpr sampler pixel_sampler(coord::pixel, filter::linear,
+                                    address::clamp_to_edge);
+    float2 sample_point = point - normal * displacement -
+                          float2(params->sample_origin_x, params->sample_origin_y);
+    sample_point = clamp(sample_point, float2(0.5),
+                         float2(params->sample_width, params->sample_height) - 0.5);
+    float4 below = backdrop.sample(pixel_sampler, sample_point);
+    color = below * (1.0 - tint.a) + color;
+  }
+
+  // A thin rim light, brightest where the rim faces the upper left.
+  float facing = saturate(dot(normal, normalize(float2(-0.6, -0.8))));
+  float rim_light = params->edge_light * saturate(1.0 - depth / 1.5) *
+                    (0.35 + 0.65 * facing);
+  color.rgb = min(color.rgb + rim_light * color.a, float3(color.a));
+  return color * coverage;
+}

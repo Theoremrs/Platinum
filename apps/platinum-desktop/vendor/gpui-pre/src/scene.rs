@@ -541,9 +541,21 @@ impl Primitive {
     }
 
     fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-        self.transformation()
+        let clipped = self
+            .transformation()
             .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+            .intersect(&self.content_mask().bounds);
+        // THEOREM PATCH (GPU-005): a backdrop material reads the scene around
+        // its visible bounds, so it takes its place in the drawing order by
+        // the area it samples. Anything painted later over that area is then
+        // drawn after the material, never sampled into it.
+        if let Primitive::Surface(surface) = self
+            && let Some(backdrop) = &surface.backdrop
+            && !clipped.is_empty()
+        {
+            return clipped.dilate(ScaledPixels(backdrop.sample_margin()));
+        }
+        clipped
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
@@ -1170,8 +1182,95 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    /// An external CoreVideo frame, such as a browser frame lease. THEOREM
+    /// PATCH (GPU-001): optional, because a surface can instead carry a
+    /// [`CustomSurface`] or a [`BackdropMaterial`]; `Window::paint_surface`
+    /// always sets it, so existing producers keep their contract.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    pub image_buffer:
+        Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
+    /// THEOREM PATCH (GPU-001): a host pass the platform renderer may admit.
+    pub custom: Option<CustomSurface>,
+    /// THEOREM PATCH (GPU-005): a renderer-owned backdrop material.
+    pub backdrop: Option<BackdropMaterial>,
+}
+
+/// THEOREM PATCH (GPU-001, GPU-002): the platform-neutral payload of a custom
+/// surface painted with `Window::paint_custom`.
+///
+/// The shape follows the public Thinking Sand proposal for a per-backend GPUI
+/// pass hook (<https://github.com/zed-industries/zed/discussions/66371>); it is
+/// an independent implementation of that published contract, not its code.
+/// The scene never looks inside the payload. A platform renderer downcasts it
+/// to the type its backend understands (on Metal, `gpui_apple::MetalSurface`)
+/// and draws it only when the host registered that pass type; any other
+/// payload is dropped with a diagnostic and never executed.
+#[derive(Clone)]
+pub struct CustomSurface(pub std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl Debug for CustomSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CustomSurface")
+            .field(&(*self.0).type_id())
+            .finish()
+    }
+}
+
+/// THEOREM PATCH (GPU-005): a refractive material that samples the part of
+/// the scene drawn before it.
+///
+/// The renderer owns the sampling: it copies the eligible earlier scene
+/// prefix under the material (plus [`Self::sample_margin`]) into a bounded
+/// texture, blurs it, displaces it by a refraction derived from the normal of
+/// the material's rounded-rectangle distance field, tints it and composites
+/// it premultiplied before anything painted later. All lengths are in device
+/// pixels. Authored code never receives the sampled pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropMaterial {
+    /// Gaussian blur radius of the sampled backdrop.
+    pub blur_radius: f32,
+    /// The largest displacement refraction applies, at the material's rim.
+    pub refraction: f32,
+    /// How far in from the edge the refracting rim reaches.
+    pub bezel: f32,
+    /// Radius of the material's corners.
+    pub corner_radius: f32,
+    /// Tint laid over the refracted backdrop (straight alpha).
+    pub tint: Hsla,
+    /// Strength of the light along the rim, from 0 to 1.
+    pub edge_light: f32,
+}
+
+impl BackdropMaterial {
+    /// The largest blur radius the renderer samples for.
+    pub const MAX_BLUR_RADIUS: f32 = 64.0;
+    /// The largest refraction displacement the renderer applies.
+    pub const MAX_REFRACTION: f32 = 64.0;
+
+    /// The material with every length finite and within the renderer's bounds.
+    pub fn clamped(self) -> Self {
+        let finite = |value: f32, max: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, max)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            blur_radius: finite(self.blur_radius, Self::MAX_BLUR_RADIUS),
+            refraction: finite(self.refraction, Self::MAX_REFRACTION),
+            bezel: finite(self.bezel, 4096.0),
+            corner_radius: finite(self.corner_radius, 4096.0),
+            tint: self.tint,
+            edge_light: finite(self.edge_light, 1.0),
+        }
+    }
+
+    /// How far outside its bounds the material reads the scene beneath it.
+    pub fn sample_margin(&self) -> f32 {
+        let clamped = self.clamped();
+        (clamped.blur_radius + clamped.refraction + 1.0).ceil()
+    }
 }
 
 impl From<PaintSurface> for Primitive {
