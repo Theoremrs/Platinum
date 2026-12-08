@@ -22,6 +22,8 @@ mod metal;
 #[cfg(target_os = "macos")]
 pub mod particles;
 #[cfg(target_os = "macos")]
+pub mod profile;
+#[cfg(target_os = "macos")]
 pub mod skin;
 
 #[cfg(target_os = "macos")]

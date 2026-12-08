@@ -159,8 +159,8 @@
         "bindings": [
           {
             "renderer_id": 6,
-            "device": 519662387200,
-            "texture": 519676346368,
+            "device": 511356715008,
+            "texture": 511355797504,
             "width": 640,
             "height": 400
           }
@@ -287,8 +287,8 @@
         "start": [
           {
             "renderer_id": 14,
-            "device": 519662387200,
-            "texture": 519676346368,
+            "device": 511356715008,
+            "texture": 511355797504,
             "width": 880,
             "height": 656
           }
@@ -296,8 +296,8 @@
         "after_resize": [
           {
             "renderer_id": 14,
-            "device": 519662387200,
-            "texture": 519676349568,
+            "device": 511356715008,
+            "texture": 511355800704,
             "width": 1240,
             "height": 776
           }
@@ -305,8 +305,8 @@
         "after_scale": [
           {
             "renderer_id": 14,
-            "device": 519662387200,
-            "texture": 519676347648,
+            "device": 511356715008,
+            "texture": 511355798784,
             "width": 620,
             "height": 388
           }
@@ -333,15 +333,15 @@
         "two_windows": [
           {
             "renderer_id": 15,
-            "device": 519662387200,
-            "texture": 519676348288,
+            "device": 511356715008,
+            "texture": 511355799424,
             "width": 640,
             "height": 400
           },
           {
             "renderer_id": 16,
-            "device": 519662387200,
-            "texture": 519676349568,
+            "device": 511356715008,
+            "texture": 511355800704,
             "width": 640,
             "height": 400
           }
@@ -349,15 +349,15 @@
         "after_resize": [
           {
             "renderer_id": 15,
-            "device": 519662387200,
-            "texture": 519676348288,
+            "device": 511356715008,
+            "texture": 511355799424,
             "width": 640,
             "height": 400
           },
           {
             "renderer_id": 16,
-            "device": 519662387200,
-            "texture": 519676349568,
+            "device": 511356715008,
+            "texture": 511355800704,
             "width": 640,
             "height": 400
           }
@@ -365,8 +365,8 @@
         "after_close": [
           {
             "renderer_id": 16,
-            "device": 519662387200,
-            "texture": 519676349568,
+            "device": 511356715008,
+            "texture": 511355800704,
             "width": 640,
             "height": 400
           }
@@ -378,15 +378,15 @@
         "reopened": [
           {
             "renderer_id": 16,
-            "device": 519662387200,
-            "texture": 519676349568,
+            "device": 511356715008,
+            "texture": 511355800704,
             "width": 640,
             "height": 400
           },
           {
             "renderer_id": 17,
-            "device": 519662387200,
-            "texture": 519676346368,
+            "device": 511356715008,
+            "texture": 511355797504,
             "width": 640,
             "height": 400
           }
@@ -1333,7 +1333,7 @@
       "measured": {
         "depth": {
           "rejection": "recipe shape tree is 10 deep; at most 8 is allowed",
-          "micros": 110
+          "micros": 111
         },
         "bytes": {
           "rejection": "recipe of 65571 bytes exceeds 65536 bytes",
@@ -1341,7 +1341,7 @@
         },
         "code-import": {
           "rejection": "field \"shader\" would import code; recipes are data for the trusted kernel",
-          "micros": 4
+          "micros": 5
         },
         "unauthorized-sample": {
           "rejection": "sample source \"window\" is not in the trusted registry",
@@ -1402,9 +1402,987 @@
           }
         },
         "paused_clock": [
-          0.0311205,
-          0.031121584,
-          0.031121584
+          0.037503458,
+          0.037504417,
+          0.037504417
+        ]
+      }
+    },
+    {
+      "id": "GPU-AT-08-offscreen",
+      "title": "per-state frame cost of the frozen workload; no unused pass encoding",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "claim": "offscreen frame cost only: no display, so no present intervals, refresh or dropped-frame statistics; the live window profile is evidence/gpu/profile.json",
+        "workload": {
+          "module": "platinum_desktop::gpu::profile",
+          "clock": {
+            "stepped": {
+              "frame_seconds": 0.008333333333333333
+            }
+          },
+          "window_points": [
+            1180.0,
+            640.0
+          ],
+          "scale": 2.0,
+          "frames": {
+            "mount": 10,
+            "settle": 10,
+            "steady": 120
+          },
+          "frame_path": "render_frame + present_if_needed per frame: layout, paint, encode, commit without waiting; no readback"
+        },
+        "metal_library_compiles_before": {
+          "count": 1,
+          "seconds": 0.000300875
+        },
+        "metal_library_compiles_after": {
+          "count": 1,
+          "seconds": 0.000300875
+        },
+        "mount_note": "mount = the first frames after the state appears; earlier cases in this process may already have built the Metal library and pipelines",
+        "checks": [
+          {
+            "state": "disabled",
+            "steady": {
+              "custom_passes_encoded": 0,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 0,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "native-only",
+            "steady": {
+              "custom_passes_encoded": 0,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 0,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "custom-material",
+            "steady": {
+              "custom_passes_encoded": 240,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 240,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "glass",
+            "steady": {
+              "custom_passes_encoded": 0,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 0,
+              "backdrop_captures": 240,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "particles",
+            "steady": {
+              "custom_passes_encoded": 120,
+              "custom_command_buffers": 120,
+              "custom_surfaces_composited": 120,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          }
+        ],
+        "states": [
+          {
+            "state": "disabled",
+            "mount": {
+              "seconds": 0.006898417,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.354084,
+                "p95": 0.388833,
+                "p99": 0.388833,
+                "max": 0.388833
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.145208,
+                "p95": 0.7853330000000001,
+                "p99": 0.7853330000000001,
+                "max": 0.7853330000000001
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.27849996695294976,
+                "p95": 0.3276666975580156,
+                "p99": 0.3276666975580156,
+                "max": 0.3276666975580156
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.590708,
+                "p95": 1.21725,
+                "p99": 1.21725,
+                "max": 1.21725
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 22511616
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.597875,
+                "p95": 1.212917,
+                "p99": 1.212917,
+                "max": 1.212917
+              }
+            },
+            "steady": {
+              "seconds": 0.06175175,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.32887500000000003,
+                "p95": 0.35508300000000004,
+                "p99": 0.434083,
+                "max": 0.436291
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.127083,
+                "p95": 0.148,
+                "p99": 0.174875,
+                "max": 0.179125
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.2774999593384564,
+                "p95": 0.28549996204674244,
+                "p99": 0.28737500542774796,
+                "max": 0.28737500542774796
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.506,
+                "p95": 0.602875,
+                "p99": 0.702417,
+                "max": 6.667417
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 22511616
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.506208,
+                "p95": 0.5785,
+                "p99": 0.685167,
+                "max": 0.744541
+              }
+            }
+          },
+          {
+            "state": "native-only",
+            "mount": {
+              "seconds": 0.005398917,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.351333,
+                "p95": 0.364208,
+                "p99": 0.364208,
+                "max": 0.364208
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.129166,
+                "p95": 0.18187499999999998,
+                "p99": 0.18187499999999998,
+                "max": 0.18187499999999998
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.28549996204674244,
+                "p95": 0.31595834298059344,
+                "p99": 0.31595834298059344,
+                "max": 0.31595834298059344
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.537042,
+                "p95": 1.276667,
+                "p99": 1.276667,
+                "max": 1.276667
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 22511616
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.533875,
+                "p95": 0.6154170000000001,
+                "p99": 0.6154170000000001,
+                "max": 0.6154170000000001
+              }
+            },
+            "steady": {
+              "seconds": 0.063519167,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.34299999999999997,
+                "p95": 0.407917,
+                "p99": 0.43483299999999997,
+                "max": 0.552292
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.12579200000000001,
+                "p95": 0.140834,
+                "p99": 0.187667,
+                "max": 0.19487500000000002
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.2878333325497806,
+                "p95": 0.2978749689646065,
+                "p99": 0.2985833561979234,
+                "max": 0.31308329198509455
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.5213340000000001,
+                "p95": 0.619333,
+                "p99": 0.8964589999999999,
+                "max": 8.100207999999999
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 22511616
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.521375,
+                "p95": 0.603417,
+                "p99": 0.731333,
+                "max": 0.86725
+              }
+            }
+          },
+          {
+            "state": "custom-material",
+            "mount": {
+              "seconds": 0.005889875,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.332959,
+                "p95": 0.378042,
+                "p99": 0.378042,
+                "max": 0.378042
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.154792,
+                "p95": 0.609875,
+                "p99": 0.609875,
+                "max": 0.609875
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.28249999741092324,
+                "p95": 0.38295838749036193,
+                "p99": 0.38295838749036193,
+                "max": 0.38295838749036193
+              },
+              "custom_pass_gpu_ms": {
+                "n": 1,
+                "p50": 0.311249983496964,
+                "p95": 0.311249983496964,
+                "p99": 0.311249983496964,
+                "max": 0.311249983496964
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.538875,
+                "p95": 1.054208,
+                "p99": 1.054208,
+                "max": 1.054208
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 10,
+                "custom_passes_encoded": 20,
+                "custom_command_buffers": 1,
+                "custom_surfaces_composited": 20,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 24117248
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 10,
+                    "encodes": 1,
+                    "reused": 9,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 10,
+                    "encodes": 1,
+                    "reused": 9,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.535958,
+                "p95": 1.053666,
+                "p99": 1.053666,
+                "max": 1.053666
+              }
+            },
+            "steady": {
+              "seconds": 0.067450125,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.33475,
+                "p95": 0.405084,
+                "p99": 0.458833,
+                "max": 0.459041
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.157167,
+                "p95": 0.223625,
+                "p99": 0.255125,
+                "max": 0.26837500000000003
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.2886666916310787,
+                "p95": 0.29737496515735984,
+                "p99": 0.30025001615285873,
+                "max": 0.30120828887447715
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.543167,
+                "p95": 0.725166,
+                "p99": 0.804208,
+                "max": 8.102666999999999
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 120,
+                "custom_passes_encoded": 240,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 240,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 24117248
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.543417,
+                "p95": 0.722875,
+                "p99": 0.77425,
+                "max": 0.8
+              }
+            }
+          },
+          {
+            "state": "glass",
+            "mount": {
+              "seconds": 0.010942333,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.454875,
+                "p95": 0.494375,
+                "p99": 0.494375,
+                "max": 0.494375
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.5796659999999999,
+                "p95": 0.820584,
+                "p99": 0.820584,
+                "max": 0.820584
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 4.275750019587576,
+                "p95": 5.478333332575858,
+                "p99": 5.478333332575858,
+                "max": 5.478333332575858
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 1.107708,
+                "p95": 1.652833,
+                "p99": 1.652833,
+                "max": 1.652833
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 20,
+                "backdrop_captured_bytes": 21892160,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 20,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 29392896
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 1.0848749999999998,
+                "p95": 1.397875,
+                "p99": 1.397875,
+                "max": 1.397875
+              }
+            },
+            "steady": {
+              "seconds": 0.118134833,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.45237499999999997,
+                "p95": 0.48979199999999995,
+                "p99": 0.535667,
+                "max": 0.567583
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.461458,
+                "p95": 0.5042920000000001,
+                "p99": 0.544542,
+                "max": 0.567375
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.8322499925270677,
+                "p95": 0.8591249934397638,
+                "p99": 0.865083304233849,
+                "max": 0.8669166709296405
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.9724170000000001,
+                "p95": 1.0775839999999999,
+                "p99": 1.218583,
+                "max": 8.590125
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 240,
+                "backdrop_captured_bytes": 262705920,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 240,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 31490048
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.969083,
+                "p95": 1.059042,
+                "p99": 1.125708,
+                "max": 1.253792
+              }
+            }
+          },
+          {
+            "state": "particles",
+            "mount": {
+              "seconds": 0.006429542,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.327084,
+                "p95": 0.354541,
+                "p99": 0.354541,
+                "max": 0.354541
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.219292,
+                "p95": 0.638959,
+                "p99": 0.638959,
+                "max": 0.638959
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.14037499204277992,
+                "p95": 0.17808336997404695,
+                "p99": 0.17808336997404695,
+                "max": 0.17808336997404695
+              },
+              "custom_pass_gpu_ms": {
+                "n": 10,
+                "p50": 0.09895832045003772,
+                "p95": 0.36924995947629213,
+                "p99": 0.36924995947629213,
+                "max": 0.36924995947629213
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.59325,
+                "p95": 1.054667,
+                "p99": 1.054667,
+                "max": 1.054667
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 10,
+                "custom_passes_encoded": 10,
+                "custom_command_buffers": 10,
+                "custom_surfaces_composited": 10,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 4331520,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 34799616
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "particle-field",
+                  "stats": {
+                    "encode_calls": 10,
+                    "encodes": 10,
+                    "reused": 0,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 2949120,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 1,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.593667,
+                "p95": 1.0505,
+                "p99": 1.0505,
+                "max": 1.0505
+              }
+            },
+            "steady": {
+              "seconds": 0.074164958,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.341042,
+                "p95": 0.376042,
+                "p99": 0.440792,
+                "max": 0.445916
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.2165,
+                "p95": 0.245416,
+                "p99": 0.30775,
+                "max": 0.330584
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.2162500168196857,
+                "p95": 0.24291669251397252,
+                "p99": 0.2659166930243373,
+                "max": 0.2752500004135072
+              },
+              "custom_pass_gpu_ms": {
+                "n": 120,
+                "p50": 0.1163750421255827,
+                "p95": 0.13025000225752592,
+                "p99": 0.13987498823553324,
+                "max": 0.14866667333990335
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.607291,
+                "p95": 0.736625,
+                "p99": 0.82925,
+                "max": 8.209417
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 120,
+                "custom_passes_encoded": 120,
+                "custom_command_buffers": 120,
+                "custom_surfaces_composited": 120,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 4331520,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 34799616
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "particle-field",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 140,
+                    "reused": 0,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 2949120,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 1,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.607209,
+                "p95": 0.723834,
+                "p99": 0.844958,
+                "max": 0.8614999999999999
+              }
+            }
+          }
         ]
       }
     },

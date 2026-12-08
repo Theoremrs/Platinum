@@ -42,3 +42,14 @@ ran: each 8-bit channel within 3 of the reference (`SDF_TOLERANCE` in
 Independent of the Makepad translation, GPU-AT-04 also checks
 `sdf::shade` against closed-form f64 distances for circles and rounded
 rectangles written from the geometry, not from the Makepad source.
+
+## Frame profiles (GPU-008, GPU-AT-08)
+
+Both drivers measure the same frozen workload,
+`platinum_desktop::gpu::profile::ProfileWorkload`, in five states: disabled,
+native-only, custom-material, glass and particles.
+
+| Artifact | Driver | What it can show |
+| --- | --- | --- |
+| `evidence/gpu/acceptance.json`, case `GPU-AT-08-offscreen` | `cargo test --locked -p platinum-desktop --test gpu` | Offscreen frame cost per state (frame CPU, encode CPU, UI CPU, GPU and custom-pass GPU p50/p95/p99), renderer counters, readbacks and resident bytes, on a clock stepped 1/120 s per frame. It asserts no custom-pass or backdrop work in disabled and native-only, and real work in the other three. No display is involved, so there are no present intervals, refresh or dropped-frame statistics. |
+| `evidence/gpu/profile.json`, `evidence/gpu/profile.md` | `cargo run --locked -p platinum-desktop --example design_lab_profile` | A real on-screen window on the wall clock: present intervals, dropped frames and the spec's starting gate (p95 within the refresh interval; not owner-approved), cold and warm, two rounds. The committed record is `blocked`: the session was locked and the display asleep, so no window was opened. Rerun it with the display awake and unlocked; the window takes focus for about 80 s. |

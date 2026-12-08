@@ -1,5 +1,5 @@
 //! Design Lab GPU acceptance (SPEC-THEOREM-DESIGN-LAB-1.0, GPU-AT-01 to
-//! GPU-AT-07) on the real Metal renderer.
+//! GPU-AT-07, and the offscreen half of GPU-AT-08) on the real Metal renderer.
 //!
 //! Every story renders in a headless offscreen GPUI window whose frames the
 //! vendored Metal renderer draws, custom passes and backdrop materials
@@ -44,6 +44,9 @@ mod macos {
     use platinum_desktop::gpu::governor::{BUDGET, Rejection};
     use platinum_desktop::gpu::material::SdfMaterial;
     use platinum_desktop::gpu::particles::{ParticleClock, ParticleConfig, ParticleField};
+    use platinum_desktop::gpu::profile::{
+        self, FrameSample, ProfileState, ProfileWorkload, WorkloadClock,
+    };
     use platinum_desktop::gpu::specimens::{SDF_PARAMETER_SETS, SPECIMEN_SIZE};
     use platinum_desktop::gpu::{self, PassStats, accessibility, contrast, sdf};
     use platinum_desktop::stories::gpu::{
@@ -78,6 +81,7 @@ mod macos {
         run.case("GPU-AT-05", "glass refracts only the earlier prefix, inside the material", at05_glass_grid);
         run.case("GPU-AT-06", "named fallbacks keep focus, input, status and contrast", at06_fallbacks);
         run.case("GPU-AT-07", "governance rejects before work; stale results never install", at07_governance);
+        run.case("GPU-AT-08-offscreen", "per-state frame cost of the frozen workload; no unused pass encoding", at08_offscreen_frame_cost);
         run.case("STORIES", "story registry matches evidence/stories.json", stories_manifest);
         run.finish();
     }
@@ -1748,6 +1752,182 @@ mod macos {
                 .size_full()
                 .child(gpu::particle_specimen(self.field.clone(), self.clock))
         }
+    }
+
+    // ------------------------------------------------------------ GPU-AT-08
+
+    /// Frames measured right after a state appears, frames discarded to
+    /// settle, then frames measured steady.
+    const AT08_MOUNT: usize = 10;
+    const AT08_SETTLE: usize = 10;
+    const AT08_STEADY: usize = 120;
+    /// Workload time per offscreen frame: one refresh of this machine's
+    /// 120 Hz display, so each frame does one display frame's work.
+    const AT08_FRAME_SECONDS: f64 = 1.0 / 120.0;
+
+    /// Draws `frames` frames the way the platform frame callback does
+    /// (layout and paint, then present to the renderer), with no readback.
+    fn at08_sample(
+        driver: &mut Driver,
+        handle: AnyWindowHandle,
+        workload: &gpui_kit::Entity<ProfileWorkload>,
+        frames: usize,
+    ) -> Result<FrameSample, String> {
+        use gpui_apple::custom_pass;
+        custom_pass::take_frame_timings();
+        custom_pass::take_present_events();
+        driver.cx.update(|cx| workload.read(cx).take_ui_samples());
+        let before = custom_pass::stats();
+        let started = Instant::now();
+        let mut frame_cpu_ms = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let frame = Instant::now();
+            driver.with_window(handle, |window, cx| {
+                window.render_frame(cx);
+                window.present_if_needed();
+            });
+            frame_cpu_ms.push(frame.elapsed().as_secs_f64() * 1e3);
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        // Timings arrive from Metal's completion handlers once the GPU is done.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timings = Vec::new();
+        loop {
+            timings.extend(custom_pass::take_frame_timings());
+            if timings.len() >= frames || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ensure!(
+            timings.len() == frames,
+            "{} frame timings for {frames} presented frames",
+            timings.len()
+        );
+        let (ui, specimens) = driver.cx.update(|cx| {
+            let workload = workload.read(cx);
+            (workload.take_ui_samples(), workload.specimen_stats())
+        });
+        Ok(FrameSample {
+            timings,
+            presents: custom_pass::take_present_events(),
+            renderer: custom_pass::stats().since(&before),
+            ui,
+            frame_cpu_ms,
+            specimens,
+            resident_backdrop_bytes: custom_pass::resident_backdrop_bytes(),
+            seconds,
+        })
+    }
+
+    fn at08_offscreen_frame_cost(driver: &mut Driver) -> Outcome {
+        use gpui_apple::custom_pass;
+        let fixture = Fixture::new(profile::WINDOW.0, profile::WINDOW.1);
+        let clock = WorkloadClock::Stepped {
+            frame_seconds: AT08_FRAME_SECONDS,
+        };
+        let (handle, view) = driver.open(&fixture, move |_, _, cx| {
+            cx.new(|_| ProfileWorkload::new(clock)).into()
+        });
+        let workload = view
+            .downcast::<ProfileWorkload>()
+            .map_err(|_| "not a ProfileWorkload")?;
+        let compiles_before = gpu::library_compiles();
+        custom_pass::set_frame_timing_capture(true);
+        let mut states = Vec::new();
+        let mut checks = Vec::new();
+        let result = (|| -> Result<(), String> {
+            for state in ProfileState::ALL {
+                driver.cx.update(|cx| {
+                    workload.update(cx, |workload, cx| {
+                        workload.set_state(state);
+                        cx.notify();
+                    })
+                });
+                let mount = at08_sample(driver, handle, &workload, AT08_MOUNT)?;
+                at08_sample(driver, handle, &workload, AT08_SETTLE)?;
+                let steady = at08_sample(driver, handle, &workload, AT08_STEADY)?;
+                let name = state.name();
+                for (phase, sample, frames) in
+                    [("mount", &mount, AT08_MOUNT), ("steady", &steady, AT08_STEADY)]
+                {
+                    let r = &sample.renderer;
+                    ensure!(r.frames == frames as u64, "{name} {phase}: renderer drew {} of {frames} frames", r.frames);
+                    ensure!(r.readbacks == 0, "{name} {phase}: {} CPU readbacks", r.readbacks);
+                    if !state.uses_custom_work() {
+                        // GPU-008: no custom-pass encoding when unused.
+                        let encoded = (
+                            r.frames_with_custom,
+                            r.custom_passes_encoded,
+                            r.custom_command_buffers,
+                            r.custom_surfaces_composited,
+                            r.backdrop_captures,
+                        );
+                        ensure!(encoded == (0, 0, 0, 0, 0), "{name} {phase}: custom work (frames, passes, buffers, composited, backdrops) {encoded:?}");
+                        let per_frame = sample.timings.iter().any(|t| {
+                            t.custom_surfaces != 0 || t.backdrop_captures != 0 || t.custom_gpu_start != 0.0
+                        });
+                        ensure!(!per_frame, "{name} {phase}: a frame timing shows custom work");
+                    }
+                }
+                // Positive controls: the states that should do custom work did.
+                let s = &steady.renderer;
+                match state {
+                    ProfileState::CustomMaterial => {
+                        ensure!(mount.renderer.custom_command_buffers > 0, "custom-material mount encoded no GPU work");
+                        ensure!(s.custom_surfaces_composited == 2 * AT08_STEADY as u64, "custom-material composited {}", s.custom_surfaces_composited);
+                        // Static specimens reuse their textures once drawn.
+                        ensure!(s.custom_command_buffers == 0, "static specimens encoded {} command buffers", s.custom_command_buffers);
+                    }
+                    ProfileState::Glass => {
+                        ensure!(s.backdrop_captures == 2 * AT08_STEADY as u64, "glass captured {} backdrops", s.backdrop_captures);
+                    }
+                    ProfileState::Particles => {
+                        // One simulation step and draw per display frame.
+                        ensure!(s.custom_command_buffers == AT08_STEADY as u64, "particles encoded GPU work in {} of {AT08_STEADY} frames", s.custom_command_buffers);
+                    }
+                    _ => {}
+                }
+                checks.push(json!({
+                    "state": name,
+                    "steady": {
+                        "custom_passes_encoded": s.custom_passes_encoded,
+                        "custom_command_buffers": s.custom_command_buffers,
+                        "custom_surfaces_composited": s.custom_surfaces_composited,
+                        "backdrop_captures": s.backdrop_captures,
+                        "readbacks": s.readbacks,
+                    },
+                }));
+                states.push(json!({
+                    "state": name,
+                    "mount": profile::measure(&mount, None),
+                    "steady": profile::measure(&steady, None),
+                }));
+            }
+            Ok(())
+        })();
+        custom_pass::set_frame_timing_capture(false);
+        driver.close(handle);
+        result?;
+        Ok(json!({
+            "claim": "offscreen frame cost only: no display, so no present intervals, refresh or dropped-frame statistics; the live window profile is evidence/gpu/profile.json",
+            "workload": {
+                "module": "platinum_desktop::gpu::profile",
+                "clock": clock,
+                "window_points": profile::WINDOW,
+                "scale": fixture.scale,
+                "frames": {"mount": AT08_MOUNT, "settle": AT08_SETTLE, "steady": AT08_STEADY},
+                "frame_path": "render_frame + present_if_needed per frame: layout, paint, encode, commit without waiting; no readback",
+            },
+            "metal_library_compiles_before": {"count": compiles_before.0, "seconds": compiles_before.1},
+            "metal_library_compiles_after": {
+                "count": gpu::library_compiles().0,
+                "seconds": gpu::library_compiles().1,
+            },
+            "mount_note": "mount = the first frames after the state appears; earlier cases in this process may already have built the Metal library and pipelines",
+            "checks": checks,
+            "states": states,
+        }))
     }
 
     // ---------------------------------------------------------------- stories
