@@ -15,6 +15,7 @@ use crate::chat_client::{
     WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
     WireTurnResponse,
 };
+use crate::pattern_language::{ActiveSelection, PATTERN_LANGUAGE_TOOL};
 use crate::resources::{
     CanonicalObjectRecord, KeepIngestionReceipt, ResolvedResource, ResourceState, TypedResourceRef,
 };
@@ -26,6 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{StreamExt, stream};
 use platinum_core::browser::KeepProvenanceRecord;
+use platinum_core::design::dl;
 use platinum_core::identity::{FigureExpressionRecord, ObjectRevision};
 use platinum_core::ids::{RequestId, ResourceRef};
 use platinum_core::settings::atomic_write;
@@ -233,6 +235,50 @@ struct ServerInner {
     device_code_polls: BTreeMap<String, usize>,
     /// Bumped after every run event append; open SSE streams wait on it.
     events_changed: watch::Sender<u64>,
+    pattern_language: ScriptedPatternLanguage,
+}
+
+/// What the local owner answers for Theorem's Pattern Language tool: the revisions it holds
+/// and each scope's selection. Only `inspect` of a scope and `generate` from a revision are
+/// scripted; the real service owns every other operation.
+#[derive(Debug, Default)]
+struct ScriptedPatternLanguage {
+    /// Revision id to its recipe and the program id the service reports for it.
+    revisions: BTreeMap<String, (dl::Recipe, String)>,
+    selections: BTreeMap<String, ActiveSelection>,
+}
+
+impl ScriptedPatternLanguage {
+    /// The service's result for `request`, or its error code and message.
+    fn answer(&self, operation: &str, request: &Value) -> Result<Value, (&'static str, String)> {
+        match operation {
+            "inspect" => {
+                let scope = request
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or(("invalid_arguments", "inspect needs a scope".to_string()))?;
+                Ok(json!({
+                    "scope": {"scope": scope, "selection": self.selections.get(scope)},
+                }))
+            }
+            "generate" => {
+                let base = request.get("base").cloned().unwrap_or(Value::Null);
+                let revision_id = base.get("revision_id").and_then(Value::as_str).ok_or((
+                    "invalid_arguments",
+                    "generate needs a revision base".to_string(),
+                ))?;
+                let (recipe, program_id) = self
+                    .revisions
+                    .get(revision_id)
+                    .ok_or(("missing_reference", format!("no revision {revision_id}")))?;
+                Ok(json!({"base": base, "recipe": recipe, "program_id": program_id}))
+            }
+            other => Err((
+                "unsupported_operation",
+                format!("the local owner scripts inspect and revision generate, not {other}"),
+            )),
+        }
+    }
 }
 
 impl ServerInner {
@@ -509,6 +555,7 @@ impl LocalTheoremServer {
             send_unhold: Arc::new(Notify::new()),
             device_code_polls: BTreeMap::new(),
             events_changed: watch::Sender::new(0),
+            pattern_language: ScriptedPatternLanguage::default(),
         }));
 
         let router = Router::new()
@@ -564,6 +611,10 @@ impl LocalTheoremServer {
             .route(
                 "/api/responsibilities/v1/{responsibility_id}/publish",
                 post(handle_responsibility_publish),
+            )
+            .route(
+                "/api/environment/v1/tools/{name}/call",
+                post(handle_native_tool_call),
             )
             .with_state(Arc::clone(&inner));
 
@@ -707,6 +758,38 @@ impl LocalTheoremServer {
             st.thread.revision += 1;
             guard.flush();
         }
+    }
+
+    /// Script Pattern Language's workbench answer (closeout step 3): `revision_id` holds
+    /// `recipe` under `program_id`, and `scope` selects it under `receipt_id`, approved by
+    /// `approved_by`. A `program_id` other than the recipe's own is the mismatch a client
+    /// must refuse.
+    pub fn seed_shared_design(
+        &self,
+        scope: &str,
+        revision_id: &str,
+        recipe: &dl::Recipe,
+        program_id: &str,
+        receipt_id: &str,
+        approved_by: &str,
+    ) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let script = &mut guard.pattern_language;
+        script.revisions.insert(
+            revision_id.to_string(),
+            (recipe.clone(), program_id.to_string()),
+        );
+        script.selections.insert(
+            scope.to_string(),
+            ActiveSelection {
+                scope: scope.to_string(),
+                revision_id: Some(revision_id.to_string()),
+                program_id: Some(program_id.to_string()),
+                receipt_id: receipt_id.to_string(),
+                selected_at_ms: 1,
+                approved_by: approved_by.to_string(),
+            },
+        );
     }
 
     /// Configure the owner model directory served on `GET /api/chat/v1/models` (`P4-AT-20`).
@@ -2337,6 +2420,67 @@ fn record_decision(
 #[derive(Deserialize)]
 struct ResolveResourceBody {
     resource: TypedResourceRef,
+}
+
+/// `POST /api/environment/v1/tools/{name}/call`: the native tool door, for the scripted
+/// Pattern Language answers only. Domain refusals come back in-band, as the door returns them.
+async fn handle_native_tool_call(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, true) {
+        return resp;
+    }
+    if name != PATTERN_LANGUAGE_TOOL {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "unknown_tool",
+            &format!("The local owner has no native tool {name}."),
+        );
+    }
+    let operation = request
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (ok, result, refusal) = match guard.pattern_language.answer(operation, &request) {
+        Ok(result) => {
+            let receipt = json!({
+                "service": "theorem.pattern-language/1",
+                "operation": operation,
+                "tenant": guard.tenant_id,
+                "actor": guard.principal_id,
+                "at_ms": 1,
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "read_only": true,
+                "writes": [],
+                "edges": [],
+                "active_changed": false,
+            });
+            (
+                true,
+                json!({"operation": operation, "result": result, "receipt": receipt}),
+                Value::Null,
+            )
+        }
+        Err((code, message)) => (
+            false,
+            json!({"error": code, "message": message}),
+            json!({"code": "domain_error", "message": message, "class": "domain"}),
+        ),
+    };
+    Json(json!({
+        "schema": "theorem.native-invoke/1",
+        "capability_id": "harness.design.pattern_language",
+        "operation": PATTERN_LANGUAGE_TOOL,
+        "ok": ok,
+        "result": result,
+        "refusal": refusal,
+        "duration_ms": 0,
+    }))
+    .into_response()
 }
 
 async fn handle_resolve_resource(
