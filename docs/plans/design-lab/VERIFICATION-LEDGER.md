@@ -53,6 +53,9 @@ Mutation controls, each run against a copy and then restored:
 - **M5:** the sidebar drew the navigation role's whole outline, as `1298909` did. Only
   `DL-AT-13-workbench` failed: "the docked sidebar draws an edge against its neighbors" (leading
   and top device pixels 59, 56, 54 on a 29, 27, 25 ground).
+- **M6:** the specimen stage and the mode panel stacked in one column, as before `2220bc3`. Only
+  `design_lab_mode_panel_is_in_view_when_its_mode_is_chosen` failed: "the panel is not beside the
+  stage", with the Make panel at y = 941 in a 900-tall window.
 
 An earlier form of `DL-AT-13-workbench` compared the built-in theme with a candidate. It passed
 under M3, because the candidate's palette changed the composer's colors whatever the surface did.
@@ -69,6 +72,23 @@ only part of the outline that can show is its trailing edge. It now takes the ro
 its background and the role's edge color on its existing trailing border. The case checks the
 leading and top device pixels against the ground, with the trailing edge as the positive control
 (M5).
+
+Screenshots of the Lab at 1440 x 900 found a fourth defect: the Make, Graph and Understand panels
+started below the specimen stage. Choosing Graph changed 126 of 5.2 million pixels, which was only
+the tab's highlight, so a mode's tab did not show that mode until the column was scrolled. This
+fails the gpui-kit design review's interaction promise. In `2220bc3` the stage and the panel share
+one wrapping row. The panel sits beside the stage whenever the column has room for
+`MODE_PANEL_MIN` (288 pt), and wraps below it in a narrower window. The mounted-native case
+`design_lab_mode_panel_is_in_view_when_its_mode_is_chosen` checks both layouts. At 1440 x 900, with
+the library and inspector open, each panel must start beside the stage and in the top third of the
+window. At 1024 x 700 the panel must wrap below the stage and stay inside the window's width. M6 is
+its control. With this case, the mounted UI suite at `2220bc3` is 57 passed, 0 failed, 1 ignored,
+and the desktop library is 17 passed. A Metal evidence run at `2220bc3` gave the same 16 passed
+and 1 blocked, with every collage byte-identical to its committed version. Only timings, device
+and texture identities, and the second Lab particle count (378,579) differed, so the committed
+`acceptance.json` from `b0130bb` stands. The regenerated screenshots are under
+`/Volumes/SSD Samsung/lanes/design-lab-1.0/screenshots/2220bc3/`. They are outside the repository
+and are not evidence for any row.
 
 ## Oracle classes
 
@@ -151,5 +171,8 @@ are **not run** at this revision of the ledger.
 - There is no terminal-UI or Rune consumer. `docs/plans/design-lab/projections.md` records their
   contracts only.
 - Thinking Sand is unpublished. GPU-001 is an independent implementation of the proposal's shape.
+- In the Lab's GPU mode, the glass specimen lies over an almost uniform dark shader skin, so its
+  refraction barely shows in a screenshot. The glass collages measure the pass. A person checking
+  the specimen by eye needs a backdrop with more contrast, which the Lab does not offer yet.
 - `tests/gpu.rs`, `src/gpu/*.rs` and `stories.rs` carry formatting drift from their first commits.
   This change formats only the files whose drift was its own.
