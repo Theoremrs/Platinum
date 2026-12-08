@@ -279,3 +279,177 @@ the HTTP route, and a person running the sequence with captures of each step.
 - `tests/gpu.rs`, `src/gpu/*.rs` and `stories.rs` carry formatting drift from their first commits.
   P-GLASS formats `design_lab.rs` and `design_paint.rs` in full (both were clean before it) and
   only its own lines in `tests/gpu.rs` (nightly rustfmt `--file-lines`).
+
+## Integration (closeout step 4)
+
+Branch `integration/design-lab-desktop-ladybird`, created at `15a7ff5` (P's head), local only. It
+combines P, `feat/platinum-desktop-1.0` at `2f4188f` and `feat/ladybird-lb-01` at `7e3bb0e` on one
+vendored GPUI. Commands run from `apps/platinum-desktop` with
+`CARGO_TARGET_DIR="/Volumes/SSD Samsung/cargo-target-platinum-integration"`, `CARGO_INCREMENTAL=0`,
+`CARGO_BUILD_JOBS=6` and `--locked --offline`, on Rust 1.100.0, macOS 27.0.1, Apple silicon. No
+lockfile was regenerated: both lines carry the same `Cargo.lock`. The target directory holds 4.9 GiB.
+
+| Commit | Content |
+| --- | --- |
+| `8f2d34f` | Merge of `feat/platinum-desktop-1.0` |
+| `2567f9b` | Merge of `feat/ladybird-lb-01` |
+| `014bbe4` | The backdrop exclusion's oracle, failing by design |
+| `6004b98` | The backdrop exclusion |
+| `42a9dec` | The Metal evidence record of `6004b98` |
+
+### Merges
+
+**`feat/platinum-desktop-1.0`.** Git's merge base, `4724f7d`, predates `apps/platinum-desktop`, so
+all 27 files both lines touch were add/add conflicts. P starts at origin/main `1c488f5`, whose tree
+equals `e00a355` on the desktop line, so each file was merged three-way with `e00a355` as its base:
+
+- 19 files changed only on P: P's version.
+- 4 changed only on desktop-1.0 (the acceptance driver's fixtures, `drafts.rs`, `local_server.rs`,
+  `owner_contract.rs`): desktop-1.0's version.
+- 4 changed on both (`appearance.rs`, `controller.rs`, `tests/ui.rs`, `chat_client.rs`): git
+  merge-file merged each with no conflicting hunk.
+
+The result differs from `15a7ff5` in exactly desktop-1.0's 8 files (2,041 insertions, 298
+deletions).
+
+**`feat/ladybird-lb-01`.** Git's merge base, `e9b324a`, has no `apps/platinum-desktop/vendor`, so
+every vendored file and the shared `[patch.crates-io]` section of `Cargo.toml` conflicted. Both lines
+vendored the same pristine 0.3.15 (`6be0b81`'s tree is byte-identical to P's first import), so each
+file was merged three-way with the `6be0b81` blob as base.
+
+- `Cargo.toml`: P's, whose comment points to `vendor/PATCHES.md`.
+- `Cargo.lock` and `text_system.rs`: identical on both sides.
+- `build.rs` and `gpui_apple.rs`: P's; LB-01 left them pristine.
+- `elements/surface.rs`: LB-01's; P left it pristine.
+- `shaders.metal`: merged cleanly.
+- `scene.rs`: one `PaintSurface` carries P's optional buffer, `custom` and `backdrop` and LB-01's
+  `corner_radii`, `metadata` and `release`.
+- `window.rs`: `paint_surface` wraps the buffer for P's optional field. `paint_custom` and
+  `paint_backdrop` set LB-01's defaults.
+- `metal_renderer.rs`, four conflicts:
+  - imports: the union of both;
+  - the completion handler: it holds P's pass textures and LB-01's release values together;
+  - `draw_surfaces`: P's custom branch, then LB-01's per-format dispatch, replacing P's
+    unconditional YCbCr pipeline;
+  - upstream's test fills both sets of fields.
+  `surface_content` gives a surface without a buffer an empty region.
+- The cbindgen copy keeps P's rule: `scene.rs` is byte-identical to `gpui-pre`'s, and `window.rs`
+  differs only in the two AccessKit lines.
+
+LB-01's two `THEOREM-PATCH.md` files are folded into `vendor/PATCHES.md`, which is now the one
+record. Every P row is kept verbatim (checked line by line). Each LB-01 statement is a row, with an
+integration row for `PaintSurface`.
+
+**One vendored GPUI.** `cargo tree` resolves `gpui-pre v0.3.15` and `gpui-pre-apple v0.3.15` only
+from `apps/platinum-desktop/vendor`.
+
+### Backdrop exclusion of imported frames
+
+`plan_backdrops` (`vendor/gpui-pre-apple/src/metal_renderer.rs`) now refuses to sample an imported
+frame. Take a backdrop whose capture region, sample margin included, overlaps the visible part of a
+buffer-backed surface drawn earlier in the frame. That material draws its tint only, reports
+`RenderDiagnosticKind::BackdropOverExternalSurface`, and is counted in `backdrop_fallbacks`.
+
+- **Why every buffer-backed surface.** A buffer comes from outside GPUI (LB-01's BGRA browser frames,
+  screen capture, protected media), and nothing marks one safe to read.
+- **What stays sampleable.** Custom passes are GPUI's own and stay sampleable. A frame drawn after
+  the material is not excluded.
+- **No glass reason.** Glass's `FallbackReason` gains none: `glass::resolve` picks a panel's
+  material before the frame, and this decision is the renderer's, made per frame and per material,
+  as `BackdropOverNativeView` is.
+
+The tests are in that file's test module and use LB-01's real imported-surface path. The frames are
+IOSurface-backed `32BGRA` `CVPixelBuffer`s drawn through the BGRA surface pipeline. The glass only
+blurs (blur 8, so a sample margin of 9; no refraction, rim, tint or edge light). Each frame renders
+headless through `render_scene_to_image`. The tests run under one lock, and each reads only its own
+renderer's diagnostics and the deltas of the two counters.
+
+| Test | Scene (96 or 128 px frame over white) | Before (`014bbe4`) | After (`6004b98`) |
+| --- | --- | --- | --- |
+| `backdrop_never_samples_an_imported_frame_within_its_sample_margin` | red frame x 0..40, glass x 42..90 | fail: "glass at x = 42, beside the frame: [255, 199, 199], expected [255, 255, 255]" | pass: x 42..45 white, 1 `BackdropOverExternalSurface`, 0 captures, 1 fallback |
+| `backdrop_never_samples_an_imported_frame_beneath_it` | glass x 24..72 over the frame's edge | fail: "under the glass, inside the frame: [255, 101, 101], expected [255, 0, 0]" | pass: crisp edge, the same diagnostic and counts |
+| `backdrop_samples_gpui_content_in_the_same_place` (control) | the margin scene with a red GPUI quad for the frame | pass | pass: red bleeds into x = 42, 1 capture, no diagnostic |
+| `backdrop_away_from_an_imported_frame_still_samples` (control) | frame x 0..32, black quad x 80..128, glass x 64..104 | pass | pass: the black edge blurs, 1 capture, no diagnostic |
+| `backdrop_painted_before_an_imported_frame_still_samples` (control) | the frame drawn after the glass | pass | pass: 1 capture, no diagnostic |
+
+`cargo test --locked --offline -p gpui-pre-apple --lib`: 35 passed, 2 failed, 1 ignored at `014bbe4`;
+37 passed, 0 failed, 1 ignored at `6004b98`.
+
+Mutations, each made on a copy of `metal_renderer.rs`, run with the filter `backdrop_`, and restored
+in the same command. The restored file was `cmp`-identical to the copy, and `git diff` was empty:
+
+- **M11:** removed the exclusion. The two exclusion tests failed with the messages above. The three
+  controls passed.
+- **M12:** kept the exclusion but tested the glass's bounds without the sample margin. Only the
+  margin test failed (same message). The beneath test and the controls passed.
+
+### Suite reruns at `6004b98`
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| Named Metal cases | `PLATINUM_GPU_CASES=DL-AT-13-workbench,DL-GLASS-workbench,DL-GLASS-lab,GPU-AT-02c,GPU-AT-03,GPU-AT-05,GPU-AT-06 cargo test --locked --offline -p platinum-desktop --test gpu` | 8 cases (the `GPU-AT-03` prefix also selects `GPU-AT-03-ladybird`): 7 passed, 0 failed, 1 blocked |
+| Metal, full | `cargo test --locked --offline -p platinum-desktop --test gpu` | 19 cases: 18 passed, 0 failed, 1 blocked (`GPU-AT-03-ladybird`) |
+| Metal, evidence | `PLATINUM_GPU_EVIDENCE=1 cargo test --locked --offline -p platinum-desktop --test gpu` | 19 cases: 18 passed, 0 failed, 1 blocked; committed as `42a9dec` |
+| Mounted UI and desktop library | `cargo test --locked --offline -p platinum-desktop --lib --test ui` | lib 20 passed; ui 62 passed, 0 failed, 1 ignored (the Pass 4 T3 oracle smoke test, which needs `PLATINUM_T3_ORACLE_REPO`) |
+| Core, Theorem client, driver | `cargo test --locked --offline -p platinum-core -p platinum-theorem -p platinum-acceptance-driver` | core lib 64, `design_store` 5, theorem lib 22, `owner_contract` 29, driver 1; 0 failed |
+| Vendored renderer (LB-01's surface tests) | `cargo test --locked --offline -p gpui-pre-apple --lib` | 37 passed, 0 failed, 1 ignored. The passes include all 11 LB-01 surface tests, `render_core_video_surface` and the 5 tests above. The ignored test is `test_layout_line_breaks_ligatures_between_runs`, whose Zed font asset the published crate does not ship. |
+| Production dependencies | `cargo tree --locked --offline -p platinum-desktop --edges normal`, with the guard pattern from `scripts/bundle-macos.sh` | 1,298 lines; 0 matches for servo, gstreamer, ladybird, t3-server, gpui-fast, theoremweb, platinum-t3-bridge or axum |
+
+The same suites also ran on the merges alone, at `2567f9b` before the exclusion:
+
+- `gpui-pre-apple --lib`: 32 passed, 1 ignored.
+- Desktop: lib 20 and ui 62 passed, 1 ignored.
+- The named Metal cases: 7 passed, 1 blocked.
+
+The bundle script was not run, because it signs. Its `otool` check of the built binary was not run
+either.
+
+**Evidence run.** Every committed collage is byte-identical except `lab/gpu-particles.png`
+(`magick compare -metric AE`: 30,886 pixels).
+
+- **Where the differences are.** All at x ≥ 970, in the second frame and the heatmap. The first
+  frame is identical.
+- **Why.** The case takes its frames 400 ms of wall-clock time apart while the field animates in
+  real time. Two reruns of `GPU-AT-02-lab` alone on this tree differed from each other in 38,538
+  pixels.
+- **Conclusion.** The change is timing, not the integration. `FIDELITY-SEAL.md` takes the new hash
+  and says so.
+
+The record's other changes:
+
+- the `GPU-AT-05` limitation text (it now names both exclusion rules);
+- the two Lab motion counts (405,690 and 374,889);
+- device and texture identities, and timings;
+- `GPU-AT-08-offscreen`'s `device_allocated_bytes_max`, from 42,762,240 to 44,859,392 (+2 MiB) in
+  all five states.
+
+That value is `MTLDevice.currentAllocatedSize` for the whole suite process. LB-01's added
+`surfaces_bgra` pipeline is the likely source, but it was not isolated.
+
+### Remaining prerequisites
+
+- **LB-01's work in progress.** Nine uncommitted files in the LB-01 lane's checkout, including
+  `crates/platinum-surface`, are on no branch, so nothing here mounts a Ladybird view.
+- **A Ladybird build.** There is no Ladybird crate or build in this head's manifest or lock.
+
+They block these tests:
+
+- `GPU-AT-03-ladybird`, the external frame-lease regression. It blocks itself while no Ladybird
+  crate is present.
+- The Ladybird feature and frame-lease half of `GPU-AT-09`.
+- The Ladybird page in `PL-AT-10` step 1.
+- The exclusion with a real Ladybird frame under the workbench's glass. The exclusion is proven
+  with synthetic BGRA frames at the same IOSurface path, not with Ladybird's own output.
+
+### Found and not fixed
+
+- **The particle collage is not reproducible.** `lab/gpu-particles.png` depends on wall-clock
+  timing. The seal's "reproduced byte for byte across four runs" held at `b0130bb`, but not on the
+  loaded machine at `6004b98`. A time-stepped capture would make it stable.
+- **The exclusion is by bounds.** A frame hidden under later opaque GPUI content still excludes a
+  material over it. This is conservative: it costs glass, and it never leaks pixels.
+- **Glass can report "glass" while drawing tint.** A panel resolved to glass reports glass in its
+  status while the renderer draws its tint over an imported frame. The renderer's diagnostic says
+  so; the panel's status does not. `BackdropOverNativeView` already behaves this way.
+- **Formatting drift.** `metal_renderer.rs` and `custom_pass.rs` carry rustfmt drift from P's
+  patches (34 and 6 lines). The lines added here add none, and the files were not reformatted.
