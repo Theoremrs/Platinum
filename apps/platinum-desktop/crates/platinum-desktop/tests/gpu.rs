@@ -1239,6 +1239,19 @@ mod macos {
         let material_all = diff(&base_frame, &tinted_frame, 0);
         let restored_diff = diff(&committed, &restored, 0);
 
+        // A docked region outlines only its free side: under a design, the sidebar's trailing
+        // device column carries the navigation edge, and its leading column and top row are
+        // ground, as with the built-in border.
+        let device = |v: Pixels| (f32::from(v) * scale).round() as u32;
+        let left = device(nav_column.origin.x);
+        let top = device(nav_column.origin.y);
+        let right = device(nav_column.origin.x + nav_column.size.width);
+        let middle = device(nav_column.origin.y + nav_column.size.height / 2.0);
+        let ground = *base_frame.get_pixel(left + 8, middle);
+        let leading = *base_frame.get_pixel(left, middle);
+        let top_row = *base_frame.get_pixel(left + 8, top);
+        let trailing = *base_frame.get_pixel(right - 1, middle);
+
         ensure!(
             composer == composer_after,
             "the preview moved the composer: {composer:?} -> {composer_after:?}"
@@ -1262,6 +1275,14 @@ mod macos {
             material_all.over_tolerance == material_inside.over_tolerance,
             "the navigation material changed {} pixels outside the sidebar",
             material_all.over_tolerance - material_inside.over_tolerance
+        );
+        ensure!(
+            leading == ground && top_row == ground,
+            "the docked sidebar draws an edge against its neighbors: leading {leading:?}, top {top_row:?}, ground {ground:?}"
+        );
+        ensure!(
+            trailing != ground,
+            "the sidebar's trailing edge is missing: {trailing:?} on ground {ground:?}"
         );
         ensure!(
             restored_diff.max == 0,
@@ -1304,6 +1325,7 @@ mod macos {
             "pixels_changed_outside_composer": corner_all.over_tolerance - corner_inside.over_tolerance,
             "sidebar_pixels_changed_by_material_canvas_to_selection": material_inside.over_tolerance,
             "pixels_changed_outside_sidebar": material_all.over_tolerance - material_inside.over_tolerance,
+            "sidebar_device_pixels_leading_top_trailing_ground": [leading.0, top_row.0, trailing.0, ground.0],
             "pixels_different_after_cancel": restored_diff.over_tolerance,
             "max_channel_difference_after_cancel": restored_diff.max,
             "collages": [corner, material, preview, cancel],

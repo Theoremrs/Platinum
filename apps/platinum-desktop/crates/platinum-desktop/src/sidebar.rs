@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, transparent_black,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use platinum_core::stream::{RunPhase, ThreadLifecycleState, ThreadRecord, fold_search_text};
 
@@ -138,15 +138,12 @@ impl Render for SidebarView {
             .min_h_0()
             .border_r_1()
             .map(|el| match &surface {
-                // An accepted or previewed design draws the navigation role's outline,
-                // material and elevation; the edge comes from its outline, so the border
-                // keeps its width but not its color.
-                Some(s) => el
-                    .relative()
-                    .rounded(px(s.radius))
-                    .border_color(transparent_black())
-                    .shadow(s.shadows.clone())
-                    .child(s.layer()),
+                // An accepted or previewed design draws the navigation role's material,
+                // edge and elevation. The sidebar meets the window frame and the title bar on
+                // its top, leading and bottom sides, so the only part of the role's outline
+                // that can show is its trailing edge, where the built-in border is; its
+                // corners always meet the frame.
+                Some(s) => el.bg(s.fill).border_color(s.edge).shadow(s.shadows.clone()),
                 None => el.bg(theme.sidebar).border_color(theme.sidebar_border),
             })
             .text_color(theme.sidebar_foreground)
