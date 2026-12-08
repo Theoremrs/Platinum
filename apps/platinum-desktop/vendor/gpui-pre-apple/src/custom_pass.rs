@@ -19,6 +19,7 @@
 
 use std::{
     any::{Any, TypeId},
+    cell::OnceCell,
     collections::{HashSet, VecDeque},
     sync::{
         Arc,
@@ -28,22 +29,24 @@ use std::{
 
 use gpui::{CustomSurface, DevicePixels, Size};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLTexture};
+use objc2_foundation::NSString;
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLTexture};
 use parking_lot::Mutex;
 
 /// A host-supplied GPU pass that renders into its own texture.
 ///
 /// [`MetalPass::encode`] is called once per frame in which a surface carrying
 /// the pass is drawn, before the frame itself is encoded. Work must be encoded
-/// into `frame.command_buffer`, which the renderer commits on GPUI's command
-/// queue ahead of the frame's command buffer, so the frame reads the finished
-/// texture without any CPU synchronization or readback.
+/// into [`MetalFrame::command_buffer`], which the renderer commits on GPUI's
+/// command queue ahead of the frame's command buffer, so the frame reads the
+/// finished texture without any CPU synchronization or readback.
 pub trait MetalPass: Any + Send + Sync {
     /// Encodes this frame's work for a surface of `frame.size` device pixels
     /// and returns the texture to composite: premultiplied alpha,
     /// `BGRA8Unorm` (or `RGBA8Unorm`/`RGBA16Float`), first row at the top of
     /// the surface, created on `frame.device`. A pass whose content has not
-    /// changed may encode nothing and return its previous texture. `None`
+    /// changed encodes nothing and returns its previous texture; when no pass
+    /// asks for the command buffer, none is created or committed. `None`
     /// draws nothing and records a diagnostic.
     fn encode(&self, frame: &MetalFrame<'_>) -> Option<Retained<ProtocolObject<dyn MTLTexture>>>;
 
@@ -57,14 +60,30 @@ pub trait MetalPass: Any + Send + Sync {
 pub struct MetalFrame<'a> {
     /// GPUI's device for the window being drawn.
     pub device: &'a ProtocolObject<dyn MTLDevice>,
-    /// The command buffer to encode into, created on GPUI's command queue.
-    pub command_buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
     /// The surface's snapped size in device pixels.
     pub size: Size<DevicePixels>,
     /// Identifies the renderer (one per window) drawing this frame.
     pub renderer_id: u64,
     /// The renderer's frame counter.
     pub frame_index: u64,
+    pub(crate) queue: &'a ProtocolObject<dyn MTLCommandQueue>,
+    pub(crate) command_buffer:
+        &'a OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+}
+
+impl MetalFrame<'_> {
+    /// The frame's custom-pass command buffer on GPUI's command queue,
+    /// created the first time any pass asks for it. `None` if Metal could not
+    /// create one.
+    pub fn command_buffer(&self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
+        self.command_buffer
+            .get_or_init(|| {
+                let command_buffer = self.queue.commandBuffer()?;
+                command_buffer.setLabel(Some(&NSString::from_str("custom passes")));
+                Some(command_buffer)
+            })
+            .as_deref()
+    }
 }
 
 /// The Metal payload of a `gpui::CustomSurface`.
@@ -244,7 +263,8 @@ counters! {
     frames_with_custom,
     /// `MetalPass::encode` calls.
     custom_passes_encoded,
-    /// Extra command buffers committed for custom passes.
+    /// Extra command buffers committed for custom passes (only frames in
+    /// which a pass asked for one).
     custom_command_buffers,
     /// Custom textures composited into a frame.
     custom_surfaces_composited,

@@ -38,7 +38,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::HashMap,
     mem,
     mem::MaybeUninit,
@@ -1105,11 +1105,7 @@ impl MetalRenderer {
             return Ok(frame);
         }
 
-        let command_buffer = self
-            .command_queue
-            .commandBuffer()
-            .context("creating custom pass command buffer")?;
-        command_buffer.setLabel(Some(&NSString::from_str("custom passes")));
+        let command_buffer = OnceCell::new();
         // A pass carried by several surfaces encodes once; each surface
         // composites the texture that encode returned.
         let mut encoded: Vec<(Arc<dyn MetalPass>, Option<Retained<ProtocolObject<dyn MTLTexture>>>)> =
@@ -1120,10 +1116,11 @@ impl MetalRenderer {
                 None => {
                     let texture = pass.encode(&MetalFrame {
                         device: &self.device,
-                        command_buffer: &command_buffer,
                         size: *surface_size,
                         renderer_id: self.renderer_id,
                         frame_index: self.frame_index,
+                        queue: &self.command_queue,
+                        command_buffer: &command_buffer,
                     });
                     bump(&COUNTERS.custom_passes_encoded, 1);
                     encoded.push((pass.clone(), texture.clone()));
@@ -1152,6 +1149,11 @@ impl MetalRenderer {
             }
         }
 
+        // No pass had new work: nothing is created or committed, and the
+        // frame composites the textures the passes already hold.
+        let Some(Some(command_buffer)) = command_buffer.into_inner() else {
+            return Ok(frame);
+        };
         let span = Arc::new(GpuSpan::default());
         frame.span = Some(span.clone());
         let passes = Cell::new(Some(encoded));
