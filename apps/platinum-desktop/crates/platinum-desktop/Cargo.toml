@@ -65,3 +65,13 @@ name = "screenshots"
 # Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
 test = false
 harness = false
+
+[[test]]
+name = "gpu"
+# Design Lab GPU acceptance (GPU-AT-01..07) on the real Metal renderer, in
+# headless offscreen windows on the main thread. Evidence is written only with
+# PLATINUM_GPU_EVIDENCE=1; PLATINUM_GPU_WRITE_REFS=1 writes the CPU references.
+# Like `screenshots`, it needs a GPU, so run it explicitly with
+# `cargo test --locked -p platinum-desktop --test gpu`.
+test = false
+harness = false

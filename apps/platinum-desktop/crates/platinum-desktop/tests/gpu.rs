@@ -1,0 +1,1669 @@
+//! Design Lab GPU acceptance (SPEC-THEOREM-DESIGN-LAB-1.0, GPU-AT-01 to
+//! GPU-AT-07) on the real Metal renderer.
+//!
+//! Every story renders in a headless offscreen GPUI window whose frames the
+//! vendored Metal renderer draws, custom passes and backdrop materials
+//! included; `capture_screenshot` is the only readback and is counted.
+//!
+//! Run: `cargo test --locked -p platinum-desktop --test gpu`
+//! - `PLATINUM_GPU_WRITE_REFS=1` renders only the CPU references for the SDF
+//!   parameter sets into `evidence/refs/` (the reference-first step; commit
+//!   them before any GPU comparison).
+//! - `PLATINUM_GPU_EVIDENCE=1` also writes collages to `evidence/collages/`
+//!   and the measured results to `evidence/gpu/acceptance.json`.
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    println!("unsupported: the GPU acceptance suite needs the Metal renderer");
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::main();
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, HeadlessAppContext, Hsla,
+        IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window, WindowBounds,
+        WindowOptions, div, px, size,
+    };
+    use image::{Rgba, RgbaImage};
+    use platinum_desktop::gpu::glass::{
+        self, Fallback, FallbackReason, GlassEnvironment, GlassMaterial, GlassOverride, Resolved,
+        RendererState,
+    };
+    use platinum_desktop::gpu::governor::{BUDGET, Rejection};
+    use platinum_desktop::gpu::material::SdfMaterial;
+    use platinum_desktop::gpu::particles::{ParticleClock, ParticleConfig, ParticleField};
+    use platinum_desktop::gpu::specimens::{SDF_PARAMETER_SETS, SPECIMEN_SIZE};
+    use platinum_desktop::gpu::{self, accessibility, contrast, sdf};
+    use platinum_desktop::stories::gpu::{
+        Backdrop, FallbackStory, GlassGrid, ParticlesStory, SdfStory, SkinStory, Slot,
+    };
+    use platinum_desktop::stories::{self, Fixture, StoryRecord, specimen_bounds};
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+
+    /// Makepad pin the SDF kernels are translated from.
+    const PIN: &str = "15cf31c";
+    /// Declared before any GPU comparison ran: every channel of every
+    /// specimen pixel of the GPU frame lies within this many 8-bit steps of
+    /// the CPU reference composed over the same background.
+    const SDF_TOLERANCE: u8 = 3;
+
+    pub fn main() {
+        if std::env::var_os("PLATINUM_GPU_WRITE_REFS").is_some() {
+            write_references();
+            return;
+        }
+        let mut run = Run::new();
+        run.case("GPU-AT-04a", "CPU Sdf2d port matches independent analytic distances", at04_cpu_vs_analytic);
+        run.case("GPU-AT-04b", "GPU SDF material matches the committed CPU references", at04_gpu_vs_reference);
+        run.case("GPU-AT-04c", "live recipe edit replaces only the program buffer", at04_live_edit);
+        run.case("GPU-AT-01", "custom surface on GPUI's device, oriented, no readback", at01_same_device_no_readback);
+        run.case("GPU-AT-02a", "particles animate beside working controls", at02_particles_motion_and_controls);
+        run.case("GPU-AT-02b", "bounds, clipping, transparent edges, z-order", at02_bounds_clipping_zorder);
+        run.case("GPU-AT-02c", "resize and backing-scale changes", at02_resize_and_scale);
+        run.case("GPU-AT-03", "two windows, close and reopen", at03_two_windows);
+        run.case("GPU-AT-03-ladybird", "external Ladybird frame lease regression", at03_ladybird);
+        run.case("GPU-AT-05", "glass refracts only the earlier prefix, inside the material", at05_glass_grid);
+        run.case("GPU-AT-06", "named fallbacks keep focus, input, status and contrast", at06_fallbacks);
+        run.case("GPU-AT-07", "governance rejects before work; stale results never install", at07_governance);
+        run.case("STORIES", "story registry matches evidence/stories.json", stories_manifest);
+        run.finish();
+    }
+
+    // ---------------------------------------------------------------- harness
+
+    struct CaseResult {
+        id: &'static str,
+        title: &'static str,
+        status: &'static str,
+        measured: Value,
+        message: String,
+    }
+
+    struct Run {
+        driver: Option<Driver>,
+        results: Vec<CaseResult>,
+    }
+
+    type Outcome = Result<Value, String>;
+
+    macro_rules! ensure {
+        ($cond:expr, $($fmt:tt)*) => {
+            if !$cond {
+                return Err(format!($($fmt)*));
+            }
+        };
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self {
+                driver: None,
+                results: Vec::new(),
+            }
+        }
+
+        fn case(
+            &mut self,
+            id: &'static str,
+            title: &'static str,
+            body: fn(&mut Driver) -> Outcome,
+        ) {
+            let driver = self.driver.get_or_insert_with(Driver::new);
+            reset_controls();
+            let started = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(|| body(driver)));
+            let elapsed = started.elapsed();
+            let (status, measured, message) = match result {
+                Ok(Ok(measured)) if measured.get("blocked").is_some() => (
+                    "blocked",
+                    measured.clone(),
+                    measured["blocked"].as_str().unwrap_or_default().to_string(),
+                ),
+                Ok(Ok(measured)) => ("pass", measured, String::new()),
+                Ok(Err(message)) => ("fail", Value::Null, message),
+                Err(panic) => {
+                    // The app may be left mid-borrow; start the next case afresh.
+                    self.driver = None;
+                    let message = panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "panic".into());
+                    ("fail", Value::Null, format!("panicked: {message}"))
+                }
+            };
+            println!(
+                "{status:>7}  {id:<20} {title} ({:.1} s){}",
+                elapsed.as_secs_f64(),
+                if message.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n         {message}")
+                }
+            );
+            reset_controls();
+            self.results.push(CaseResult {
+                id,
+                title,
+                status,
+                measured,
+                message,
+            });
+        }
+
+        fn finish(self) {
+            let failed = self.results.iter().filter(|r| r.status == "fail").count();
+            if write_evidence() {
+                let results: Vec<Value> = self
+                    .results
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.id,
+                            "title": r.title,
+                            "status": r.status,
+                            "message": r.message,
+                            "measured": r.measured,
+                        })
+                    })
+                    .collect();
+                let document = json!({
+                    "suite": "platinum-desktop --test gpu",
+                    "environment": environment(),
+                    "sdf_tolerance_8bit": SDF_TOLERANCE,
+                    "results": results,
+                });
+                let path = evidence_dir().join("gpu/acceptance.json");
+                write_file(&path, serde_json::to_string_pretty(&document).unwrap().as_bytes());
+                println!("wrote {}", path.display());
+            }
+            println!(
+                "{} cases: {} passed, {} failed, {} blocked",
+                self.results.len(),
+                self.results.iter().filter(|r| r.status == "pass").count(),
+                failed,
+                self.results.iter().filter(|r| r.status == "blocked").count(),
+            );
+            if failed > 0 {
+                std::process::exit(1);
+            }
+        }
+    }
+
+    fn reset_controls() {
+        accessibility::set_override(None);
+        glass::set_user_override(GlassOverride::Auto);
+        glass::simulate_renderer(None);
+        glass::clear_device_error();
+        gpui_apple::custom_pass::take_diagnostics();
+    }
+
+    fn write_evidence() -> bool {
+        std::env::var_os("PLATINUM_GPU_EVIDENCE").is_some()
+    }
+
+    fn evidence_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evidence")
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create evidence directory");
+        std::fs::write(path, bytes).expect("write evidence file");
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn environment() -> Value {
+        let os = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let model = std::process::Command::new("sysctl")
+            .args(["-n", "hw.model"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        json!({
+            "macos": os,
+            "hw_model": model,
+            "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "renderer": "gpui-pre-apple 0.3.15 Metal (headless offscreen windows)",
+        })
+    }
+
+    // ----------------------------------------------------------------- driver
+
+    struct Root(AnyView);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+
+    /// One headless app with the real Metal renderer.
+    struct Driver {
+        cx: HeadlessAppContext,
+    }
+
+    impl Driver {
+        fn new() -> Self {
+            let mut cx = HeadlessAppContext::with_platform(
+                gpui_kit::platform::current_platform(true).text_system(),
+                Arc::new(gpui_kit::assets::AllAssets),
+                gpui_kit::platform::current_headless_renderer,
+            );
+            cx.update(gpui_kit::init);
+            gpu::install();
+            Self { cx }
+        }
+
+        fn open(
+            &mut self,
+            fixture: &Fixture,
+            build: impl FnOnce(&Fixture, &mut Window, &mut App) -> AnyView + 'static,
+        ) -> (AnyWindowHandle, AnyView) {
+            let fixture_copy = *fixture;
+            let (handle, root) = self
+                .cx
+                .update(|cx| {
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                Default::default(),
+                                fixture_copy.window_size(),
+                            ))),
+                            focus: true,
+                            show: false,
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = build(&fixture_copy, window, cx);
+                            cx.new(|_| Root(view))
+                        },
+                    )
+                })
+                .expect("open offscreen Metal window");
+            if fixture.scale != 2.0 {
+                self.cx
+                    .simulate_window_scale_factor_change(handle, fixture.scale);
+            }
+            let view = self.cx.update(|cx| root.read(cx).0.clone());
+            self.frame(handle);
+            (handle, view)
+        }
+
+        fn open_story(&mut self, id: &str, fixture: &Fixture) -> (AnyWindowHandle, AnyView) {
+            let story = stories::registry()
+                .get(id)
+                .unwrap_or_else(|| panic!("story {id} is registered"))
+                .clone();
+            self.open(fixture, move |fixture, window, cx| {
+                (story.build)(fixture, window, cx)
+            })
+        }
+
+        fn frame(&mut self, handle: AnyWindowHandle) {
+            self.cx
+                .update_window(handle, |_, window, cx| {
+                    window.refresh();
+                    window.render_frame(cx);
+                })
+                .expect("render frame");
+        }
+
+        /// Lays out and paints, then has the Metal renderer draw the frame
+        /// offscreen and reads it back (the only readback).
+        fn shot(&mut self, handle: AnyWindowHandle) -> RgbaImage {
+            self.frame(handle);
+            self.cx
+                .capture_screenshot(handle)
+                .expect("Metal offscreen capture")
+        }
+
+        fn with_window<R>(
+            &mut self,
+            handle: AnyWindowHandle,
+            f: impl FnOnce(&mut Window, &mut App) -> R,
+        ) -> R {
+            self.cx
+                .update_window(handle, |_, window, cx| f(window, cx))
+                .expect("window is open")
+        }
+
+        fn close(&mut self, handle: AnyWindowHandle) {
+            self.with_window(handle, |window, _| window.remove_window());
+            self.cx.run_until_parked();
+        }
+
+        fn resize(&mut self, handle: AnyWindowHandle, width: f32, height: f32) {
+            let scale = self.with_window(handle, |window, _| {
+                window.resize(size(px(width), px(height)));
+                window.scale_factor()
+            });
+            // The test platform delivers the resize through its callback.
+            self.cx.simulate_window_scale_factor_change(handle, scale);
+            self.frame(handle);
+        }
+
+        fn theme_color(&mut self, pick: fn(&gpui_kit::component::Theme) -> Hsla) -> [u8; 3] {
+            self.cx.update(|cx| rgb8(pick(cx.theme())))
+        }
+    }
+
+    // ---------------------------------------------------------- story harness
+
+    /// The registered stories.
+    fn list_stories() -> Vec<StoryRecord> {
+        stories::registry().manifest()
+    }
+
+    /// A story's frame at its fixture with `size` and `scale` overridden.
+    fn screenshot_story(
+        driver: &mut Driver,
+        id: &str,
+        size: Option<(f32, f32)>,
+        scale: f32,
+    ) -> RgbaImage {
+        let story = stories::registry().get(id).expect("registered").clone();
+        let mut fixture = story.fixture.with_scale(scale);
+        if let Some((width, height)) = size {
+            fixture = fixture.with_size(width, height);
+        }
+        let (handle, _) = driver.open_story(id, &fixture);
+        let image = driver.shot(handle);
+        driver.close(handle);
+        image
+    }
+
+    struct DiffReport {
+        max: u8,
+        mean: f64,
+        over_tolerance: usize,
+        histogram: [usize; 9],
+        heatmap: RgbaImage,
+    }
+
+    /// Compares a story's specimen with `reference_png` (RGB, the specimen
+    /// area at the fixture's scale).
+    fn diff_story(
+        driver: &mut Driver,
+        id: &str,
+        fixture: &Fixture,
+        reference_png: &Path,
+        tolerance: u8,
+    ) -> Result<(DiffReport, RgbaImage, RgbaImage), String> {
+        let reference = image::open(reference_png)
+            .map_err(|e| format!("reference {}: {e}", reference_png.display()))?
+            .to_rgba8();
+        let (handle, _) = driver.open_story(id, fixture);
+        let frame = driver.shot(handle);
+        driver.close(handle);
+        let render = crop(&frame, specimen_bounds(fixture), fixture.scale);
+        ensure!(
+            render.dimensions() == reference.dimensions(),
+            "render {:?} vs reference {:?}",
+            render.dimensions(),
+            reference.dimensions()
+        );
+        Ok((diff(&reference, &render, tolerance), reference, render))
+    }
+
+    fn diff(a: &RgbaImage, b: &RgbaImage, tolerance: u8) -> DiffReport {
+        let mut max = 0u8;
+        let mut sum = 0u64;
+        let mut over = 0usize;
+        let mut histogram = [0usize; 9];
+        let mut heatmap = RgbaImage::new(a.width(), a.height());
+        for (x, y, pa) in a.enumerate_pixels() {
+            let pb = b.get_pixel(x, y);
+            let d = (0..3)
+                .map(|i| pa[i].abs_diff(pb[i]))
+                .max()
+                .unwrap_or(0);
+            max = max.max(d);
+            sum += d as u64;
+            if d > tolerance {
+                over += 1;
+            }
+            histogram[(d as usize).min(8)] += 1;
+            let heat = if d == 0 {
+                Rgba([0, 0, 0, 255])
+            } else {
+                let v = (64 + (d as u32 * 24).min(191)) as u8;
+                if d > tolerance { Rgba([v, 0, 0, 255]) } else { Rgba([v, v, 0, 255]) }
+            };
+            heatmap.put_pixel(x, y, heat);
+        }
+        DiffReport {
+            max,
+            mean: sum as f64 / (a.width() as f64 * a.height() as f64),
+            over_tolerance: over,
+            histogram,
+            heatmap,
+        }
+    }
+
+    /// reference | render | heatmap with 8 px gutters.
+    fn collage(reference: &RgbaImage, render: &RgbaImage, heatmap: &RgbaImage) -> RgbaImage {
+        let gutter = 8;
+        let width = reference.width() + render.width() + heatmap.width() + 2 * gutter;
+        let height = reference.height().max(render.height()).max(heatmap.height());
+        let mut out = RgbaImage::from_pixel(width, height, Rgba([128, 128, 128, 255]));
+        let mut x = 0;
+        for part in [reference, render, heatmap] {
+            image::imageops::replace(&mut out, part, x as i64, 0);
+            x += part.width() + gutter;
+        }
+        out
+    }
+
+    fn save_collage(name: &str, image: &RgbaImage) -> Option<Value> {
+        if !write_evidence() {
+            return None;
+        }
+        let path = evidence_dir().join("collages").join(format!("{name}.png"));
+        std::fs::create_dir_all(path.parent().unwrap()).ok()?;
+        image.save(&path).expect("save collage");
+        let bytes = std::fs::read(&path).expect("read collage");
+        Some(json!({"path": format!("evidence/collages/{name}.png"), "sha256": sha256_hex(&bytes)}))
+    }
+
+    fn crop(image: &RgbaImage, bounds: Bounds<Pixels>, scale: f32) -> RgbaImage {
+        let x = (f32::from(bounds.origin.x) * scale).round() as u32;
+        let y = (f32::from(bounds.origin.y) * scale).round() as u32;
+        let w = (f32::from(bounds.size.width) * scale).round() as u32;
+        let h = (f32::from(bounds.size.height) * scale).round() as u32;
+        image::imageops::crop_imm(image, x, y, w, h).to_image()
+    }
+
+    fn offset(bounds: Bounds<Pixels>, by: Bounds<Pixels>) -> Bounds<Pixels> {
+        Bounds::new(by.origin + bounds.origin, bounds.size)
+    }
+
+    fn rgb8(color: Hsla) -> [u8; 3] {
+        let c = color.to_rgb();
+        [c.r, c.g, c.b].map(sdf::quantize)
+    }
+
+    fn rgb_f(pixel: &Rgba<u8>) -> contrast::Rgb {
+        [pixel[0], pixel[1], pixel[2]].map(|c| c as f32 / 255.0)
+    }
+
+    fn luminance8(pixel: &Rgba<u8>) -> f32 {
+        contrast::relative_luminance(rgb_f(pixel))
+    }
+
+    fn differing_pixels(a: &RgbaImage, b: &RgbaImage) -> usize {
+        a.pixels()
+            .zip(b.pixels())
+            .filter(|(pa, pb)| pa.0[..3] != pb.0[..3])
+            .count()
+    }
+
+    // ------------------------------------------------------ CPU references
+
+    fn reference_path(name: &str) -> PathBuf {
+        evidence_dir().join("refs").join(format!("sdf-{name}@{PIN}.png"))
+    }
+
+    fn sdf_fixture(set: usize) -> Fixture {
+        stories::registry()
+            .get("gpu/sdf-material")
+            .expect("registered")
+            .fixture
+            .with_scale(2.0)
+            .with_appearance(stories::Appearance::Light)
+            .at_time(Some(0.0))
+            .with_seed(set as u32)
+    }
+
+    trait WithSeed {
+        fn with_seed(self, seed: u32) -> Self;
+    }
+
+    impl WithSeed for Fixture {
+        fn with_seed(self, seed: u32) -> Self {
+            Fixture { seed, ..self }
+        }
+    }
+
+    /// The CPU reference for one parameter set, composed over `background`.
+    fn cpu_reference(recipe: &str, scale: f32, background: [u8; 3]) -> RgbaImage {
+        let compiled = sdf::compile_json(recipe).expect("parameter set compiles");
+        let (width, height) = (
+            (SPECIMEN_SIZE.0 * scale).round() as u32,
+            (SPECIMEN_SIZE.1 * scale).round() as u32,
+        );
+        let pixels = sdf::render(&compiled, width, height, scale);
+        let mut image = RgbaImage::new(width, height);
+        for (i, source) in pixels.into_iter().enumerate() {
+            let [r, g, b] = sdf::composite_over(source, background);
+            image.put_pixel(i as u32 % width, i as u32 / width, Rgba([r, g, b, 255]));
+        }
+        image
+    }
+
+    /// The reference-first step: CPU only, no window, no GPU comparison.
+    fn write_references() {
+        let mut driver = Driver::new();
+        driver.cx.update(|cx| {
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx)
+        });
+        let background = driver.theme_color(|theme| theme.background);
+        let mut manifest = Vec::new();
+        for (name, recipe) in SDF_PARAMETER_SETS {
+            let image = cpu_reference(recipe, 2.0, background);
+            let path = reference_path(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            image.save(&path).expect("save reference");
+            let sha = sha256_hex(&std::fs::read(&path).unwrap());
+            println!("{}  {}", sha, path.display());
+            manifest.push(json!({
+                "set": name,
+                "path": format!("evidence/refs/sdf-{name}@{PIN}.png"),
+                "sha256": sha,
+                "width": image.width(),
+                "height": image.height(),
+            }));
+        }
+        let document = json!({
+            "source": "CPU translation of Makepad Sdf2d (draw/src/shader/sdf.rs) at 15cf31c3a0f67f762acf7c382b8322554b6415d3, MIT",
+            "renderer": "platinum_desktop::gpu::sdf::render (f32, pixel centers at (x + 0.5) / scale)",
+            "scale": 2.0,
+            "specimen_points": SPECIMEN_SIZE,
+            "composited_over_rgb8": background,
+            "composite": "out = quantize(src / 255 + bg / 255 * (1 - a / 255)), src premultiplied",
+            "references": manifest,
+        });
+        write_file(
+            &evidence_dir().join("refs/sdf-refs.json"),
+            serde_json::to_string_pretty(&document).unwrap().as_bytes(),
+        );
+    }
+
+    // ------------------------------------------------------------ GPU-AT-04
+
+    /// Independent closed-form distances (f64), written from the geometry,
+    /// not from the Makepad translation.
+    fn analytic_circle(p: (f64, f64), c: (f64, f64), r: f64) -> f64 {
+        ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt() - r
+    }
+
+    fn analytic_rounded_rect(p: (f64, f64), origin: (f64, f64), size: (f64, f64), radius: f64) -> f64 {
+        let half = (size.0 / 2.0, size.1 / 2.0);
+        let center = (origin.0 + half.0, origin.1 + half.1);
+        let q = (
+            (p.0 - center.0).abs() - (half.0 - radius),
+            (p.1 - center.1).abs() - (half.1 - radius),
+        );
+        let outside = (q.0.max(0.0).powi(2) + q.1.max(0.0).powi(2)).sqrt();
+        outside + q.0.max(q.1).min(0.0) - radius
+    }
+
+    /// Makepad's fill coverage for distance `d` at `px` device pixels per
+    /// point: `clamp(edge - d * aa)` with `edge` 0.5 and `aa` = px. The
+    /// default blur (1e-5) is under `calc_blur`'s 0.001 gate, so no blur term.
+    fn fill_coverage(d: f64, px: f64) -> f64 {
+        (0.5 - d * px).clamp(0.0, 1.0)
+    }
+
+    fn at04_cpu_vs_analytic(_: &mut Driver) -> Outcome {
+        let px = 2.0f64;
+        let mut worst = 0.0f64;
+        let mut samples = 0;
+        let shapes: [(&str, Box<dyn Fn((f64, f64)) -> f64>); 4] = [
+            (
+                r#"{"kind":"circle","x":100,"y":80,"r":30}"#,
+                Box::new(|p| analytic_circle(p, (100.0, 80.0), 30.0)),
+            ),
+            (
+                r#"{"kind":"rect","x":40,"y":30,"w":90,"h":50}"#,
+                Box::new(|p| analytic_rounded_rect(p, (40.0, 30.0), (90.0, 50.0), 0.0)),
+            ),
+            // Makepad's box takes half the corner radius: r = 7 draws 14.
+            (
+                r#"{"kind":"box","x":20,"y":20,"w":120,"h":70,"r":7}"#,
+                Box::new(|p| analytic_rounded_rect(p, (20.0, 20.0), (120.0, 70.0), 14.0)),
+            ),
+            (
+                r#"{"kind":"box","x":20,"y":20,"w":40,"h":30,"r":40}"#,
+                Box::new(|p| analytic_rounded_rect(p, (20.0, 20.0), (40.0, 30.0), 15.0)),
+            ),
+        ];
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = sdf::hash(state);
+            state as f64 / u32::MAX as f64
+        };
+        for (shape, distance) in &shapes {
+            let recipe = format!(
+                r#"{{"version":1,"layers":[{{"paint":"fill","shape":{shape},"color":[1,1,1,1]}}]}}"#
+            );
+            let compiled = sdf::compile_json(&recipe).map_err(|e| e.to_string())?;
+            for _ in 0..4000 {
+                let p = (next() * 180.0, next() * 140.0);
+                let d = distance(p);
+                let expected = fill_coverage(d, px);
+                let got = sdf::shade(&compiled, [p.0 as f32, p.1 as f32], px as f32)[3] as f64;
+                worst = worst.max((got - expected).abs());
+                samples += 1;
+            }
+        }
+        ensure!(worst < 1e-3, "worst coverage error {worst}");
+        Ok(json!({"samples": samples, "worst_abs_coverage_error": worst, "tolerance": 1e-3}))
+    }
+
+    fn at04_gpu_vs_reference(driver: &mut Driver) -> Outcome {
+        let mut sets = Vec::new();
+        for (index, (name, _)) in SDF_PARAMETER_SETS.iter().enumerate() {
+            let reference = reference_path(name);
+            ensure!(
+                reference.exists(),
+                "missing committed reference {} (run PLATINUM_GPU_WRITE_REFS=1 first)",
+                reference.display()
+            );
+            let fixture = sdf_fixture(index);
+            let (report, reference_image, render) =
+                diff_story(driver, "gpu/sdf-material", &fixture, &reference, SDF_TOLERANCE)?;
+            let collage_record = save_collage(
+                &format!("gpu/sdf-material@{name}"),
+                &collage(&reference_image, &render, &report.heatmap),
+            );
+            // Orientation: the same frame flipped vertically must not match.
+            let flipped = image::imageops::flip_vertical(&reference_image);
+            let flipped_report = diff(&flipped, &render, SDF_TOLERANCE);
+            ensure!(
+                report.over_tolerance == 0,
+                "{name}: {} pixels beyond {SDF_TOLERANCE}/255 (max {})",
+                report.over_tolerance,
+                report.max
+            );
+            ensure!(
+                flipped_report.over_tolerance > 1000,
+                "{name}: the vertically flipped reference also matches"
+            );
+            sets.push(json!({
+                "set": name,
+                "reference_sha256": sha256_hex(&std::fs::read(&reference).unwrap()),
+                "max_channel_error": report.max,
+                "mean_channel_error": report.mean,
+                "histogram_0_to_8plus": report.histogram,
+                "flipped_pixels_over_tolerance": flipped_report.over_tolerance,
+                "collage": collage_record,
+            }));
+        }
+        Ok(json!({"tolerance": SDF_TOLERANCE, "sets": sets}))
+    }
+
+    fn at04_live_edit(driver: &mut Driver) -> Outcome {
+        let fixture = sdf_fixture(0);
+        let (handle, view) = driver.open_story("gpu/sdf-material", &fixture);
+        let story = view.downcast::<SdfStory>().map_err(|_| "not an SdfStory")?;
+        let material = driver.cx.update(|cx| story.read(cx).material().clone());
+        let first = driver.shot(handle);
+        let before = material.stats();
+        let device_before = material.bindings();
+
+        // The Lab's own control performs the edit.
+        driver.with_window(handle, |window, cx| window.click("gpu-sdf-next", cx));
+        let second = driver.shot(handle);
+        let after = material.stats();
+        let device_after = material.bindings();
+
+        let render = crop(&second, specimen_bounds(&fixture), fixture.scale);
+        let reference = image::open(reference_path(SDF_PARAMETER_SETS[1].0))
+            .map_err(|e| e.to_string())?
+            .to_rgba8();
+        let report = diff(&reference, &render, SDF_TOLERANCE);
+        let changed = differing_pixels(&first, &second);
+        driver.close(handle);
+        ensure!(after.buffer_uploads == before.buffer_uploads + 1, "uploads {before:?} -> {after:?}");
+        ensure!(after.pipeline_builds == before.pipeline_builds, "pipeline rebuilt: {before:?} -> {after:?}");
+        ensure!(
+            after.texture_allocations == before.texture_allocations,
+            "target reallocated: {before:?} -> {after:?}"
+        );
+        ensure!(
+            device_before.iter().map(|b| b.texture).collect::<Vec<_>>()
+                == device_after.iter().map(|b| b.texture).collect::<Vec<_>>(),
+            "the target texture changed"
+        );
+        ensure!(changed > 0, "the edit changed no pixels");
+        ensure!(report.over_tolerance == 0, "edited frame vs reference: max {}", report.max);
+        Ok(json!({
+            "before": before, "after": after,
+            "changed_pixels": changed,
+            "edited_vs_reference_max_error": report.max,
+        }))
+    }
+
+    // ------------------------------------------------------------ GPU-AT-01
+
+    fn at01_same_device_no_readback(driver: &mut Driver) -> Outcome {
+        let fixture = sdf_fixture(0);
+        let (handle, view) = driver.open_story("gpu/sdf-material", &fixture);
+        let story = view.downcast::<SdfStory>().map_err(|_| "not an SdfStory")?;
+        let material = driver.cx.update(|cx| story.read(cx).material().clone());
+        let renderer_before = gpui_apple::custom_pass::stats();
+        let image = driver.shot(handle);
+        let renderer_mid = gpui_apple::custom_pass::stats();
+        let _ = driver.shot(handle);
+        let _ = driver.shot(handle);
+        let renderer_after = gpui_apple::custom_pass::stats();
+        let bindings = material.bindings();
+        let identities = gpui_apple::custom_pass::renderer_identities();
+        let background = driver.theme_color(|theme| theme.background);
+        driver.close(handle);
+
+        ensure!(!bindings.is_empty(), "the material holds no target");
+        for binding in &bindings {
+            let identity = identities
+                .iter()
+                .find(|i| i.renderer_id == binding.renderer_id)
+                .ok_or("binding for an unknown renderer")?;
+            ensure!(
+                identity.device == binding.device,
+                "texture on device {:#x}, renderer on {:#x}",
+                binding.device,
+                identity.device
+            );
+        }
+        let first = renderer_mid.since(&renderer_before);
+        let rest = renderer_after.since(&renderer_mid);
+        // One readback per capture and none from the pass itself.
+        ensure!(first.readbacks == 1, "first frame readbacks {}", first.readbacks);
+        ensure!(rest.readbacks == 2, "two more captures made {} readbacks", rest.readbacks);
+        ensure!(first.custom_command_buffers == 1, "first frame command buffers {}", first.custom_command_buffers);
+        // Unchanged frames reuse the texture: no further pass command buffers.
+        ensure!(rest.custom_command_buffers == 0, "unchanged frames encoded {} buffers", rest.custom_command_buffers);
+        ensure!(rest.custom_surfaces_composited == 2, "composited {}", rest.custom_surfaces_composited);
+        // The window background around the specimen is the theme's own color.
+        let corner = image.get_pixel(2, 2);
+        ensure!(
+            corner.0[..3].iter().zip(background).all(|(a, b)| a.abs_diff(b) <= 1),
+            "background {:?} vs theme {:?}",
+            corner,
+            background
+        );
+        Ok(json!({
+            "bindings": bindings,
+            "first_frame": format!("{first:?}"),
+            "unchanged_frames": format!("{rest:?}"),
+            "external_frame_path": "not compared: no CVPixelBuffer producer runs in this suite",
+        }))
+    }
+
+    // ------------------------------------------------------------ GPU-AT-02
+
+    fn at02_particles_motion_and_controls(driver: &mut Driver) -> Outcome {
+        let story = stories::registry().get("gpu/particles").unwrap().clone();
+        let at = |t: f64| story.fixture.at_time(Some(t));
+        let mut frames = Vec::new();
+        let mut counters = Vec::new();
+        for step in 0..4 {
+            let fixture = at(1.0 + 0.4 * step as f64);
+            let (handle, view) = driver.open_story("gpu/particles", &fixture);
+            let field = driver.cx.update(|cx| {
+                view.downcast::<ParticlesStory>().unwrap().read(cx).field().clone()
+            });
+            let frame = driver.shot(handle);
+            counters.push(field.stats());
+            frames.push(crop(&frame, specimen_bounds(&fixture), fixture.scale));
+            driver.close(handle);
+        }
+        let motion: Vec<usize> = frames
+            .windows(2)
+            .map(|pair| differing_pixels(&pair[0], &pair[1]))
+            .collect();
+        ensure!(motion.iter().all(|&d| d > 500), "frames 400 ms apart barely differ: {motion:?}");
+
+        // The same time renders the same frame (deterministic fixture).
+        let fixture = at(1.0);
+        let (handle, view) = driver.open_story("gpu/particles", &fixture);
+        let again = crop(&driver.shot(handle), specimen_bounds(&fixture), fixture.scale);
+        ensure!(differing_pixels(&frames[0], &again) == 0, "same fixture, different frame");
+
+        // Controls work beside the specimen.
+        let entity = view.downcast::<ParticlesStory>().map_err(|_| "not a ParticlesStory")?;
+        driver.with_window(handle, |window, cx| window.click("gpu-particles-toggle", cx));
+        let paused = driver.cx.update(|cx| entity.read(cx).field().is_suspended());
+        driver.with_window(handle, |window, cx| window.click("gpu-particles-counters", cx));
+        let label = driver.with_window(handle, |window, cx| {
+            window.render_frame(cx);
+            window
+                .find("gpu-particles-toggle")
+                .label()
+                .map(str::to_string)
+        });
+        let field = driver.cx.update(|cx| entity.read(cx).field().clone());
+        let stats = field.stats();
+        driver.close(handle);
+        ensure!(paused, "Pause did not suspend the field");
+        ensure!(
+            label.as_deref() == Some("Resume particle animation"),
+            "toggle label after pause: {label:?}"
+        );
+
+        let strip = {
+            let mut strip = frames[0].clone();
+            for frame in &frames[1..] {
+                strip = collage_pair(&strip, frame);
+            }
+            strip
+        };
+        let heat = diff(&frames[0], &frames[1], 0).heatmap;
+        let record = save_collage("gpu/particles", &collage(&frames[0], &frames[1], &heat));
+        let sequence = save_collage("gpu/particles-sequence", &strip);
+        Ok(json!({
+            "differing_pixels_between_400ms_frames": motion,
+            "counters_per_frame": counters,
+            "after_controls": stats,
+            "collage": record,
+            "sequence": sequence,
+        }))
+    }
+
+    fn collage_pair(a: &RgbaImage, b: &RgbaImage) -> RgbaImage {
+        let mut out = RgbaImage::from_pixel(
+            a.width() + 8 + b.width(),
+            a.height().max(b.height()),
+            Rgba([128, 128, 128, 255]),
+        );
+        image::imageops::replace(&mut out, a, 0, 0);
+        image::imageops::replace(&mut out, b, (a.width() + 8) as i64, 0);
+        out
+    }
+
+    fn at02_bounds_clipping_zorder(driver: &mut Driver) -> Outcome {
+        // Particles: nothing outside the specimen; no dark fringes inside.
+        let story = stories::registry().get("gpu/particles").unwrap().clone();
+        let fixture = story.fixture.at_time(Some(2.0));
+        let (handle, _) = driver.open_story("gpu/particles", &fixture);
+        let frame = driver.shot(handle);
+        let background = driver.theme_color(|theme| theme.background);
+        let palette = driver.cx.update(|cx| {
+            let theme = cx.theme();
+            [theme.chart_1, theme.chart_2, theme.chart_3].map(rgb8)
+        });
+        driver.close(handle);
+        let bounds = specimen_bounds(&fixture);
+        let scale = fixture.scale;
+        let (x0, y0) = (
+            (f32::from(bounds.origin.x) * scale) as i64,
+            (f32::from(bounds.origin.y) * scale) as i64,
+        );
+        let (x1, y1) = (
+            x0 + (f32::from(bounds.size.width) * scale) as i64,
+            y0 + (f32::from(bounds.size.height) * scale) as i64,
+        );
+        let mut outside_mismatch = 0;
+        let mut ring = 0;
+        for y in (y0 - 6)..(y1 + 6) {
+            for x in (x0 - 6)..(x1 + 6) {
+                let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+                if inside || x < 0 || y < 0 {
+                    continue;
+                }
+                ring += 1;
+                let p = frame.get_pixel(x as u32, y as u32);
+                if p.0[..3] != background {
+                    outside_mismatch += 1;
+                }
+            }
+        }
+        ensure!(outside_mismatch == 0, "{outside_mismatch} of {ring} pixels around the specimen are not background");
+        let floor = palette
+            .iter()
+            .chain(std::iter::once(&background))
+            .map(|c| contrast::relative_luminance(c.map(|v| v as f32 / 255.0)))
+            .fold(f32::INFINITY, f32::min);
+        let specimen = crop(&frame, bounds, scale);
+        let darkest = specimen.pixels().map(luminance8).fold(f32::INFINITY, f32::min);
+        let painted = specimen.pixels().filter(|p| p.0[..3] != background).count();
+        ensure!(painted > 1000, "only {painted} particle pixels");
+        ensure!(
+            darkest >= floor - 0.01,
+            "a pixel darker ({darkest}) than every color it could mix ({floor}): premultiplied edge error"
+        );
+
+        // Skin: the control laid over the skin draws on top, and works.
+        let skin_fixture = stories::registry().get("gpu/shader-skin").unwrap().fixture;
+        let (handle, view) = driver.open_story("gpu/shader-skin", &skin_fixture);
+        let frame = driver.shot(handle);
+        let button = driver.with_window(handle, |window, _| window.find("gpu-skin-action").bounds());
+        driver.with_window(handle, |window, cx| window.click("gpu-skin-action", cx));
+        let skin_story = view.downcast::<SkinStory>().map_err(|_| "not a SkinStory")?;
+        let presses = driver.cx.update(|cx| skin_story.read(cx).presses());
+        let primary = driver.theme_color(|theme| theme.primary);
+        let frame_again = driver.shot(handle);
+        let skin = driver.cx.update(|cx| skin_story.read(cx).skin().clone());
+        let skin_stats = skin.stats();
+        driver.close(handle);
+        let center = frame.get_pixel(
+            ((f32::from(button.origin.x) + 6.0) * 2.0) as u32,
+            ((f32::from(button.center().y)) * 2.0) as u32,
+        );
+        ensure!(presses == 1, "the button over the skin took {presses} presses");
+        ensure!(
+            center.0[..3].iter().zip(primary).all(|(a, b)| a.abs_diff(b) <= 2),
+            "button fill {center:?} vs theme primary {primary:?}: the skin is drawn over the control"
+        );
+        // A static skin encodes once and is reused afterwards.
+        ensure!(skin_stats.encodes == 1, "static skin encoded {} times", skin_stats.encodes);
+        // The press changed only the caption beside the specimen; the skin
+        // itself is identical frame to frame.
+        let static_diff = differing_pixels(
+            &crop(&frame, specimen_bounds(&skin_fixture), 2.0),
+            &crop(&frame_again, specimen_bounds(&skin_fixture), 2.0),
+        );
+        ensure!(static_diff == 0, "the static skin changed between frames ({static_diff} pixels)");
+        Ok(json!({
+            "pixels_checked_around_specimen": ring,
+            "darkest_specimen_luminance": darkest,
+            "luminance_floor": floor,
+            "particle_pixels": painted,
+            "skin_stats": skin_stats,
+            "button_center_rgb": center.0,
+        }))
+    }
+
+    fn at02_resize_and_scale(driver: &mut Driver) -> Outcome {
+        let story = stories::registry().get("gpu/particles").unwrap().clone();
+        let fixture = story.fixture.at_time(Some(1.5));
+        let (handle, view) = driver.open_story("gpu/particles", &fixture);
+        let field = driver.cx.update(|cx| {
+            view.downcast::<ParticlesStory>().unwrap().read(cx).field().clone()
+        });
+        let _ = driver.shot(handle);
+        let at_start = field.bindings();
+        driver.resize(handle, 900.0, 420.0);
+        let resized = driver.shot(handle);
+        let after_resize = field.bindings();
+        driver
+            .cx
+            .simulate_window_scale_factor_change(handle, 1.0);
+        let rescaled = driver.shot(handle);
+        let after_scale = field.bindings();
+        driver.close(handle);
+        let expect = |width: f32, height: f32, scale: f32| {
+            let b = specimen_bounds(&fixture.with_size(width, height));
+            (
+                (f32::from(b.size.width) * scale).round() as u64,
+                (f32::from(b.size.height) * scale).round() as u64,
+            )
+        };
+        let dims = |bindings: &[gpu::TargetBinding]| {
+            bindings.first().map(|b| (b.width as u64, b.height as u64))
+        };
+        ensure!(dims(&at_start) == Some(expect(fixture.width, fixture.height, 2.0)), "start {at_start:?}");
+        ensure!(dims(&after_resize) == Some(expect(900.0, 420.0, 2.0)), "after resize {after_resize:?}");
+        ensure!(dims(&after_scale) == Some(expect(900.0, 420.0, 1.0)), "after scale {after_scale:?}");
+        ensure!(resized.dimensions() == (1800, 840), "frame {:?}", resized.dimensions());
+        ensure!(rescaled.dimensions() == (900, 420), "frame {:?}", rescaled.dimensions());
+        Ok(json!({
+            "start": at_start, "after_resize": after_resize, "after_scale": after_scale,
+            "stats": field.stats(),
+        }))
+    }
+
+    // ------------------------------------------------------------ GPU-AT-03
+
+    struct MaterialView {
+        material: SdfMaterial,
+    }
+
+    impl Render for MaterialView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(stories::GUTTER))
+                        .top(px(stories::GUTTER))
+                        .w(px(SPECIMEN_SIZE.0))
+                        .h(px(SPECIMEN_SIZE.1))
+                        .child(gpu::sdf_specimen(self.material.clone())),
+                )
+        }
+    }
+
+    fn at03_two_windows(driver: &mut Driver) -> Outcome {
+        let fixture = sdf_fixture(2);
+        let shared = SdfMaterial::new(sdf::compile_json(SDF_PARAMETER_SETS[2].1).unwrap());
+        let reference = image::open(reference_path(SDF_PARAMETER_SETS[2].0))
+            .map_err(|e| e.to_string())?
+            .to_rgba8();
+        let open = |driver: &mut Driver, material: SdfMaterial| {
+            driver.open(&fixture, move |fixture, window, cx| {
+                platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
+                cx.new(|_| MaterialView { material }).into()
+            })
+        };
+        let check = |frame: &RgbaImage| {
+            diff(&reference, &crop(frame, specimen_bounds(&fixture), 2.0), SDF_TOLERANCE)
+        };
+        let (a, _) = open(driver, shared.clone());
+        let (b, _) = open(driver, shared.clone());
+        let frame_a = driver.shot(a);
+        let frame_b = driver.shot(b);
+        let both = shared.bindings();
+        let resident_both = shared.stats().resident_texture_bytes;
+        ensure!(both.len() == 2, "bindings for two windows: {both:?}");
+        ensure!(both[0].renderer_id != both[1].renderer_id, "one renderer for two windows");
+        ensure!(both[0].texture != both[1].texture, "two windows share a texture");
+        let (ra, rb) = (check(&frame_a), check(&frame_b));
+        ensure!(ra.over_tolerance == 0 && rb.over_tolerance == 0, "window frames off reference: {} / {}", ra.max, rb.max);
+
+        // Resize one window; the other keeps its target untouched.
+        driver.resize(a, 720.0, 300.0);
+        let frame_a2 = driver.shot(a);
+        let frame_b2 = driver.shot(b);
+        let after_resize = shared.bindings();
+        let b_id = both.iter().map(|x| x.renderer_id).max().unwrap_or_default();
+        let b_kept = after_resize.iter().find(|x| x.renderer_id == b_id).copied();
+        ensure!(
+            b_kept == both.iter().find(|x| x.renderer_id == b_id).copied(),
+            "resizing window A changed window B's target: {both:?} -> {after_resize:?}"
+        );
+        ensure!(check(&frame_a2).over_tolerance == 0, "resized window off reference");
+        ensure!(check(&frame_b2).over_tolerance == 0, "other window off reference after resize");
+
+        // Close A: its target is released at the next encode; B still draws.
+        driver.close(a);
+        let frame_b3 = driver.shot(b);
+        let after_close = shared.bindings();
+        let resident_after_close = shared.stats().resident_texture_bytes;
+        ensure!(after_close.len() == 1, "after close: {after_close:?}");
+        ensure!(resident_after_close * 2 == resident_both, "resident {resident_both} -> {resident_after_close}");
+        ensure!(check(&frame_b3).over_tolerance == 0, "surviving window off reference");
+
+        // Reopen: a fresh renderer and target, correct first frame.
+        let (c, _) = open(driver, shared.clone());
+        let frame_c = driver.shot(c);
+        let reopened = shared.bindings();
+        driver.close(c);
+        driver.close(b);
+        ensure!(reopened.len() == 2, "after reopen: {reopened:?}");
+        ensure!(check(&frame_c).over_tolerance == 0, "reopened window's first frame off reference");
+        Ok(json!({
+            "two_windows": both,
+            "after_resize": after_resize,
+            "after_close": after_close,
+            "resident_bytes": [resident_both, resident_after_close],
+            "reopened": reopened,
+            "release_rule": "a closed renderer's target is dropped at the next encode; Metal command buffers retain the textures they reference until they complete",
+        }))
+    }
+
+    fn at03_ladybird(_: &mut Driver) -> Outcome {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+        let present = manifest.to_lowercase().contains("ladybird") || lock.to_lowercase().contains("ladybird");
+        if present {
+            return Err("a Ladybird crate is present: run its frame lease tests".into());
+        }
+        Ok(json!({"blocked": "blocked: Pass 5 Ladybird branch absent on this head"}))
+    }
+
+    // ------------------------------------------------------------ GPU-AT-05
+
+    fn grid_fixture(time: f64) -> Fixture {
+        stories::registry()
+            .get("gpu/glass-grid")
+            .unwrap()
+            .fixture
+            .at_time(Some(time))
+    }
+
+    fn open_grid(
+        driver: &mut Driver,
+        fixture: &Fixture,
+        slots: [Slot; 3],
+        overlay: bool,
+    ) -> RgbaImage {
+        let (handle, _) = driver.open(fixture, move |fixture, window, cx| {
+            GlassGrid::view(fixture, (slots, overlay), window, cx)
+        });
+        let frame = driver.shot(handle);
+        driver.close(handle);
+        frame
+    }
+
+    /// Positions (in device pixels) of the dark grid-line centers along row
+    /// `y` between `x0` and `x1`.
+    fn line_centers(frame: &RgbaImage, y: u32, x0: u32, x1: u32) -> Vec<f32> {
+        let lum: Vec<f32> = (x0..x1).map(|x| luminance8(frame.get_pixel(x, y))).collect();
+        let (lo, hi) = lum.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let threshold = (lo + hi) / 2.0;
+        let mut centers = Vec::new();
+        let mut run: Option<(usize, f32, f32)> = None; // start, weighted sum, weight
+        for (i, &v) in lum.iter().enumerate() {
+            if v < threshold {
+                let w = threshold - v;
+                let entry = run.get_or_insert((i, 0.0, 0.0));
+                entry.1 += w * i as f32;
+                entry.2 += w;
+            } else if let Some((_, sum, weight)) = run.take() {
+                centers.push(x0 as f32 + sum / weight);
+            }
+        }
+        if let Some((_, sum, weight)) = run {
+            centers.push(x0 as f32 + sum / weight);
+        }
+        centers
+    }
+
+    fn at05_glass_grid(driver: &mut Driver) -> Outcome {
+        let fixture = grid_fixture(1.0);
+        let scale = fixture.scale;
+        let specimen = specimen_bounds(&fixture);
+        let panel = offset(GlassGrid::slot_bounds(0), specimen);
+        // Blur off so displacement is measurable line by line.
+        let sharp = GlassMaterial::RefractiveGlass {
+            blur: 0.0,
+            refraction: 18.0,
+            bezel: 22.0,
+            edge_light: 0.0,
+        };
+        let glass_frame = open_grid(driver, &fixture, [Slot::Material(sharp), Slot::Empty, Slot::Empty], false);
+        let control_frame = open_grid(driver, &fixture, [Slot::TintOnly(sharp), Slot::Empty, Slot::Empty], false);
+        let captures = gpui_apple::custom_pass::stats();
+
+        // 1. Outside the material the two frames are identical.
+        let (px0, py0) = ((f32::from(panel.origin.x) * scale) as u32, (f32::from(panel.origin.y) * scale) as u32);
+        let (px1, py1) = (
+            px0 + (f32::from(panel.size.width) * scale) as u32,
+            py0 + (f32::from(panel.size.height) * scale) as u32,
+        );
+        let spec = crop(&glass_frame, specimen, scale);
+        let spec_control = crop(&control_frame, specimen, scale);
+        let (sx, sy) = ((f32::from(specimen.origin.x) * scale) as u32, (f32::from(specimen.origin.y) * scale) as u32);
+        let mut outside_diff = 0;
+        for (x, y, p) in spec.enumerate_pixels() {
+            let (gx, gy) = (x + sx, y + sy);
+            let inside = gx >= px0 && gx < px1 && gy >= py0 && gy < py1;
+            if !inside && p.0[..3] != spec_control.get_pixel(x, y).0[..3] {
+                outside_diff += 1;
+            }
+        }
+        ensure!(outside_diff == 0, "{outside_diff} pixels outside the material differ from the control");
+
+        // 2. Along a row below the panel text: lines inside the bezel move,
+        //    lines in the center stay.
+        let row = py0 + (140.0 * scale) as u32;
+        let bezel = (22.0 * scale) as u32;
+        // Start inside the panel's 1-point border.
+        let glass_lines = line_centers(&glass_frame, row, px0 + 4, px1 - 4);
+        let control_lines = line_centers(&control_frame, row, px0 + 4, px1 - 4);
+        let displacement = |x: f32| {
+            glass_lines
+                .iter()
+                .map(|g| g - x)
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or(f32::NAN)
+        };
+        let mut rim = Vec::new();
+        let mut center = Vec::new();
+        for &x in &control_lines {
+            let from_edge = (x - px0 as f32).min(px1 as f32 - x);
+            let d = displacement(x);
+            if from_edge < bezel as f32 {
+                rim.push((x, d));
+            } else if from_edge > bezel as f32 + 8.0 {
+                center.push((x, d));
+            }
+        }
+        let rim_max = rim.iter().map(|(_, d)| d.abs()).fold(0.0f32, f32::max);
+        let center_max = center.iter().map(|(_, d)| d.abs()).fold(0.0f32, f32::max);
+        ensure!(!center.is_empty() && !rim.is_empty(), "lines found: rim {rim:?} center {center:?}");
+        ensure!(rim_max >= 1.0, "no refraction at the rim: {rim:?}");
+        ensure!(center_max <= 0.75, "center lines displaced: {center:?}");
+
+        // 3. The material samples the current prefix: the grid moving moves
+        //    what shows through.
+        let later = open_grid(driver, &grid_fixture(1.4), [Slot::Material(sharp), Slot::Empty, Slot::Empty], false);
+        let inner = Bounds::new(
+            panel.origin + gpui_kit::point(px(30.0), px(100.0)),
+            size(panel.size.width - px(60.0), px(60.0)),
+        );
+        let moved = differing_pixels(&crop(&glass_frame, inner, scale), &crop(&later, inner, scale));
+        ensure!(moved > 100, "the glass interior did not follow the moving grid ({moved})");
+
+        // 4. No self-feedback: the same frame twice is identical.
+        let repeat = open_grid(driver, &fixture, [Slot::Material(sharp), Slot::Empty, Slot::Empty], false);
+        ensure!(differing_pixels(&glass_frame, &repeat) == 0, "the glass fed back on itself");
+
+        // 5. The overlay painted after the glass is never sampled: with the
+        //    overlay, everything outside the overlay is unchanged.
+        let story_slots = GlassGrid::STORY.0;
+        let without = open_grid(driver, &fixture, story_slots, false);
+        let with = open_grid(driver, &fixture, story_slots, true);
+        let overlay = offset(GlassGrid::overlay_bounds(), specimen);
+        let (ox0, oy0) = ((f32::from(overlay.origin.x) * scale) as u32, (f32::from(overlay.origin.y) * scale) as u32);
+        let (ox1, oy1) = (
+            ox0 + (f32::from(overlay.size.width) * scale) as u32,
+            oy0 + (f32::from(overlay.size.height) * scale) as u32,
+        );
+        let mut overlay_leak = 0;
+        for (x, y, p) in with.enumerate_pixels() {
+            let in_overlay = x + 1 >= ox0 && x <= ox1 && y + 1 >= oy0 && y <= oy1;
+            if !in_overlay && p.0[..3] != without.get_pixel(x, y).0[..3] {
+                overlay_leak += 1;
+            }
+        }
+        ensure!(overlay_leak == 0, "{overlay_leak} pixels outside the overlay changed when it was added");
+
+        // 6. Text on glass is as sharp as text on an opaque fallback: compare
+        //    the strongest horizontal edges in the title.
+        accessibility::set_override(Some(accessibility::DisplaySettings {
+            reduce_transparency: true,
+            ..Default::default()
+        }));
+        let opaque = open_grid(driver, &fixture, story_slots, false);
+        accessibility::set_override(None);
+        let title = Bounds::new(
+            panel.origin + gpui_kit::point(px(16.0), px(16.0)),
+            size(px(120.0), px(20.0)),
+        );
+        let edge = |frame: &RgbaImage| {
+            let t = crop(frame, title, scale);
+            let mut edges: Vec<f32> = Vec::new();
+            for y in 0..t.height() {
+                for x in 1..t.width() {
+                    edges.push((luminance8(t.get_pixel(x, y)) - luminance8(t.get_pixel(x - 1, y))).abs());
+                }
+            }
+            edges.sort_by(|a, b| b.total_cmp(a));
+            edges[..edges.len().min(40)].iter().sum::<f32>() / 40.0
+        };
+        let (glass_edge, opaque_edge) = (edge(&without), edge(&opaque));
+        ensure!(
+            glass_edge >= 0.8 * opaque_edge,
+            "title edges on glass {glass_edge} vs opaque {opaque_edge}"
+        );
+
+        let heat = diff(&spec_control, &spec, 0).heatmap;
+        let record = save_collage("gpu/glass-grid", &collage(&spec_control, &spec, &heat));
+        let story_spec = crop(&with, specimen, scale);
+        let story_record = save_collage(
+            "gpu/glass-grid-story",
+            &collage(&crop(&without, specimen, scale), &story_spec, &diff(&crop(&without, specimen, scale), &story_spec, 0).heatmap),
+        );
+        Ok(json!({
+            "outside_material_differing_pixels": outside_diff,
+            "rim_displacement_device_px": rim,
+            "center_displacement_device_px": center,
+            "rim_max": rim_max,
+            "center_max": center_max,
+            "interior_pixels_changed_by_grid_motion": moved,
+            "overlay_leak_pixels": overlay_leak,
+            "title_edge_strength": {"glass": glass_edge, "opaque": opaque_edge},
+            "renderer_counters_after_captures": format!("{captures:?}"),
+            "collage": record,
+            "story_collage": story_record,
+            "limitation": "native-view (Ladybird) exclusion is enforced by the renderer's BackdropOverNativeView rule but not exercised here: no native view runs headless",
+        }))
+    }
+
+    // ------------------------------------------------------------ GPU-AT-06
+
+    /// Worst-case contrast measured from the composed frame: the panel's text
+    /// pixels against the panel's own composed background.
+    fn measured_contrast(frame: &RgbaImage, panel: Bounds<Pixels>, scale: f32) -> (f32, [u8; 3], [u8; 3]) {
+        // Background: the median of a text-free strip at the panel's bottom.
+        let strip = Bounds::new(
+            panel.origin + gpui_kit::point(px(28.0), panel.size.height - px(36.0)),
+            size(panel.size.width - px(56.0), px(10.0)),
+        );
+        let strip = crop(frame, strip, scale);
+        let mut lums: Vec<(f32, [u8; 3])> = strip
+            .pixels()
+            .map(|p| (luminance8(p), [p[0], p[1], p[2]]))
+            .collect();
+        lums.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The worst background is its extreme toward the text; take both ends.
+        let (bg_low, bg_high) = (lums[lums.len() / 50].1, lums[lums.len() - 1 - lums.len() / 50].1);
+        // Text: the title's pixel farthest from the background.
+        let title = crop(
+            frame,
+            Bounds::new(panel.origin + gpui_kit::point(px(16.0), px(16.0)), size(px(140.0), px(20.0))),
+            scale,
+        );
+        let bg_mid = lums[lums.len() / 2].1.map(|v| v as f32 / 255.0);
+        let text = title
+            .pixels()
+            .max_by(|a, b| {
+                contrast::contrast_ratio(rgb_f(a), bg_mid).total_cmp(&contrast::contrast_ratio(rgb_f(b), bg_mid))
+            })
+            .map(|p| [p[0], p[1], p[2]])
+            .unwrap();
+        let ratio = |bg: [u8; 3]| {
+            contrast::contrast_ratio(text.map(|v| v as f32 / 255.0), bg.map(|v| v as f32 / 255.0))
+        };
+        let worst = ratio(bg_low).min(ratio(bg_high));
+        (worst, text, if ratio(bg_low) < ratio(bg_high) { bg_low } else { bg_high })
+    }
+
+    fn at06_fallbacks(driver: &mut Driver) -> Outcome {
+        let story = stories::registry()
+            .get("gpu/glass-fallback-reduced-transparency")
+            .unwrap()
+            .clone();
+        let panel = |fixture: &Fixture| offset(FallbackStory::panel_bounds(), specimen_bounds(fixture));
+        let mut contrasts = Vec::new();
+
+        // Resolution of every named fallback.
+        let env = GlassEnvironment {
+            settings: Default::default(),
+            user_override: GlassOverride::Auto,
+            renderer: RendererState::Backdrop,
+            scale: 2.0,
+        };
+        let size_ok = size(px(300.0), px(200.0));
+        let cases = [
+            ("reduced-transparency", GlassEnvironment { settings: accessibility::DisplaySettings { reduce_transparency: true, ..Default::default() }, ..env }, size_ok, Fallback::Opaque, FallbackReason::ReducedTransparency),
+            ("unsupported-renderer", GlassEnvironment { renderer: RendererState::Unsupported, ..env }, size_ok, Fallback::FrostedTint, FallbackReason::UnsupportedRenderer),
+            ("device-error", GlassEnvironment { renderer: RendererState::DeviceError, ..env }, size_ok, Fallback::FrostedTint, FallbackReason::DeviceError),
+            ("resource-limit", env, size(px(1100.0), px(200.0)), Fallback::FrostedTint, FallbackReason::ResourceLimit),
+            ("user-override", GlassEnvironment { user_override: GlassOverride::Opaque, ..env }, size_ok, Fallback::Opaque, FallbackReason::UserOverride),
+        ];
+        let mut diagnostics = Vec::new();
+        for (name, environment, panel_size, fallback, reason) in cases {
+            let resolved = glass::resolve(GlassMaterial::REFRACTIVE_GLASS, &environment, panel_size);
+            ensure!(
+                resolved == Resolved::Fallback { fallback, reason },
+                "{name}: resolved {resolved:?}"
+            );
+            diagnostics.push(json!({"case": name, "status": resolved.status(), "diagnostic": resolved.diagnostic(&environment)}));
+        }
+
+        // A real renderer diagnostic latches the device-error fallback.
+        glass::note_diagnostics(&[gpui_apple::custom_pass::RenderDiagnostic {
+            renderer_id: 0,
+            frame_index: 0,
+            kind: gpui_apple::custom_pass::RenderDiagnosticKind::BackdropResourceError,
+        }]);
+        ensure!(glass::renderer_state() == RendererState::DeviceError, "diagnostic did not latch");
+        glass::clear_device_error();
+
+        // The story itself: reduced transparency, real input and focus.
+        for appearance in [stories::Appearance::Light, stories::Appearance::Dark] {
+            for backdrop in [Backdrop::Black, Backdrop::White, Backdrop::Checker] {
+                let fixture = story.fixture.with_appearance(appearance);
+                let (handle, view) = driver.open(&fixture, move |fixture, window, cx| {
+                    FallbackStory::view(fixture, backdrop, window, cx)
+                });
+                let frame = driver.shot(handle);
+                let (ratio, text, background) = measured_contrast(&frame, panel(&fixture), fixture.scale);
+                contrasts.push(json!({"panel": "opaque fallback", "appearance": format!("{appearance:?}"), "backdrop": format!("{backdrop:?}"), "ratio": ratio, "text": text, "background": background}));
+                ensure!(ratio >= contrast::TEXT_CONTRAST, "opaque fallback {appearance:?}/{backdrop:?}: {ratio}");
+                if backdrop == Backdrop::Checker && appearance == stories::Appearance::Light {
+                    // Status in words, the control focusable by keyboard and working.
+                    let status = driver.with_window(handle, |window, _| {
+                        gpui_kit::base::test_support::texts(window)
+                            .iter()
+                            .map(|t| t.text().to_string())
+                            .find(|t| t.starts_with("Fallback:"))
+                    });
+                    ensure!(
+                        status.as_deref() == Some("Fallback: opaque, because reduce transparency is on"),
+                        "status text {status:?}"
+                    );
+                    let story_view = view.clone().downcast::<FallbackStory>().map_err(|_| "not a FallbackStory")?;
+                    let focus = driver.cx.update(|cx| story_view.read(cx).acknowledge_focus().clone());
+                    let (focused, button) = driver.with_window(handle, |window, cx| {
+                        window.press("tab", cx);
+                        (focus.is_focused(window), window.find("gpu-fallback-acknowledge"))
+                    });
+                    ensure!(focused, "Tab did not reach the button: {button:?}");
+                    ensure!(
+                        button.label() == Some("Acknowledge the consent notice"),
+                        "button label {:?}",
+                        button.label()
+                    );
+                    driver.with_window(handle, |window, cx| window.press("enter", cx));
+                    let acknowledged = driver.cx.update(|cx| story_view.read(cx).acknowledged());
+                    ensure!(acknowledged, "Enter on the focused button did nothing");
+                    let unforced = {
+                        let (h, _) = driver.open(&fixture, move |fixture, window, cx| {
+                            FallbackStory::view_unforced(fixture, backdrop, window, cx)
+                        });
+                        let f = driver.shot(h);
+                        driver.close(h);
+                        f
+                    };
+                    let a = crop(&unforced, specimen_bounds(&fixture), 2.0);
+                    let b = crop(&frame, specimen_bounds(&fixture), 2.0);
+                    save_collage(
+                        "gpu/glass-fallback-reduced-transparency",
+                        &collage(&a, &b, &diff(&a, &b, 0).heatmap),
+                    );
+                }
+                driver.close(handle);
+            }
+        }
+
+        // Glass and the frosted fallbacks over the same worst-case backdrops.
+        for (label, renderer) in [
+            ("refractive material", None),
+            ("frosted tint (unsupported renderer)", Some(RendererState::Unsupported)),
+            ("frosted tint (device error)", Some(RendererState::DeviceError)),
+        ] {
+            glass::simulate_renderer(renderer);
+            for appearance in [stories::Appearance::Light, stories::Appearance::Dark] {
+                for backdrop in [Backdrop::Black, Backdrop::White, Backdrop::Checker] {
+                    let fixture = story.fixture.with_appearance(appearance);
+                    let (handle, _) = driver.open(&fixture, move |fixture, window, cx| {
+                        FallbackStory::view_unforced(fixture, backdrop, window, cx)
+                    });
+                    let frame = driver.shot(handle);
+                    let status = driver.with_window(handle, |window, _| {
+                        gpui_kit::base::test_support::texts(window)
+                            .iter()
+                            .map(|t| t.text().to_string())
+                            .find(|t| t.starts_with("Fallback:") || t.starts_with("Material:"))
+                    });
+                    driver.close(handle);
+                    let (ratio, text, background) = measured_contrast(&frame, panel(&fixture), fixture.scale);
+                    contrasts.push(json!({"panel": label, "status": status, "appearance": format!("{appearance:?}"), "backdrop": format!("{backdrop:?}"), "ratio": ratio, "text": text, "background": background}));
+                    ensure!(ratio >= contrast::TEXT_CONTRAST, "{label} {appearance:?}/{backdrop:?}: {ratio} ({status:?})");
+                }
+            }
+            glass::simulate_renderer(None);
+        }
+        Ok(json!({"resolutions": diagnostics, "measured_contrast": contrasts, "target": contrast::TEXT_CONTRAST,
+            "limitation": "the AccessKit tree is not built in headless test windows (no assistive client activates it); semantics were read through gpui-kit's element and text snapshots"}))
+    }
+
+    // ------------------------------------------------------------ GPU-AT-07
+
+    fn at07_governance(driver: &mut Driver) -> Outcome {
+        let mut record = serde_json::Map::new();
+        // Recipes: depth, size, code import, unauthorized sample.
+        let deep = (0..BUDGET.max_recipe_depth + 1).fold(
+            r#"{"kind":"circle","x":0,"y":0,"r":1}"#.to_string(),
+            |inner, _| format!(r#"{{"kind":"union","a":{inner},"b":{{"kind":"circle","x":0,"y":0,"r":1}}}}"#),
+        );
+        let deep = format!(r#"{{"version":1,"layers":[{{"paint":"fill","shape":{deep},"color":[1,1,1,1]}}]}}"#);
+        let huge = format!(r#"{{"version":1,"layers":[],"pad":"{}"}}"#, "x".repeat(BUDGET.max_recipe_bytes + 1));
+        let cases = [
+            ("depth", deep.as_str()),
+            ("bytes", huge.as_str()),
+            ("code-import", r##"{"version":1,"layers":[],"shader":"#include <metal_stdlib>"}"##),
+            ("unauthorized-sample", r#"{"version":1,"layers":[{"paint":"pattern","source":"window","cell":4,"shape":{"kind":"circle","x":1,"y":1,"r":1},"color":[1,1,1,1]}]}"#),
+            ("binary", r#"{"version":1,"layers":[],"library":"default.metallib"}"#),
+        ];
+        let material = SdfMaterial::new(sdf::compile_json(SDF_PARAMETER_SETS[0].1).unwrap());
+        let before = material.stats();
+        for (name, document) in cases {
+            let started = Instant::now();
+            let rejection = material.edit_json(document).err().ok_or(format!("{name} accepted"))?;
+            let elapsed = started.elapsed();
+            let ok = match name {
+                "depth" => matches!(rejection, Rejection::RecipeDepth { .. }),
+                "bytes" => matches!(rejection, Rejection::RecipeBytes { .. }),
+                "code-import" | "binary" => matches!(rejection, Rejection::CodeImport { .. }),
+                _ => matches!(rejection, Rejection::UnauthorizedSample { .. }),
+            };
+            ensure!(ok, "{name}: {rejection}");
+            record.insert(name.into(), json!({"rejection": rejection.to_string(), "micros": elapsed.as_micros() as u64}));
+        }
+        let after = material.stats();
+        ensure!(after == before, "rejections touched GPU state: {before:?} -> {after:?}");
+
+        // Particles: an excessive count is refused before any allocation.
+        let refused = ParticleField::new(ParticleConfig { count: BUDGET.max_particles + 1, ..Default::default() });
+        ensure!(matches!(refused, Err(Rejection::ParticleCount { .. })), "oversized field accepted");
+
+        // Stale compilation results never replace a newer candidate.
+        let older = material.begin_edit();
+        let newer = material.begin_edit();
+        let compiled = |set: usize| sdf::compile_json(SDF_PARAMETER_SETS[set].1).unwrap();
+        material.install(newer, compiled(1)).map_err(|e| format!("newest refused: {e:?}"))?;
+        let stale = material.install(older, compiled(2));
+        ensure!(stale.is_err(), "a stale result installed");
+        ensure!(material.installed().map(|(t, _)| t) == Some(newer), "installed generation changed");
+
+        // Oversized surfaces are refused by the renderer before encode.
+        let fixture = sdf_fixture(0).with_size(2400.0, 300.0);
+        let renderer_before = gpui_apple::custom_pass::stats();
+        let oversized = SdfMaterial::new(compiled(0));
+        let big = oversized.clone();
+        let (handle, _) = driver.open(&fixture, move |fixture, window, cx| {
+            platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
+            cx.new(|_| WideView { material: big }).into()
+        });
+        let _ = driver.shot(handle);
+        driver.close(handle);
+        let renderer_after = gpui_apple::custom_pass::stats().since(&renderer_before);
+        let diagnostics = gpui_apple::custom_pass::take_diagnostics();
+        ensure!(oversized.stats().encode_calls == 0, "an oversized surface reached encode");
+        ensure!(renderer_after.custom_rejected >= 1, "no rejection counted");
+        ensure!(
+            diagnostics.iter().any(|d| matches!(d.kind, gpui_apple::custom_pass::RenderDiagnosticKind::OversizedSurface { .. })),
+            "no oversize diagnostic: {diagnostics:?}"
+        );
+
+        // Simulation work per frame is bounded: a 100 s jump runs at most
+        // the step budget and counts the skip.
+        let field = ParticleField::new(ParticleConfig::default()).unwrap();
+        let story = stories::registry().get("gpu/particles").unwrap().clone();
+        let f1 = field.clone();
+        let (handle, _) = driver.open(&story.fixture, move |fixture, window, cx| {
+            platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
+            cx.new(|_| FieldView { field: f1, clock: ParticleClock::Fixed(1.0) }).into()
+        });
+        let _ = driver.shot(handle);
+        let first = field.stats();
+        // Jump: show the same field at t = 101 s in a new window.
+        driver.close(handle);
+        let f3 = field.clone();
+        let (handle, _) = driver.open(&story.fixture, move |fixture, window, cx| {
+            platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
+            cx.new(|_| FieldView { field: f3, clock: ParticleClock::Fixed(101.0) }).into()
+        });
+        let _ = driver.shot(handle);
+        let jumped = field.stats();
+        // Unchanged time: nothing is encoded (no idle work).
+        let _ = driver.shot(handle);
+        let _ = driver.shot(handle);
+        let idle = field.stats();
+        driver.close(handle);
+        ensure!(jumped.rejections == first.rejections + 1, "step budget not enforced: {first:?} -> {jumped:?}");
+        ensure!(idle.encodes == jumped.encodes, "idle frames encoded: {jumped:?} -> {idle:?}");
+
+        // Suspension and inactivity pause the live clock.
+        let live = ParticleField::new(ParticleConfig::default()).unwrap();
+        ensure!(live.update_activity(true, false), "an active window should run");
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = live.live_time();
+        ensure!(!live.update_activity(false, false), "an inactive window kept running");
+        std::thread::sleep(Duration::from_millis(30));
+        let t1 = live.live_time();
+        live.set_suspended(true);
+        ensure!(!live.update_activity(true, false), "a suspended field kept running");
+        ensure!(!live.update_activity(true, true), "reduced motion kept running");
+        std::thread::sleep(Duration::from_millis(30));
+        let t2 = live.live_time();
+        ensure!(t0 > 0.0 && (t1 - t0).abs() < 0.005 && (t2 - t1).abs() < 0.005, "paused clock moved: {t0} {t1} {t2}");
+
+        record.insert("stats_unchanged_by_rejections".into(), json!(after));
+        record.insert("oversized_surface".into(), json!({"renderer": format!("{renderer_after:?}"), "diagnostics": format!("{diagnostics:?}")}));
+        record.insert("step_budget".into(), json!({"first": first, "after_jump": jumped, "idle": idle}));
+        record.insert("paused_clock".into(), json!([t0, t1, t2]));
+        Ok(Value::Object(record))
+    }
+
+    struct WideView {
+        material: SdfMaterial,
+    }
+
+    impl Render for WideView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(gpu::sdf_specimen(self.material.clone()))
+        }
+    }
+
+    struct FieldView {
+        field: ParticleField,
+        clock: ParticleClock,
+    }
+
+    impl Render for FieldView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(gpu::particle_specimen(self.field.clone(), self.clock))
+        }
+    }
+
+    // ---------------------------------------------------------------- stories
+
+    fn stories_manifest(driver: &mut Driver) -> Outcome {
+        let manifest = list_stories();
+        let ids: Vec<&str> = manifest.iter().map(|s| s.id.as_str()).collect();
+        ensure!(ids == stories::GPU_STORY_IDS, "registry ids {ids:?}");
+        let path = evidence_dir().join("stories.json");
+        let rendered = serde_json::to_string_pretty(&json!({"stories": manifest})).unwrap() + "\n";
+        if write_evidence() {
+            write_file(&path, rendered.as_bytes());
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_default();
+        ensure!(committed == rendered, "evidence/stories.json is stale (rerun with PLATINUM_GPU_EVIDENCE=1)");
+        // Every story renders at its fixture; static ones twice identically.
+        let mut sizes = Vec::new();
+        for record in &manifest {
+            let first = screenshot_story(driver, &record.id, None, record.fixture.scale);
+            if record.oracle == stories::OracleClass::Static {
+                let second = screenshot_story(driver, &record.id, None, record.fixture.scale);
+                ensure!(differing_pixels(&first, &second) == 0, "{} is not static", record.id);
+            }
+            sizes.push(json!({"id": record.id, "size": first.dimensions()}));
+        }
+        Ok(json!({"stories": sizes, "manifest_sha256": sha256_hex(rendered.as_bytes())}))
+    }
+}
