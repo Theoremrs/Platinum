@@ -7,8 +7,14 @@
 //! losslessly, enforcing sandbox budgets and capability gates, and exposing
 //! the anchored Rune companion bridge contract.
 
+pub mod bridge_ipc;
 pub mod runtime;
 pub mod session;
+
+pub use bridge_ipc::{
+    RUNE_BRIDGE_PROTOCOL_VERSION, RuneBridgeClient, RuneBridgeRequest, RuneBridgeResponse,
+    WireRuneAttachment,
+};
 
 pub use runtime::{
     AuthoredOperationRequest, CallbackEnvelope, FormRuntimeError, HostCommand,

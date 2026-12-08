@@ -384,7 +384,7 @@ impl TheoParticipantSession {
             active_form_id: self.active_form_id.clone(),
             bound_resources: self.bound_resources.clone(),
             native_rune_window_connected: false,
-            status_note: "Shared session contract ready; mounted inside GPUI TheoCompanionPanel (standalone Rune winit/wgpu window awaits local rune crate cache)".into(),
+            status_note: "Shared session contract ready; connects to standalone apps/theo-rune over platinum.theo-rune-bridge/1 Unix IPC".into(),
         }
     }
 }
