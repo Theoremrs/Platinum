@@ -6839,4 +6839,458 @@ mod design_lab_acceptance {
         });
         server.shutdown();
     }
+
+    fn calm_with_accent(hex: &str) -> platinum_core::design::dl::Recipe {
+        let mut recipe = platinum_core::design::dl::Recipe::calm();
+        recipe
+            .graph
+            .get_mut("palette")
+            .expect("calm has a palette node")
+            .params
+            .insert(
+                "accent".into(),
+                platinum_core::design::dl::graph::ParamValue::text(hex),
+            );
+        recipe
+    }
+
+    /// Make an atomic replace of `path` fail: a non-empty directory sits where the file goes.
+    /// Returns where the original file was set aside, if there was one.
+    fn block_file(path: &Path) -> Option<std::path::PathBuf> {
+        let saved = path.exists().then(|| {
+            let saved = path.with_extension("json.saved");
+            std::fs::rename(path, &saved).expect("set the file aside");
+            saved
+        });
+        std::fs::create_dir(path).expect("block the path");
+        std::fs::write(path.join("occupied"), b"x").expect("occupy the block");
+        saved
+    }
+
+    fn unblock_file(path: &Path, saved: Option<std::path::PathBuf>) {
+        std::fs::remove_dir_all(path).expect("unblock");
+        if let Some(saved) = saved {
+            std::fs::rename(saved, path).expect("put the file back");
+        }
+    }
+
+    fn notice(lab: &Entity<DesignLabView>, cx: &App) -> String {
+        lab.read(cx).notice_text().unwrap_or_default()
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_14_failures_keep_last_good_and_recovery_stays_reachable(cx: &mut TestAppContext) {
+        use platinum_core::design_editor::text_param;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let config = tmp.path().join("appearance.json");
+        let library = tmp
+            .path()
+            .join(platinum_core::appearance::DESIGN_LIBRARY_FILE);
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+        let builtin_primary = cx.update(|cx| Theme::global(cx).primary);
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+
+        // Compile failure: an accent that is not a color is refused. The candidate, the
+        // specimens and the store keep the last candidate that compiled.
+        submit_text(cx, win, &accent, "#2c5d7b");
+        let good_send = cx
+            .update_window(win, |_, window, _| value_of(window, "design-lab-icon-send"))
+            .unwrap();
+        submit_text(cx, win, &accent, "#zz");
+        cx.update_window(win, |_, window, cx| {
+            let text = notice(&lab, cx);
+            assert!(text.contains("does not compile"), "refusal shown: {text}");
+            let recipe = lab.read(cx).editor().recipe().clone();
+            assert_eq!(text_param(&recipe, "palette", "accent"), Some("#2c5d7b"));
+            let store = &controller.read(cx).appearance;
+            let candidate = store.design_candidate().expect("the candidate is kept");
+            assert_eq!(
+                text_param(&candidate.design.recipe, "palette", "accent"),
+                Some("#2c5d7b")
+            );
+            assert_eq!(value_of(window, "design-lab-icon-send"), good_send);
+            assert!(store.design_library().revisions.is_empty());
+            assert_eq!(Theme::global(cx).primary, builtin_primary);
+        })
+        .unwrap();
+
+        // Failed durable write on Save: refused, nothing published.
+        let set_aside = block_file(&library);
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-save", cx);
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(
+                text.contains("could not be saved"),
+                "write refusal shown: {text}"
+            );
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_library().revisions.is_empty());
+            assert!(store.design_selection().active.is_none());
+            assert!(store.design_receipts().is_empty());
+        })
+        .unwrap();
+        unblock_file(&library, set_aside);
+
+        // Failed durable write on Activate: no selection, no receipt, the same appearance.
+        let a = cx
+            .update_window(win, |_, window, cx| {
+                window.click("design-lab-save", cx);
+                window.render_frame(cx);
+                assert!(
+                    notice(&lab, cx).starts_with("Saved"),
+                    "{}",
+                    notice(&lab, cx)
+                );
+                controller.read(cx).appearance.design_library().history[0].clone()
+            })
+            .unwrap();
+        let set_aside = block_file(&config);
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(
+                text.contains("could not be saved"),
+                "write refusal shown: {text}"
+            );
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_selection().active.is_none());
+            assert!(store.design_receipts().is_empty(), "no success receipt");
+            assert!(store.effective_design().is_none());
+            assert_eq!(Theme::global(cx).primary, builtin_primary);
+        })
+        .unwrap();
+        unblock_file(&config, set_aside);
+        let a_primary = cx
+            .update_window(win, |_, window, cx| {
+                window.click("design-lab-activate", cx);
+                window.render_frame(cx);
+                let store = &controller.read(cx).appearance;
+                assert_eq!(store.design_selection().active.as_deref(), Some(a.as_str()));
+                assert_eq!(store.design_receipts().len(), 1);
+                assert_ne!(Theme::global(cx).primary, builtin_primary);
+                Theme::global(cx).primary
+            })
+            .unwrap();
+
+        // Stale base: an agent with a grant activates another design while this Lab session
+        // still holds A as its base. Activation is refused until the person reconciles.
+        submit_text(cx, win, &accent, "#8a5a2b");
+        let b = cx
+            .update_window(win, |_, window, cx| {
+                window.click("design-lab-save", cx);
+                window.render_frame(cx);
+                lab.read(cx)
+                    .editor()
+                    .parent()
+                    .expect("saved as a revision")
+                    .to_string()
+            })
+            .unwrap();
+        let (c, c_primary) = cx
+            .update_window(win, |_, window, cx| {
+                let c = controller.update(cx, |ctrl, cx| {
+                    let c = ctrl
+                        .appearance
+                        .publish_design("Agent pick", calm_with_accent("#2e8b57"), None)
+                        .expect("publish");
+                    ctrl.activate_design(
+                        &c.id,
+                        Some(&a),
+                        ActivationAuthority::Agent {
+                            agent: "codex".into(),
+                            grant: Some("grant-dl-at-14".into()),
+                        },
+                        Some(window),
+                        cx,
+                    )
+                    .expect("granted agent activation");
+                    c.id
+                });
+                window.render_frame(cx);
+                (c, Theme::global(cx).primary)
+            })
+            .unwrap();
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            assert!(
+                notice(&lab, cx).contains("became active after you started"),
+                "{}",
+                notice(&lab, cx)
+            );
+            assert!(window.find("design-lab-rebase").visible());
+            let store = &controller.read(cx).appearance;
+            assert_eq!(store.design_selection().active.as_deref(), Some(c.as_str()));
+            assert_eq!(
+                store.design_receipts().len(),
+                2,
+                "no receipt for the refusal"
+            );
+            assert_eq!(Theme::global(cx).primary, c_primary);
+
+            window.click("design-lab-rebase", cx);
+            window.render_frame(cx);
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            assert_eq!(store.design_selection().active.as_deref(), Some(b.as_str()));
+            assert_eq!(store.design_receipts().len(), 3);
+        })
+        .unwrap();
+
+        // Invalid imported graph through the Import control: refused, library unchanged.
+        let library_before =
+            cx.update(|cx| controller.read(cx).appearance.design_library().clone());
+        let bundle = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .export_design(&a)
+                .expect("export")
+        });
+        let tampered = String::from_utf8(bundle).expect("utf-8 bundle").replacen(
+            "continuous_rect",
+            "continuous_recx",
+            1,
+        );
+        let bad = tmp.path().join("tampered.design.json");
+        std::fs::write(&bad, tampered).expect("write bundle");
+        cx.update_window(win, |_, window, cx| window.click("design-lab-import", cx))
+            .unwrap();
+        assert!(cx.did_prompt_for_paths(), "Import opens the file panel");
+        cx.simulate_path_prompt_response(|_| Some(vec![bad.clone()]));
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(text.contains("could not be imported"), "{text}");
+            assert_eq!(
+                controller.read(cx).appearance.design_library(),
+                &library_before
+            );
+        })
+        .unwrap();
+
+        // A revision that stops verifying at load: the app opens on last-good, keeps the
+        // durable selection and shows recovery in the Lab, whose protected restore works.
+        let last_good = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .last_good
+                .clone()
+                .expect("activation recorded a last-good revision")
+        });
+        let last_good_primary = if last_good == c { c_primary } else { a_primary };
+        drop(lab);
+        close_workbench(cx, win, view, controller);
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&library).expect("library file"))
+                .expect("library json");
+        stored["revisions"][&b]["recipe"]["seed"] = json!("7");
+        std::fs::write(&library, serde_json::to_vec(&stored).unwrap()).expect("tamper");
+
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            let recovery = store.design_recovery().expect("B no longer verifies");
+            assert_eq!(recovery.failed, b);
+            assert_eq!(recovery.showing.as_deref(), Some(last_good.as_str()));
+            assert_eq!(store.design_selection().active.as_deref(), Some(b.as_str()));
+            assert_eq!(
+                Theme::global(cx).primary,
+                last_good_primary,
+                "last-good is shown"
+            );
+
+            open_lab_by_key(window, cx);
+            assert!(window.find("design-lab-restore-last-good").visible());
+            assert!(window.find("design-lab-restore-builtin").visible());
+            window.click("design-lab-restore-last-good", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_recovery().is_none());
+            assert_eq!(
+                store.design_selection().active.as_deref(),
+                Some(last_good.as_str())
+            );
+            assert_eq!(Theme::global(cx).primary, last_good_primary);
+            let _ = &lab;
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_16_export_and_import_controls_round_trip_pins_and_opaque_fields(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#3366aa");
+
+        // Pin the dark value of one of the selected role's colors with its inspector
+        // control, then save. Each scheme has its own row, so this pin fixes dark only.
+        let (pinned_role, pinned_hex) = cx
+            .update_window(win, |_, window, cx| {
+                let role = dl::palette::ColorRole::ALL
+                    .into_iter()
+                    .find(|r| {
+                        window
+                            .try_find(format!("design-lab-pin-{}-dark", r.as_str()))
+                            .is_some()
+                    })
+                    .expect("the inspector offers a dark color to pin");
+                assert!(
+                    window
+                        .try_find(format!("design-lab-pin-{}-light", role.as_str()))
+                        .is_some(),
+                    "the light value has its own row"
+                );
+                let hex = value_of(window, &format!("design-lab-color-{}-dark", role.as_str()));
+                window.click(format!("design-lab-pin-{}-dark", role.as_str()), cx);
+                window.render_frame(cx);
+                let pin = lab
+                    .read(cx)
+                    .editor()
+                    .recipe()
+                    .pins
+                    .iter()
+                    .find(|p| p.role == role)
+                    .map(|p| p.pin.clone())
+                    .unwrap_or_else(|| panic!("the pin is in the candidate: {}", notice(&lab, cx)));
+                assert_eq!(pin.dark.as_deref(), Some(hex.as_str()), "dark is pinned");
+                assert_eq!(pin.light, None, "light still derives");
+                window.click("design-lab-save", cx);
+                window.render_frame(cx);
+                (role, hex)
+            })
+            .unwrap();
+
+        // Export through the Export control and the save panel.
+        let exported = tmp.path().join("exported.design.json");
+        cx.update_window(win, |_, window, cx| window.click("design-lab-export", cx))
+            .unwrap();
+        assert!(cx.did_prompt_for_new_path(), "Export opens the save panel");
+        cx.simulate_new_path_selection(|_| Some(exported.clone()));
+        cx.run_until_parked();
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&exported).expect("exported file"))
+                .expect("bundle json");
+        let exported_notice = cx.update(|cx| notice(&lab, cx));
+        assert!(
+            exported_notice.starts_with("Exported to"),
+            "{exported_notice}"
+        );
+        let name = lab_name(&lab, cx);
+        assert_eq!(bundle["recipe"]["name"], json!(name));
+        let exported_pin = bundle["recipe"]["pins"]
+            .as_array()
+            .and_then(|pins| {
+                pins.iter()
+                    .find(|p| p["role"] == json!(pinned_role.as_str()))
+            })
+            .unwrap_or_else(|| panic!("the pin is exported: {}", bundle["recipe"]["pins"]));
+        assert_eq!(exported_pin["pin"]["dark"], json!(pinned_hex));
+        assert!(exported_pin["pin"].get("light").is_none(), "{exported_pin}");
+        assert!(
+            bundle["recipe"]["graph"]
+                .as_object()
+                .is_some_and(|g| g.values().all(|n| n["version"].is_u64())),
+            "every node names its operator version"
+        );
+        assert!(
+            bundle["content_id"].is_string(),
+            "the bundle is content-addressed"
+        );
+
+        // Another build adds an operator this version does not know, and re-signs.
+        let mut json = bundle;
+        json["recipe"]["graph"]["future"] = json!({"op": "shape.blob", "version": 3, "params": {}});
+        let obj = json.as_object_mut().expect("object");
+        obj.remove("content_id");
+        let id = dl::canonical::content_id(&json!({
+            "schema": obj["schema"],
+            "recipe": obj["recipe"],
+            "patterns": obj["patterns"],
+            "requires": obj["requires"],
+        }))
+        .expect("content id");
+        obj.insert("content_id".into(), serde_json::Value::String(id));
+        let incoming = tmp.path().join("incoming.design.json");
+        std::fs::write(
+            &incoming,
+            dl::canonical::canonical_bytes(&json).expect("bytes"),
+        )
+        .expect("write incoming");
+
+        // Import through the Import control: kept, reported, never executed or activated.
+        let revisions_before = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_library()
+                .revisions
+                .len()
+        });
+        cx.update_window(win, |_, window, cx| window.click("design-lab-import", cx))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![incoming.clone()]));
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(text.contains("Kept 1 unsupported field"), "{text}");
+            let store = &controller.read(cx).appearance;
+            assert_eq!(store.design_library().revisions.len(), revisions_before + 1);
+            assert!(
+                store.design_selection().active.is_none(),
+                "import never activates"
+            );
+            let id = lab
+                .read(cx)
+                .editor()
+                .parent()
+                .expect("the import opens in the Lab")
+                .to_string();
+            let revision = store.design_library().revision(&id).expect("imported");
+            let pin = revision
+                .recipe
+                .pins
+                .iter()
+                .find(|p| p.role == pinned_role)
+                .expect("the pin survives import");
+            assert_eq!(pin.pin.dark.as_deref(), Some(pinned_hex.as_str()));
+        })
+        .unwrap();
+
+        // Export the import again: the unknown operator is written back as it came.
+        let again_path = tmp.path().join("again.design.json");
+        cx.update_window(win, |_, window, cx| window.click("design-lab-export", cx))
+            .unwrap();
+        cx.simulate_new_path_selection(|_| Some(again_path.clone()));
+        cx.run_until_parked();
+        let again: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&again_path).expect("second export"))
+                .expect("json");
+        assert_eq!(
+            again["recipe"]["graph"]["future"],
+            json!({"op": "shape.blob", "version": 3, "params": {}})
+        );
+    }
+
+    fn lab_name(lab: &Entity<DesignLabView>, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| lab.read(cx).editor().name().to_string())
+    }
 }

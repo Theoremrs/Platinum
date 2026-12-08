@@ -3608,79 +3608,101 @@ impl DesignLabView {
                     );
                 }
 
-                let pinned: Vec<ColorRole> = recipe
-                    .pins
-                    .iter()
-                    .filter(|p| p.scope == Scope::Global)
-                    .map(|p| p.role)
-                    .collect();
+                // The inspection lists each color role once per scheme. One row per
+                // (role, scheme) keeps every row's element id unique: two rows sharing an id
+                // share one pending-click state, and the earlier row's capture handler clears
+                // the later row's press, so its pin could never be clicked. A pin set here
+                // fixes only that scheme and keeps the other scheme's pin.
+                let palette = design.palette_for(role);
+                let mut color_roles: Vec<ColorRole> = Vec::new();
+                for (color_role, _, _) in &inspection.colors {
+                    if !color_roles.contains(color_role) {
+                        color_roles.push(*color_role);
+                    }
+                }
                 let mut colors = v_flex().gap_0p5();
-                for (color_role, hex, origin) in &inspection.colors {
-                    let color_role = *color_role;
-                    let is_pinned = pinned.contains(&color_role);
-                    let pin_hex = hex.clone();
-                    colors = colors.child(
-                        h_flex()
-                            .id(SharedString::from(format!(
-                                "design-lab-color-{}",
-                                color_role.as_str()
-                            )))
-                            .gap_2()
-                            .text_xs()
-                            .aria_label(color_label(color_role))
-                            .aria_value(hex.clone())
-                            .child(
-                                div()
-                                    .size(px(14.0))
-                                    .rounded(px(3.0))
-                                    .border_1()
-                                    .border_color(chrome.border)
-                                    .bg(design_paint::color(hex)),
-                            )
-                            .child(div().w(px(96.0)).truncate().child(color_label(color_role)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(chrome.muted)
-                                    .truncate()
-                                    .child(color_origin_text(origin)),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "design-lab-pin-{}",
-                                    color_role.as_str()
-                                )))
-                                .xsmall()
-                                .ghost()
-                                .icon(if is_pinned {
-                                    IconName::PinOff
-                                } else {
-                                    IconName::Pin
-                                })
-                                .tooltip(if is_pinned {
-                                    "Unpin: derive it again"
-                                } else {
-                                    "Pin this color"
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        let pin = (!is_pinned).then(|| Pin::both(&pin_hex));
-                                        this.edit(
-                                            Edit::Pin {
-                                                scope: Scope::Global,
-                                                role: color_role,
-                                                pin,
-                                            },
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .test_support(),
-                    );
+                for color_role in color_roles {
+                    let held = recipe
+                        .pins
+                        .iter()
+                        .find(|p| p.scope == Scope::Global && p.role == color_role)
+                        .map(|p| p.pin.clone());
+                    for scheme in [Scheme::Light, Scheme::Dark] {
+                        let Some(color) = palette.scheme(scheme).colors.get(&color_role) else {
+                            continue;
+                        };
+                        let hex = color.hex.clone();
+                        let is_pinned = held
+                            .as_ref()
+                            .is_some_and(|pin| pin.for_scheme(scheme).is_some());
+                        let next =
+                            scheme_pin(held.clone(), scheme, (!is_pinned).then(|| hex.clone()));
+                        let key = format!("{}-{}", color_role.as_str(), scheme_label(scheme));
+                        let label =
+                            format!("{} ({})", color_label(color_role), scheme_label(scheme));
+                        colors = colors.child(
+                            h_flex()
+                                .id(SharedString::from(format!("design-lab-color-{key}")))
+                                .gap_2()
+                                .text_xs()
+                                .aria_label(label.clone())
+                                .aria_value(hex.clone())
+                                .child(
+                                    div()
+                                        .size(px(14.0))
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(chrome.border)
+                                        .bg(design_paint::color(&hex)),
+                                )
+                                .child(div().w(px(120.0)).truncate().child(label.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(chrome.muted)
+                                        .truncate()
+                                        .child(color_origin_text(&color.origin)),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "design-lab-pin-{key}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(if is_pinned {
+                                        IconName::PinOff
+                                    } else {
+                                        IconName::Pin
+                                    })
+                                    .accessibility_label(if is_pinned {
+                                        format!("Unpin {label}")
+                                    } else {
+                                        format!("Pin {label}")
+                                    })
+                                    .tooltip(if is_pinned {
+                                        "Unpin: derive it again"
+                                    } else {
+                                        "Pin this color for this scheme"
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.edit(
+                                                Edit::Pin {
+                                                    scope: Scope::Global,
+                                                    role: color_role,
+                                                    pin: next.clone(),
+                                                },
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .test_support(),
+                        );
+                    }
                 }
                 body = body.child(Self::section("Colors", chrome).child(colors));
             }
@@ -4128,6 +4150,21 @@ fn scheme_label(scheme: Scheme) -> &'static str {
     }
 }
 
+/// A role's pin after one scheme's value is set (`Some`) or cleared (`None`); the
+/// other scheme keeps its value. `None` once neither scheme is pinned, which removes
+/// the pin and lets the role derive again.
+fn scheme_pin(held: Option<Pin>, scheme: Scheme, hex: Option<String>) -> Option<Pin> {
+    let mut pin = held.unwrap_or(Pin {
+        light: None,
+        dark: None,
+    });
+    match scheme {
+        Scheme::Light => pin.light = hex,
+        Scheme::Dark => pin.dark = hex,
+    }
+    (pin.light.is_some() || pin.dark.is_some()).then_some(pin)
+}
+
 fn with_pattern(text: String, pattern: &Option<String>) -> String {
     match pattern {
         Some(pattern) => format!("{text}, from pattern {pattern}"),
@@ -4285,6 +4322,20 @@ fn authority_text(authority: &ActivationAuthority) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scheme_pin_keeps_the_other_scheme_and_clears_to_none() {
+        let light = scheme_pin(None, Scheme::Light, Some("#112233".into())).expect("pinned");
+        assert_eq!(light.light.as_deref(), Some("#112233"));
+        assert_eq!(light.dark, None);
+        let both = scheme_pin(Some(light), Scheme::Dark, Some("#445566".into())).expect("pinned");
+        assert_eq!(both.light.as_deref(), Some("#112233"));
+        assert_eq!(both.dark.as_deref(), Some("#445566"));
+        let dark_only = scheme_pin(Some(both), Scheme::Light, None).expect("dark kept");
+        assert_eq!(dark_only.light, None);
+        assert_eq!(dark_only.dark.as_deref(), Some("#445566"));
+        assert_eq!(scheme_pin(Some(dark_only), Scheme::Dark, None), None);
+    }
 
     #[test]
     fn degrees_wrap_into_one_turn() {
