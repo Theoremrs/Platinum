@@ -8565,6 +8565,11 @@ mod design_lab_acceptance {
 
     /// A composer on a uniform ground with a flat fill, as one screenshot would show it.
     fn flat_composer_capture() -> Vec<u8> {
+        flat_composer_capture_in("#e9e4d8", "#f4f7fb")
+    }
+
+    /// A flat composer on `canvas`, its surface pinned to `surface`.
+    fn flat_composer_capture_in(canvas: &str, surface: &str) -> Vec<u8> {
         use dl::palette::{ColorRole, Pin, Scheme};
         use dl::recipe::{Edit, Role, Scope};
         use platinum_core::design::dl;
@@ -8574,12 +8579,12 @@ mod design_lab_acceptance {
             Edit::SetParam {
                 node: "palette".into(),
                 param: "canvas".into(),
-                value: dl::graph::ParamValue::text("#e9e4d8"),
+                value: dl::graph::ParamValue::text(canvas),
             },
             Edit::Pin {
                 scope: Scope::Role(Role::Composer),
                 role: ColorRole::Elevated,
-                pin: Some(Pin::both("#f4f7fb")),
+                pin: Some(Pin::both(surface)),
             },
         ] {
             recipe = recipe.apply(&edit, &limits).unwrap();
@@ -8792,6 +8797,175 @@ mod design_lab_acceptance {
             window.click("design-lab-candidate-0-replace", cx);
             window.render_frame(cx);
             assert_eq!(lab.read(cx).editor().recipe(), &result.normalized());
+        })
+        .unwrap();
+    }
+
+    /// Closeout step 6, visual alternatives (`DL-011`): every result card draws its role as
+    /// the design is now, after Apply (when applying changes the role) and after Replace, each
+    /// on its design's ground and described in words. The pictures predict the commands:
+    /// after Apply, "Now" describes what "After Apply" described, and the card, with nothing
+    /// left to apply, draws no "After Apply". After Replace, "Now" describes what "After
+    /// Replace" described. A material alternative's "After Apply" names its own material.
+    #[gpui_kit::test]
+    fn step_6_result_cards_draw_the_role_now_and_after_each_command(cx: &mut TestAppContext) {
+        use gpui_kit::Role as AxRole;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(3200.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.run_until_parked();
+        // A specimen's description, and the same without its caption.
+        let label = |window: &Window, id: &str| -> String {
+            window
+                .find(id.to_string())
+                .label()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let said = |window: &Window, id: &str| -> String {
+            let label = label(window, id);
+            label
+                .split_once(": ")
+                .map_or(label.clone(), |(_, rest)| rest.to_string())
+        };
+        let card = "design-lab-candidate-0";
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let outer = window.find(card).bounds();
+            for (suffix, caption) in [
+                ("now", "Now"),
+                ("applied", "After Apply"),
+                ("replaced", "After Replace"),
+            ] {
+                let id = format!("{card}-{suffix}");
+                let node = window.find(id.clone());
+                assert!(node.visible(), "{id} is drawn");
+                assert_eq!(node.role(), Some(AxRole::Image), "{id} is an image");
+                let b = node.bounds();
+                // 64 x 32 on a 6 px pad, inside a 1 px border.
+                assert!(
+                    (f32::from(b.size.width) - 78.0).abs() < 0.5
+                        && (f32::from(b.size.height) - 46.0).abs() < 0.5,
+                    "{id} is the specimen's size: {b:?}"
+                );
+                assert!(
+                    b.left() >= outer.left()
+                        && b.right() <= outer.right()
+                        && b.top() >= outer.top()
+                        && b.bottom() <= outer.bottom(),
+                    "{id} lies inside its card: {b:?} in {outer:?}"
+                );
+                let text = label(window, &id);
+                assert!(
+                    text.starts_with(&format!("{caption}: the composer. "))
+                        && text.contains("corners"),
+                    "{id} says what it shows: {text:?}"
+                );
+            }
+
+            // A material alternative's picture is its own material, not the design's.
+            let frost = said(window, "design-lab-material-frost-applied");
+            assert!(frost.contains("Frost:"), "{frost:?}");
+            assert!(
+                !said(window, "design-lab-material-frost-now").contains("Frost:"),
+                "positive control: the composer is not frost now"
+            );
+
+            let applied = said(window, &format!("{card}-applied"));
+            let replaced = said(window, &format!("{card}-replaced"));
+            let before = lab
+                .read(cx)
+                .resolved()
+                .expect("the design resolves")
+                .clone();
+            let (applied_design, replaced_design) = lab
+                .read(cx)
+                .drawn_preview(card)
+                .expect("the card was drawn");
+            let applied_design = applied_design.expect("applying changes the composer");
+            let replaced_design = replaced_design.expect("the result resolves");
+            // Positive controls: the three pictures come from three different designs.
+            assert_ne!(
+                applied_design, before,
+                "After Apply is not the design as it is"
+            );
+            assert_ne!(
+                applied_design, replaced_design,
+                "After Apply keeps the palette, so it is not the whole result"
+            );
+            window.click(format!("{card}-compose"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &applied_design,
+                "After Apply drew exactly the design Apply makes"
+            );
+            assert_eq!(
+                said(window, &format!("{card}-now")),
+                applied,
+                "after Apply, the composer is what After Apply showed"
+            );
+            assert!(
+                window.try_find(format!("{card}-applied")).is_none(),
+                "nothing is left to apply, so there is no After Apply"
+            );
+            assert!(painted_contains(
+                window,
+                "The composer already looks like this."
+            ));
+
+            window.click(format!("{card}-replace"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &replaced_design,
+                "After Replace drew exactly the design Replace makes"
+            );
+            assert_eq!(
+                said(window, &format!("{card}-now")),
+                replaced,
+                "after Replace, the composer is what After Replace showed"
+            );
+        })
+        .unwrap();
+
+        // A new capture's cards draw that capture's results, though the design is unchanged.
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(
+                flat_composer_capture_in("#20242c", "#3b4252"),
+                "dark-composer.png",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let (_, replaced_design) = lab
+                .read(cx)
+                .drawn_preview(card)
+                .expect("the card was drawn");
+            let replaced_design = replaced_design.expect("the result resolves");
+            assert_ne!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &replaced_design,
+                "positive control: the new capture's result is not the design"
+            );
+            window.click(format!("{card}-replace"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &replaced_design,
+                "After Replace drew the new capture's result"
+            );
         })
         .unwrap();
     }

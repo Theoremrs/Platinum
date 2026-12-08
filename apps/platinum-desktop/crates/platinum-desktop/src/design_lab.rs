@@ -13,8 +13,8 @@
 //! theme, so a broken candidate never breaks the controls that undo, discard or restore it
 //! (`DL-AT-14`).
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -34,9 +34,9 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    AnyElement, App, AppContext as _, Background, Bounds, ClickEvent, Context, DismissEvent,
+    Entity, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
@@ -49,8 +49,8 @@ use platinum_core::design_capture::{
     CaptureRect, CaptureSize, MAX_CAPTURE_BYTES, check_file_size, crop_png, probe_png,
 };
 use platinum_core::design_editor::{
-    DesignEditor, compose_role, number_param, param_range, pattern_from_role, set_number,
-    text_param,
+    DesignEditor, RoleComposition, compose_role, number_param, param_range, pattern_from_role,
+    set_number, text_param,
 };
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
@@ -114,6 +114,9 @@ pub const STAGE_NARROW: f32 = 344.0;
 /// stage. Chosen so a 1440-wide window with the library and inspector open keeps the
 /// panel beside the wide stage.
 pub const MODE_PANEL_MIN: f32 = 288.0;
+/// A result card's role specimens (`DL-011`), small enough that three fit across a card in
+/// the narrowest mode panel.
+pub const RESULT_SPECIMEN: (f32, f32) = (64.0, 32.0);
 /// Visible handle diameter and its deliberately larger pointer target (`DL-AT-05`).
 pub const HANDLE_VISUAL: f32 = 10.0;
 pub const HANDLE_TARGET: f32 = 24.0;
@@ -554,6 +557,10 @@ pub struct DesignLabView {
     shared: Option<Job<SharedDesign>>,
     /// The last apply of that design: its receipt, or why the store refused it.
     shared_applied: Option<Result<ApplyReceipt, String>>,
+    /// Each result card's resolved previews, by card id (`DL-011`). Cleared whenever the
+    /// design or the conditions change (`refresh`), so a moving backdrop, which renders
+    /// every frame, does not resolve them again.
+    previews: RefCell<HashMap<SharedString, Rc<ResultPreview>>>,
     name_input: Entity<InputState>,
     canvas_input: Entity<InputState>,
     accent_input: Entity<InputState>,
@@ -680,6 +687,7 @@ impl DesignLabView {
             capture_serial: 0,
             shared: None,
             shared_applied: None,
+            previews: RefCell::new(HashMap::new()),
             name_input,
             canvas_input,
             accent_input,
@@ -708,6 +716,26 @@ impl DesignLabView {
     /// The candidate resolved under the Lab's conditions, or why it does not resolve.
     pub fn resolved(&self) -> Result<&ResolvedDesign, &DesignRefusal> {
         self.resolved.as_ref()
+    }
+
+    /// What the result card `card` drew after Apply and after Replace at its last render
+    /// (`DL-011`), each `None` where it drew a refusal or (after Apply) nothing. `None` when
+    /// the card has not been drawn since the design or the conditions last changed.
+    #[must_use]
+    pub fn drawn_preview(
+        &self,
+        card: &str,
+    ) -> Option<(Option<ResolvedDesign>, Option<ResolvedDesign>)> {
+        let previews = self.previews.borrow();
+        let preview = previews.get(&SharedString::from(card.to_string()))?;
+        Some((
+            preview
+                .applied
+                .as_ref()
+                .and_then(|a| a.as_ref().ok())
+                .cloned(),
+            preview.replaced.as_ref().ok().cloned(),
+        ))
     }
 
     pub fn selected_role(&self) -> Role {
@@ -837,6 +865,7 @@ impl DesignLabView {
         let options = self.specimen_options(cx);
         self.resolved = resolve_recipe(self.editor.recipe(), &options);
         self.program_id = self.editor.recipe().program_id().ok();
+        self.previews.get_mut().clear();
     }
 
     /// The store's options plus the Lab's conditions. Reduced transparency here is the
@@ -2638,11 +2667,7 @@ impl DesignLabView {
     ) -> AnyElement {
         let scheme = self.scheme();
         let palette = design.palette.scheme(scheme).clone();
-        let ground = design.roles.get(&Role::WorkspaceGround);
-        let ground_palette = design.palette_for(Role::WorkspaceGround).scheme(scheme);
-        let ground_fill = ground
-            .map(|g| design_paint::material_fill(&g.effective_material, ground_palette))
-            .unwrap_or_else(|| design_paint::role_color(ground_palette, ColorRole::Canvas).into());
+        let ground_fill = ground_fill(design, scheme);
         let stage_width = if self.conditions.narrow {
             STAGE_NARROW
         } else {
@@ -4338,7 +4363,8 @@ impl DesignLabView {
         let chrome = Self::chrome(cx);
         let role = self.capture.as_ref().map_or(self.selected_role, |c| c.role);
         let role_name = role_label(role).to_lowercase();
-        let (lines, can_apply) = match compose_role(self.editor.recipe(), &result, role) {
+        let composition = compose_role(self.editor.recipe(), &result, role);
+        let (lines, can_apply) = match &composition {
             Ok(c) if c.changes.is_empty() && c.pins.is_empty() => (
                 vec![format!("The {role_name} already looks like this.")],
                 false,
@@ -4389,6 +4415,49 @@ impl DesignLabView {
             }
             Err(refusal) => (vec![capitalize(&refusal.to_string())], false),
         };
+        let preview = self.result_preview(
+            &id,
+            role,
+            &result,
+            composition.as_ref().ok().filter(|_| can_apply),
+            cx,
+        );
+        let dark = self.conditions.dark;
+        let mut specimens = h_flex()
+            .id(SharedString::from(format!("{id}-specimens")))
+            .items_start()
+            .flex_wrap()
+            .gap_2()
+            .role(AxRole::Group)
+            .aria_label(format!("The {role_name} now and after each command"));
+        if let Ok(now) = &self.resolved {
+            specimens = specimens.child(result_specimen(
+                format!("{id}-now").into(),
+                "Now",
+                Ok(now),
+                role,
+                dark,
+                chrome,
+            ));
+        }
+        if let Some(applied) = &preview.applied {
+            specimens = specimens.child(result_specimen(
+                format!("{id}-applied").into(),
+                "After Apply",
+                applied.as_ref(),
+                role,
+                dark,
+                chrome,
+            ));
+        }
+        specimens = specimens.child(result_specimen(
+            format!("{id}-replaced").into(),
+            "After Replace",
+            preview.replaced.as_ref(),
+            role,
+            dark,
+            chrome,
+        ));
         let diff_text = lines.join(" ");
         let mut diff = v_flex().gap_0p5().text_xs();
         for line in lines {
@@ -4418,6 +4487,7 @@ impl DesignLabView {
                     }),
             )
             .when_some(details, |el, details| el.child(details))
+            .child(specimens)
             .child(
                 diff.id(SharedString::from(format!("{id}-diff")))
                     .text_color(chrome.muted)
@@ -4448,6 +4518,41 @@ impl DesignLabView {
                             })),
                     ),
             )
+    }
+
+    /// What `result`'s card would leave the design as, resolved under the Lab's conditions:
+    /// after Apply when `composition` changes the role, and after Replace. Each is resolved
+    /// from the recipe the editor would then hold, so the picture is what the command makes
+    /// or why the command would be refused.
+    fn result_preview(
+        &self,
+        id: &SharedString,
+        role: Role,
+        result: &Recipe,
+        composition: Option<&RoleComposition>,
+        cx: &App,
+    ) -> Rc<ResultPreview> {
+        if let Some(preview) = self.previews.borrow().get(id)
+            && preview.role == role
+            && preview.result == *result
+        {
+            return preview.clone();
+        }
+        let options = self.specimen_options(cx);
+        let current = self.editor.recipe();
+        let preview = Rc::new(ResultPreview {
+            role,
+            result: result.clone(),
+            applied: composition.map(|c| {
+                c.apply(current)
+                    .and_then(|recipe| resolve_recipe(&recipe.normalized(), &options))
+            }),
+            replaced: resolve_recipe(&result.normalized(), &options),
+        });
+        self.previews
+            .borrow_mut()
+            .insert(id.clone(), preview.clone());
+        preview
     }
 
     fn render_local_inference(
@@ -6020,6 +6125,104 @@ fn origin_label(origin: &Origin) -> &'static str {
         Origin::Unidentifiable => "Not identifiable",
         Origin::SourceVerified => "From source",
     }
+}
+
+/// What a result card's commands would leave the design as (`DL-011`). See
+/// [`DesignLabView::result_preview`].
+struct ResultPreview {
+    role: Role,
+    result: Recipe,
+    /// After Apply, when applying changes the role.
+    applied: Option<Result<ResolvedDesign, DesignRefusal>>,
+    /// After Replace.
+    replaced: Result<ResolvedDesign, DesignRefusal>,
+}
+
+/// The workspace ground as `design` paints it in `scheme`: its material, or the canvas color
+/// when the design does not style the ground.
+fn ground_fill(design: &ResolvedDesign, scheme: Scheme) -> Background {
+    let palette = design.palette_for(Role::WorkspaceGround).scheme(scheme);
+    design
+        .roles
+        .get(&Role::WorkspaceGround)
+        .map(|g| design_paint::material_fill(&g.effective_material, palette))
+        .unwrap_or_else(|| design_paint::role_color(palette, ColorRole::Canvas).into())
+}
+
+/// A small picture of `role` as `design` draws it, on that design's ground, captioned with
+/// when it applies (`DL-011`). Its description names the material and corners in words. A
+/// design that does not resolve says why instead of drawing.
+fn result_specimen(
+    id: SharedString,
+    caption: &'static str,
+    design: Result<&ResolvedDesign, &DesignRefusal>,
+    role: Role,
+    dark: bool,
+    chrome: Chrome,
+) -> AnyElement {
+    let (w, h) = RESULT_SPECIMEN;
+    let role_name = role_label(role).to_lowercase();
+    let scheme = if dark { Scheme::Dark } else { Scheme::Light };
+    let surface = design
+        .ok()
+        .and_then(|d| design_paint::RoleSurface::resolve(d, role, dark));
+    let (pad, description) = match (design, surface) {
+        (Ok(design), Some(surface)) => {
+            let corners = if surface.radius > 0.0 {
+                format!("{:.0} px corners", surface.radius)
+            } else {
+                "square corners".to_string()
+            };
+            let description = format!(
+                "{caption}: the {role_name}. {}; {corners}.",
+                surface.material_status
+            );
+            let swatch = div()
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(surface.radius.min(h / 2.0)))
+                .shadow(surface.shadows.clone())
+                .child(surface.layer());
+            (
+                div()
+                    .p(px(6.0))
+                    .bg(ground_fill(design, scheme))
+                    .child(swatch),
+                description,
+            )
+        }
+        (Ok(_), None) => (
+            div().w(px(w + 12.0)).h(px(h + 12.0)),
+            format!("{caption}: this design does not style the {role_name}."),
+        ),
+        (Err(refusal), _) => (
+            div()
+                .w(px(w + 12.0))
+                .h(px(h + 12.0))
+                .p_1()
+                .text_xs()
+                .text_color(chrome.muted)
+                .child("Not drawable"),
+            format!("{caption}: the design would not resolve, because {refusal}."),
+        ),
+    };
+    v_flex()
+        .items_center()
+        .gap_0p5()
+        .child(
+            pad.id(id)
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(chrome.border)
+                .role(AxRole::Image)
+                .aria_label(description.clone())
+                .test_text(description)
+                .test_support(),
+        )
+        .child(div().text_xs().text_color(chrome.muted).child(caption))
+        .into_any_element()
 }
 
 fn elevation_text(elevation: &dl::material::ResolvedElevation) -> String {
