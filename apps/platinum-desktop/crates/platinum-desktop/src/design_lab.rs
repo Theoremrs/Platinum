@@ -15,7 +15,8 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,7 +38,7 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
 use platinum_core::design::{
@@ -48,10 +49,13 @@ use platinum_core::design_editor::{
     DesignEditor, compose_role, number_param, param_range, pattern_from_role, set_number,
     text_param,
 };
+use platinum_core::design_capture::{
+    CaptureRect, CaptureSize, MAX_CAPTURE_BYTES, check_file_size, crop_png, probe_png,
+};
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
-    CallReceipt, Capture, DesignRun, ImportedEvidence, PatternLanguageClient, PatternLanguageError,
-    WORKBENCH_SCOPE,
+    CallReceipt, Capture, DesignRun, ImportedEvidence, Outcome, PatternLanguageClient,
+    PatternLanguageError, WORKBENCH_SCOPE,
 };
 
 use dl::graph::{Node, ParamKind, ParamValue, Unit, operator};
@@ -277,58 +281,130 @@ pub enum Job<T> {
 /// A capture chosen in Understand.
 #[derive(Clone)]
 struct LabCapture {
-    png: Arc<Vec<u8>>,
+    /// The PNG as read, which the thumbnail also paints. It is analyzed here and never sent
+    /// as it is: what leaves this Mac is the selection, re-encoded from its pixels.
+    image: Arc<gpui_kit::Image>,
     name: String,
+    /// Read from the PNG header before any pixel was decoded.
+    size: CaptureSize,
+    /// The part analyzed here and sent to Theorem: the whole image until the person drags.
+    selection: CaptureRect,
     scale: f64,
     scheme: Scheme,
     role: Role,
 }
 
-/// What Pattern Language returned for a capture: the evidence it stored, the design run it
-/// recorded, and the receipt of each call.
+/// A selection being dragged across the capture thumbnail.
+#[derive(Debug, Clone, Copy)]
+struct SelectionDrag {
+    /// Where the drag began, in capture pixels.
+    anchor: (f64, f64),
+    /// The selection before the drag, so an unchanged one is not analyzed again.
+    before: CaptureRect,
+}
+
+/// The pixels the Lab sent to Theorem for a capture and where they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentCapture {
+    /// The selection, in the source capture's pixels.
+    pub rect: CaptureRect,
+    pub source: CaptureSize,
+    /// Content id of the file the selection was cut from. The file itself stays here.
+    pub source_id: String,
+    /// Content id of the bytes sent.
+    pub upload_id: String,
+    pub bytes: usize,
+}
+
+/// What Pattern Language returned for a capture: what was sent, the evidence it stored with
+/// its receipt, and the design run it recorded or why it did not. The evidence and its
+/// receipt are kept when inference fails.
 #[derive(Debug, Clone)]
 pub struct ServiceRun {
+    pub sent: SentCapture,
     pub evidence: ImportedEvidence,
     pub import_receipt: CallReceipt,
-    pub run: DesignRun,
-    pub infer_receipt: CallReceipt,
+    pub inferred: Result<Outcome<DesignRun>, String>,
 }
 
 /// The extractor named on evidence the Lab imports.
 const EXTRACTOR: &str = concat!("platinum-design-lab/", env!("CARGO_PKG_VERSION"));
 
+/// Crop the capture to its selection here, send only those pixels as evidence, then infer.
+/// The crop runs on a blocking thread; a failed inference keeps the evidence and its receipt.
 async fn ask_service(
     client: &PatternLanguageClient,
     capture: &LabCapture,
 ) -> Result<ServiceRun, String> {
+    let (image, rect) = (capture.image.clone(), capture.selection);
+    let crop = tokio::task::spawn_blocking(move || crop_png(image.bytes(), rect))
+        .await
+        .map_err(|err| format!("Cropping the selection stopped: {err}"))?
+        .map_err(|refusal| refusal.to_string())?;
     let role = role_label(capture.role).to_lowercase();
+    let title = if rect.covers(crop.source) {
+        capture.name.clone()
+    } else {
+        format!(
+            "{} (selection {}×{} at {},{} of {}×{})",
+            capture.name,
+            rect.width,
+            rect.height,
+            rect.x,
+            rect.y,
+            crop.source.width,
+            crop.source.height
+        )
+    };
     let imported = client
         .import_capture(&Capture {
-            png: &capture.png,
+            png: &crop.png,
             selection: None,
             view: role.clone(),
             scale: capture.scale,
             scheme: capture.scheme,
             role: Some(capture.role),
             extractor_version: EXTRACTOR.into(),
-            title: Some(capture.name.clone()),
+            title: Some(title),
         })
         .await
         .map_err(describe_service_error)?;
-    let run = client
+    let inferred = client
         .infer(
             std::slice::from_ref(&imported.result.evidence_id),
             &format!("Design Lab {role}"),
             Some(capture.role),
         )
         .await
-        .map_err(describe_service_error)?;
+        .map_err(describe_service_error);
     Ok(ServiceRun {
+        sent: SentCapture {
+            rect,
+            source: crop.source,
+            bytes: crop.png.len(),
+            source_id: crop.source_id,
+            upload_id: crop.upload_id,
+        },
         evidence: imported.result,
         import_receipt: imported.receipt,
-        run: run.result,
-        infer_receipt: run.receipt,
+        inferred,
     })
+}
+
+/// A capture file's bytes. Its size is checked before it is opened, and the read stops at
+/// the limit, so a file that grows meanwhile is refused too.
+fn read_capture_file(path: &Path) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|err| err.to_string())?
+        .len();
+    check_file_size(len).map_err(|refusal| refusal.to_string())?;
+    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CAPTURE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    check_file_size(bytes.len() as u64).map_err(|refusal| refusal.to_string())?;
+    Ok(bytes)
 }
 
 /// The design Theorem's workbench scope selected, as the Lab read it (closeout step 3).
@@ -444,11 +520,14 @@ pub struct DesignLabView {
     infer_scale: f64,
     /// The capture last chosen in Understand, kept so Pattern Language can be asked about it.
     capture: Option<LabCapture>,
+    /// Where the capture thumbnail was painted, to map a drag to capture pixels.
+    capture_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    selection_drag: Option<SelectionDrag>,
     /// The Lab's own inference for that capture.
     inference: Option<Job<LocalInference>>,
     /// Pattern Language's run for that capture (`PL-001`).
     service: Option<Job<ServiceRun>>,
-    /// Bumped per capture, so a result for an earlier capture is dropped.
+    /// Bumped per capture and per selection, so a result for an earlier one is dropped.
     capture_serial: u64,
     /// The workbench scope's design read from Theorem.
     shared: Option<Job<SharedDesign>>,
@@ -573,6 +652,8 @@ impl DesignLabView {
             pointer_roles: Vec::new(),
             infer_scale: 1.0,
             capture: None,
+            capture_bounds: Rc::new(Cell::new(None)),
+            selection_drag: None,
             inference: None,
             service: None,
             capture_serial: 0,
@@ -1395,37 +1476,93 @@ impl DesignLabView {
             if let Ok(Ok(Some(paths))) = receiver.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let bytes = std::fs::read(&path);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "capture".into());
-                let _ = this.update_in(cx, |this, _, cx| match bytes {
-                    Ok(bytes) => this.infer_png(bytes, &name, cx),
-                    Err(err) => {
-                        this.capture = None;
-                        this.service = None;
-                        this.inference = Some(Job::Done(Err(err.to_string())));
-                        cx.notify();
-                    }
-                });
+                let _ = this.update_in(cx, |this, _, cx| this.infer_file(path, cx));
             }
         })
         .detach();
     }
 
+    /// Read a PNG capture from disk, off the UI thread, and infer from it. A file larger than
+    /// the Lab reads is refused before it is read.
+    pub fn infer_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "capture".into());
+        self.capture_serial += 1;
+        let serial = self.capture_serial;
+        self.inference = Some(Job::Running);
+        cx.notify();
+        let read = cx.background_spawn(async move { read_capture_file(&path) });
+        cx.spawn(async move |this, cx| {
+            let bytes = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.capture_serial != serial {
+                    return;
+                }
+                match bytes {
+                    Ok(bytes) => this.infer_png(bytes, &name, cx),
+                    Err(reason) => this.refuse_capture(reason, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drop the current capture, and any result still coming for it, with the reason.
+    fn refuse_capture(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.capture_serial += 1;
+        self.capture = None;
+        self.selection_drag = None;
+        self.service = None;
+        self.inference = Some(Job::Done(Err(reason)));
+        cx.notify();
+    }
+
     /// Infer recipe candidates for the selected role from a PNG screenshot.
     ///
-    /// The fit runs off the UI thread; material inference over the frame keeps every
-    /// material the capture does not rule out. A new capture drops any earlier result and
-    /// any earlier Pattern Language run.
+    /// The PNG header is checked before any pixel is decoded. The fit runs off the UI
+    /// thread; material inference over the frame keeps every material the capture does not
+    /// rule out. A new capture drops any earlier result and any earlier Pattern Language run.
     pub fn infer_png(&mut self, bytes: Vec<u8>, name: &str, cx: &mut Context<Self>) {
-        let capture = LabCapture {
-            png: Arc::new(bytes),
+        let size = match probe_png(&bytes) {
+            Ok(size) => size,
+            Err(refusal) => return self.refuse_capture(refusal.to_string(), cx),
+        };
+        self.capture = Some(LabCapture {
+            image: Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes)),
             name: name.to_string(),
+            size,
+            selection: CaptureRect::whole(size),
             scale: self.infer_scale,
             scheme: self.scheme(),
             role: self.selected_role,
+        });
+        self.selection_drag = None;
+        self.analyze_capture(cx);
+    }
+
+    /// The part of the capture analyzed and sent, when there is a capture.
+    pub fn capture_selection(&self) -> Option<CaptureRect> {
+        self.capture.as_ref().map(|capture| capture.selection)
+    }
+
+    /// Analyze the whole capture again.
+    pub fn select_whole_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some(capture) = self.capture.as_mut() {
+            let whole = CaptureRect::whole(capture.size);
+            if capture.selection != whole {
+                capture.selection = whole;
+                self.analyze_capture(cx);
+            }
+        }
+    }
+
+    /// Infer from the capture's selection, off the UI thread. A newer capture or selection
+    /// drops this result, and the Pattern Language run for the earlier one.
+    fn analyze_capture(&mut self, cx: &mut Context<Self>) {
+        let Some(capture) = &self.capture else {
+            return;
         };
         let options = InferOptions {
             scale: capture.scale,
@@ -1433,15 +1570,21 @@ impl DesignLabView {
             role: capture.role,
             ..InferOptions::default()
         };
+        let (image, rect, size) = (capture.image.clone(), capture.selection, capture.size);
         self.capture_serial += 1;
         let serial = self.capture_serial;
-        let png = capture.png.clone();
-        self.capture = Some(capture);
         self.service = None;
         self.inference = Some(Job::Running);
         cx.notify();
         let task = cx.background_spawn(async move {
-            infer_capture(&png, &options, &Limits::default()).map_err(|err| err.to_string())
+            let limits = Limits::default();
+            let fitted = if rect.covers(size) {
+                infer_capture(image.bytes(), &options, &limits)
+            } else {
+                let crop = crop_png(image.bytes(), rect).map_err(|refusal| refusal.to_string())?;
+                infer_capture(&crop.png, &options, &limits)
+            };
+            fitted.map_err(|err| err.to_string())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1455,9 +1598,10 @@ impl DesignLabView {
         .detach();
     }
 
-    /// Ask Theorem's Pattern Language service about the current capture (`PL-001`): import
-    /// it as evidence, then infer. The service records the run; nothing here is staged until
-    /// one of its programs is used. With no Theorem environment the refusal says so.
+    /// Ask Theorem's Pattern Language service about the current capture (`PL-001`): crop it
+    /// to its selection here, import those pixels as evidence, then infer. The service
+    /// records the run; nothing here is staged until one of its programs is used. With no
+    /// Theorem environment the refusal says so.
     pub fn ask_pattern_language(&mut self, cx: &mut Context<Self>) {
         let Some(capture) = self.capture.clone() else {
             return;
@@ -1914,10 +2058,22 @@ impl DesignLabView {
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
-            if self.handle_drag.is_some() || self.puck.drag.is_some() {
+            if self.handle_drag.is_some()
+                || self.puck.drag.is_some()
+                || self.selection_drag.is_some()
+            {
                 self.end_drags(cx);
             }
             return;
+        }
+        if let Some(drag) = self.selection_drag
+            && let Some(point) = self.capture_point(event.position)
+            && let Some(capture) = self.capture.as_mut()
+            && let Some(rect) = CaptureRect::spanning(drag.anchor, point, capture.size)
+            && rect != capture.selection
+        {
+            capture.selection = rect;
+            cx.notify();
         }
         if let Some(drag) = &self.handle_drag {
             let (handle, gesture) = (drag.handle, drag.gesture.clone());
@@ -1948,6 +2104,11 @@ impl DesignLabView {
     fn end_drags(&mut self, cx: &mut Context<Self>) {
         if self.handle_drag.take().is_some() {
             self.editor.end_gesture();
+        }
+        if let Some(drag) = self.selection_drag.take()
+            && self.capture_selection() != Some(drag.before)
+        {
+            self.analyze_capture(cx);
         }
         if let Some(drag) = self.puck.drag.take() {
             let end = f64::from(TRACK - PUCK);
@@ -2030,6 +2191,40 @@ impl DesignLabView {
             self.puck.last_frame = None;
         } else {
             window.request_animation_frame();
+        }
+    }
+
+    /// The capture pixel under a window point, unclamped, from where the thumbnail was
+    /// painted.
+    fn capture_point(&self, position: Point<Pixels>) -> Option<(f64, f64)> {
+        let bounds = self.capture_bounds.get()?;
+        let size = self.capture.as_ref()?.size;
+        let (width, height) = (
+            f64::from(bounds.size.width),
+            f64::from(bounds.size.height),
+        );
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some((
+            f64::from(position.x - bounds.origin.x) / width * f64::from(size.width),
+            f64::from(position.y - bounds.origin.y) / height * f64::from(size.height),
+        ))
+    }
+
+    fn capture_pointer_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if let (Some(anchor), Some(capture)) =
+            (self.capture_point(event.position), self.capture.as_ref())
+        {
+            self.selection_drag = Some(SelectionDrag {
+                anchor,
+                before: capture.selection,
+            });
         }
     }
 
@@ -3893,6 +4088,9 @@ impl DesignLabView {
                         ),
                 ),
         );
+        if let Some(capture) = &self.capture {
+            panel = panel.child(self.render_capture(capture, chrome, cx));
+        }
         match &self.inference {
             Some(Job::Running) => {
                 panel = panel.child(
@@ -3936,6 +4134,99 @@ impl DesignLabView {
             ),
         );
         panel.into_any_element()
+    }
+
+    /// The capture and its selection (closeout step 6). Dragging across the thumbnail selects
+    /// the part analyzed here and sent to Theorem; nothing outside it leaves this Mac.
+    fn render_capture(
+        &self,
+        capture: &LabCapture,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const MAX_WIDTH: f64 = 320.0;
+        const MAX_HEIGHT: f64 = 200.0;
+        let size = capture.size;
+        let k = (MAX_WIDTH / f64::from(size.width))
+            .min(MAX_HEIGHT / f64::from(size.height))
+            .min(2.0);
+        let scaled = move |v: u32| px((f64::from(v) * k) as f32);
+        let selection = capture.selection;
+        let whole = selection.covers(size);
+        let bounds_cell = self.capture_bounds.clone();
+        let note = if whole {
+            format!(
+                "Whole image, {} × {} px. Drag across it to analyze and send only part of it.",
+                size.width, size.height
+            )
+        } else {
+            format!(
+                "Selection {} × {} px of {} × {}. Only the selection is analyzed and sent.",
+                selection.width, selection.height, size.width, size.height
+            )
+        };
+        v_flex()
+            .id("design-lab-capture")
+            .gap_1()
+            .child(
+                div().border_1().border_color(chrome.border).child(
+                    div()
+                        .id("design-lab-capture-thumbnail")
+                        .relative()
+                        .w(scaled(size.width))
+                        .h(scaled(size.height))
+                        .cursor_crosshair()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::capture_pointer_down))
+                        .child(img(capture.image.clone()).size_full())
+                        .child(
+                            canvas(
+                                move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .when(!whole, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(scaled(selection.x))
+                                    .top(scaled(selection.y))
+                                    .w(scaled(selection.width))
+                                    .h(scaled(selection.height))
+                                    .border_2()
+                                    .border_color(chrome.ring),
+                            )
+                        })
+                        .test_support(),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(chrome.muted)
+                            .child(note.clone())
+                            .test_text(note),
+                    )
+                    .child(
+                        Button::new("design-lab-capture-whole")
+                            .xsmall()
+                            .ghost()
+                            .label("Whole image")
+                            .disabled(whole)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.select_whole_capture(cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn estimate_row(
@@ -4194,7 +4485,7 @@ impl DesignLabView {
                 div()
                     .text_xs()
                     .text_color(chrome.muted)
-                    .child("Theorem's Pattern Language stores this image as evidence and records a design run you and Theo can both read. Nothing changes here until you use a result."),
+                    .child("Theorem's Pattern Language stores the selected pixels as evidence and records a design run you and Theo can both read. Nothing changes here until you use a result."),
             )
             .child(
                 h_flex().child(
@@ -4227,7 +4518,66 @@ impl DesignLabView {
                 );
             }
             Some(Job::Done(Ok(service))) => {
-                let run = &service.run;
+                let sent = &service.sent;
+                let what = if sent.rect.covers(sent.source) {
+                    format!(
+                        "the whole image, {} × {} px",
+                        sent.source.width, sent.source.height
+                    )
+                } else {
+                    format!(
+                        "the selection, {} × {} px of {} × {}",
+                        sent.rect.width, sent.rect.height, sent.source.width, sent.source.height
+                    )
+                };
+                let sent_note = format!(
+                    "Sent {what} ({} bytes, pixels only). Theorem stored it as evidence {}.",
+                    sent.bytes,
+                    short_id(&service.evidence.evidence_id)
+                );
+                section = section.child(
+                    div()
+                        .id("design-lab-pattern-language-sent")
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(chrome.muted)
+                                .child(sent_note.clone())
+                                .test_text(sent_note),
+                        )
+                        .test_support(),
+                );
+                let mut written = service.import_receipt.writes.len();
+                let mut active_changed = service.import_receipt.active_changed;
+                match &service.inferred {
+                    Err(err) => {
+                        section = section
+                            .child(
+                                div()
+                                    .w_full()
+                                    .child(
+                                        Alert::warning(
+                                            "design-lab-pattern-language-infer-error",
+                                            err.clone(),
+                                        )
+                                        .title("Pattern Language did not infer")
+                                        .small(),
+                                    )
+                                    .test_text(err.clone()),
+                            )
+                            .child({
+                                let kept = "The evidence stays in Theorem; asking again uses it.";
+                                div()
+                                    .text_xs()
+                                    .text_color(chrome.muted)
+                                    .child(kept)
+                                    .test_text(kept)
+                            });
+                    }
+                    Ok(inferred) => {
+                        written += inferred.receipt.writes.len();
+                        active_changed |= inferred.receipt.active_changed;
+                        let run = &inferred.result;
                 let mut estimates = v_flex().gap_0p5();
                 for e in &run.estimates {
                     estimates = estimates.child(Self::estimate_row(
@@ -4288,11 +4638,10 @@ impl DesignLabView {
                     section =
                         section.child(div().text_xs().text_color(chrome.muted).child(note.clone()));
                 }
-                let written =
-                    service.import_receipt.writes.len() + service.infer_receipt.writes.len();
+                    }
+                }
                 section = section.child(div().text_xs().text_color(chrome.muted).child(
-                    if service.infer_receipt.active_changed || service.import_receipt.active_changed
-                    {
+                    if active_changed {
                         format!("Theorem recorded {written} records and changed the active design.")
                     } else {
                         format!(

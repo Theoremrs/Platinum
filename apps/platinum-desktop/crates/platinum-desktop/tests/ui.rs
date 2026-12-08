@@ -9079,6 +9079,295 @@ mod design_lab_acceptance {
         server.shutdown();
     }
 
+    /// Closeout step 6, through the mounted Lab and the native tool route: a capture's size
+    /// is checked before it is read and its header before it is decoded; dragging across the
+    /// thumbnail selects the part analyzed and sent; only those pixels reach Theorem, re-encoded
+    /// without the file's metadata; and the evidence and its receipt stay when inference fails.
+    #[gpui_kit::test]
+    fn step_6_the_lab_sends_only_the_selection_and_keeps_its_evidence(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_core::design_capture::{CaptureRect, MAX_CAPTURE_BYTES};
+        use platinum_desktop::design_lab::Job;
+
+        const GROUND: [u8; 4] = [240, 240, 236, 255];
+        const SURFACE: [u8; 4] = [60, 90, 160, 255];
+
+        /// A PNG signature, header chunk and end chunk with no pixel data.
+        fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in bytes {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            for (kind, data) in [
+                (&b"IHDR"[..], {
+                    let mut ihdr = width.to_be_bytes().to_vec();
+                    ihdr.extend_from_slice(&height.to_be_bytes());
+                    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+                    ihdr
+                }),
+                (&b"IEND"[..], Vec::new()),
+            ] {
+                let mut chunk = kind.to_vec();
+                chunk.extend_from_slice(&data);
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(&chunk);
+                out.extend_from_slice(&crc32(&chunk).to_be_bytes());
+            }
+            out
+        }
+
+        // A surface on its ground in the left half; the right half is ground only.
+        let (width, height) = (200u32, 100u32);
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let on_surface = (20..80).contains(&x) && (30..70).contains(&y);
+                rgba.extend_from_slice(if on_surface { &SURFACE } else { &GROUND });
+            }
+        }
+        let source = dl::raster::Image {
+            width,
+            height,
+            rgba,
+        }
+        .to_png()
+        .unwrap();
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let settled = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).inference(), Some(Job::Done(_))))
+            });
+        };
+        let analyzed = |cx: &mut TestAppContext| {
+            cx.update(|cx| match lab.read(cx).inference() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished local inference, got {other:?}"),
+            })
+        };
+        let refusal = |cx: &mut TestAppContext| -> String {
+            cx.update(|cx| match lab.read(cx).inference() {
+                Some(Job::Done(Err(reason))) => {
+                    assert!(lab.read(cx).capture_selection().is_none(), "nothing is kept");
+                    reason.clone()
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            })
+        };
+
+        // A file larger than the Lab reads is refused from its size alone: this one cannot
+        // even be opened for reading, so any read would fail differently.
+        let oversized = tmp.path().join("oversized.png");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_CAPTURE_BYTES + 1).unwrap();
+        drop(file);
+        let mut perms = std::fs::metadata(&oversized).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o200);
+        std::fs::set_permissions(&oversized, perms).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(oversized.clone(), cx));
+        settled(cx);
+        let reason = refusal(cx);
+        assert!(
+            reason.contains(&format!("the Lab reads images up to {MAX_CAPTURE_BYTES} bytes")),
+            "{reason}"
+        );
+        // A header claiming more pixels than the Lab decodes is refused before decoding: the
+        // file holds no pixel data, so a decode would fail differently.
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(header_only_png(5000, 5000), "huge.png", cx)
+        });
+        settled(cx);
+        let reason = refusal(cx);
+        assert!(
+            reason.contains("5000 × 5000 pixels; the Lab reads images up to"),
+            "{reason}"
+        );
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(b"not a png".to_vec(), "notes.txt", cx)
+        });
+        settled(cx);
+        let reason = refusal(cx);
+        assert!(reason.contains("not a PNG the Lab can read"), "{reason}");
+
+        // A readable capture: the whole image until a drag selects its right half.
+        let file = tmp.path().join("surface.png");
+        std::fs::write(&file, &source).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(file.clone(), cx));
+        settled(cx);
+        let whole = CaptureRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let right = CaptureRect {
+            x: 100,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(cx.update(|cx| lab.read(cx).capture_selection()), Some(whole));
+        let of_whole = analyzed(cx);
+        assert!(of_whole.is_ok(), "the surface is found: {of_whole:?}");
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Whole image, 200 × 100 px."));
+            // The Lab's column scrolls the thumbnail, and the drag's end below it, into view.
+            let viewport = f32::from(window.viewport_size().height);
+            for _ in 0..12 {
+                let thumb = window.find("design-lab-capture-thumbnail").bounds();
+                if f32::from(thumb.bottom()) + 12.0 <= viewport {
+                    break;
+                }
+                window.scroll(
+                    "design-lab-capture-thumbnail",
+                    ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            let thumb = window.find("design-lab-capture-thumbnail").bounds();
+            assert!(
+                f32::from(thumb.bottom()) + 12.0 <= viewport,
+                "the thumbnail does not scroll into view: {thumb:?} in {viewport}"
+            );
+            let from = point(
+                thumb.origin.x + thumb.size.width * 0.5 + px(0.5),
+                thumb.origin.y + px(0.25),
+            );
+            let to = point(
+                thumb.origin.x + thumb.size.width + px(10.0),
+                thumb.origin.y + thumb.size.height + px(10.0),
+            );
+            window.drag(from, to, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| lab.read(cx).capture_selection()), Some(right));
+        settled(cx);
+        match analyzed(cx) {
+            Err(reason) => assert!(
+                reason.contains("no surface distinct from the ground"),
+                "the selection, ground only, is what is analyzed here: {reason}"
+            ),
+            Ok(_) => panic!("the selection holds no surface; analyzing it should say so"),
+        }
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Selection 100 × 100 px of 200 × 100. Only the selection is analyzed and sent."
+            ));
+            window.click("design-lab-ask-pattern-language", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).service_run(), Some(Job::Done(_))))
+        });
+
+        // What reached Theorem: the selection's pixels and nothing else.
+        let imports = server.pattern_language_imports();
+        assert_eq!(imports.len(), 1, "one capture was sent");
+        let received = &imports[0];
+        assert_eq!(
+            received.selection, None,
+            "the Lab crops; it does not ask the service to"
+        );
+        let kept = dl::raster::Image::from_png(&received.png).unwrap();
+        assert_eq!((kept.width, kept.height), (100, 100));
+        assert!(
+            kept.rgba.as_chunks::<4>().0.iter().all(|px| *px == GROUND),
+            "no pixel from outside the selection was sent"
+        );
+        assert_eq!(
+            received.title.as_deref(),
+            Some("surface.png (selection 100×100 at 100,0 of 200×100)")
+        );
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).service_run() {
+                Some(Job::Done(Ok(run))) => {
+                    assert_eq!(run.sent.rect, right);
+                    assert_eq!(run.sent.source.width, width);
+                    assert_eq!(
+                        run.sent.source_id,
+                        dl::canonical::content_id_of_bytes(&source)
+                    );
+                    assert_eq!(
+                        run.sent.upload_id,
+                        dl::canonical::content_id_of_bytes(&received.png)
+                    );
+                    assert_eq!(run.sent.bytes, received.png.len());
+                    assert_eq!(run.evidence.evidence_id, "evidence-1");
+                    assert_eq!(
+                        run.import_receipt.writes,
+                        std::slice::from_ref(&run.evidence.node_id)
+                    );
+                    match &run.inferred {
+                        Err(reason) => assert!(reason.contains("not infer"), "{reason}"),
+                        Ok(_) => panic!("the local owner does not script infer"),
+                    }
+                }
+                other => panic!("expected the import with a refused inference, got {other:?}"),
+            }
+            assert!(painted_contains(
+                window,
+                "Sent the selection, 100 × 100 px of 200 × 100"
+            ));
+            assert!(painted_contains(
+                window,
+                "Theorem stored it as evidence evidence-1."
+            ));
+            assert!(painted_contains(
+                window,
+                "The evidence stays in Theorem; asking again uses it."
+            ));
+
+            // The whole image again: analyzed anew, and the earlier run no longer shown.
+            window.click("design-lab-capture-whole", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).capture_selection(), Some(whole));
+            assert!(lab.read(cx).service_run().is_none());
+        })
+        .unwrap();
+        settled(cx);
+        assert_eq!(analyzed(cx), of_whole);
+        server.shutdown();
+    }
+
     /// Choosing a mode shows that mode's own controls without scrolling: a tab keeps its
     /// promise. In a 1440 x 900 window, with the library and inspector open, Make, Graph
     /// and Understand draw their panel beside the specimen stage, starting near the top.
