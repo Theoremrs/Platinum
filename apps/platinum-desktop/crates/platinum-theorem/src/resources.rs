@@ -233,7 +233,7 @@ pub enum TheoremXanaduBody {
         format: Option<String>,
     },
     Reference {
-        location: TheoremResourceLocation,
+        location: Box<TheoremResourceLocation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         excerpt: Option<String>,
         #[serde(
