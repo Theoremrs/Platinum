@@ -16,7 +16,7 @@ Each row stands for what its test actually exercised, and nothing more.
 
 | Key | Repository and branch | Commit |
 | --- | --- | --- |
-| P | Platinum, `feat/design-lab-1.0` | `1298909` |
+| P | Platinum, `feat/design-lab-1.0` | `b0130bb` |
 | T-IR | Theorem, `feat/pattern-language-1.0`: `theorem-design-language`, vendored byte-for-byte into P | `732db3ee30` |
 | T-PL | Theorem, `feat/pattern-language-1.0`: Pattern Language service, registry, reconstruction domain | see the Pattern Language section |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
@@ -37,9 +37,9 @@ Rust 1.100.0. Each one sets `CARGO_TARGET_DIR` to a dedicated target directory.
 | T-IR | `cargo test --locked -p theorem-design-language` | see the Pattern Language section |
 
 The Metal evidence (`evidence/gpu/acceptance.json` and the collages) was written from the tree
-committed as `1298909`. A second evidence run on that tree reproduced all four workbench collages
-and every glass and Lab collage byte for byte. Only device and texture identities and the second
-Lab particle count (378,475 vs 378,300) changed in the record.
+committed as `b0130bb`. At `1298909`, a second evidence run reproduced all four workbench collages and
+every glass and Lab collage byte for byte. Only device and texture identities and the second Lab
+particle count (378,475 vs 378,300) changed in the record.
 
 Mutation controls, each run against a copy and then restored:
 
@@ -50,6 +50,9 @@ Mutation controls, each run against a copy and then restored:
   composer did not take the candidate's corner (0 pixels)".
 - **M4:** the workbench sidebar drew no design surface. Only `DL-AT-13-workbench` failed: "the
   navigation did not take the candidate's material (0 pixels)".
+- **M5:** the sidebar drew the navigation role's whole outline, as `1298909` did. Only
+  `DL-AT-13-workbench` failed: "the docked sidebar draws an edge against its neighbors" (leading
+  and top device pixels 59, 56, 54 on a 29, 27, 25 ground).
 
 An earlier form of `DL-AT-13-workbench` compared the built-in theme with a candidate. It passed
 under M3, because the candidate's palette changed the composer's colors whatever the surface did.
@@ -58,6 +61,14 @@ showed up in the evidence run: previewing writes the controller's appearance int
 global theme, and the glass cases that run later had been drawing with the workbench's font size.
 The case now restores that theme, and the glass collages are byte-identical to their committed
 versions again.
+
+Viewing the navigation collage for the design review found a third defect in `1298909` itself: the
+sidebar drew the navigation role's whole outline, so under a design a 1 px separator ran along the
+window's leading edge and under the title bar. The sidebar meets the frame on three sides, so the
+only part of the outline that can show is its trailing edge. It now takes the role's material as
+its background and the role's edge color on its existing trailing border. The case checks the
+leading and top device pixels against the ground, with the trailing edge as the positive control
+(M5).
 
 ## Oracle classes
 
@@ -90,7 +101,7 @@ String goldens and drift-locks are never used to discharge a visual claim.
 | DL-AT-10 | DL-007, DL-011 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_10_15` | mounted native | During repeated previews, focus stays in the composer, the send button's bounds and the composer anchor are unchanged, and typing lands in the same draft. | pass | The test does not inject late asynchronous previews from a remote source. Previews are staged locally. |
 | DL-AT-11 | DL-008 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_11` | mounted native | The Lab opens through the command palette, Settings, the key and the menu. Real specimens respond to pointer and keyboard in light, dark, narrow and wide. | pass | none |
 | DL-AT-12 | DL-008, DL-009 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_12` | mounted native | The corner handle, the inspector and the graph editor edit one parameter, with the same preview from each. Undo and redo round-trip. | pass | none |
-| DL-AT-13 | DL-010, PL-008 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_13`; `cargo test --locked -p platinum-core --test design_store dl_at_13`; Metal case `DL-AT-13-workbench` | mounted native, filesystem, native GPU | A staged candidate leaves the workbench alone until previewed: under specimen scope the composer and navigation surfaces are absent. After a workbench preview, the composer's radius is the candidate's. Cancel returns the exact committed revision. A restart does not activate a draft.<br>Metal (1280 x 800, a real thread on a loopback Theorem, composer at 248, 656, 1032 x 144 pt): a composer corner of 14 vs 28 changes 7,152 pixels, 0 of them outside the composer; a navigation material of `canvas` vs `selection` changes 713,424 pixels, 0 of them outside the sidebar; the composer does not move; after Cancel, 0 pixels differ from the committed frame (max channel difference 0). Collages `evidence/collages/workbench/*.png` (hashes in `FIDELITY-SEAL.md`). | pass | Offscreen windows. Only the composer and navigation roles draw a design surface in the workbench. The other roles take the palette through the kit theme (see Known gaps). |
+| DL-AT-13 | DL-010, PL-008 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_13`; `cargo test --locked -p platinum-core --test design_store dl_at_13`; Metal case `DL-AT-13-workbench` | mounted native, filesystem, native GPU | A staged candidate leaves the workbench alone until previewed: under specimen scope the composer and navigation surfaces are absent. After a workbench preview, the composer's radius is the candidate's. Cancel returns the exact committed revision. A restart does not activate a draft.<br>Metal (1280 x 800, a real thread on a loopback Theorem, composer at 248, 656, 1032 x 144 pt): a composer corner of 14 vs 28 changes 7,152 pixels, 0 of them outside the composer; a navigation material of `canvas` vs `selection` changes 717,448 pixels, 0 of them outside the sidebar; the sidebar shows the design's edge only on its trailing side (leading and top device pixels equal the ground); the composer does not move; after Cancel, 0 pixels differ from the committed frame (max channel difference 0). Collages `evidence/collages/workbench/*.png` (hashes in `FIDELITY-SEAL.md`). | pass | Offscreen windows. Only the composer and navigation roles draw a design surface in the workbench. The other roles take the palette through the kit theme (see Known gaps). |
 | DL-AT-14 | DL-010 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_14`; `... --test design_store dl_at_14` | mounted native, filesystem | Compile failure, failed durable write, stale base and an invalid import each keep last-good, write no receipt, and leave recovery reachable. | pass | none |
 | DL-AT-15 | DL-011 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_10_15` | mounted native | Across preview, activation and restore: same conversation, no duplicate thread, same terminal ID, PTY process alive, draft and focus kept. | pass | Partial against the row. There is no active run ID, because there is no live model run in the fixture, and no Ladybird page or lease (blocked: the Ladybird branch is absent on this head). |
 | DL-AT-16 | DL-012 | P, W | `cargo test --locked -p platinum-desktop --test ui dl_at_16`; `... --test design_store dl_at_16`; in W: `bun test src/lib/design-projection.test.ts src/routes/settings/appearance.test.tsx` | mounted native, filesystem, real web | The bundle round-trips pins, patterns and opaque fields without executing them. The web export equals the projector's output. W applies it through its Settings route with an explicit unsupported-effect report. Fixture sha256 `e9a843fdbd630dde3b8c62bae1a34bdd68d9ee468f9d3f6140d2552edf6ae86d`. | pass | happy-dom proves attributes, not pixels. Refraction parity is reported unsupported, never claimed. |
@@ -125,8 +136,9 @@ are **not run** at this revision of the ledger.
 
 ## Known gaps carried forward
 
-- In the workbench, only the composer and the navigation sidebar draw their role's shape, material,
-  outline and elevation. The other roles (workspace ground, toolbar, row, status, input, content,
+- In the workbench, only the composer and the navigation sidebar draw their role's surface. The
+  composer draws its shape, material, outline and elevation. The sidebar draws its material, edge
+  color and elevation; its shape cannot show, because it meets the frame on three sides. The other roles (workspace ground, toolbar, row, status, input, content,
   popover, artifact, presence and the terminal and browser hosts) take the design's palette through
   the kit theme. The Lab draws their material, geometry and elevation on its specimens.
 - The Lab's own chrome follows the revision's palette through the kit theme. It has no composer-like
