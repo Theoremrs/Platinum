@@ -150,6 +150,131 @@ pub struct DesignRun {
     pub limitations: Vec<String>,
 }
 
+/// The scope Platinum's workbench reads its shared design from.
+pub const WORKBENCH_SCOPE: &str = "workbench";
+
+/// A scope's active revision, as the service recorded it at activation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveSelection {
+    pub scope: String,
+    #[serde(default)]
+    pub revision_id: Option<String>,
+    #[serde(default)]
+    pub program_id: Option<String>,
+    pub receipt_id: String,
+    pub selected_at_ms: i64,
+    /// The principal whose approval was verified.
+    pub approved_by: String,
+}
+
+/// A scope and its selection; `None` means nothing is selected there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopeState {
+    pub scope: String,
+    #[serde(default)]
+    pub selection: Option<ActiveSelection>,
+}
+
+/// The program a published revision holds, read back from the service.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RevisionProgram {
+    pub program_id: String,
+    pub recipe: dl::Recipe,
+}
+
+/// A revision the service published. Publishing never activates it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishedRevision {
+    pub revision_id: String,
+    pub node_id: String,
+    pub name: String,
+    pub program_id: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub already_present: bool,
+    pub active: bool,
+    pub note: String,
+}
+
+/// What an activation selects: one revision, or the scope's explicit clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationTarget {
+    Revision(String),
+    Clear,
+}
+
+/// The user's approval of one proposed activation, as `activate` restates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    /// The approval owner's receipt for the user's exact approval.
+    pub approval_receipt_id: String,
+    /// The single-use key the activation was proposed with.
+    pub nonce: String,
+    /// The expiry the activation was proposed with.
+    pub expires_at_ms: i64,
+}
+
+/// A proposed activation waiting for the user's approval.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ProposedActivation {
+    pub binding_id: String,
+    /// What the user approves (an agency proposal id).
+    pub approval_request_id: String,
+    pub already_present: bool,
+    /// The approval owner's call that approves the request.
+    pub approve_with: Value,
+    pub note: String,
+}
+
+/// The service's durable record of one activation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceActivationReceipt {
+    pub receipt_id: String,
+    pub scope: String,
+    #[serde(default)]
+    pub revision_id: Option<String>,
+    #[serde(default)]
+    pub program_id: Option<String>,
+    #[serde(default)]
+    pub previous_revision_id: Option<String>,
+    pub approved_by: String,
+    pub approval_receipt_id: String,
+    pub binding_id: String,
+    pub nonce: String,
+    pub requested_by: String,
+    pub at_ms: i64,
+    /// The `propose_activation` call that undoes this one.
+    pub rollback: Value,
+}
+
+/// What `activate` did. A retry of the same call returns the same receipt and writes
+/// nothing (`already_applied`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Activation {
+    pub receipt: ServiceActivationReceipt,
+    pub receipt_node_id: String,
+    pub selection_node_id: String,
+    pub already_applied: bool,
+    pub note: String,
+}
+
+/// An activation receipt read back, with the scope's selection now.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReceiptReading {
+    pub receipt: ServiceActivationReceipt,
+    pub node_id: String,
+    #[serde(default)]
+    pub current: Option<ActiveSelection>,
+    pub current_is_this_receipt: bool,
+}
+
+/// `inspect` for a scope; only the scope's state is decoded.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct ScopeInspection {
+    #[serde(default)]
+    scope: Option<ScopeState>,
+}
+
 /// The Pattern Language operations the Design Lab uses, over one Theorem environment.
 #[derive(Clone)]
 pub struct PatternLanguageClient {
@@ -206,6 +331,151 @@ impl PatternLanguageClient {
         }
         self.call(&request).await
     }
+
+    /// The scope's selection (`inspect` with only a scope).
+    pub async fn scope_state(
+        &self,
+        scope: &str,
+    ) -> Result<Outcome<ScopeState>, PatternLanguageError> {
+        let outcome: Outcome<ScopeInspection> = self.call(&scope_request(scope)).await?;
+        let state = outcome.result.scope.ok_or_else(|| {
+            PatternLanguageError::Decode(format!("inspect answered without the {scope} scope"))
+        })?;
+        Ok(Outcome {
+            result: state,
+            receipt: outcome.receipt,
+        })
+    }
+
+    /// The program a published revision holds (`generate` on the revision with nothing
+    /// applied, which reads it unchanged).
+    pub async fn revision_program(
+        &self,
+        revision_id: &str,
+    ) -> Result<Outcome<RevisionProgram>, PatternLanguageError> {
+        self.call(&revision_request(revision_id)).await
+    }
+
+    /// Publish `recipe` as an immutable named revision (`publish`). It stays inactive.
+    pub async fn publish(
+        &self,
+        name: &str,
+        recipe: &dl::Recipe,
+        parent: Option<&str>,
+    ) -> Result<Outcome<PublishedRevision>, PatternLanguageError> {
+        self.call(&publish_request(name, recipe, parent)).await
+    }
+
+    /// Ask the user to approve one exact activation (`propose_activation`).
+    pub async fn propose_activation(
+        &self,
+        scope: &str,
+        target: &ActivationTarget,
+        expected_base: Option<&str>,
+        nonce: &str,
+        expires_at_ms: i64,
+    ) -> Result<Outcome<ProposedActivation>, PatternLanguageError> {
+        self.call(&propose_activation_request(
+            scope,
+            target,
+            expected_base,
+            nonce,
+            expires_at_ms,
+        ))
+        .await
+    }
+
+    /// Make the approved activation (`activate`): the same scope, target and base as the
+    /// proposal, with the user's approval.
+    pub async fn activate(
+        &self,
+        scope: &str,
+        target: &ActivationTarget,
+        expected_base: Option<&str>,
+        approval: &Approval,
+    ) -> Result<Outcome<Activation>, PatternLanguageError> {
+        self.call(&activate_request(scope, target, expected_base, approval))
+            .await
+    }
+
+    /// Read an activation receipt and the scope's selection now (`read_receipt`).
+    pub async fn read_receipt(
+        &self,
+        receipt_id: &str,
+    ) -> Result<Outcome<ReceiptReading>, PatternLanguageError> {
+        self.call(&json!({"operation": "read_receipt", "receipt_id": receipt_id}))
+            .await
+    }
+}
+
+/// The `inspect` request for a scope's selection.
+pub fn scope_request(scope: &str) -> Value {
+    json!({"operation": "inspect", "scope": scope})
+}
+
+/// The `generate` request that reads a revision's program unchanged.
+pub fn revision_request(revision_id: &str) -> Value {
+    json!({
+        "operation": "generate",
+        "base": {"kind": "revision", "revision_id": revision_id},
+    })
+}
+
+/// The `publish` request for a program the Lab holds.
+pub fn publish_request(name: &str, recipe: &dl::Recipe, parent: Option<&str>) -> Value {
+    let mut request = json!({
+        "operation": "publish",
+        "name": name,
+        "target": {"kind": "inline", "recipe": recipe},
+    });
+    if let Some(parent) = parent {
+        request["parent"] = json!(parent);
+    }
+    request
+}
+
+/// The fields an activation and its proposal share: scope, target and base.
+fn activation_fields(
+    operation: &str,
+    scope: &str,
+    target: &ActivationTarget,
+    expected_base: Option<&str>,
+) -> Value {
+    let mut request = json!({"operation": operation, "scope": scope});
+    match target {
+        ActivationTarget::Revision(id) => request["revision_id"] = json!(id),
+        ActivationTarget::Clear => request["clear"] = json!(true),
+    }
+    if let Some(base) = expected_base {
+        request["expected_base"] = json!(base);
+    }
+    request
+}
+
+/// The `propose_activation` request.
+pub fn propose_activation_request(
+    scope: &str,
+    target: &ActivationTarget,
+    expected_base: Option<&str>,
+    nonce: &str,
+    expires_at_ms: i64,
+) -> Value {
+    let mut request = activation_fields("propose_activation", scope, target, expected_base);
+    request["nonce"] = json!(nonce);
+    request["expires_at_ms"] = json!(expires_at_ms);
+    request
+}
+
+/// The `activate` request.
+pub fn activate_request(
+    scope: &str,
+    target: &ActivationTarget,
+    expected_base: Option<&str>,
+    approval: &Approval,
+) -> Value {
+    let mut request = activation_fields("activate", scope, target, expected_base);
+    request["approval"] = json!(approval);
+    request
 }
 
 /// The `import_evidence` request for a capture.
@@ -410,6 +680,169 @@ mod tests {
         let body = json!({"operation": "inspect", "result": {}, "receipt": receipt("inspect")});
         let err = decode_outcome::<Value>("infer", envelope(true, body)).unwrap_err();
         assert!(matches!(err, PatternLanguageError::Decode(_)), "{err:?}");
+    }
+
+    /// Each lifecycle request names exactly the service's fields (`deny_unknown_fields` on
+    /// every argument struct refuses anything else).
+    #[test]
+    fn the_lifecycle_requests_are_the_service_wire_forms() {
+        assert_eq!(
+            scope_request(WORKBENCH_SCOPE),
+            json!({"operation": "inspect", "scope": "workbench"})
+        );
+        assert_eq!(
+            revision_request("rev1"),
+            json!({"operation": "generate", "base": {"kind": "revision", "revision_id": "rev1"}})
+        );
+        let recipe = dl::Recipe::calm();
+        assert_eq!(
+            publish_request("Calm", &recipe, Some("rev0")),
+            json!({
+                "operation": "publish", "name": "Calm",
+                "target": {"kind": "inline", "recipe": serde_json::to_value(&recipe).unwrap()},
+                "parent": "rev0",
+            })
+        );
+        let target = ActivationTarget::Revision("rev1".into());
+        assert_eq!(
+            propose_activation_request("workbench", &target, Some("rev0"), "n1", 9),
+            json!({
+                "operation": "propose_activation", "scope": "workbench", "revision_id": "rev1",
+                "expected_base": "rev0", "nonce": "n1", "expires_at_ms": 9,
+            })
+        );
+        assert_eq!(
+            propose_activation_request("workbench", &ActivationTarget::Clear, None, "n2", 9),
+            json!({
+                "operation": "propose_activation", "scope": "workbench", "clear": true,
+                "nonce": "n2", "expires_at_ms": 9,
+            })
+        );
+        let approval = Approval {
+            approval_receipt_id: "agency-approval:a".into(),
+            nonce: "n1".into(),
+            expires_at_ms: 9,
+        };
+        assert_eq!(
+            activate_request("workbench", &target, Some("rev0"), &approval),
+            json!({
+                "operation": "activate", "scope": "workbench", "revision_id": "rev1",
+                "expected_base": "rev0",
+                "approval": {"approval_receipt_id": "agency-approval:a", "nonce": "n1", "expires_at_ms": 9},
+            })
+        );
+    }
+
+    fn service_receipt() -> Value {
+        json!({
+            "receipt_id": "r1", "scope": "workbench", "revision_id": "rev1", "program_id": "p1",
+            "previous_revision_id": "rev0", "approved_by": "user:travis",
+            "approval_receipt_id": "agency-approval:a", "binding_id": "b1", "nonce": "n1",
+            "requested_by": "platinum", "at_ms": 7,
+            "rollback": {"operation": "propose_activation", "scope": "workbench", "revision_id": "rev0"},
+        })
+    }
+
+    #[test]
+    fn an_activation_and_its_receipt_reading_decode() {
+        let body = json!({
+            "operation": "activate",
+            "result": {
+                "receipt": service_receipt(),
+                "receipt_node_id": "pattern-language:t:activation:r1",
+                "selection_node_id": "pattern-language:t:selection:workbench",
+                "already_applied": false,
+                "note": "the scope now selects rev1",
+            },
+            "receipt": receipt("activate"),
+        });
+        let outcome: Outcome<Activation> =
+            decode_outcome("activate", envelope(true, body)).unwrap();
+        assert_eq!(outcome.result.receipt.approved_by, "user:travis");
+        assert_eq!(
+            outcome.result.receipt.previous_revision_id.as_deref(),
+            Some("rev0")
+        );
+        assert!(!outcome.result.already_applied);
+
+        let body = json!({
+            "operation": "read_receipt",
+            "result": {
+                "receipt": service_receipt(),
+                "node_id": "pattern-language:t:activation:r1",
+                "current": {
+                    "scope": "workbench", "revision_id": "rev2", "program_id": "p2",
+                    "receipt_id": "r2", "selected_at_ms": 8, "approved_by": "user:travis",
+                },
+                "current_is_this_receipt": false,
+            },
+            "receipt": receipt("read_receipt"),
+        });
+        let outcome: Outcome<ReceiptReading> =
+            decode_outcome("read_receipt", envelope(true, body)).unwrap();
+        assert_eq!(
+            outcome.result.current.unwrap().revision_id.as_deref(),
+            Some("rev2")
+        );
+        assert!(!outcome.result.current_is_this_receipt);
+    }
+
+    #[test]
+    fn a_scope_decodes_with_or_without_a_selection() {
+        let inspected = |scope: Value| {
+            let body = json!({
+                "operation": "inspect",
+                "result": {"scope": scope, "program": {"name": "ignored"}},
+                "receipt": receipt("inspect"),
+            });
+            decode_outcome::<ScopeInspection>("inspect", envelope(true, body))
+                .unwrap()
+                .result
+                .scope
+                .unwrap()
+        };
+        assert_eq!(
+            inspected(json!({"scope": "workbench"})).selection,
+            None,
+            "nothing selected"
+        );
+        let selected = inspected(json!({
+            "scope": "workbench",
+            "selection": {
+                "scope": "workbench", "revision_id": "rev1", "program_id": "p1",
+                "receipt_id": "r1", "selected_at_ms": 7, "approved_by": "user:travis",
+            },
+        }))
+        .selection
+        .unwrap();
+        assert_eq!(
+            (
+                selected.revision_id.as_deref(),
+                selected.program_id.as_deref()
+            ),
+            (Some("rev1"), Some("p1"))
+        );
+    }
+
+    /// `generate` answers with much more than the program; only the program is read.
+    #[test]
+    fn a_revision_program_is_read_from_a_generate_answer() {
+        let recipe = dl::Recipe::calm();
+        let body = json!({
+            "operation": "generate",
+            "result": {
+                "base": {"kind": "revision", "revision_id": "rev1"},
+                "stages": [], "lineage": [], "diagnostics": [],
+                "recipe": recipe, "program_id": "p1", "design_ir_bytes": 10,
+                "bundle_id": "b", "web": {}, "terminal": {}, "preview": {},
+            },
+            "receipt": receipt("generate"),
+        });
+        let program: RevisionProgram = decode_outcome("generate", envelope(true, body))
+            .unwrap()
+            .result;
+        assert_eq!(program.program_id, "p1");
+        assert_eq!(program.recipe, recipe);
     }
 
     /// The structured content the api's result budget emits for a spilled result.
