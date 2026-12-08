@@ -3,7 +3,12 @@
 //! Renders the actual compiled `WorkbenchView` across calm everyday working states,
 //! expanded multi-repo code review, direct-input persistent OS PTY, the first-class
 //! Devices & Runtimes topology map, focused single-sidebar Settings, refined Light
-//! mode, and a compact `1024×700` laptop window with enlarged 15px text.
+//! mode, and a compact `1024×700` laptop window with enlarged 15px text. Shots 13-25
+//! open the Design Lab in the workbench shell: its Make, Graph and Understand panels,
+//! the four GPU specimens (particles, shader skin, SDF material, glass and its reduced
+//! transparency fallback), an edit previewed on the specimens and on the whole
+//! workbench, that edit saved and activated with the Lab's own buttons and drawn on the
+//! thread in dark and light, and the Lab at the `880×560` minimum window.
 //!
 //! Run explicitly with:
 //! `PLATINUM_SCREENSHOT_DIR=/path/to/out cargo test --locked -p platinum-desktop --test screenshots`
@@ -16,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Bounds, HeadlessAppContext, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, HeadlessAppContext, ScrollDelta, WindowBounds, WindowOptions, point,
+    px, size,
 };
 use platinum_core::appearance::AppearanceMode;
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
@@ -25,7 +31,8 @@ use platinum_core::ids::{EnvironmentId, MessageId, PartId, RequestId, RunId};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+    DecisionOption, MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage,
+    UnknownRichPart,
 };
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState,
@@ -111,6 +118,57 @@ fn save_shot(
         image.width(),
         image.height()
     );
+}
+
+/// Click a control by its element id, as a person would, and draw the result.
+fn click(cx: &mut HeadlessAppContext, handle: gpui_kit::AnyWindowHandle, id: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id.to_string(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap_or_else(|e| panic!("click {id}: {e}"));
+}
+
+/// Click a control in the Design Lab's scrolling center column: scroll the column from
+/// its top until the control is in view, then click it.
+fn click_in_lab(cx: &mut HeadlessAppContext, handle: gpui_kit::AnyWindowHandle, id: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        scroll_lab(window, 10_000.0, cx);
+        for _ in 0..60 {
+            if window.try_find(id.to_string()).is_some_and(|e| e.visible()) {
+                break;
+            }
+            scroll_lab(window, -120.0, cx);
+        }
+        window.click(id.to_string(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap_or_else(|e| panic!("click {id}: {e}"));
+}
+
+/// Scroll the Lab's center column with the pointer over it, as a trackpad does; a
+/// positive `dy` moves toward its top. The point lies in the center column of the
+/// 1440x900 window.
+fn scroll_lab(window: &mut gpui_kit::Window, dy: f32, cx: &mut gpui_kit::App) {
+    let position = point(px(700.0), px(500.0));
+    window.dispatch_event(
+        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.render_frame(cx);
 }
 
 fn seed_rich_topology(controller: &gpui_kit::Entity<DesktopController>, cx: &mut gpui_kit::App) {
@@ -368,6 +426,8 @@ fn capture_all(out_dir: &Path) {
         gpui_kit::init(cx);
         bind_keys_and_menus(cx);
     });
+    // The host passes the Design Lab's GPU specimens draw with, as the app installs them.
+    platinum_desktop::gpu::install();
 
     let launch = DesktopLaunchConfig {
         profile_dir,
@@ -515,9 +575,9 @@ fn capture_all(out_dir: &Path) {
                                 run_id: None,
                                 prompt: "Which hunks in stream_projector.rs should be committed now?".to_string(),
                                 options: vec![
-                                    "Commit reconnect fix only".to_string(),
-                                    "Commit both hunks".to_string(),
-                                    "Leave unstaged".to_string(),
+                                    DecisionOption::named("Commit reconnect fix only"),
+                                    DecisionOption::named("Commit both hunks"),
+                                    DecisionOption::named("Leave unstaged"),
                                 ],
                                 answered: Some("Commit reconnect fix only".to_string()),
                                 delivery: RequestDeliveryState::Acknowledged {
@@ -890,6 +950,163 @@ fn capture_all(out_dir: &Path) {
         compact_handle,
         out_dir,
         "12-compact-window-1024x700.png",
+    );
+
+    // -------------------------------------------------------------------------
+    // Shots 13-25: the Design Lab, opened in the workbench shell; its four modes
+    // and GPU specimens; an edit previewed on the specimens and then on the whole
+    // workbench; the edit saved and activated with the Lab's own buttons, drawing
+    // the composer and sidebar; and the Lab at the minimum window size.
+    // -------------------------------------------------------------------------
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            if let Some(slate) = builtin_theme_presets()
+                .into_iter()
+                .find(|p| p.id == "Platinum Slate")
+            {
+                let _ = ctrl.apply_theme_preset(&slate, false, Some(window), cx);
+            }
+            let _ = ctrl.set_font_size(14.0, Some(window), cx);
+            ctrl.diff_panel_open = false;
+            ctrl.terminal_drawer_open = false;
+            ctrl.open_design_lab(cx);
+        });
+        // The live particle field runs only while its window is active.
+        window.activate_window();
+    })
+    .unwrap();
+    save_shot(&mut cx, handle, out_dir, "13-design-lab-make-dark.png");
+    // Make, Graph and Understand draw their panels below the specimen stage, so at this
+    // window size a mode's own controls start below the fold. Scroll each into view.
+    for (id, file) in [
+        (
+            "design-lab-mode-make",
+            "13b-design-lab-make-controls-dark.png",
+        ),
+        ("design-lab-mode-graph", "14-design-lab-graph-dark.png"),
+        (
+            "design-lab-mode-understand",
+            "15-design-lab-understand-dark.png",
+        ),
+    ] {
+        // The tabs scroll with the column: return to its top to reach them.
+        click_in_lab(&mut cx, handle, id);
+        cx.update_window(handle, |_, window, cx| scroll_lab(window, -640.0, cx))
+            .unwrap();
+        save_shot(&mut cx, handle, out_dir, file);
+    }
+    cx.update_window(handle, |_, window, cx| scroll_lab(window, 10_000.0, cx))
+        .unwrap();
+    for (id, file) in [
+        (
+            "design-lab-mode-gpu",
+            "16-design-lab-gpu-particles-dark.png",
+        ),
+        (
+            "design-lab-gpu-skin",
+            "17-design-lab-gpu-shader-skin-dark.png",
+        ),
+        (
+            "design-lab-gpu-sdf",
+            "18-design-lab-gpu-sdf-material-dark.png",
+        ),
+        ("design-lab-gpu-glass", "19-design-lab-gpu-glass-dark.png"),
+        (
+            "design-lab-reduced-transparency",
+            "20-design-lab-glass-reduced-transparency-dark.png",
+        ),
+    ] {
+        click(&mut cx, handle, id);
+        save_shot(&mut cx, handle, out_dir, file);
+    }
+    click(&mut cx, handle, "design-lab-reduced-transparency");
+    click(&mut cx, handle, "design-lab-mode-make");
+
+    // An edit made with the Lab's controls: navigation in the gradient material and a
+    // rounder composer. It shows on the specimens first.
+    let composer_shape = {
+        use platinum_core::design::dl;
+        dl::Recipe::calm()
+            .binding(dl::Role::Composer, dl::recipe::Slot::Shape)
+            .expect("Calm binds the composer's shape")
+            .0
+    };
+    click(&mut cx, handle, "design-lab-role-navigation");
+    click_in_lab(&mut cx, handle, "design-lab-material-gradient");
+    click(&mut cx, handle, "design-lab-role-composer");
+    for _ in 0..4 {
+        click_in_lab(
+            &mut cx,
+            handle,
+            &format!("design-lab-step-{composer_shape}-radius-up"),
+        );
+    }
+    cx.update_window(handle, |_, window, cx| scroll_lab(window, 10_000.0, cx))
+        .unwrap();
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "21-design-lab-edited-specimens-dark.png",
+    );
+    click(&mut cx, handle, "design-lab-scope-workbench");
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "22-design-lab-workbench-preview-dark.png",
+    );
+
+    // Save and activate with the Lab's buttons, then go back to the thread.
+    click(&mut cx, handle, "design-lab-save");
+    click(&mut cx, handle, "design-lab-activate");
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.select_thread(main_thread_key.clone(), cx)
+        });
+    });
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "23-thread-accepted-design-dark.png",
+    );
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            let _ = ctrl.set_theme_mode(AppearanceMode::Light, Some(window), cx);
+        });
+    })
+    .unwrap();
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "24-thread-accepted-design-light.png",
+    );
+
+    let ctrl_min = controller.clone();
+    let (min_handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(880.0), px(560.0)),
+                ))),
+                focus: true,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_min.clone(), window, cx)),
+        )
+        .expect("open minimum 880x560 window")
+    });
+    cx.update(|cx| controller.update(cx, |ctrl, cx| ctrl.open_design_lab(cx)));
+    save_shot(
+        &mut cx,
+        min_handle,
+        out_dir,
+        "25-design-lab-minimum-880x560-light.png",
     );
 
     // Clean shutdown of OS PTY and loopback servers.
