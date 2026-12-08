@@ -238,28 +238,84 @@ struct ServerInner {
     pattern_language: ScriptedPatternLanguage,
 }
 
-/// What the local owner answers for Theorem's Pattern Language tool: the revisions it holds
-/// and each scope's selection. Only `inspect` of a scope and `generate` from a revision are
-/// scripted; the real service owns every other operation.
+/// What the local owner answers for Theorem's Pattern Language tool: the revisions it holds,
+/// each scope's selection, and the captures it was sent. Only `inspect` of a scope,
+/// `generate` from a revision and `import_evidence` are scripted; the real service owns
+/// every other operation, so `infer` is refused here.
 #[derive(Debug, Default)]
 struct ScriptedPatternLanguage {
     /// Revision id to its recipe and the program id the service reports for it.
     revisions: BTreeMap<String, (dl::Recipe, String)>,
     selections: BTreeMap<String, ActiveSelection>,
+    imports: Vec<ReceivedCapture>,
+}
+
+/// A capture the local owner received through `import_evidence`, as it arrived.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedCapture {
+    /// The PNG bytes decoded from the request's base64.
+    pub png: Vec<u8>,
+    /// The request's `source.selection`, if it asked the service to crop.
+    pub selection: Option<Value>,
+    pub title: Option<String>,
+    pub observation: Value,
 }
 
 impl ScriptedPatternLanguage {
-    /// The service's result for `request`, or its error code and message.
-    fn answer(&self, operation: &str, request: &Value) -> Result<Value, (&'static str, String)> {
+    /// The service's result for `request` with the records it wrote, or its error code and
+    /// message.
+    fn answer(
+        &mut self,
+        operation: &str,
+        request: &Value,
+    ) -> Result<(Value, Vec<String>), (&'static str, String)> {
         match operation {
+            "import_evidence" => {
+                use base64::Engine as _;
+                let source = request.get("source").cloned().unwrap_or(Value::Null);
+                let png = source
+                    .get("data_base64")
+                    .and_then(Value::as_str)
+                    .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+                    .ok_or((
+                        "invalid_arguments",
+                        "import_evidence needs base64 PNG data".to_string(),
+                    ))?;
+                let content_hash = dl::canonical::content_id_of_bytes(&png);
+                self.imports.push(ReceivedCapture {
+                    png,
+                    selection: source.get("selection").cloned(),
+                    title: request
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    observation: request.get("observation").cloned().unwrap_or(Value::Null),
+                });
+                let evidence_id = format!("evidence-{}", self.imports.len());
+                let node_id = format!("pattern-language:local:evidence:{evidence_id}");
+                Ok((
+                    json!({
+                        "evidence_id": evidence_id,
+                        "node_id": node_id,
+                        "claim": "sampled_appearance",
+                        "content_hash": content_hash,
+                        "retained": "whole capture pixels (no metadata chunks)",
+                        "already_present": false,
+                    }),
+                    vec![node_id],
+                ))
+            }
             "inspect" => {
                 let scope = request
                     .get("scope")
                     .and_then(Value::as_str)
                     .ok_or(("invalid_arguments", "inspect needs a scope".to_string()))?;
-                Ok(json!({
-                    "scope": {"scope": scope, "selection": self.selections.get(scope)},
-                }))
+                Ok((
+                    json!({
+                        "scope": {"scope": scope, "selection": self.selections.get(scope)},
+                    }),
+                    Vec::new(),
+                ))
             }
             "generate" => {
                 let base = request.get("base").cloned().unwrap_or(Value::Null);
@@ -271,11 +327,16 @@ impl ScriptedPatternLanguage {
                     .revisions
                     .get(revision_id)
                     .ok_or(("missing_reference", format!("no revision {revision_id}")))?;
-                Ok(json!({"base": base, "recipe": recipe, "program_id": program_id}))
+                Ok((
+                    json!({"base": base, "recipe": recipe, "program_id": program_id}),
+                    Vec::new(),
+                ))
             }
             other => Err((
                 "unsupported_operation",
-                format!("the local owner scripts inspect and revision generate, not {other}"),
+                format!(
+                    "the local owner scripts inspect, revision generate and evidence import, not {other}"
+                ),
             )),
         }
     }
@@ -790,6 +851,13 @@ impl LocalTheoremServer {
                 approved_by: approved_by.to_string(),
             },
         );
+    }
+
+    /// The captures Pattern Language's `import_evidence` received, oldest first (closeout
+    /// step 6): what actually left the client.
+    pub fn pattern_language_imports(&self) -> Vec<ReceivedCapture> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.imports.clone()
     }
 
     /// Configure the owner model directory served on `GET /api/chat/v1/models` (`P4-AT-20`).
@@ -2430,7 +2498,7 @@ async fn handle_native_tool_call(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
-    let guard = state.lock().expect("server lock poisoned");
+    let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
     }
@@ -2446,7 +2514,7 @@ async fn handle_native_tool_call(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let (ok, result, refusal) = match guard.pattern_language.answer(operation, &request) {
-        Ok(result) => {
+        Ok((result, writes)) => {
             let receipt = json!({
                 "service": "theorem.pattern-language/1",
                 "operation": operation,
@@ -2454,8 +2522,8 @@ async fn handle_native_tool_call(
                 "actor": guard.principal_id,
                 "at_ms": 1,
                 "request_id": uuid::Uuid::new_v4().to_string(),
-                "read_only": true,
-                "writes": [],
+                "read_only": writes.is_empty(),
+                "writes": writes,
                 "edges": [],
                 "active_changed": false,
             });

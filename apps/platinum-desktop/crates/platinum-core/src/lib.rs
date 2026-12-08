@@ -9,6 +9,7 @@ pub mod appearance;
 pub mod browser;
 pub mod connections;
 pub mod design;
+pub mod design_capture;
 pub mod design_editor;
 pub mod design_infer;
 pub mod drafts;
