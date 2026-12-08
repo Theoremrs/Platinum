@@ -8672,7 +8672,7 @@ mod design_lab_acceptance {
                 );
             }
             assert!(controller.read(cx).appearance.design_candidate().is_none());
-            window.click("design-lab-material-frost-use", cx);
+            window.click("design-lab-material-frost-compose", cx);
             window.render_frame(cx);
             let store = &controller.read(cx).appearance;
             let candidate = store
@@ -8685,6 +8685,113 @@ mod design_lab_acceptance {
                     .kind_name(),
                 "frost"
             );
+        })
+        .unwrap();
+    }
+
+    /// `DL-011`: a result inferred from a capture of the composer is built on its own prior,
+    /// with a palette and pins fitted to the capture. The Lab says what applying it to the
+    /// composer changes before anything is applied. Applying it changes the composer, and
+    /// the input that draws from it, as one undo step; the palette, the light, the global
+    /// pins and every other role stay as they were. Replacing the whole design with the
+    /// result is a separate command.
+    #[gpui_kit::test]
+    fn design_lab_applies_a_capture_to_its_role_and_replaces_only_on_request(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl::recipe::{Role, Scope};
+        use platinum_core::design::dl::{Limits, Recipe, ResolveOptions, ResolvedDesign};
+        use platinum_desktop::design_lab::Job;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(3200.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.run_until_parked();
+        let resolve = |r: &Recipe| -> ResolvedDesign {
+            r.resolve(&ResolveOptions::default(), &Limits::default())
+                .unwrap()
+        };
+        let global = |r: &Recipe| -> Vec<_> {
+            r.pins
+                .iter()
+                .filter(|p| p.scope == Scope::Global)
+                .cloned()
+                .collect()
+        };
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let result = match lab.read(cx).inference() {
+                Some(Job::Done(Ok(local))) => local.inference.candidates[0].recipe.clone(),
+                other => panic!("inference did not finish: {other:?}"),
+            };
+            let before = lab.read(cx).editor().recipe().clone();
+            // Positive control: the result's prior is not the design being edited.
+            assert_ne!(result.graph["palette"], before.graph["palette"]);
+            assert_ne!(global(&result), global(&before));
+
+            // What applying changes is shown before anything is applied.
+            assert!(window.find("design-lab-candidate-0-diff").visible());
+            assert!(painted_contains(window, "Shape:"), "{:?}", painted(window));
+            assert!(painted_contains(
+                window,
+                "The palette, light and other roles stay as they are."
+            ));
+            assert!(window.find("design-lab-candidate-0-replace").visible());
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+
+            window.click("design-lab-candidate-0-compose", cx);
+            window.render_frame(cx);
+            let after = lab.read(cx).editor().recipe().clone();
+            let staged = controller
+                .read(cx)
+                .appearance
+                .design_candidate()
+                .expect("applying stages the design")
+                .design
+                .recipe
+                .clone();
+            assert_eq!(staged, after);
+            assert_eq!(after.graph["palette"], before.graph["palette"]);
+            assert_eq!(after.graph["light"], before.graph["light"]);
+            assert_eq!(global(&after), global(&before));
+            let (b, a, r) = (resolve(&before), resolve(&after), resolve(&result));
+            let changed: Vec<Role> = Role::ALL
+                .into_iter()
+                .filter(|role| b.roles[role] != a.roles[role])
+                .collect();
+            assert!(changed.contains(&Role::Composer), "{changed:?}");
+            assert!(
+                changed
+                    .iter()
+                    .all(|role| [Role::Composer, Role::Input].contains(role)),
+                "only the composer and the input that draws from it change: {changed:?}"
+            );
+            assert_eq!(
+                a.roles[&Role::Composer].shape,
+                r.roles[&Role::Composer].shape
+            );
+            assert_eq!(
+                lab.read(cx).notice_text().as_deref(),
+                Some("Applied to the composer. Undo puts the design back.")
+            );
+
+            // One undo step puts the design back.
+            window.click("design-lab-undo", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).editor().recipe(), &before);
+
+            // Replacing is its own command, and takes the result as it is.
+            window.click("design-lab-candidate-0-replace", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).editor().recipe(), &result.normalized());
         })
         .unwrap();
     }

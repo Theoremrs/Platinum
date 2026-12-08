@@ -1036,6 +1036,49 @@ fn capture_all(out_dir: &Path) {
         click_in_lab(&mut cx, handle, id);
         save_shot(&mut cx, handle, out_dir, file);
     }
+    // Shot 15b: Understand after a composer capture. Each result says what applying it to
+    // the composer changes, with Apply and Replace design beside it.
+    let lab = cx.update(|cx| view.read(cx).design_lab());
+    cx.update(|cx| {
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cx.update(|cx| {
+        matches!(
+            lab.read(cx).inference(),
+            Some(platinum_desktop::design_lab::Job::Done(_))
+        )
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the capture's inference did not finish"
+        );
+        cx.run_until_parked();
+        thread::sleep(Duration::from_millis(20));
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        scroll_lab(window, 10_000.0, cx);
+        for _ in 0..60 {
+            if window
+                .try_find("design-lab-candidate-0-compose")
+                .is_some_and(|e| e.visible())
+            {
+                break;
+            }
+            scroll_lab(window, -120.0, cx);
+        }
+        scroll_lab(window, 120.0, cx);
+    })
+    .unwrap();
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "15b-design-lab-understand-capture-dark.png",
+    );
     cx.update_window(handle, |_, window, cx| scroll_lab(window, 10_000.0, cx))
         .unwrap();
     for (id, file) in [
@@ -1262,4 +1305,42 @@ fn capture_all(out_dir: &Path) {
     });
     local_server.shutdown();
     mini_server.shutdown();
+}
+
+/// A composer on a uniform ground with a flat fill, as one screenshot would show it (the
+/// same capture as the mounted Understand tests).
+fn flat_composer_capture() -> Vec<u8> {
+    use dl::palette::{ColorRole, Pin, Scheme};
+    use dl::recipe::{Edit, Role, Scope};
+    use platinum_core::design::dl;
+    let limits = dl::Limits::default();
+    let mut recipe = dl::Recipe::calm();
+    for edit in [
+        Edit::SetParam {
+            node: "palette".into(),
+            param: "canvas".into(),
+            value: dl::graph::ParamValue::text("#e9e4d8"),
+        },
+        Edit::Pin {
+            scope: Scope::Role(Role::Composer),
+            role: ColorRole::Elevated,
+            pin: Some(Pin::both("#f4f7fb")),
+        },
+    ] {
+        recipe = recipe.apply(&edit, &limits).unwrap();
+    }
+    let design = recipe
+        .resolve(&dl::ResolveOptions::default(), &limits)
+        .unwrap();
+    let scene = dl::raster::Scene::single(
+        Role::Composer,
+        dl::geometry::Size::new(160.0, 56.0),
+        48.0,
+        1.0,
+        Scheme::Light,
+    );
+    dl::raster::render(&design, &scene)
+        .unwrap()
+        .to_png()
+        .unwrap()
 }

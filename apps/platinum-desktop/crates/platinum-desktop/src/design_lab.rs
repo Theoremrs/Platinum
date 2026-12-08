@@ -44,7 +44,8 @@ use platinum_core::design::{
     ActivationAuthority, DesignRefusal, PreviewScope, corner_radius, dl, resolve_recipe,
 };
 use platinum_core::design_editor::{
-    DesignEditor, number_param, param_range, pattern_from_role, set_number, text_param,
+    DesignEditor, compose_role, number_param, param_range, pattern_from_role, set_number,
+    text_param,
 };
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
@@ -1121,6 +1122,28 @@ impl DesignLabView {
             self.editor.set_name("Calm");
             self.refresh(cx);
             self.sync_inputs(window, cx);
+        }
+    }
+
+    /// Compose what `result` sets on `role` onto the design, as one undo step (`DL-011`).
+    fn compose_result(
+        &mut self,
+        result: &Recipe,
+        role: Role,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.editor.recipe();
+        match compose_role(current, result, role).and_then(|c| c.apply(current)) {
+            Ok(recipe) => {
+                if self.replace_recipe(recipe, window, cx) {
+                    self.notice = Some(Notice::Info(format!(
+                        "Applied to the {}. Undo puts the design back.",
+                        role_label(role).to_lowercase()
+                    )));
+                }
+            }
+            Err(refusal) => self.refuse(refusal, cx),
         }
     }
 
@@ -3784,18 +3807,81 @@ impl DesignLabView {
             })
     }
 
-    /// A proposal card: its label, an optional note and a Use command.
+    /// A result for the captured role (`DL-011`): its label, an optional note and details,
+    /// what applying it to the role changes, and two commands. Apply composes the result's
+    /// role onto the design being edited; Replace swaps in the whole result, its fitted
+    /// palette and pins included.
     fn proposal(
+        &self,
         id: SharedString,
         label: String,
         note: Option<String>,
-        recipe: Recipe,
-        chrome: Chrome,
+        details: Option<AnyElement>,
+        result: Recipe,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let use_id = SharedString::from(format!("{id}-use"));
+        let chrome = Self::chrome(cx);
+        let role = self.capture.as_ref().map_or(self.selected_role, |c| c.role);
+        let role_name = role_label(role).to_lowercase();
+        let (lines, can_apply) = match compose_role(self.editor.recipe(), &result, role) {
+            Ok(c) if c.changes.is_empty() && c.pins.is_empty() => (
+                vec![format!("The {role_name} already looks like this.")],
+                false,
+            ),
+            Ok(c) => {
+                let mut lines: Vec<String> = c
+                    .changes
+                    .iter()
+                    .map(|change| {
+                        let before = match &change.before {
+                            Some((node, Some(from))) => format!(
+                                "{} (from the {})",
+                                describe_node(node),
+                                role_label(*from).to_lowercase()
+                            ),
+                            Some((node, None)) => describe_node(node),
+                            None => "none".to_string(),
+                        };
+                        format!(
+                            "{}: {before} → {}",
+                            slot_label(change.slot),
+                            describe_node(&change.after)
+                        )
+                    })
+                    .collect();
+                lines.extend(c.pins.iter().map(|p| {
+                    let schemes: Vec<String> = [("light", &p.pin.light), ("dark", &p.pin.dark)]
+                        .into_iter()
+                        .filter_map(|(scheme, hex)| {
+                            hex.as_ref().map(|h| format!("{h} in {scheme}"))
+                        })
+                        .collect();
+                    format!("{} color: {}", color_label(p.role), schemes.join(", "))
+                }));
+                if !c.inherited_by.is_empty() {
+                    let names: Vec<String> = c
+                        .inherited_by
+                        .iter()
+                        .map(|r| role_label(*r).to_lowercase())
+                        .collect();
+                    lines.push(format!(
+                        "Also changes the {}, which draws from the {role_name}.",
+                        names.join(", ")
+                    ));
+                }
+                lines.push("The palette, light and other roles stay as they are.".to_string());
+                (lines, true)
+            }
+            Err(refusal) => (vec![capitalize(&refusal.to_string())], false),
+        };
+        let diff_text = lines.join(" ");
+        let mut diff = v_flex().gap_0p5().text_xs();
+        for line in lines {
+            diff = diff.child(div().child(line));
+        }
+        let apply_result = result.clone();
         v_flex()
-            .id(id)
+            .id(id.clone())
             .gap_1()
             .p_2()
             .rounded(px(6.0))
@@ -3814,14 +3900,36 @@ impl DesignLabView {
                     )
                     .when_some(note, |el, note| {
                         el.child(div().text_xs().text_color(chrome.muted).child(note))
-                    })
+                    }),
+            )
+            .when_some(details, |el, details| el.child(details))
+            .child(
+                diff.id(SharedString::from(format!("{id}-diff")))
+                    .text_color(chrome.muted)
+                    .test_text(diff_text)
+                    .test_support(),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .justify_end()
                     .child(
-                        Button::new(use_id)
+                        Button::new(SharedString::from(format!("{id}-replace")))
+                            .xsmall()
+                            .ghost()
+                            .label("Replace design")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.replace_recipe(result.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{id}-compose")))
                             .xsmall()
                             .outline()
-                            .label("Use")
+                            .label(format!("Apply to {role_name}"))
+                            .disabled(!can_apply)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.replace_recipe(recipe.clone(), window, cx);
+                                this.compose_result(&apply_result, role, window, cx);
                             })),
                     ),
             )
@@ -3843,15 +3951,14 @@ impl DesignLabView {
                 ));
             }
             list = list.child(
-                Self::proposal(
+                self.proposal(
                     SharedString::from(format!("design-lab-candidate-{i}")),
                     candidate.label.clone(),
                     Some(format!("residual {:.2}", candidate.residual)),
+                    Some(estimates.into_any_element()),
                     candidate.recipe.clone(),
-                    chrome,
                     cx,
                 )
-                .child(estimates)
                 .test_support(),
             );
         }
@@ -3891,12 +3998,12 @@ impl DesignLabView {
                     )
                 });
                 materials = materials.child(
-                    Self::proposal(
+                    self.proposal(
                         SharedString::from(format!("design-lab-material-{kind}")),
                         capitalize(kind),
                         note,
+                        None,
                         recipe.clone(),
-                        chrome,
                         cx,
                     )
                     .test_support(),
@@ -3989,25 +4096,24 @@ impl DesignLabView {
                             .test_support(),
                     )
                     .child(
-                        Self::proposal(
+                        self.proposal(
                             SharedString::from("design-lab-pattern-language-program"),
                             "Inferred program".into(),
                             Some(short_id(&run.program_id).to_string()),
+                            Some(estimates.into_any_element()),
                             run.recipe.clone(),
-                            chrome,
                             cx,
                         )
-                        .child(estimates)
                         .test_support(),
                     );
                 for (i, alt) in run.alternatives.iter().enumerate() {
                     section = section.child(
-                        Self::proposal(
+                        self.proposal(
                             SharedString::from(format!("design-lab-pattern-language-alt-{i}")),
                             capitalize(&alt.label),
                             Some(short_id(&alt.program_id).to_string()),
+                            None,
                             alt.recipe.clone(),
-                            chrome,
                             cx,
                         )
                         .test_support(),
@@ -4837,6 +4943,28 @@ fn format_with_unit(value: f64, unit: Unit) -> String {
         Unit::Degrees => format!("{}°", format_number(value)),
         Unit::Seconds => format!("{} s", format_number(value)),
         Unit::Ratio | Unit::None => format_number(value),
+    }
+}
+
+/// A node in words: its operator and its literal parameters, such as
+/// "Rounded rect, radius 12 px". References to other nodes are left out.
+fn describe_node(node: &Node) -> String {
+    let op = node
+        .op
+        .rsplit('.')
+        .next()
+        .unwrap_or(&node.op)
+        .replace('_', " ");
+    let params: Vec<String> = node
+        .params
+        .iter()
+        .filter(|(_, v)| !matches!(v, ParamValue::Ref { .. }))
+        .map(|(name, v)| format!("{} {}", name.replace('_', " "), format_value(v)))
+        .collect();
+    if params.is_empty() {
+        capitalize(&op)
+    } else {
+        format!("{}, {}", capitalize(&op), params.join(", "))
     }
 }
 
