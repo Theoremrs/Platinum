@@ -95,11 +95,11 @@ fn theorem_origin_main_wire_dtos_serialize_with_exact_contract_tags() {
 }
 
 #[tokio::test]
+#[ignore = "requires PLATINUM_LIVE_THEOREM_BIN pointing to a compiled rustyred-thg-server binary"]
 async fn live_theorem_origin_main_resources_xanadu_and_chat_round_trip() {
-    let Ok(server_bin) = std::env::var("PLATINUM_LIVE_THEOREM_BIN") else {
-        // Hermetic default runs skip spawning an external server unless explicitly configured.
-        return;
-    };
+    let server_bin = std::env::var("PLATINUM_LIVE_THEOREM_BIN").expect(
+        "PLATINUM_LIVE_THEOREM_BIN must be set when running live_theorem_origin_main_resources_xanadu_and_chat_round_trip",
+    );
 
     let data_dir = tempfile::tempdir().expect("tempdir for live Theorem embedded store");
     let port = free_loopback_port();

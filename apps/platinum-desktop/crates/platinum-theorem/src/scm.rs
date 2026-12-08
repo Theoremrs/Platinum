@@ -885,11 +885,27 @@ fn run_git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, ScmError> {
     run_git_env(repo_root, args, &[])
 }
 
+fn is_read_only_git_subcommand(args: &[&str]) -> bool {
+    match args.first().copied() {
+        Some(
+            "status" | "diff" | "rev-parse" | "symbolic-ref" | "ls-tree" | "for-each-ref" | "show"
+            | "log" | "ls-files" | "cat-file" | "merge-base",
+        ) => true,
+        Some("worktree") => matches!(args.get(1).copied(), Some("list")),
+        _ => false,
+    }
+}
+
 fn run_git_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, ScmError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    if is_read_only_git_subcommand(args) {
+        // Prevent background status/diff polling from acquiring `.git/index.lock`
+        // and racing with concurrent staging or commit operations.
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -1174,5 +1190,39 @@ mod tests {
         let drafts: Vec<_> = reloaded.review_drafts().collect();
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].body, "Check edge case");
+    }
+
+    #[test]
+    fn read_only_git_inspection_does_not_contend_on_index_lock() {
+        assert!(is_read_only_git_subcommand(&["status", "--porcelain=v1"]));
+        assert!(is_read_only_git_subcommand(&["diff", "--cached"]));
+        assert!(is_read_only_git_subcommand(&[
+            "worktree",
+            "list",
+            "--porcelain"
+        ]));
+        assert!(is_read_only_git_subcommand(&["rev-parse", "HEAD"]));
+        assert!(!is_read_only_git_subcommand(&["add", "-A"]));
+        assert!(!is_read_only_git_subcommand(&["commit", "-m", "msg"]));
+        assert!(!is_read_only_git_subcommand(&["worktree", "add", "dest"]));
+
+        let dir = tempdir().expect("tempdir");
+        init_repo(dir.path());
+        fs::write(dir.path().join("a.txt"), "one\n").expect("write");
+        run_git_stdout(dir.path(), &["add", "."]).expect("add");
+        run_git_stdout(dir.path(), &["commit", "-m", "init"]).expect("commit");
+        fs::write(dir.path().join("a.txt"), "two\n").expect("modify");
+
+        // Hold `.git/index.lock` to simulate a concurrent staging/commit operation.
+        let lock_path = dir.path().join(".git/index.lock");
+        fs::write(&lock_path, "locked").expect("create simulated index.lock");
+
+        let scm = ScmService::open(dir.path().join("drafts.json"));
+        let snap = scm
+            .status(dir.path())
+            .expect("read-only git status must succeed with GIT_OPTIONAL_LOCKS=0 even while index.lock exists");
+        assert!(snap.changes.iter().any(|e| e.path == "a.txt"));
+
+        fs::remove_file(&lock_path).expect("cleanup simulated lock");
     }
 }
