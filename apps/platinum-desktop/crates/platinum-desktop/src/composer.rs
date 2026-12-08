@@ -513,6 +513,10 @@ impl Render for ComposerView {
             .bg(theme.background)
             .child(
                 v_flex()
+                    // The surface that paints the composer role (its outline, material and
+                    // elevation), inside the padded strip `platinum-composer` names.
+                    .id("platinum-composer-surface")
+                    .test_support()
                     .w_full()
                     .max_w(rems(48.0))
                     .mx_auto()

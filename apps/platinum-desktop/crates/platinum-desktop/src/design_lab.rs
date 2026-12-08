@@ -20,6 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::ContentMask;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestTextExt as _;
@@ -37,7 +38,7 @@ use gpui_kit::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div,
-    prelude::FluentBuilder as _, px,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
 use platinum_core::design::{
     ActivationAuthority, DesignRefusal, PreviewScope, corner_radius, dl, resolve_recipe,
@@ -142,6 +143,89 @@ pub struct Conditions {
     pub narrow: bool,
     pub reduced_motion: bool,
     pub reduced_transparency: bool,
+}
+
+/// What the Lab paints behind the composer specimen, so a material that samples the scene
+/// has something to sample: a plain ground shows glass and frost alike, high-contrast
+/// stripes or a gradient show blur and refraction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StageBackdrop {
+    #[default]
+    Plain,
+    Stripes,
+    Gradient,
+}
+
+impl StageBackdrop {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain",
+            Self::Stripes => "Stripes",
+            Self::Gradient => "Gradient",
+        }
+    }
+}
+
+/// Stripe period behind the composer, in logical pixels.
+const BACKDROP_PERIOD: f32 = 12.0;
+/// How far the backdrop reaches past the composer, so its edge and shadow sit on it.
+const BACKDROP_MARGIN: f32 = 16.0;
+/// Speed of a moving backdrop, in logical pixels per second.
+const BACKDROP_SPEED: f32 = 24.0;
+
+struct BackdropState {
+    kind: StageBackdrop,
+    moving: bool,
+    /// Offset of the pattern, in logical pixels.
+    phase: f32,
+    last_frame: Option<Instant>,
+}
+
+/// Paints `kind` across `bounds`: `ink` stripes or ramps over `ground`, offset by `phase`.
+fn paint_stage_backdrop(
+    kind: StageBackdrop,
+    phase: f32,
+    bounds: Bounds<Pixels>,
+    ink: Hsla,
+    ground: Hsla,
+    window: &mut Window,
+) {
+    window.paint_quad(gpui_kit::fill(bounds, ground));
+    let (period, mark) = match kind {
+        StageBackdrop::Plain => return,
+        StageBackdrop::Stripes => (BACKDROP_PERIOD, BACKDROP_PERIOD / 2.0),
+        StageBackdrop::Gradient => (BACKDROP_PERIOD * 8.0, BACKDROP_PERIOD * 4.0),
+    };
+    let left = f32::from(bounds.origin.x);
+    let right = left + f32::from(bounds.size.width);
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        let mut x = left + phase.rem_euclid(period) - period;
+        while x < right {
+            let band = |start: f32, width: f32| {
+                Bounds::new(
+                    point(px(start), bounds.origin.y),
+                    size(px(width), bounds.size.height),
+                )
+            };
+            match kind {
+                StageBackdrop::Stripes => window.paint_quad(gpui_kit::fill(band(x, mark), ink)),
+                _ => {
+                    // A triangle wave: ink to ground, then back, so no edge is hard.
+                    for (start, angle) in [(x, 90.0), (x + mark, 270.0)] {
+                        window.paint_quad(gpui_kit::fill(
+                            band(start, mark),
+                            linear_gradient(
+                                angle,
+                                linear_color_stop(ink, 0.0),
+                                linear_color_stop(ground, 1.0),
+                            ),
+                        ));
+                    }
+                }
+            }
+            x += period;
+        }
+    });
 }
 
 /// A direct-manipulation handle on the composer specimen.
@@ -295,6 +379,9 @@ pub struct DesignLabView {
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     dial_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     puck: Puck,
+    backdrop: BackdropState,
+    /// The window's glass environment at the last render, for the per-role status.
+    glass_environment: Option<crate::gpu::glass::GlassEnvironment>,
     specimen_row: usize,
     pointer_roles: Vec<Role>,
     infer_scale: f64,
@@ -407,6 +494,13 @@ impl DesignLabView {
             drag_serial: 0,
             composer_bounds: Rc::new(Cell::new(None)),
             dial_bounds: Rc::new(Cell::new(None)),
+            backdrop: BackdropState {
+                kind: StageBackdrop::Plain,
+                moving: false,
+                phase: 0.0,
+                last_frame: None,
+            },
+            glass_environment: None,
             puck: Puck {
                 x: 0.0,
                 drag: None,
@@ -751,6 +845,104 @@ impl DesignLabView {
     fn set_scope(&mut self, scope: PreviewScope, window: &mut Window, cx: &mut Context<Self>) {
         self.stage(scope, window, cx);
         cx.notify();
+    }
+
+    /// What the Lab paints behind the composer specimen.
+    pub fn set_stage_backdrop(&mut self, kind: StageBackdrop, cx: &mut Context<Self>) {
+        self.backdrop.kind = kind;
+        cx.notify();
+    }
+
+    /// Whether the backdrop behind the composer moves. It holds still while the Lab's
+    /// reduce motion condition is on.
+    pub fn set_backdrop_moving(&mut self, moving: bool, cx: &mut Context<Self>) {
+        self.backdrop.moving = moving;
+        self.backdrop.last_frame = None;
+        cx.notify();
+    }
+
+    /// Places the backdrop's pattern at `phase` logical pixels (deterministic frames).
+    pub fn set_backdrop_phase(&mut self, phase: f32, cx: &mut Context<Self>) {
+        self.backdrop.phase = phase.rem_euclid(BACKDROP_PERIOD * 64.0);
+        cx.notify();
+    }
+
+    pub fn stage_backdrop(&self) -> (StageBackdrop, bool, f32) {
+        (
+            self.backdrop.kind,
+            self.backdrop.moving,
+            self.backdrop.phase,
+        )
+    }
+
+    fn advance_backdrop(&mut self, window: &mut Window) {
+        let b = &mut self.backdrop;
+        if !b.moving || b.kind == StageBackdrop::Plain || self.conditions.reduced_motion {
+            b.last_frame = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = b
+            .last_frame
+            .map(|t| (now - t).as_secs_f32())
+            .unwrap_or(0.0)
+            .min(1.0 / 30.0);
+        b.last_frame = Some(now);
+        b.phase = (b.phase + dt * BACKDROP_SPEED).rem_euclid(BACKDROP_PERIOD * 64.0);
+        window.request_animation_frame();
+    }
+
+    fn render_backdrop_choice(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.backdrop.kind;
+        let choice = |kind: StageBackdrop| {
+            Button::new(SharedString::from(format!(
+                "design-lab-backdrop-{}",
+                kind.label().to_lowercase()
+            )))
+            .small()
+            .ghost()
+            .label(kind.label())
+            .selected(current == kind)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_stage_backdrop(kind, cx);
+            }))
+        };
+        let moving = self.backdrop.moving;
+        let paused = moving && self.conditions.reduced_motion;
+        h_flex()
+            .id("design-lab-backdrop")
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome.muted)
+                    .child("Behind the composer"),
+            )
+            .child(choice(StageBackdrop::Plain))
+            .child(choice(StageBackdrop::Stripes))
+            .child(choice(StageBackdrop::Gradient))
+            .child(
+                Button::new("design-lab-backdrop-move")
+                    .small()
+                    .ghost()
+                    .label("Move")
+                    .selected(moving)
+                    .disabled(current == StageBackdrop::Plain)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_backdrop_moving(!moving, cx);
+                    })),
+            )
+            .when(paused, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child("Held still while reduce motion is on"),
+                )
+            })
+            .into_any_element()
     }
 
     fn set_conditions(&mut self, conditions: Conditions, cx: &mut Context<Self>) {
@@ -2064,8 +2256,10 @@ impl DesignLabView {
             .scheme(self.scheme())
             .clone();
         let shape = role.shape.clone();
-        let fill = design_paint::material_fill(&role.effective_material, &palette);
-        let stroke = design_paint::role_color(&palette, ColorRole::ControlBorder);
+        // The same projection the workbench composer paints through (glass included).
+        let surface =
+            design_paint::RoleSurface::resolve(design, Role::Composer, self.conditions.dark)
+                .map(|s| s.edge_role(ColorRole::ControlBorder));
         let radius_visual = corner_radius(&shape)
             .map(|r| (r as f32).min(w.min(h) / 2.0))
             .unwrap_or(0.0);
@@ -2073,7 +2267,23 @@ impl DesignLabView {
         let muted = design_paint::role_color(&palette, ColorRole::TextSecondary);
         let corner = self.handle_value(Handle::Corner);
         let max = self.max_corner();
-        div()
+        let (kind, _, phase) = self.stage_backdrop();
+        let ink = design_paint::role_color(&palette, ColorRole::TextPrimary);
+        let ground = design_paint::role_color(&palette, ColorRole::Canvas);
+        let backdrop = (kind != StageBackdrop::Plain).then(|| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    paint_stage_backdrop(kind, phase, bounds, ink, ground, window);
+                },
+            )
+            .absolute()
+            .top(px(-BACKDROP_MARGIN))
+            .left(px(-BACKDROP_MARGIN))
+            .right(px(-BACKDROP_MARGIN))
+            .bottom(px(-BACKDROP_MARGIN))
+        });
+        let specimen = div()
             .id("design-lab-specimen-composer")
             .relative()
             .w(px(w))
@@ -2093,13 +2303,9 @@ impl DesignLabView {
                 canvas(
                     move |bounds, _, _| bounds_cell.set(Some(bounds)),
                     move |bounds, _, window, _| {
-                        let fallback = fill;
-                        if !design_paint::paint_shape(&shape, bounds, fill, window) {
-                            window.paint_quad(
-                                gpui_kit::fill(bounds, fallback).corner_radii(px(radius_visual)),
-                            );
+                        if let Some(surface) = &surface {
+                            surface.paint(bounds, window);
                         }
-                        design_paint::stroke_shape(&shape, bounds, px(1.0), stroke, window);
                     },
                 )
                 .absolute()
@@ -2127,7 +2333,13 @@ impl DesignLabView {
             .when_some(corner, |el, value| {
                 el.child(self.render_corner_handle(value, max, w, chrome, window, cx))
             })
-            .test_support()
+            .test_support();
+        // The backdrop paints first, so the composer's shadow and material sit on it.
+        div()
+            .relative()
+            .flex_shrink_0()
+            .children(backdrop)
+            .child(specimen)
             .into_any_element()
     }
 
@@ -3033,6 +3245,23 @@ impl DesignLabView {
                         .child(format!("{node} ({op})")),
                 )
                 .child(row);
+            // What this window actually draws for the role, glass included: the
+            // capability is visible per role, never inferred from the pixels.
+            if let (Some(surface), Some(environment)) = (
+                design_paint::RoleSurface::resolve(design, role, self.conditions.dark),
+                self.glass_environment,
+            ) {
+                let (w, h) = self.composer_size();
+                let status = surface.status(&environment, gpui_kit::size(px(w), px(h)));
+                section = section.child(
+                    div()
+                        .id("design-lab-material-status")
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child(status.clone())
+                        .test_text(status),
+                );
+            }
             if let Some((SlotOrigin::Fallback { reason, .. }, _)) = effective {
                 let note = format!("Drawn as a fallback: {reason}");
                 section = section.child(
@@ -4356,12 +4585,15 @@ impl Focusable for DesignLabView {
 impl Render for DesignLabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.advance_puck(window);
+        self.advance_backdrop(window);
+        self.glass_environment = Some(crate::gpu::glass::GlassEnvironment::current(window));
         let chrome = Self::chrome(cx);
         let compact = window.viewport_size().width < px(1180.0);
         let show_library = !compact || self.library_open;
         let header = self.render_header(chrome, cx);
         let notice = self.render_notice(cx);
         let conditions = self.render_conditions(chrome, cx);
+        let backdrop_choice = self.render_backdrop_choice(chrome, cx);
         let modes = self.render_modes(cx);
         let library = show_library.then(|| self.render_library(chrome, cx));
         let diagnostics = self.render_diagnostics(chrome, cx);
@@ -4444,6 +4676,7 @@ impl Render for DesignLabView {
                             .gap_3()
                             .p_4()
                             .child(h_flex().flex_wrap().gap_3().child(modes).child(conditions))
+                            .child(backdrop_choice)
                             .children(notice)
                             // The mode's panel sits beside the specimens when the column
                             // has room, so choosing a mode shows its controls without

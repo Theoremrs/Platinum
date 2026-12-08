@@ -143,6 +143,13 @@ impl Render for SidebarView {
                 // its top, leading and bottom sides, so the only part of the role's outline
                 // that can show is its trailing edge, where the built-in border is; its
                 // corners always meet the frame.
+                // A glass role samples what is behind the sidebar through the renderer's
+                // backdrop pass, on a rectangle because its corners meet the frame.
+                Some(s) if s.glass.is_some() => el
+                    .relative()
+                    .border_color(s.edge)
+                    .shadow(s.shadows.clone())
+                    .child(s.clone().docked().material_layer()),
                 Some(s) => el.bg(s.fill).border_color(s.edge).shadow(s.shadows.clone()),
                 None => el.bg(theme.sidebar).border_color(theme.sidebar_border),
             })
