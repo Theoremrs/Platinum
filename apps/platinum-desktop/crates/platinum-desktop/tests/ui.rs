@@ -9856,6 +9856,181 @@ mod design_lab_acceptance {
         .unwrap();
     }
 
+    /// PL-AT-01 through the mounted Lab against a running Theorem server, not the stand-in:
+    /// the Lab connects to it, a drag selects part of a capture, "Ask Pattern Language"
+    /// sends the cropped selection and infers, and "Read shared design" reads the workbench
+    /// scope's selection back. Set `PLATINUM_PL_LIVE_URL`, `PLATINUM_PL_LIVE_TOKEN_FILE`,
+    /// `PLATINUM_PL_LIVE_CAPTURE` and `PLATINUM_PL_LIVE_SELECTION` (x,y,width,height) as for
+    /// `platinum-theorem`'s `live_pattern_language` test, which also activates a revision so
+    /// the scope has one to read. The token is read from its file and never printed.
+    #[gpui_kit::test]
+    #[ignore = "needs a running Theorem server; see the doc comment"]
+    fn pl_at_01_live_the_lab_asks_a_running_theorem(cx: &mut TestAppContext) {
+        use platinum_core::design_capture::CaptureRect;
+        use platinum_desktop::design_lab::Job;
+
+        let var = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} (see the doc comment)"))
+        };
+        let base_url = var("PLATINUM_PL_LIVE_URL");
+        let token = std::fs::read_to_string(var("PLATINUM_PL_LIVE_TOKEN_FILE"))
+            .expect("read the token file")
+            .trim()
+            .to_owned();
+        let source = std::fs::read(var("PLATINUM_PL_LIVE_CAPTURE")).expect("read the capture");
+        let wanted: Vec<u32> = var("PLATINUM_PL_LIVE_SELECTION")
+            .split(',')
+            .map(|p| p.trim().parse().expect("selection is x,y,width,height"))
+            .collect();
+
+        // Real network I/O wakes tasks from the `platinum-io` thread, which the deterministic
+        // scheduler otherwise records as non-determinism and fails at teardown. This is the
+        // scheduler's documented allowance for a test that mixes real I/O into a GPUI test.
+        cx.executor().allow_parking();
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("pl-live"),
+                    "Live Theorem",
+                    base_url.clone(),
+                    Some(token),
+                    cx,
+                )
+                .expect("bootstrap the running theorem");
+            });
+        });
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let file = tmp.path().join("capture.png");
+        std::fs::write(&file, &source).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(file.clone(), cx));
+        pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).inference(), Some(Job::Done(_))))
+        });
+        let whole = cx
+            .update(|cx| lab.read(cx).capture_selection())
+            .expect("the capture is loaded");
+
+        // Drag across the wanted rectangle on the thumbnail, as a person selects it.
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let viewport = f32::from(window.viewport_size().height);
+            for _ in 0..12 {
+                let thumb = window.find("design-lab-capture-thumbnail").bounds();
+                if f32::from(thumb.bottom()) + 12.0 <= viewport {
+                    break;
+                }
+                window.scroll(
+                    "design-lab-capture-thumbnail",
+                    ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            let thumb = window.find("design-lab-capture-thumbnail").bounds();
+            let at = |x: u32, y: u32| {
+                point(
+                    thumb.origin.x + thumb.size.width * (x as f32 / whole.width as f32),
+                    thumb.origin.y + thumb.size.height * (y as f32 / whole.height as f32),
+                )
+            };
+            window.drag(
+                at(wanted[0], wanted[1]),
+                at(wanted[0] + wanted[2], wanted[1] + wanted[3]),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let selected: CaptureRect = cx
+            .update(|cx| lab.read(cx).capture_selection())
+            .expect("a selection");
+        let near = |a: u32, b: u32, tol: u32| a.abs_diff(b) <= tol;
+        let tol = whole.width.div_ceil(100).max(8);
+        assert!(
+            near(selected.x, wanted[0], tol)
+                && near(selected.y, wanted[1], tol)
+                && near(selected.width, wanted[2], 2 * tol)
+                && near(selected.height, wanted[3], 2 * tol),
+            "the drag selects about {wanted:?}: {selected:?}"
+        );
+        println!(
+            "selected {selected:?} of {} x {}",
+            whole.width, whole.height
+        );
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("design-lab-ask-pattern-language", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(120), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).service_run(), Some(Job::Done(_))))
+        });
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).service_run() {
+                Some(Job::Done(Ok(run))) => {
+                    assert_eq!(run.destination.base_url, base_url);
+                    assert_eq!(run.sent.rect, selected, "only the selection was sent");
+                    assert!(run.evidence.evidence_id.starts_with("dl1-sha256:"));
+                    let inferred = run.inferred.as_ref().expect("the service inferred");
+                    assert_eq!(
+                        inferred.result.recipe.program_id().unwrap(),
+                        inferred.result.program_id
+                    );
+                    println!(
+                        "sent {} bytes as evidence {}; run {} program {} with {} alternatives",
+                        run.sent.bytes,
+                        run.evidence.evidence_id,
+                        inferred.result.run_node_id,
+                        inferred.result.program_id,
+                        inferred.result.alternatives.len()
+                    );
+                }
+                other => panic!("expected the service's answer, got {other:?}"),
+            }
+            assert!(
+                window
+                    .try_find("design-lab-pattern-language-program")
+                    .is_some(),
+                "the inferred program is offered as a result"
+            );
+            assert!(painted_contains(window, "Sent the selection"));
+        })
+        .unwrap();
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("design-lab-shared-read", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+        });
+        cx.update(|cx| match lab.read(cx).shared_design() {
+            Some(Job::Done(Ok(shared))) => {
+                assert_eq!(
+                    shared.desired.recipe.program_id().unwrap(),
+                    shared.desired.program_id
+                );
+                println!(
+                    "shared design: program {} from receipt {}",
+                    shared.desired.program_id, shared.desired.receipt_id
+                );
+            }
+            other => panic!("expected the workbench scope's design, got {other:?}"),
+        });
+    }
+
     fn lab_name(lab: &Entity<DesignLabView>, cx: &mut TestAppContext) -> String {
         cx.update(|cx| lab.read(cx).editor().name().to_string())
     }
