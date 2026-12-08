@@ -976,13 +976,19 @@ fn capture_all(out_dir: &Path) {
     })
     .unwrap();
     save_shot(&mut cx, handle, out_dir, "13-design-lab-make-dark.png");
-    // Make, Graph and Understand draw their panels below the specimen stage, so at this
-    // window size a mode's own controls start below the fold. Scroll each into view.
+    // Make, Graph and Understand draw their panel beside the specimen stage, so each
+    // mode's controls are in view as soon as its tab is chosen. 13b scrolls Make's
+    // longer panel to its lower controls.
+    click_in_lab(&mut cx, handle, "design-lab-mode-make");
+    cx.update_window(handle, |_, window, cx| scroll_lab(window, -640.0, cx))
+        .unwrap();
+    save_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "13b-design-lab-make-controls-dark.png",
+    );
     for (id, file) in [
-        (
-            "design-lab-mode-make",
-            "13b-design-lab-make-controls-dark.png",
-        ),
         ("design-lab-mode-graph", "14-design-lab-graph-dark.png"),
         (
             "design-lab-mode-understand",
@@ -991,8 +997,6 @@ fn capture_all(out_dir: &Path) {
     ] {
         // The tabs scroll with the column: return to its top to reach them.
         click_in_lab(&mut cx, handle, id);
-        cx.update_window(handle, |_, window, cx| scroll_lab(window, -640.0, cx))
-            .unwrap();
         save_shot(&mut cx, handle, out_dir, file);
     }
     cx.update_window(handle, |_, window, cx| scroll_lab(window, 10_000.0, cx))

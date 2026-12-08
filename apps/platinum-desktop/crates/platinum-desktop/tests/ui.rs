@@ -7683,6 +7683,59 @@ mod design_lab_acceptance {
         .unwrap();
     }
 
+    /// Choosing a mode shows that mode's own controls without scrolling: a tab keeps its
+    /// promise. In a 1440 x 900 window, with the library and inspector open, Make, Graph
+    /// and Understand draw their panel beside the specimen stage, starting near the top.
+    /// In a narrower window the panel wraps below the stage and stays inside the window.
+    #[gpui_kit::test]
+    fn design_lab_mode_panel_is_in_view_when_its_mode_is_chosen(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, _lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(900.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let height = f32::from(window.viewport_size().height);
+            for tab in [
+                "design-lab-mode-make",
+                "design-lab-mode-graph",
+                "design-lab-mode-understand",
+            ] {
+                window.click(tab, cx);
+                window.render_frame(cx);
+                let stage = window.find("design-lab-stage").bounds();
+                let panel = window.find("design-lab-mode-panel").bounds();
+                assert!(
+                    panel.origin.x >= stage.right(),
+                    "{tab}: the panel is not beside the stage: {panel:?} vs {stage:?}"
+                );
+                assert!(
+                    f32::from(panel.top()) < height / 3.0,
+                    "{tab}: the panel starts out of view: {panel:?} in {height}"
+                );
+            }
+        })
+        .unwrap();
+
+        // The library hides below 1180 wide; the inspector stays open. The column is then
+        // too narrow for both, so the panel wraps below the stage, still inside the window.
+        cx.simulate_window_resize(win, size(px(1024.0), px(700.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let width = f32::from(window.viewport_size().width);
+            let stage = window.find("design-lab-stage").bounds();
+            let panel = window.find("design-lab-mode-panel").bounds();
+            assert!(
+                panel.top() >= stage.bottom(),
+                "the panel does not wrap below the stage: {panel:?} vs {stage:?}"
+            );
+            assert!(
+                f32::from(panel.right()) <= width,
+                "the panel is cut off at the right edge: {panel:?} in {width}"
+            );
+        })
+        .unwrap();
+    }
+
     /// The appearance owner resolves designs against what the host can draw: a glass
     /// material falls back while `backdrop` is missing and draws as glass once the
     /// renderer reports it, in the Lab's inspector as well as the workbench.

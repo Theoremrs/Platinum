@@ -84,6 +84,10 @@ pub const COMPOSER_NARROW: (f32, f32) = (296.0, 132.0);
 /// Stage width at the wide and narrow conditions.
 pub const STAGE_WIDE: f32 = 540.0;
 pub const STAGE_NARROW: f32 = 344.0;
+/// Narrowest the mode's panel gets beside the stage; below it, the panel wraps under the
+/// stage. Chosen so a 1440-wide window with the library and inspector open keeps the
+/// panel beside the wide stage.
+pub const MODE_PANEL_MIN: f32 = 288.0;
 /// Visible handle diameter and its deliberately larger pointer target (`DL-AT-05`).
 pub const HANDLE_VISUAL: f32 = 10.0;
 pub const HANDLE_TARGET: f32 = 24.0;
@@ -3015,6 +3019,7 @@ impl DesignLabView {
                     )
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("design-lab-graph-decrement")
@@ -3987,9 +3992,14 @@ impl Render for DesignLabView {
                 (stage, panel, inspector)
             }
             Err(refusal) => (
+                // A full row of its own: the graph to repair it follows below.
                 Some(
-                    Alert::warning("design-lab-unresolved", refusal.to_string())
-                        .title("The candidate does not resolve")
+                    div()
+                        .w_full()
+                        .child(
+                            Alert::warning("design-lab-unresolved", refusal.to_string())
+                                .title("The candidate does not resolve"),
+                        )
                         .into_any_element(),
                 ),
                 self.render_graph(chrome, cx),
@@ -4043,8 +4053,28 @@ impl Render for DesignLabView {
                             .p_4()
                             .child(h_flex().flex_wrap().gap_3().child(modes).child(conditions))
                             .children(notice)
-                            .children(stage)
-                            .child(panel),
+                            // The mode's panel sits beside the specimens when the column
+                            // has room, so choosing a mode shows its controls without
+                            // scrolling; in a narrower column it wraps below the stage.
+                            .child(
+                                div()
+                                    .id("design-lab-workspace")
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .gap_4()
+                                    .min_w_0()
+                                    .children(stage)
+                                    .child(
+                                        div()
+                                            .id("design-lab-mode-panel")
+                                            .flex_1()
+                                            .min_w(px(MODE_PANEL_MIN))
+                                            .child(panel)
+                                            .test_support(),
+                                    ),
+                            ),
                     )
                     .children(inspector),
             )
