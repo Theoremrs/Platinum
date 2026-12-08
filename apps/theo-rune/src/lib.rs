@@ -2,14 +2,15 @@
 //!
 //! Combines:
 //! - Authentic `crates/theo` + `crates/companion` + `crates/presence` face & overlapping activities
-//! - Live `rune-psychoscript` `@rune/ui` authored functional instruments (hot-reloaded in place)
-//! - Live `platinum.theo-rune-bridge/1` Unix-domain socket IPC anchoring to GPUI Platinum.
+//! - Live `rune-psychoscript` `@rune/ui` authored functional instruments (hot-reloaded in place
+//!   with transactional compile + render + hot-state verification and last-good preservation)
+//! - Hardened `platinum.theo-rune-bridge/1` Unix-domain socket IPC anchoring to GPUI Platinum.
 
 pub mod bridge;
 pub mod face;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use companion::Companion;
 use presence::{Activity, Phase, Standing};
@@ -18,7 +19,7 @@ use rune::{AppSpec, Color, Cx, El, Tx, Waker, canvas, col, row, spacer, text};
 use rune_psychoscript::{Script, Sources};
 use theo::engine::FaceOptions;
 
-use crate::bridge::{AnchoredRuneAttachment, SharedBridgeState};
+use crate::bridge::{AnchoredRuneAttachment, RuntimeCommand, SharedBridgeState};
 use crate::face::FaceFrame;
 
 pub const WINDOW_SIZE: (f32, f32) = (480.0, 356.0);
@@ -32,12 +33,16 @@ pub struct TheoCompanion {
     pub face_frame: FaceFrame,
     pub script: Script,
     pub bridge: Arc<Mutex<SharedBridgeState>>,
+    cmd_rx: Option<mpsc::Receiver<RuntimeCommand>>,
     pub primary_activity_label: String,
     pub clock_ms: f64,
 }
 
 impl TheoCompanion {
-    pub fn new(bridge: Arc<Mutex<SharedBridgeState>>) -> Self {
+    pub fn new(
+        bridge: Arc<Mutex<SharedBridgeState>>,
+        cmd_rx: Option<mpsc::Receiver<RuntimeCommand>>,
+    ) -> Self {
         let mut companion = Companion::new(FaceOptions::default());
         // Seed ongoing boombox activity (unmetered, matching PTL-AT-10 honest hardware contract).
         let mut boombox = Activity::new("audio.playback", 1);
@@ -55,6 +60,7 @@ impl TheoCompanion {
             face_frame,
             script,
             bridge,
+            cmd_rx,
             primary_activity_label: String::new(),
             clock_ms: 1_000.0,
         };
@@ -63,7 +69,7 @@ impl TheoCompanion {
     }
 
     pub fn headless() -> Self {
-        Self::new(Arc::new(Mutex::new(SharedBridgeState::default())))
+        Self::new(Arc::new(Mutex::new(SharedBridgeState::default())), None)
     }
 
     pub fn attachment(&self) -> AnchoredRuneAttachment {
@@ -106,19 +112,87 @@ impl TheoCompanion {
         }
     }
 
+    /// Transactionally hot-reload `self.script`, validating compilation, initialization,
+    /// `saveHotState`/`loadHotState` migration, render execution, and `snapshotState`.
+    /// On ANY error, restores the previous last-good source and returns `Err`.
+    pub fn apply_validated_reload(
+        &mut self,
+        source_js: String,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let prev_sources = self.script.sources();
+        if let Err(err) = self.script.reload(Sources::single(source_js)) {
+            return Err(err.message);
+        }
+
+        // Probe render inside the live VM and inspect BOTH `script.error()` AND newly
+        // logged `LogLevel::Error` entries (since `rune-psychoscript` turns render-time
+        // throws and time-slice timeouts into an error card + error log entry).
+        let log_before = self.script.log().len();
+        let _ = self.script.render_uncached::<TheoCompanion>("render", true);
+        if let Some(err) = self.script.error() {
+            let _ = self.script.reload(prev_sources);
+            return Err(format!("render failed after reload: {}", err.message));
+        }
+        let log_after = self.script.log();
+        if let Some(err_line) = log_after
+            .iter()
+            .skip(log_before)
+            .find(|l| matches!(l.level, rune_psychoscript::LogLevel::Error))
+        {
+            let _ = self.script.reload(prev_sources);
+            return Err(format!(
+                "render runtime error after reload: {}",
+                err_line.message
+            ));
+        }
+
+        match self.script.query("snapshotState", []) {
+            Ok(data) => Ok(Some(data.to_json())),
+            Err(err) => {
+                let _ = self.script.reload(prev_sources);
+                Err(format!(
+                    "snapshotState verification failed after reload: {}",
+                    err.message
+                ))
+            }
+        }
+    }
+
+    /// Drain pending commands from the Unix-socket IPC bridge on the VM owner thread.
+    pub fn process_bridge_commands(&mut self) -> bool {
+        let mut commands = Vec::new();
+        if let Some(ref rx) = self.cmd_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                commands.push(cmd);
+            }
+        }
+        let changed = !commands.is_empty();
+        for cmd in commands {
+            match cmd {
+                RuntimeCommand::ApplyReload {
+                    source_js, reply, ..
+                } => {
+                    let outcome = self.apply_validated_reload(source_js);
+                    let _ = reply.send(outcome);
+                }
+                RuntimeCommand::QuerySnapshot { reply } => {
+                    let snap = self
+                        .script
+                        .query("snapshotState", [])
+                        .ok()
+                        .map(|d| d.to_json());
+                    let _ = reply.send(snap);
+                }
+            }
+        }
+        changed
+    }
+
     pub fn poll(&mut self, now_sec: f64, tx: &mut Tx) -> bool {
         self.clock_ms = 1_000.0 + now_sec * 1_000.0;
         self.face_frame = FaceFrame::of(&mut self.companion, self.clock_ms, true);
-
-        let pending_reload = {
-            let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending_reload_js.take()
-        };
-        if let Some(js) = pending_reload {
-            let _ = self.script.reload(Sources::single(js));
-        }
-
-        self.script.poll(now_sec, tx)
+        let bridge_changed = self.process_bridge_commands();
+        self.script.poll(now_sec, tx) || bridge_changed
     }
 }
 
@@ -139,6 +213,25 @@ pub fn view(s: &TheoCompanion, cx: &mut Cx<TheoCompanion>) -> El {
     let gold = hex_color("#eab308");
     let fg = hex_color("#f2f4f8");
 
+    let agent_display = if attachment.agent_id.is_empty() {
+        "unattached".to_string()
+    } else {
+        attachment.agent_id.clone()
+    };
+    let conn_label = if attachment.native_rune_window_connected {
+        format!(
+            "Bridge: {} (epoch {})",
+            attachment.protocol_version, attachment.epoch
+        )
+    } else {
+        "Bridge: disconnected (awaiting sync)".to_string()
+    };
+    let resources_label = if attachment.bound_resources.is_empty() {
+        "Resources: none bound".to_string()
+    } else {
+        format!("Resources: {}", attachment.bound_resources.join(", "))
+    };
+
     col()
         .key("theo-rune-root")
         .w_full()
@@ -151,7 +244,7 @@ pub fn view(s: &TheoCompanion, cx: &mut Cx<TheoCompanion>) -> El {
                 .w_full()
                 .items_center()
                 .child(
-                    text(format!("Theo · {}", attachment.agent_id))
+                    text(format!("Theo · {agent_display}"))
                         .font(TextStyle::new(14.0, 600.0))
                         .color(fg),
                 )
@@ -177,7 +270,7 @@ pub fn view(s: &TheoCompanion, cx: &mut Cx<TheoCompanion>) -> El {
                     col()
                         .gap(4.0)
                         .child(
-                            text(format!("Bridge: {}", attachment.protocol_version))
+                            text(conn_label)
                                 .font(TextStyle::new(11.0, 500.0))
                                 .color(muted),
                         )
@@ -193,12 +286,9 @@ pub fn view(s: &TheoCompanion, cx: &mut Cx<TheoCompanion>) -> El {
                             .color(fg),
                         )
                         .child(
-                            text(format!(
-                                "Resources: {}",
-                                attachment.bound_resources.join(", ")
-                            ))
-                            .font(TextStyle::new(11.0, 400.0))
-                            .color(muted),
+                            text(resources_label)
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(muted),
                         )
                         .child(
                             text("Native Rune + rune-psychoscript")
@@ -219,13 +309,13 @@ fn poll(s: &mut TheoCompanion, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Build the Rune `AppSpec` optionally listening on `PLATINUM_THEO_RUNE_SOCKET`.
-pub fn spec(socket_path: Option<PathBuf>) -> AppSpec<TheoCompanion> {
-    let shared = Arc::new(Mutex::new(SharedBridgeState::default()));
+pub fn spec(socket_path: Option<PathBuf>, auth_token: Option<String>) -> AppSpec<TheoCompanion> {
+    let (shared, cmd_rx) = SharedBridgeState::with_runtime(auth_token);
     #[cfg(unix)]
     if let Some(path) = socket_path {
         let _ = bridge::spawn_bridge_listener(path, shared.clone());
     }
-    BRIDGE_SLOT.get_or_init(|| shared);
+    let _ = INIT_SLOT.set(Mutex::new(Some((shared, cmd_rx))));
     AppSpec {
         setup: Some(setup),
         poll: Some(poll),
@@ -233,12 +323,18 @@ pub fn spec(socket_path: Option<PathBuf>) -> AppSpec<TheoCompanion> {
     }
 }
 
-static BRIDGE_SLOT: std::sync::OnceLock<Arc<Mutex<SharedBridgeState>>> = std::sync::OnceLock::new();
+type InitSlotPayload = (
+    Arc<Mutex<SharedBridgeState>>,
+    mpsc::Receiver<RuntimeCommand>,
+);
+
+static INIT_SLOT: std::sync::OnceLock<Mutex<Option<InitSlotPayload>>> = std::sync::OnceLock::new();
 
 fn init_from_slot() -> TheoCompanion {
-    let shared = BRIDGE_SLOT
-        .get()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(Mutex::new(SharedBridgeState::default())));
-    TheoCompanion::new(shared)
+    if let Some(slot) = INIT_SLOT.get()
+        && let Some((shared, rx)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        return TheoCompanion::new(shared, Some(rx));
+    }
+    TheoCompanion::headless()
 }

@@ -142,7 +142,11 @@ unsafe extern "C" {
     fn IOSurfaceGetPixelFormat(buffer: *const IOSurfaceRef) -> u32;
 }
 
+/// Retained CoreVideo `CVPixelBuffer` handle passed directly into GPUI's `surface(CVPixelBuffer)`.
+pub type CvPixelBufferHandle = CFRetained<CVPixelBuffer>;
+
 /// Real macOS `IOSurface`-backed `CVPixelBuffer` handle retained per frame slot.
+#[derive(Clone)]
 pub struct IosurfaceBacking {
     pixel_buffer: CFRetained<CVPixelBuffer>,
     pub width: u32,
@@ -343,6 +347,38 @@ impl IosurfaceBacking {
     pub fn pixel_buffer(&self) -> &CFRetained<CVPixelBuffer> {
         &self.pixel_buffer
     }
+
+    /// Retain (+1 CFRetain, 0 copies) the underlying `CVPixelBuffer` for GPUI `surface(CVPixelBuffer)`.
+    #[must_use]
+    pub fn clone_cv_pixel_buffer(&self) -> CFRetained<CVPixelBuffer> {
+        self.pixel_buffer.clone()
+    }
+}
+
+struct SlotProducerRelease {
+    on_release: Option<Box<dyn FnOnce() + Send>>,
+    release_when_unleased: bool,
+}
+
+impl SlotProducerRelease {
+    fn new(cb: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            on_release: Some(cb),
+            release_when_unleased: false,
+        }
+    }
+
+    fn fire_once(&mut self) {
+        if let Some(cb) = self.on_release.take() {
+            cb();
+        }
+    }
+}
+
+impl Drop for SlotProducerRelease {
+    fn drop(&mut self) {
+        self.fire_once();
+    }
 }
 
 /// Real Apple Metal GPU bridge owning `MTLDevice`, `MTLCommandQueue`,
@@ -353,6 +389,7 @@ pub struct MetalIosurfaceBridge {
     texture_cache: CFRetained<CVMetalTextureCache>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     slot_surfaces: Vec<Option<IosurfaceBacking>>,
+    slot_releases: Arc<Mutex<Vec<Option<SlotProducerRelease>>>>,
     lease_pool: Arc<Mutex<FrameLeasePool>>,
 }
 
@@ -423,8 +460,10 @@ impl MetalIosurfaceBridge {
 
         let count = slot_count.clamp(1, platinum_core::browser::MAX_FRAME_SLOTS);
         let mut slot_surfaces = Vec::with_capacity(count);
+        let mut slot_releases = Vec::with_capacity(count);
         for _ in 0..count {
             slot_surfaces.push(None);
+            slot_releases.push(None);
         }
 
         Ok(Self {
@@ -433,6 +472,7 @@ impl MetalIosurfaceBridge {
             texture_cache,
             pipeline,
             slot_surfaces,
+            slot_releases: Arc::new(Mutex::new(slot_releases)),
             lease_pool: Arc::new(Mutex::new(FrameLeasePool::new(count))),
         })
     }
@@ -499,11 +539,35 @@ impl MetalIosurfaceBridge {
         descriptor: FrameSurfaceDescriptor,
         backing: IosurfaceBacking,
     ) -> Result<usize, SurfaceBridgeError> {
-        descriptor.validate()?;
+        self.publish_zero_copy_iosurface_with_release(descriptor, backing, None)
+    }
+
+    /// Zero-copy producer import with an attached once-only producer release callback
+    /// (e.g. `HubBackingStoreLease::release_once`).
+    ///
+    /// - If validation or generation fencing rejects the frame, `on_producer_release`
+    ///   executes immediately so discarded/stale backing stores never leak.
+    /// - Any previously superseded slot's release callback fires once its active readers reach 0.
+    pub fn publish_zero_copy_iosurface_with_release(
+        &mut self,
+        descriptor: FrameSurfaceDescriptor,
+        backing: IosurfaceBacking,
+        mut on_producer_release: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<usize, SurfaceBridgeError> {
+        let fire_on_err = |cb: &mut Option<Box<dyn FnOnce() + Send>>| {
+            if let Some(f) = cb.take() {
+                f();
+            }
+        };
+        if let Err(err) = descriptor.validate() {
+            fire_on_err(&mut on_producer_release);
+            return Err(SurfaceBridgeError::Contract(err));
+        }
         // Ladybird intentionally over-allocates IOSurface backing stores with resize slack
         // (e.g., +256px) and reports the active presented content rect in `descriptor`.
         if backing.width < descriptor.physical_width || backing.height < descriptor.physical_height
         {
+            fire_on_err(&mut on_producer_release);
             return Err(SurfaceBridgeError::NativeGpu(format!(
                 "zero-copy IOSurface #{} dimensions {}x{} are smaller than presented rect {}x{}",
                 backing.iosurface_id,
@@ -519,7 +583,13 @@ impl MetalIosurfaceBridge {
                 .lease_pool
                 .lock()
                 .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
-            pool.begin_producer_write()?
+            match pool.begin_producer_write() {
+                Ok(id) => id,
+                Err(err) => {
+                    fire_on_err(&mut on_producer_release);
+                    return Err(SurfaceBridgeError::Contract(err));
+                }
+            }
         };
 
         let commit_res = {
@@ -530,11 +600,128 @@ impl MetalIosurfaceBridge {
             pool.commit_producer_frame(slot_id, descriptor)
         };
         if let Err(err) = commit_res {
+            fire_on_err(&mut on_producer_release);
             return Err(SurfaceBridgeError::Contract(err));
         }
 
         self.slot_surfaces[slot_id] = Some(backing);
+        if let Ok(mut releases) = self.slot_releases.lock() {
+            // Supersede any older slots: mark them to release as soon as their readers hit 0.
+            let pool_guard = self.lease_pool.lock().ok();
+            for (idx, entry) in releases.iter_mut().enumerate() {
+                if idx == slot_id {
+                    // Slot `slot_id` already has 0 active readers (guaranteed by `begin_producer_write`),
+                    // so replacing its entry fires any prior unconsumed frame's release cleanly!
+                    *entry = on_producer_release.take().map(SlotProducerRelease::new);
+                } else if let Some(prev) = entry.as_mut() {
+                    prev.release_when_unleased = true;
+                    let readers = pool_guard.as_ref().map_or(0, |p| p.slot_reader_count(idx));
+                    if readers == 0 {
+                        prev.fire_once();
+                        *entry = None;
+                    }
+                }
+            }
+        }
         Ok(slot_id)
+    }
+
+    /// Publish a [`crate::hub_macos::PresentedHubFrame`] zero-copy into the bridge,
+    /// binding its RAII [`crate::hub_macos::HubBackingStoreLease`] strictly to slot
+    /// retirement and final GPU reader completion.
+    pub fn publish_zero_copy_hub_frame(
+        &mut self,
+        descriptor: FrameSurfaceDescriptor,
+        presented: crate::hub_macos::PresentedHubFrame,
+    ) -> Result<usize, SurfaceBridgeError> {
+        let (backing, lease) = presented.into_parts();
+        self.publish_zero_copy_iosurface_with_release(
+            descriptor,
+            backing,
+            Some(Box::new(move || {
+                let _ = lease.release_once();
+            })),
+        )
+    }
+
+    /// Mark `slot_id` so its producer backing-store release fires immediately once all
+    /// active GPU/scene readers on that slot release their leases (or immediately if 0).
+    pub fn retire_slot_when_unleased(&self, slot_id: usize) {
+        let readers = self
+            .lease_pool
+            .lock()
+            .map_or(0, |p| p.slot_reader_count(slot_id));
+        if let Ok(mut releases) = self.slot_releases.lock()
+            && let Some(slot_entry) = releases.get_mut(slot_id)
+            && let Some(entry) = slot_entry.as_mut()
+        {
+            entry.release_when_unleased = true;
+            if readers == 0 {
+                entry.fire_once();
+                *slot_entry = None;
+            }
+        }
+    }
+
+    /// Acquire a reader lease + retained `CVPixelBuffer` for direct GPUI `surface(CVPixelBuffer)`
+    /// scene presentation (`0 CPU readback copies`). Caller MUST release via
+    /// [`Self::release_surface_lease`] once the buffer leaves GPUI's active scene.
+    pub fn acquire_cv_pixel_buffer_lease(
+        &self,
+        reader: PresentationId,
+    ) -> Result<
+        (
+            ReaderLeaseToken,
+            FrameSurfaceDescriptor,
+            CFRetained<CVPixelBuffer>,
+        ),
+        SurfaceBridgeError,
+    > {
+        let (token, descriptor) = {
+            let mut pool = self
+                .lease_pool
+                .lock()
+                .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
+            pool.acquire_reader_lease(reader)?
+        };
+        let backing = self
+            .slot_surfaces
+            .get(token.slot_id)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                if let Ok(mut pool) = self.lease_pool.lock() {
+                    let _ = pool.release_reader_lease(token);
+                }
+                SurfaceBridgeError::NativeGpu(format!(
+                    "missing IOSurface backing for slot {}",
+                    token.slot_id
+                ))
+            })?;
+        Ok((token, descriptor, backing.clone_cv_pixel_buffer()))
+    }
+
+    /// Release a previously acquired GPUI scene/reader lease; if this was the final reader
+    /// on a retired slot, triggers its producer `release_backing_store` callback once.
+    pub fn release_surface_lease(
+        &self,
+        token: ReaderLeaseToken,
+    ) -> Result<usize, SurfaceBridgeError> {
+        let remaining = {
+            let mut pool = self
+                .lease_pool
+                .lock()
+                .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
+            pool.release_reader_lease(token)?
+        };
+        if remaining == 0
+            && let Ok(mut releases) = self.slot_releases.lock()
+            && let Some(slot_entry) = releases.get_mut(token.slot_id)
+            && slot_entry.as_ref().is_some_and(|e| e.release_when_unleased)
+            && let Some(mut entry) = slot_entry.take()
+        {
+            entry.fire_once();
+        }
+        Ok(remaining)
     }
 
     /// Sample the latest leased `IOSurface` frame on the real Apple Metal GPU
@@ -692,15 +879,26 @@ impl MetalIosurfaceBridge {
 
         // Retain `cv_texture` until GPU completion and release the `FrameLeasePool`
         // reader lease INSIDE Metal's command-buffer completion handler (`TR-PTL-08`).
+        // If this was the final reader on a retired slot, fire the producer backing-store
+        // release callback right here (strictly once, after GPU sampling finishes!).
         let completed_flag = Arc::new(AtomicBool::new(false));
         let completed_for_block = completed_flag.clone();
         let pool_for_block = self.lease_pool.clone();
+        let releases_for_block = self.slot_releases.clone();
         let retained_cv = Mutex::new(Some(cv_texture));
         let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             // Drop CVMetalTexture wrapper only after GPU finishes sampling.
             let _ = retained_cv.lock().map(|mut guard| guard.take());
-            if release_on_gpu_completion && let Ok(mut pool) = pool_for_block.lock() {
-                let _ = pool.release_reader_lease(lease_token);
+            if release_on_gpu_completion
+                && let Ok(mut pool) = pool_for_block.lock()
+                && let Ok(remaining) = pool.release_reader_lease(lease_token)
+                && remaining == 0
+                && let Ok(mut releases) = releases_for_block.lock()
+                && let Some(slot_entry) = releases.get_mut(lease_token.slot_id)
+                && slot_entry.as_ref().is_some_and(|e| e.release_when_unleased)
+                && let Some(mut entry) = slot_entry.take()
+            {
+                entry.fire_once();
             }
             completed_for_block.store(true, Ordering::SeqCst);
         });

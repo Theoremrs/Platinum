@@ -11,25 +11,33 @@
 //!   scoped oxblood decision register, `warning` for subtle gold Keep register).
 //! - Zero raw JSON on user-facing routes; receipts render collapsed/expandable.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+#[cfg(target_os = "macos")]
+use gpui_kit::surface as gpui_surface;
 use gpui_kit::{
-    Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, rems,
+    AnyWindowHandle, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowBounds,
+    WindowOptions, div, img, prelude::FluentBuilder as _, px, rems, size,
 };
 use platinum_core::browser::{
     ActionReceipt, BrowserContinuityError, BrowserContinuityRegistry, CoBrowseCoordinator,
-    CoBrowseMode, DispatchRefusal, FrameTransferTelemetry, PagePresentationRole, ReceiptOutcome,
-    TargetDescriptor, TelegraphedIntent,
+    CoBrowseMode, DispatchRefusal, FrameGeneration, FrameTransferTelemetry, PagePresentationRole,
+    ReceiptOutcome, TargetDescriptor, TelegraphedIntent,
 };
 use platinum_core::identity::{
     AgentId, AgentIdentityProjection, BrowserPageId, ContentSelector, FigureExpressionRecord,
-    ObjectRevision, PresentationId, ProgramId, ResponsibilityId,
+    ObjectRevision, PresentationId, ProcessGeneration, ProgramId, ResizeGeneration,
+    ResponsibilityId, ViewGeneration,
 };
 use platinum_core::ids::{
     EnvironmentId, ModelId, RequestId, ResourceRef, RunId, TenantId, ThreadId,
@@ -43,9 +51,10 @@ use platinum_core::xanadu::{
     ResponsibilityStatus, XanaduFinding, XanaduPointer, XanaduResolutionStatus,
 };
 use platinum_ladybird::{
-    AccessibilitySnapshot, BrowserInputEvent, GpuCompositeRequest, LadybirdConfig,
-    LadybirdDriverError, LadybirdSupervisor,
+    AccessibilitySnapshot, BrowserInputEvent, GpuCompositeRequest, ImportedRgbaFrame,
+    LadybirdConfig, LadybirdDriverError, LadybirdSupervisor,
 };
+use platinum_theo::bridge_ipc::{RuneBridgeResponse, RuneCompanionManager};
 use platinum_theo::runtime::{
     AuthoredOperationRequest, CallbackEnvelope, FormRuntimeError, HostCommand,
 };
@@ -57,11 +66,233 @@ use serde_json::json;
 
 use crate::controller::DesktopController;
 
+/// Explicit mounted presentation pipeline for Ladybird frames inside GPUI (`LB-C1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserPresentationMode {
+    /// Honest fallback path used on stock unvendored `gpui-pre-apple 0.3.15` (whose
+    /// `draw_surfaces` only accepts NV12): imports via `LadybirdSupervisor`, composites on
+    /// Apple Metal, reads back BGRA to CPU, and uploads a GPUI `RenderImage` (NOT zero-copy).
+    FallbackCpuRenderImage,
+    /// Direct GPUI `surface(CVPixelBuffer)` → `PaintSurface` scene primitive (0 CPU readback;
+    /// requires Opus's vendored `gpui-pre-apple` `32BGRA` surface patch + `plan_backdrops`).
+    DirectGpuiSurface,
+}
+
+/// Truthful end-to-end frame copy and resolution telemetry measured across the entire
+/// mounted presentation pipeline (source import + IOSurface upload + Metal composite +
+/// readback + GPUI upload). Never reports CPU readback as zero-copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndToEndFrameTelemetry {
+    pub mode: BrowserPresentationMode,
+    pub zero_copy: bool,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub presented_width: u32,
+    pub presented_height: u32,
+    pub source_import_cpu_copies: u32,
+    pub iosurface_upload_cpu_copies: u32,
+    pub metal_composite_gpu_copies: u32,
+    pub gpu_readback_cpu_copies: u32,
+    pub render_image_upload_copies: u32,
+    pub total_cpu_copies: u32,
+    pub total_gpu_copies: u32,
+    pub bytes_transferred: u64,
+    pub generation: FrameGeneration,
+}
+
+impl EndToEndFrameTelemetry {
+    /// Short honest UI caption distinguishing fallback CPU `RenderImage` from direct `PaintSurface`.
+    #[must_use]
+    pub fn summary_caption(&self) -> String {
+        match self.mode {
+            BrowserPresentationMode::FallbackCpuRenderImage => format!(
+                "Fallback CPU RenderImage ({}x{} from {}x{}) · {} CPU / {} GPU copies · non-zero-copy",
+                self.presented_width,
+                self.presented_height,
+                self.source_width,
+                self.source_height,
+                self.total_cpu_copies,
+                self.total_gpu_copies,
+            ),
+            BrowserPresentationMode::DirectGpuiSurface => format!(
+                "Direct GPUI PaintSurface ({}x{}) · {} CPU / {} GPU copies · 0 readback",
+                self.presented_width,
+                self.presented_height,
+                self.total_cpu_copies,
+                self.total_gpu_copies,
+            ),
+        }
+    }
+}
+
+/// Bounded capacity-1 latest-frame mailbox separating off-UI-thread Ladybird capture
+/// from GPUI UI rendering so slow producers never stall human input.
+#[derive(Default)]
+struct LatestFrameMailbox {
+    latest: Option<ImportedRgbaFrame>,
+    in_flight: bool,
+    overwritten_frames: u64,
+}
+
+/// Lock-free-to-GPUI snapshot mirrored into [`DetachedBrowserWindow`] so opening or
+/// rendering the detached OS window synchronously during a [`PresenceBrowserView`]
+/// update can never trigger GPUI entity re-entrancy.
+#[derive(Clone, Default)]
+struct DetachedViewportSnapshot {
+    page_title: String,
+    page_url: String,
+    rendered_frame: Option<Arc<RenderImage>>,
+    end_to_end_telemetry: Option<EndToEndFrameTelemetry>,
+    mode_label: String,
+    #[cfg(target_os = "macos")]
+    direct_surface: Option<platinum_ladybird::CvPixelBufferHandle>,
+}
+
+/// Real detached native GPUI window hosting the SAME live Ladybird page without reload
+/// (`PTL-AT-11`, `TR-PTL-13`). Shares canonical state with [`PresenceBrowserView`].
+pub struct DetachedBrowserWindow {
+    parent: Entity<PresenceBrowserView>,
+    snapshot: Rc<RefCell<DetachedViewportSnapshot>>,
+    focus_handle: FocusHandle,
+}
+
+impl DetachedBrowserWindow {
+    fn new(
+        parent: Entity<PresenceBrowserView>,
+        snapshot: Rc<RefCell<DetachedViewportSnapshot>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&parent, |_, _, cx| cx.notify()).detach();
+        Self {
+            parent,
+            snapshot,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+}
+
+impl Focusable for DetachedBrowserWindow {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DetachedBrowserWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let parent = self.parent.clone();
+        let snap = self.snapshot.borrow().clone();
+        let title = snap.page_title;
+        let url = snap.page_url;
+        let frame_img = snap.rendered_frame;
+        let telemetry = snap.end_to_end_telemetry;
+        let mode_label = snap.mode_label;
+        #[cfg(target_os = "macos")]
+        let direct_surface = snap.direct_surface;
+
+        v_flex()
+            .id("platinum-detached-browser-window")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(theme.background)
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("Detached canonical viewport · {mode_label}")),
+                            ),
+                    )
+                    .child(
+                        Button::new("ptl-detached-dock-btn")
+                            .xsmall()
+                            .outline()
+                            .label("Dock Back to Pane")
+                            .on_click(move |_, window, cx| {
+                                window.remove_window();
+                                parent.update(cx, |view, cx| {
+                                    view.detached_window = None;
+                                    let _ = view.move_page_pane_detached(false, cx);
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(url),
+            )
+            .child(
+                div()
+                    .id("ptl-detached-ladybird-viewport")
+                    .flex_1()
+                    .w_full()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .map(|el| {
+                        #[cfg(target_os = "macos")]
+                        if let Some(cv_buf) = direct_surface {
+                            return el.child(
+                                gpui_surface(cv_buf)
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        }
+                        if let Some(rimg) = frame_img {
+                            el.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
+                        } else {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Awaiting live Ladybird frame..."),
+                            )
+                        }
+                    }),
+            )
+            .when_some(telemetry, |root, tel| {
+                root.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(tel.summary_caption()),
+                )
+            })
+    }
+}
+
 /// Live mounted GPUI view uniting:
 /// - Real multi-process Ladybird `2026.49.1` viewport + macOS IOSurface/Metal frame import
 /// - Watch / Pair / Drive co-browse coordinator + telegraphed intent + human takeover
-/// - Pane <-> Detached <-> Read-Only Mirror continuity without reload
+/// - Pane <-> Real Detached GPUI Window <-> Independent Read-Only Mirror continuity without reload
 /// - Anchored Theo continuing participant + newly authored functional instruments
+/// - Live opt-in standalone Rune companion lifecycle (`RuneCompanionManager`)
 /// - Shared canonical Theorem object + unsaved draft checkpoint + Xanadu findings + responsibilities
 pub struct PresenceBrowserView {
     focus_handle: FocusHandle,
@@ -69,11 +300,16 @@ pub struct PresenceBrowserView {
     pub open: bool,
     pub detached: bool,
     pub mirror_open: bool,
+    pub presentation_mode: BrowserPresentationMode,
     pub page_url: String,
     pub page_title: String,
     pub a11y_snapshot: Option<AccessibilitySnapshot>,
     pub rendered_frame: Option<Arc<RenderImage>>,
+    /// Independent read-only mirror frame composited under its own `gpui-mirror` reader lease.
+    pub mirror_frame: Option<Arc<RenderImage>>,
+    pub mirror_lease_passes: u64,
     pub last_telemetry: Option<FrameTransferTelemetry>,
+    pub end_to_end_telemetry: Option<EndToEndFrameTelemetry>,
     pub browser_crashed: bool,
     pub status_notice: Option<String>,
     pub cobrowse: CoBrowseCoordinator,
@@ -85,9 +321,30 @@ pub struct PresenceBrowserView {
     pub xanadu_findings: Vec<XanaduFinding>,
     pub responsibilities: Vec<MaintainedResponsibility>,
     pub reduced_motion: bool,
-    supervisor: Option<LadybirdSupervisor>,
+    pub dropped_stale_frames: u64,
+    pub hidden_skipped_refreshes: u64,
+    pub async_frames_delivered: u64,
+    view_generation: ViewGeneration,
+    resize_generation: ResizeGeneration,
+    process_generation: ProcessGeneration,
+    next_frame_seq: Arc<AtomicU64>,
+    supervisor: Arc<tokio::sync::Mutex<Option<LadybirdSupervisor>>>,
+    frame_mailbox: Arc<StdMutex<LatestFrameMailbox>>,
+    detached_snapshot: Rc<RefCell<DetachedViewportSnapshot>>,
+    detached_window: Option<AnyWindowHandle>,
     #[cfg(target_os = "macos")]
     metal_bridge: Option<platinum_ladybird::MetalIosurfaceBridge>,
+    #[cfg(target_os = "macos")]
+    direct_pane_surface: Option<(
+        platinum_core::browser::ReaderLeaseToken,
+        platinum_ladybird::CvPixelBufferHandle,
+    )>,
+    #[cfg(target_os = "macos")]
+    direct_mirror_surface: Option<(
+        platinum_core::browser::ReaderLeaseToken,
+        platinum_ladybird::CvPixelBufferHandle,
+    )>,
+    rune_companion: Option<RuneCompanionManager>,
     resources_client: Option<TheoremResourcesClient>,
     rt: tokio::runtime::Runtime,
 }
@@ -138,11 +395,15 @@ impl PresenceBrowserView {
             open: false,
             detached: false,
             mirror_open: false,
+            presentation_mode: BrowserPresentationMode::FallbackCpuRenderImage,
             page_url: String::new(),
             page_title: "No page open".into(),
             a11y_snapshot: None,
             rendered_frame: None,
+            mirror_frame: None,
+            mirror_lease_passes: 0,
             last_telemetry: None,
+            end_to_end_telemetry: None,
             browser_crashed: false,
             status_notice: None,
             cobrowse,
@@ -154,11 +415,80 @@ impl PresenceBrowserView {
             xanadu_findings: Vec::new(),
             responsibilities: Vec::new(),
             reduced_motion: false,
-            supervisor: None,
+            dropped_stale_frames: 0,
+            hidden_skipped_refreshes: 0,
+            async_frames_delivered: 0,
+            view_generation: ViewGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            process_generation: ProcessGeneration(1),
+            next_frame_seq: Arc::new(AtomicU64::new(1)),
+            supervisor: Arc::new(tokio::sync::Mutex::new(None)),
+            frame_mailbox: Arc::new(StdMutex::new(LatestFrameMailbox::default())),
+            detached_snapshot: Rc::new(RefCell::new(DetachedViewportSnapshot::default())),
+            detached_window: None,
             #[cfg(target_os = "macos")]
             metal_bridge: platinum_ladybird::MetalIosurfaceBridge::new(3).ok(),
+            #[cfg(target_os = "macos")]
+            direct_pane_surface: None,
+            #[cfg(target_os = "macos")]
+            direct_mirror_surface: None,
+            rune_companion: None,
             resources_client: None,
             rt,
+        }
+    }
+
+    /// Select the mounted presentation mode (`FallbackCpuRenderImage` on unvendored
+    /// `gpui-pre-apple 0.3.15` vs `DirectGpuiSurface` on Opus's vendored `32BGRA` patch).
+    pub fn set_presentation_mode(&mut self, mode: BrowserPresentationMode, cx: &mut Context<Self>) {
+        if self.presentation_mode != mode {
+            self.release_direct_surface_leases();
+            self.presentation_mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// Whether the detached native GPUI window handle is currently mounted.
+    #[must_use]
+    pub fn has_detached_window(&self) -> bool {
+        self.detached_window.is_some()
+    }
+
+    /// Borrow the active detached native GPUI window handle (for mounted UI tests).
+    #[must_use]
+    pub fn detached_window_handle(&self) -> Option<AnyWindowHandle> {
+        self.detached_window
+    }
+
+    fn release_direct_surface_leases(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(bridge) = self.metal_bridge.as_ref() {
+            if let Some((tok, _)) = self.direct_pane_surface.take() {
+                let _ = bridge.release_surface_lease(tok);
+            }
+            if let Some((tok, _)) = self.direct_mirror_surface.take() {
+                let _ = bridge.release_surface_lease(tok);
+            }
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.open || self.detached_window.is_some()
+    }
+
+    fn sync_detached_snapshot(&self) {
+        let mut snap = self.detached_snapshot.borrow_mut();
+        snap.page_title = self.page_title.clone();
+        snap.page_url = self.page_url.clone();
+        snap.rendered_frame = self.rendered_frame.clone();
+        snap.end_to_end_telemetry = self.end_to_end_telemetry.clone();
+        snap.mode_label = self.cobrowse.mode.user_label().to_string();
+        #[cfg(target_os = "macos")]
+        {
+            snap.direct_surface = self
+                .direct_pane_surface
+                .as_ref()
+                .map(|(_, buf)| buf.clone());
         }
     }
 
@@ -193,22 +523,23 @@ impl PresenceBrowserView {
         url: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), LadybirdDriverError> {
-        if self.supervisor.is_none() {
-            let sup = self
-                .rt
-                .block_on(LadybirdSupervisor::launch(LadybirdConfig::default()))?;
-            self.supervisor = Some(sup);
-        }
-        let sup = self
-            .supervisor
-            .as_mut()
-            .expect("supervisor initialized above");
-        let nav = self.rt.block_on(sup.navigate(url))?;
-        let page = sup.page().expect("live page").clone();
+        let sup_arc = self.supervisor.clone();
+        let (nav, page) = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            if guard.is_none() {
+                let launched = LadybirdSupervisor::launch(LadybirdConfig::default()).await?;
+                *guard = Some(launched);
+            }
+            let sup = guard.as_mut().expect("supervisor initialized above");
+            let nav = sup.navigate(url).await?;
+            let page = sup.page().expect("live page").clone();
+            Ok::<_, LadybirdDriverError>((nav, page))
+        })?;
 
         self.page_url = nav.url.clone();
         self.page_title = nav.title.clone();
         self.browser_crashed = false;
+        self.process_generation = page.process_generation;
         self.theo.anchored_page_id = Some(page.page_id.clone());
         self.cobrowse.page_id = page.page_id.clone();
         self.cobrowse.current_nav_gen = nav.navigation_generation;
@@ -223,14 +554,125 @@ impl PresenceBrowserView {
             PresentationId::new("gpui-pane"),
             (1024, 700),
         );
-        self.refresh_live_frame_locked()?;
         self.open = true;
+        self.refresh_live_frame_locked()?;
+        self.sync_rune_companion_if_connected();
         cx.notify();
         Ok(())
     }
 
-    /// Refresh the live rendered frame from Ladybird through real macOS `IOSurface`
-    /// + Apple Metal GPU into a GPUI `RenderImage` (`TR-PTL-07`).
+    /// Queue an asynchronous off-UI-thread frame capture into the bounded capacity-1
+    /// latest-frame mailbox. Performs ZERO work when both docked pane and detached
+    /// window are hidden (`hidden_skipped_refreshes += 1`), and coalesces overlapping
+    /// requests so a slow producer never stalls the UI thread or human input.
+    pub fn request_async_frame_refresh(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_visible() || self.browser_crashed {
+            self.hidden_skipped_refreshes = self.hidden_skipped_refreshes.saturating_add(1);
+            return false;
+        }
+        {
+            let mut mb = self.frame_mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            if mb.in_flight {
+                return false;
+            }
+            mb.in_flight = true;
+        }
+
+        let sup_arc = self.supervisor.clone();
+        let mailbox = self.frame_mailbox.clone();
+        let seq_gen = self.next_frame_seq.clone();
+        let expected_view = self.view_generation;
+        let expected_proc = self.process_generation;
+        let expected_resize = self.resize_generation;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        self.rt.spawn(async move {
+            let captured = {
+                let mut guard = sup_arc.lock().await;
+                if let Some(sup) = guard.as_mut() {
+                    sup.capture_rendered_frame().await.ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut frame) = captured {
+                frame.descriptor.generation = FrameGeneration {
+                    view_generation: expected_view,
+                    process_generation: expected_proc,
+                    resize_generation: expected_resize,
+                    frame_seq: seq_gen.fetch_add(1, Ordering::AcqRel),
+                };
+                let mut mb = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                if mb.latest.is_some() {
+                    mb.overwritten_frames = mb.overwritten_frames.saturating_add(1);
+                }
+                mb.latest = Some(frame);
+                mb.in_flight = false;
+            } else {
+                let mut mb = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                mb.in_flight = false;
+            }
+            let _ = done_tx.send(());
+        });
+
+        cx.spawn(async move |this, cx| {
+            let _ = done_rx.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.drain_frame_mailbox() {
+                    view.async_frames_delivered = view.async_frames_delivered.saturating_add(1);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Enqueue a synthetic or externally-captured frame into the bounded mailbox
+    /// (for verifying stale generation refusal & bounded overwrite in mounted UI tests).
+    pub fn enqueue_mailbox_frame(&mut self, frame: ImportedRgbaFrame) {
+        let mut mb = self.frame_mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        if mb.latest.is_some() {
+            mb.overwritten_frames = mb.overwritten_frames.saturating_add(1);
+        }
+        mb.latest = Some(frame);
+    }
+
+    /// Number of unconsumed frames overwritten in the bounded capacity-1 mailbox.
+    #[must_use]
+    pub fn mailbox_overwritten_frames(&self) -> u64 {
+        self.frame_mailbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overwritten_frames
+    }
+
+    /// Consume the latest frame from the bounded mailbox if visible and generation-fresh;
+    /// stale `(view, process, resize)` generations are refused and counted.
+    pub fn drain_frame_mailbox(&mut self) -> bool {
+        let frame = {
+            let mut mb = self.frame_mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            mb.latest.take()
+        };
+        let Some(imported) = frame else {
+            return false;
+        };
+        if !self.is_visible() {
+            self.hidden_skipped_refreshes = self.hidden_skipped_refreshes.saturating_add(1);
+            return false;
+        }
+        let g = imported.descriptor.generation;
+        if g.view_generation < self.view_generation
+            || g.process_generation < self.process_generation
+            || g.resize_generation < self.resize_generation
+        {
+            self.dropped_stale_frames = self.dropped_stale_frames.saturating_add(1);
+            return false;
+        }
+        self.present_imported_frame(imported)
+    }
+
+    /// Synchronously capture and present a live frame (used by deterministic witnesses).
     pub fn refresh_live_frame(
         &mut self,
         cx: &mut Context<Self>,
@@ -241,31 +683,137 @@ impl PresenceBrowserView {
     }
 
     fn refresh_live_frame_locked(&mut self) -> Result<(), LadybirdDriverError> {
-        let Some(sup) = self.supervisor.as_mut() else {
-            return Err(LadybirdDriverError::ProcessCrashed(
-                "Ladybird supervisor not started".into(),
-            ));
+        if !self.is_visible() {
+            self.hidden_skipped_refreshes = self.hidden_skipped_refreshes.saturating_add(1);
+            return Ok(());
+        }
+        let sup_arc = self.supervisor.clone();
+        let mut imported = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            let sup = guard.as_mut().ok_or_else(|| {
+                LadybirdDriverError::ProcessCrashed("Ladybird supervisor not started".into())
+            })?;
+            sup.capture_rendered_frame().await
+        })?;
+        imported.descriptor.generation = FrameGeneration {
+            view_generation: self.view_generation,
+            process_generation: self.process_generation,
+            resize_generation: self.resize_generation,
+            frame_seq: self.next_frame_seq.fetch_add(1, Ordering::AcqRel),
         };
-        let imported = self.rt.block_on(sup.capture_rendered_frame())?;
-        self.last_telemetry = Some(imported.descriptor.telemetry);
+        let _ = self.present_imported_frame(imported);
+        Ok(())
+    }
+
+    /// Present an imported frame using either `DirectGpuiSurface` (`surface(CVPixelBuffer)`)
+    /// or `FallbackCpuRenderImage` (`MetalIosurfaceBridge` + honest readback telemetry),
+    /// updating independent mirror reader leases when `mirror_open` is active.
+    fn present_imported_frame(&mut self, imported: ImportedRgbaFrame) -> bool {
+        let source_w = imported.descriptor.physical_width;
+        let source_h = imported.descriptor.physical_height;
+        let source_cpu = imported.descriptor.telemetry.cpu_copies;
+        let source_bytes = imported.descriptor.telemetry.bytes_transferred;
+        let generation = imported.descriptor.generation;
+        let mode = self.presentation_mode;
+
+        let canonical_reader = if self.detached {
+            PresentationId::new("gpui-detached")
+        } else {
+            PresentationId::new("gpui-pane")
+        };
+
+        #[cfg(target_os = "macos")]
+        if mode == BrowserPresentationMode::DirectGpuiSurface
+            && let Some(bridge) = self.metal_bridge.as_mut()
+            && bridge
+                .publish_bgra_frame(imported.descriptor.clone(), &imported.bgra_pixels)
+                .is_ok()
+        {
+            if let Some((tok, _)) = self.direct_pane_surface.take() {
+                let _ = bridge.release_surface_lease(tok);
+            }
+            if let Some((tok, _)) = self.direct_mirror_surface.take() {
+                let _ = bridge.release_surface_lease(tok);
+            }
+            if let Ok((pane_tok, _desc, pane_cv)) =
+                bridge.acquire_cv_pixel_buffer_lease(canonical_reader.clone())
+            {
+                self.direct_pane_surface = Some((pane_tok, pane_cv));
+                if self.mirror_open
+                    && let Ok((mirror_tok, _mdesc, mirror_cv)) =
+                        bridge.acquire_cv_pixel_buffer_lease(PresentationId::new("gpui-mirror"))
+                {
+                    self.direct_mirror_surface = Some((mirror_tok, mirror_cv));
+                    self.mirror_lease_passes = self.mirror_lease_passes.saturating_add(1);
+                }
+                let total_cpu = source_cpu.saturating_add(1); // WebDriver decode + IOSurface upload
+                let e2e = EndToEndFrameTelemetry {
+                    mode: BrowserPresentationMode::DirectGpuiSurface,
+                    zero_copy: total_cpu == 0,
+                    source_width: source_w,
+                    source_height: source_h,
+                    presented_width: source_w,
+                    presented_height: source_h,
+                    source_import_cpu_copies: source_cpu,
+                    iosurface_upload_cpu_copies: 1,
+                    metal_composite_gpu_copies: 0,
+                    gpu_readback_cpu_copies: 0,
+                    render_image_upload_copies: 0,
+                    total_cpu_copies: total_cpu,
+                    total_gpu_copies: 0,
+                    bytes_transferred: source_bytes,
+                    generation,
+                };
+                self.last_telemetry = Some(FrameTransferTelemetry {
+                    cpu_copies: e2e.total_cpu_copies,
+                    gpu_copies: e2e.total_gpu_copies,
+                    bytes_transferred: e2e.bytes_transferred,
+                    decode_us: imported.descriptor.telemetry.decode_us,
+                });
+                self.end_to_end_telemetry = Some(e2e);
+                self.sync_detached_snapshot();
+                return true;
+            }
+        }
+
+        // Honest FallbackCpuRenderImage path (accounts for EVERY downstream copy).
+        let mut iosurface_upload_cpu = 0u32;
+        let mut metal_composite_gpu = 0u32;
+        let mut gpu_readback_cpu = 0u32;
+        let mut mirror_bgra: Option<(u32, u32, Vec<u8>)> = None;
 
         #[cfg(target_os = "macos")]
         let bgra_for_gpui: Option<(u32, u32, Vec<u8>)> =
             if let Some(bridge) = self.metal_bridge.as_mut() {
-                // Publish into real macOS IOSurface + CVPixelBuffer and composite on real Apple Metal GPU!
-                let w = imported.descriptor.physical_width.min(640);
-                let h = imported.descriptor.physical_height.min(360);
+                let w = source_w.min(640);
+                let h = source_h.min(360);
                 if bridge
                     .publish_bgra_frame(imported.descriptor.clone(), &imported.bgra_pixels)
                     .is_ok()
                 {
-                    let reader_id = if self.detached {
-                        PresentationId::new("gpui-detached")
-                    } else {
-                        PresentationId::new("gpui-pane")
-                    };
+                    iosurface_upload_cpu = 1;
+                    // Acquire independent mirror reader lease when mirror is open so pane + mirror
+                    // never fake lease sharing with a single RenderImage toggle!
+                    if self.mirror_open
+                        && let Ok(mirror_out) = bridge.composite_leased_frame_on_gpu(
+                            PresentationId::new("gpui-mirror"),
+                            GpuCompositeRequest {
+                                target_width: w.min(320),
+                                target_height: h.min(180),
+                                corner_radius_px: 6.0,
+                                background_rgba: [0.09, 0.11, 0.14, 1.0],
+                            },
+                        )
+                    {
+                        self.mirror_lease_passes = self.mirror_lease_passes.saturating_add(1);
+                        mirror_bgra = Some((
+                            mirror_out.width,
+                            mirror_out.height,
+                            mirror_out.readback_bgra,
+                        ));
+                    }
                     if let Ok(gpu_out) = bridge.composite_leased_frame_on_gpu(
-                        reader_id,
+                        canonical_reader,
                         GpuCompositeRequest {
                             target_width: w,
                             target_height: h,
@@ -273,43 +821,69 @@ impl PresenceBrowserView {
                             background_rgba: [0.09, 0.11, 0.14, 1.0],
                         },
                     ) {
+                        metal_composite_gpu = 1;
+                        gpu_readback_cpu = 1;
                         Some((gpu_out.width, gpu_out.height, gpu_out.readback_bgra))
                     } else {
-                        Some((
-                            imported.descriptor.physical_width,
-                            imported.descriptor.physical_height,
-                            imported.bgra_pixels,
-                        ))
+                        Some((source_w, source_h, imported.bgra_pixels))
                     }
                 } else {
-                    Some((
-                        imported.descriptor.physical_width,
-                        imported.descriptor.physical_height,
-                        imported.bgra_pixels,
-                    ))
+                    Some((source_w, source_h, imported.bgra_pixels))
                 }
             } else {
-                Some((
-                    imported.descriptor.physical_width,
-                    imported.descriptor.physical_height,
-                    imported.bgra_pixels,
-                ))
+                Some((source_w, source_h, imported.bgra_pixels))
             };
 
         #[cfg(not(target_os = "macos"))]
-        let bgra_for_gpui = Some((
-            imported.descriptor.physical_width,
-            imported.descriptor.physical_height,
-            imported.bgra_pixels,
-        ));
+        let bgra_for_gpui = Some((source_w, source_h, imported.bgra_pixels));
+
+        if let Some((mw, mh, mpixels)) = mirror_bgra
+            && let Some(mbuf) = image::RgbaImage::from_raw(mw, mh, mpixels)
+        {
+            self.mirror_frame = Some(Arc::new(RenderImage::new([image::Frame::new(mbuf)])));
+        }
 
         if let Some((w, h, pixels)) = bgra_for_gpui
             && let Some(buf) = image::RgbaImage::from_raw(w, h, pixels)
         {
+            let byte_count = (w as u64) * (h as u64) * 4;
             let render_img = RenderImage::new([image::Frame::new(buf)]);
             self.rendered_frame = Some(Arc::new(render_img));
+
+            // Record truthful end-to-end telemetry AFTER downstream readback & RenderImage wrap!
+            let render_upload_gpu = 1u32;
+            let total_cpu = source_cpu
+                .saturating_add(iosurface_upload_cpu)
+                .saturating_add(gpu_readback_cpu);
+            let total_gpu = metal_composite_gpu.saturating_add(render_upload_gpu);
+            let e2e = EndToEndFrameTelemetry {
+                mode: BrowserPresentationMode::FallbackCpuRenderImage,
+                zero_copy: false,
+                source_width: source_w,
+                source_height: source_h,
+                presented_width: w,
+                presented_height: h,
+                source_import_cpu_copies: source_cpu,
+                iosurface_upload_cpu_copies: iosurface_upload_cpu,
+                metal_composite_gpu_copies: metal_composite_gpu,
+                gpu_readback_cpu_copies: gpu_readback_cpu,
+                render_image_upload_copies: render_upload_gpu,
+                total_cpu_copies: total_cpu,
+                total_gpu_copies: total_gpu,
+                bytes_transferred: source_bytes.saturating_add(byte_count),
+                generation,
+            };
+            self.last_telemetry = Some(FrameTransferTelemetry {
+                cpu_copies: e2e.total_cpu_copies,
+                gpu_copies: e2e.total_gpu_copies,
+                bytes_transferred: e2e.bytes_transferred,
+                decode_us: imported.descriptor.telemetry.decode_us,
+            });
+            self.end_to_end_telemetry = Some(e2e);
+            self.sync_detached_snapshot();
+            return true;
         }
-        Ok(())
+        false
     }
 
     /// Query W3C accessibility from live Ladybird (`TR-PTL-10`).
@@ -318,11 +892,14 @@ impl PresenceBrowserView {
         css: &str,
         cx: &mut Context<Self>,
     ) -> Result<AccessibilitySnapshot, LadybirdDriverError> {
-        let sup = self
-            .supervisor
-            .as_mut()
-            .ok_or_else(|| LadybirdDriverError::ProcessCrashed("Ladybird not running".into()))?;
-        let snap = self.rt.block_on(sup.query_accessibility(css))?;
+        let sup_arc = self.supervisor.clone();
+        let snap = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            let sup = guard.as_mut().ok_or_else(|| {
+                LadybirdDriverError::ProcessCrashed("Ladybird not running".into())
+            })?;
+            sup.query_accessibility(css).await
+        })?;
         self.a11y_snapshot = Some(snap.clone());
         cx.notify();
         Ok(snap)
@@ -341,12 +918,15 @@ impl PresenceBrowserView {
             PresentationId::new("gpui-pane")
         };
         self.cobrowse.human_input_interrupt(pres, 2_000);
-        let sup = self
-            .supervisor
-            .as_mut()
-            .ok_or_else(|| LadybirdDriverError::ProcessCrashed("Ladybird not running".into()))?;
-        let out = self.rt.block_on(sup.send_input(event))?;
-        let _ = self.refresh_live_frame_locked();
+        let sup_arc = self.supervisor.clone();
+        let out = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            let sup = guard.as_mut().ok_or_else(|| {
+                LadybirdDriverError::ProcessCrashed("Ladybird not running".into())
+            })?;
+            sup.send_input(event).await
+        })?;
+        let _ = self.request_async_frame_refresh(cx);
         cx.notify();
         Ok(out)
     }
@@ -389,23 +969,30 @@ impl PresenceBrowserView {
         self.cobrowse.telegraph_intent(intent);
         self.cobrowse.begin_agent_dispatch(&intent_id, 2_110)?;
 
-        let outcome = if let Some(sup) = self.supervisor.as_mut() {
-            match self
-                .rt
-                .block_on(sup.send_input(BrowserInputEvent::ClickSelector {
-                    css: css.to_string(),
-                })) {
-                Ok(_) => {
-                    let _ = self.refresh_live_frame_locked();
-                    (ReceiptOutcome::Succeeded, format!("Completed: {summary}"))
-                }
-                Err(err) => (ReceiptOutcome::Failed, err.to_string()),
+        let sup_arc = self.supervisor.clone();
+        let click_res = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            if let Some(sup) = guard.as_mut() {
+                Some(
+                    sup.send_input(BrowserInputEvent::ClickSelector {
+                        css: css.to_string(),
+                    })
+                    .await,
+                )
+            } else {
+                None
             }
-        } else {
-            (
+        });
+        let outcome = match click_res {
+            Some(Ok(_)) => {
+                let _ = self.request_async_frame_refresh(cx);
+                (ReceiptOutcome::Succeeded, format!("Completed: {summary}"))
+            }
+            Some(Err(err)) => (ReceiptOutcome::Failed, err.to_string()),
+            None => (
                 ReceiptOutcome::Failed,
                 "Ladybird session unavailable".into(),
-            )
+            ),
         };
 
         let receipt = self
@@ -418,11 +1005,14 @@ impl PresenceBrowserView {
 
     /// Execute a JS probe against the live Ladybird page (used for continuity verification).
     pub fn eval_live_page_js(&mut self, script: &str) -> Result<String, LadybirdDriverError> {
-        let sup = self
-            .supervisor
-            .as_mut()
-            .ok_or_else(|| LadybirdDriverError::ProcessCrashed("Ladybird not running".into()))?;
-        self.rt.block_on(sup.execute_js(script, vec![]))
+        let sup_arc = self.supervisor.clone();
+        self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            let sup = guard.as_mut().ok_or_else(|| {
+                LadybirdDriverError::ProcessCrashed("Ladybird not running".into())
+            })?;
+            sup.execute_js(script, vec![]).await
+        })
     }
 
     /// Capture live Ladybird selection + provenance and ingest into canonical
@@ -433,15 +1023,16 @@ impl PresenceBrowserView {
         fallback_css: &str,
         cx: &mut Context<Self>,
     ) -> Result<KeepIngestionReceipt, TheoremOwnerError> {
-        let provenance = if let Some(sup) = self.supervisor.as_mut() {
-            self.rt
-                .block_on(sup.capture_keep_provenance(fallback_css, 3_000))
-                .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?
-        } else {
-            return Err(TheoremOwnerError::Disconnected(
-                "No live Ladybird page to capture".into(),
-            ));
-        };
+        let sup_arc = self.supervisor.clone();
+        let provenance = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            let sup = guard.as_mut().ok_or_else(|| {
+                TheoremOwnerError::Disconnected("No live Ladybird page to capture".into())
+            })?;
+            sup.capture_keep_provenance(fallback_css, 3_000)
+                .await
+                .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))
+        })?;
 
         let Some(client) = self.resources_client.clone() else {
             return Err(TheoremOwnerError::Disconnected(
@@ -476,6 +1067,7 @@ impl PresenceBrowserView {
                     "Kept to canonical resource {}",
                     receipt.object.resource_ref
                 ));
+                self.sync_rune_companion_if_connected();
                 cx.notify();
                 Ok(receipt)
             }
@@ -523,6 +1115,7 @@ impl PresenceBrowserView {
             4_000,
         )?;
         self.theo.active_form_id = Some(program_id);
+        self.sync_rune_companion_if_connected();
         cx.notify();
         Ok(proj)
     }
@@ -704,8 +1297,9 @@ impl PresenceBrowserView {
         }
     }
 
-    /// Move the SAME live Ladybird page between docked pane and detached presentation
-    /// without reloading or losing DOM/JS/form state (`PTL-AT-11`).
+    /// Move the SAME live Ladybird page between docked pane and a REAL detached native
+    /// GPUI window (`DetachedBrowserWindow`) without reloading or losing DOM/JS/form state
+    /// (`PTL-AT-11`, `TR-PTL-13`).
     pub fn move_page_pane_detached(
         &mut self,
         detached: bool,
@@ -726,22 +1320,75 @@ impl PresenceBrowserView {
         self.continuity
             .move_canonical_presentation(&page_id, target_pres, target_role)?;
         self.detached = detached;
+        self.view_generation = ViewGeneration(self.view_generation.0.saturating_add(1));
+        self.sync_detached_snapshot();
+
+        if detached {
+            if self.detached_window.is_none() {
+                let parent = cx.entity();
+                let parent_close = parent.clone();
+                let snapshot = self.detached_snapshot.clone();
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(960.0), px(680.0)),
+                    ))),
+                    ..Default::default()
+                };
+                if let Ok((handle, _view)) =
+                    gpui_kit::open_window(options, cx, move |window, cx| {
+                        let close_parent = parent_close.clone();
+                        window.on_window_should_close(cx, move |_window, cx| {
+                            close_parent.update(cx, |view, cx| {
+                                view.detached_window = None;
+                                if view.detached {
+                                    let _ = view.move_page_pane_detached(false, cx);
+                                }
+                            });
+                            true
+                        });
+                        cx.new(|cx| {
+                            DetachedBrowserWindow::new(parent.clone(), snapshot.clone(), cx)
+                        })
+                    })
+                {
+                    self.detached_window = Some(handle);
+                }
+            }
+        } else if let Some(handle) = self.detached_window.take() {
+            let _ = cx.update_window(handle, |_, window, _| {
+                window.remove_window();
+            });
+        }
         cx.notify();
         Ok(())
     }
 
     /// Attach or detach a read-only visual mirror sharing the same live page (`PTL-AT-11`).
+    /// Opening attaches `"gpui-mirror"` in [`BrowserContinuityRegistry`] and runs an
+    /// independent mirror reader lease pass; closing cleanly calls `detach_mirror`,
+    /// releases any active direct mirror surface lease, and clears `mirror_frame`.
     pub fn toggle_read_only_mirror(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), BrowserContinuityError> {
         let page_id = self.cobrowse.page_id.clone();
+        let mirror_id = PresentationId::new("gpui-mirror");
         if !self.mirror_open {
-            self.continuity
-                .attach_mirror(&page_id, PresentationId::new("gpui-mirror"))?;
+            self.continuity.attach_mirror(&page_id, mirror_id)?;
             self.mirror_open = true;
+            // Acquire an independent mirror reader lease immediately when a live page is active.
+            let _ = self.refresh_live_frame_locked();
         } else {
+            let _ = self.continuity.detach_mirror(&page_id, &mirror_id)?;
             self.mirror_open = false;
+            self.mirror_frame = None;
+            #[cfg(target_os = "macos")]
+            if let Some(bridge) = self.metal_bridge.as_ref()
+                && let Some((tok, _)) = self.direct_mirror_surface.take()
+            {
+                let _ = bridge.release_surface_lease(tok);
+            }
         }
         cx.notify();
         Ok(())
@@ -835,10 +1482,17 @@ impl PresenceBrowserView {
 
     /// Trigger real `SIGKILL` crash on live Ladybird child process for crash isolation tests (`PTL-AT-14`).
     pub fn simulate_browser_crash(&mut self, cx: &mut Context<Self>) {
-        if let Some(sup) = self.supervisor.as_mut() {
-            let _ = sup.force_kill_for_crash_test();
-        }
+        let sup_arc = self.supervisor.clone();
+        self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            if let Some(sup) = guard.as_mut() {
+                let _ = sup.force_kill_for_crash_test();
+            }
+        });
+        self.release_direct_surface_leases();
         self.browser_crashed = true;
+        self.sync_detached_snapshot();
+        self.process_generation = ProcessGeneration(self.process_generation.0.saturating_add(1));
         let _ = self.continuity.mark_crashed(&self.cobrowse.page_id);
         self.cobrowse.on_process_restart();
         self.status_notice = Some(
@@ -850,20 +1504,186 @@ impl PresenceBrowserView {
 
     /// Relaunch Ladybird cleanly after a crash (`PTL-AT-14`).
     pub fn relaunch_browser(&mut self, cx: &mut Context<Self>) -> Result<(), LadybirdDriverError> {
-        if let Some(sup) = self.supervisor.as_mut() {
-            let relaunched = self.rt.block_on(sup.relaunch())?;
-            self.cobrowse.current_process_gen = relaunched.process_generation;
+        let sup_arc = self.supervisor.clone();
+        let url_to_restore = self.page_url.clone();
+        let relaunched_gen = self.rt.block_on(async {
+            let mut guard = sup_arc.lock().await;
+            if let Some(sup) = guard.as_mut() {
+                let relaunched = sup.relaunch().await?;
+                if !url_to_restore.is_empty() {
+                    let _ = sup.navigate(&url_to_restore).await?;
+                }
+                Ok::<_, LadybirdDriverError>(Some(relaunched.process_generation))
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(proc_gen) = relaunched_gen {
+            self.process_generation = proc_gen;
+            self.cobrowse.current_process_gen = proc_gen;
             let _ = self.continuity.mark_relaunched(&self.cobrowse.page_id);
+            self.browser_crashed = false;
             if !self.page_url.is_empty() {
-                let url = self.page_url.clone();
-                let _ = self.rt.block_on(sup.navigate(&url))?;
                 let _ = self.refresh_live_frame_locked();
             }
-            self.browser_crashed = false;
             self.status_notice = Some("Ladybird relaunched cleanly.".into());
             cx.notify();
         }
         Ok(())
+    }
+
+    /// Connect this mounted GPUI `PresenceBrowserView` to an opt-in standalone native
+    /// `apps/theo-rune` companion process over a private `0700` authenticated Unix socket,
+    /// sharing the exact canonical [`TheoParticipantSession`] identity without creating a
+    /// second agent session (`TR-PTL-26`, `TR-PTL-27`).
+    #[cfg(unix)]
+    pub fn connect_standalone_rune_companion(
+        &mut self,
+        binary_path: Option<PathBuf>,
+        runtime_root: &Path,
+        daemon_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<RuneBridgeResponse> {
+        let bin = binary_path
+            .or_else(RuneCompanionManager::discover_binary)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Standalone theo-rune binary not found (build apps/theo-rune or set PLATINUM_THEO_RUNE_BIN)",
+                )
+            })?;
+        if let Some(mut existing) = self.rune_companion.take() {
+            existing.disconnect();
+        }
+        let mut mgr =
+            RuneCompanionManager::launch_for_session(bin, runtime_root, daemon_mode, &self.theo)?;
+        let state = mgr.query_state()?;
+        self.rune_companion = Some(mgr);
+        self.status_notice = Some(self.rune_companion_status_label());
+        cx.notify();
+        Ok(state)
+    }
+
+    /// Synchronize canonical Theo session state onto the connected standalone Rune
+    /// companion whenever bound resources, active forms, or anchored pages change.
+    pub fn sync_rune_companion_if_connected(&mut self) {
+        #[cfg(unix)]
+        if let Some(mgr) = self.rune_companion.as_mut()
+            && mgr.is_connected()
+        {
+            let _ = mgr.sync_session(&self.theo);
+        }
+    }
+
+    /// Push a validated, revision- and epoch-fenced `rune-psychoscript` hot reload to the
+    /// live standalone Rune companion process. Preserves last-good revision on rejection.
+    #[cfg(unix)]
+    pub fn hot_reload_rune_companion(
+        &mut self,
+        program_id: &ProgramId,
+        declared_capabilities: Vec<String>,
+        source_js: &str,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<RuneBridgeResponse> {
+        let mgr = self.rune_companion.as_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "Standalone Rune companion is not connected",
+            )
+        })?;
+        let resp =
+            mgr.hot_reload_instrument(&self.theo, program_id, declared_capabilities, source_js)?;
+        self.status_notice = Some(self.rune_companion_status_label());
+        cx.notify();
+        Ok(resp)
+    }
+
+    /// Simulate an unexpected `SIGKILL` crash on the standalone Rune companion (for tests).
+    pub fn simulate_rune_companion_crash(&mut self, cx: &mut Context<Self>) {
+        if let Some(mgr) = self.rune_companion.as_mut() {
+            mgr.simulate_crash_for_test();
+        }
+        self.status_notice = Some(self.rune_companion_status_label());
+        cx.notify();
+    }
+
+    /// Detect a crashed standalone Rune companion, cleanly respawn it, and re-sync canonical
+    /// session state under an advancing monotonic epoch without duplicating agent identity.
+    #[cfg(unix)]
+    pub fn recover_rune_companion_after_crash(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<bool> {
+        let mgr = self.rune_companion.as_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "Standalone Rune companion is not configured",
+            )
+        })?;
+        let reconnected = mgr.ensure_alive_or_reconnect(&self.theo)?;
+        self.status_notice = Some(self.rune_companion_status_label());
+        cx.notify();
+        Ok(reconnected)
+    }
+
+    /// Gracefully disconnect and shut down the standalone Rune companion process.
+    pub fn disconnect_rune_companion(&mut self, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if let Some(mut mgr) = self.rune_companion.take() {
+            mgr.disconnect();
+        }
+        self.status_notice = Some(self.rune_companion_status_label());
+        cx.notify();
+    }
+
+    /// Whether a live standalone Rune companion process is currently connected & acknowledged.
+    #[must_use]
+    pub fn rune_companion_connected(&self) -> bool {
+        self.rune_companion
+            .as_ref()
+            .is_some_and(RuneCompanionManager::is_connected)
+    }
+
+    /// Connected standalone Rune companion PID, if alive.
+    #[must_use]
+    pub fn rune_companion_pid(&self) -> Option<u32> {
+        self.rune_companion
+            .as_ref()
+            .and_then(RuneCompanionManager::connected_pid)
+    }
+
+    /// Last revision confirmed `Applied` by the standalone Rune companion VM.
+    #[must_use]
+    pub fn rune_companion_revision(&self) -> Option<u64> {
+        self.rune_companion
+            .as_ref()
+            .map(RuneCompanionManager::installed_revision)
+    }
+
+    /// Current monotonic bridge epoch of the standalone Rune companion.
+    #[must_use]
+    pub fn rune_companion_epoch(&self) -> Option<u64> {
+        self.rune_companion
+            .as_ref()
+            .map(RuneCompanionManager::epoch)
+    }
+
+    /// Honest single-line UI status label for the standalone Rune companion.
+    #[must_use]
+    pub fn rune_companion_status_label(&self) -> String {
+        match self.rune_companion.as_ref() {
+            Some(mgr) if mgr.is_connected() => format!(
+                "Rune companion: connected (pid {}, rev {}, epoch {})",
+                mgr.connected_pid().unwrap_or(0),
+                mgr.installed_revision(),
+                mgr.epoch(),
+            ),
+            Some(mgr) => format!(
+                "Rune companion: disconnected ({})",
+                mgr.last_error().unwrap_or("process exited")
+            ),
+            None => "Rune companion: disconnected".into(),
+        }
     }
 
     /// Helper to exercise a closed-view source change & deterministic publication
@@ -903,6 +1723,12 @@ impl PresenceBrowserView {
     }
 }
 
+impl Drop for PresenceBrowserView {
+    fn drop(&mut self) {
+        self.release_direct_surface_leases();
+    }
+}
+
 impl Focusable for PresenceBrowserView {
     fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -935,6 +1761,23 @@ impl Render for PresenceBrowserView {
         let mirror_open = self.mirror_open;
         let crashed = self.browser_crashed;
         let frame_img = self.rendered_frame.clone();
+        let mirror_img = self.mirror_frame.clone();
+        let mirror_passes = self.mirror_lease_passes;
+        let e2e_caption = self
+            .end_to_end_telemetry
+            .as_ref()
+            .map(EndToEndFrameTelemetry::summary_caption);
+        #[cfg(target_os = "macos")]
+        let direct_pane_cv = self
+            .direct_pane_surface
+            .as_ref()
+            .map(|(_, buf)| buf.clone());
+        #[cfg(target_os = "macos")]
+        let direct_mirror_cv = self
+            .direct_mirror_surface
+            .as_ref()
+            .map(|(_, buf)| buf.clone());
+        let rune_status = self.rune_companion_status_label();
         let shared_object = self.shared_object.clone();
         let unsaved_draft = self.unsaved_draft.clone();
         let findings = self.xanadu_findings.clone();
@@ -1161,53 +2004,49 @@ impl Render for PresenceBrowserView {
                                         self.page_url.clone()
                                     }),
                             )
-                            .when_some(frame_img.clone(), |el, rimg| {
+                            .when(detached, |el| {
                                 el.child(
                                     div()
-                                        .id("ptl-ladybird-viewport")
+                                        .id("ptl-ladybird-detached-placeholder")
                                         .w_full()
-                                        .h(px(176.0))
+                                        .p_3()
                                         .rounded_sm()
-                                        .overflow_hidden()
                                         .border_1()
                                         .border_color(theme.border)
+                                        .bg(theme.background)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
                                         .child(
-                                            img(rimg)
-                                                .w_full()
-                                                .h_full()
-                                                .object_fit(ObjectFit::Contain),
+                                            "Live page moved to detached native window (single canonical viewport owner)",
                                         ),
                                 )
                             })
-                            .when_some(self.last_telemetry, |el, tel| {
-                                el.child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    format!(
-                                        "IOSurface BGRA · {} CPU copy · {} GPU copy · {} KiB",
-                                        tel.cpu_copies,
-                                        tel.gpu_copies,
-                                        tel.bytes_transferred / 1024
-                                    ),
-                                ))
-                            })
-                    })
-                    // Read-only mirror strip (shares frame, zero resize authority)
-                    .when(mirror_open, |box_el| {
-                        box_el.child(
-                            v_flex()
-                                .mt_1()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .gap_1()
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Read-only mirror (shared frame lease, resize disabled)",
-                                ))
-                                .when_some(frame_img, |el, rimg| {
-                                    el.child(
+                            .when(!detached, |el| {
+                                #[cfg(target_os = "macos")]
+                                if let Some(cv_buf) = direct_pane_cv.clone() {
+                                    return el.child(
                                         div()
-                                            .id("ptl-ladybird-mirror")
+                                            .id("ptl-ladybird-viewport")
                                             .w_full()
-                                            .h(px(72.0))
+                                            .h(px(176.0))
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                gpui_surface(cv_buf)
+                                                    .w_full()
+                                                    .h_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
+                                    );
+                                }
+                                el.when_some(frame_img.clone(), |inner, rimg| {
+                                    inner.child(
+                                        div()
+                                            .id("ptl-ladybird-viewport")
+                                            .w_full()
+                                            .h(px(176.0))
                                             .rounded_sm()
                                             .overflow_hidden()
                                             .border_1()
@@ -1219,6 +2058,69 @@ impl Render for PresenceBrowserView {
                                                     .object_fit(ObjectFit::Contain),
                                             ),
                                     )
+                                })
+                            })
+                            .when_some(e2e_caption, |el, caption| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(caption),
+                                )
+                            })
+                    })
+                    // Read-only mirror strip (independent gpui-mirror reader lease, zero resize authority)
+                    .when(mirror_open, |box_el| {
+                        box_el.child(
+                            v_flex()
+                                .mt_1()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .gap_1()
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    format!(
+                                        "Read-only mirror (independent gpui-mirror lease · {mirror_passes} passes, resize disabled)"
+                                    ),
+                                ))
+                                .map(|el| {
+                                    #[cfg(target_os = "macos")]
+                                    if let Some(cv_buf) = direct_mirror_cv.clone() {
+                                        return el.child(
+                                            div()
+                                                .id("ptl-ladybird-mirror")
+                                                .w_full()
+                                                .h(px(72.0))
+                                                .rounded_sm()
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(
+                                                    gpui_surface(cv_buf)
+                                                        .w_full()
+                                                        .h_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        );
+                                    }
+                                    el.when_some(mirror_img, |inner, rimg| {
+                                        inner.child(
+                                            div()
+                                                .id("ptl-ladybird-mirror")
+                                                .w_full()
+                                                .h(px(72.0))
+                                                .rounded_sm()
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(
+                                                    img(rimg)
+                                                        .w_full()
+                                                        .h_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                    })
                                 }),
                         )
                     }),
@@ -1320,6 +2222,13 @@ impl Render for PresenceBrowserView {
                                     None => format!("{:?}", self.theo.quiet.posture),
                                 },
                             )),
+                    )
+                    .child(
+                        div()
+                            .id("ptl-rune-companion-status")
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(rune_status),
                     )
                     .when(audio_active || capture_active, |box_el| {
                         box_el.child(

@@ -1029,6 +1029,24 @@ impl BrowserContinuityRegistry {
         Ok(())
     }
 
+    /// Unregister a previously attached read-only mirror presentation from a live page.
+    pub fn detach_mirror(
+        &mut self,
+        page_id: &BrowserPageId,
+        mirror_presentation: &PresentationId,
+    ) -> Result<bool, BrowserContinuityError> {
+        let page = self
+            .pages
+            .get_mut(page_id)
+            .ok_or_else(|| BrowserContinuityError::PageNotFound(page_id.clone()))?;
+        let before = page.mirror_presentations.len();
+        page.mirror_presentations
+            .retain(|id| id != mirror_presentation);
+        self.presentation_roles
+            .remove(&(page_id.clone(), mirror_presentation.clone()));
+        Ok(page.mirror_presentations.len() < before)
+    }
+
     /// Request a viewport resize; only the single canonical presentation may resize.
     pub fn request_resize(
         &mut self,

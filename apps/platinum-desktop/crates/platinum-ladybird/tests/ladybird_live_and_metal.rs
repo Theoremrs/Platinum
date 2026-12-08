@@ -690,19 +690,39 @@ fn ptl_at_02_direct_ladybird_hub_zero_copy_mach_iosurface() {
             decode_us: 0,
         },
     };
-    bridge
-        .publish_zero_copy_iosurface(desc, presented.backing)
+    let iosurface_id = presented.iosurface_id;
+    let slot = bridge
+        .publish_zero_copy_hub_frame(desc, presented)
         .expect("publish zero-copy IOSurface into FrameLeasePool");
 
+    // Acquire reader lease FIRST, then mark slot retired-when-unleased so producer
+    // `release_backing_store` fires STRICTLY inside Metal's command-buffer completion handler!
+    let (lease, leased_desc) = bridge
+        .lease_pool()
+        .lock()
+        .unwrap()
+        .acquire_reader_lease(PresentationId::new("hub-zero-copy-pane"))
+        .expect("acquire zero-copy reader lease");
+    assert_eq!(lease.slot_id, slot);
+    let stats_before = hub.release_stats();
+    bridge.retire_slot_when_unleased(slot);
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        stats_before.releases_sent,
+        "producer backing store MUST NOT release while Metal reader holds lease"
+    );
+
     let gpu_out = bridge
-        .composite_leased_frame_on_gpu(
-            PresentationId::new("hub-zero-copy-pane"),
+        .composite_with_existing_lease(
+            lease,
+            &leased_desc,
             GpuCompositeRequest {
                 target_width: 64,
                 target_height: 64,
                 corner_radius_px: 0.0,
                 background_rgba: [0.0, 0.0, 0.0, 1.0],
             },
+            true,
         )
         .expect("composite zero-copy Ladybird IOSurface on Apple Metal GPU");
     assert!(gpu_out.gpu_completion_signaled);
@@ -710,18 +730,233 @@ fn ptl_at_02_direct_ladybird_hub_zero_copy_mach_iosurface() {
         bridge.lease_pool().lock().unwrap().total_active_readers(),
         0
     );
-
-    // Release backing store back to ladybird-hub after Apple Metal GPU completion!
-    hub.release_backing_store(presented.page_id, presented.bitmap_id)
-        .expect("release backing store to ladybird-hub");
+    // Producer release_backing_store MUST have fired automatically inside Metal's completion handler!
+    let stats_after = hub.release_stats();
+    assert_eq!(
+        stats_after.releases_sent,
+        stats_before.releases_sent + 1,
+        "expected exactly one automatic release_backing_store after Metal completion"
+    );
+    assert_eq!(stats_after.duplicate_releases_suppressed, 0);
 
     // Verify center pixel matches vivid emerald #129944 (BGRA ~ [68, 153, 18, 255]).
     let center = &gpu_out.readback_bgra[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
     assert!(
         center[1] >= 120 && center[0] >= 40 && center[2] <= 50 && center[3] == 255,
         "Expected vivid emerald #129944 pixels from zero-copy Ladybird Mach IOSurface #{}, got BGRA {:?}",
-        presented.iosurface_id,
+        iosurface_id,
         center
     );
+    hub.close_view(view_id);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_03_direct_hub_changing_page_multi_reader_once_only_release_and_id_reuse() {
+    use platinum_ladybird::LadybirdHubClient;
+    use std::time::Duration;
+
+    let hub_path = LadybirdHubClient::default_hub_path();
+    assert!(hub_path.exists(), "Ladybird hub binary must exist");
+
+    let mut hub =
+        LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10)).expect("spawn hub");
+    let view_id = hub
+        .create_view(320, 200, 2.0, Duration::from_secs(10))
+        .expect("create view");
+    let mut bridge = MetalIosurfaceBridge::new(3).expect("metal bridge");
+
+    let make_desc = |w: u32, h: u32, dpr: f64, resize_gen: u64, seq: u64| FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new(format!("ladybird-hub-view-{view_id}")),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: w,
+        physical_height: h,
+        device_scale: dpr as f32,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(resize_gen),
+            frame_seq: seq,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 0,
+            gpu_copies: 0,
+            bytes_transferred: 0,
+            decode_us: 0,
+        },
+    };
+
+    // Frame 1: Emerald (#129944) held by TWO concurrent GPU readers (pane + mirror).
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#129944\"></body></html>",
+    )
+    .expect("load emerald");
+    let f1 = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive frame 1");
+    let d1 = make_desc(f1.width, f1.height, f1.device_pixel_ratio, 1, 1);
+    let slot1 = bridge
+        .publish_zero_copy_hub_frame(d1, f1)
+        .expect("publish frame 1");
+
+    // Acquire TWO independent leases on the SAME IOSurface slot before retiring it!
+    let (pane_lease, d1_pane) = bridge
+        .lease_pool()
+        .lock()
+        .unwrap()
+        .acquire_reader_lease(PresentationId::new("hub-pane"))
+        .expect("acquire pane lease");
+    let (mirror_lease, d1_mirror) = bridge
+        .lease_pool()
+        .lock()
+        .unwrap()
+        .acquire_reader_lease(PresentationId::new("hub-mirror"))
+        .expect("acquire mirror lease");
+    assert_eq!(pane_lease.slot_id, slot1);
+    assert_eq!(mirror_lease.slot_id, slot1);
+
+    let baseline_releases = hub.release_stats().releases_sent;
+    bridge.retire_slot_when_unleased(slot1);
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        baseline_releases,
+        "backing store MUST NOT release while 2 readers still hold GPU leases"
+    );
+
+    // Reader 1 completes on Apple Metal GPU -> mirror STILL holds lease -> STILL 0 releases!
+    let pane_out = bridge
+        .composite_with_existing_lease(
+            pane_lease,
+            &d1_pane,
+            GpuCompositeRequest {
+                target_width: 48,
+                target_height: 48,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            true,
+        )
+        .expect("pane GPU composite");
+    assert!(pane_out.gpu_completion_signaled);
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        baseline_releases,
+        "backing store MUST NOT release until the FINAL reader completes GPU sampling"
+    );
+
+    // Reader 2 completes on Apple Metal GPU -> final reader hits 0 -> releases EXACTLY ONCE!
+    let mirror_out = bridge
+        .composite_with_existing_lease(
+            mirror_lease,
+            &d1_mirror,
+            GpuCompositeRequest {
+                target_width: 48,
+                target_height: 48,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            true,
+        )
+        .expect("mirror GPU composite");
+    assert!(mirror_out.gpu_completion_signaled);
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        baseline_releases + 1,
+        "backing store MUST release exactly once after final GPU reader completion"
+    );
+
+    // Frame 2: Live page changes to vivid crimson (#cc2233), proving backing-store ID reuse!
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#cc2233\"></body></html>",
+    )
+    .expect("load crimson");
+    let f2 = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive frame 2 after backing-store reuse");
+    let d2 = make_desc(f2.width, f2.height, f2.device_pixel_ratio, 1, 2);
+    let slot2 = bridge
+        .publish_zero_copy_hub_frame(d2, f2)
+        .expect("publish frame 2");
+    let (lease2, d2_leased) = bridge
+        .lease_pool()
+        .lock()
+        .unwrap()
+        .acquire_reader_lease(PresentationId::new("hub-pane"))
+        .expect("acquire frame 2 lease");
+    assert_eq!(lease2.slot_id, slot2);
+    bridge.retire_slot_when_unleased(slot2);
+    let crimson_out = bridge
+        .composite_with_existing_lease(
+            lease2,
+            &d2_leased,
+            GpuCompositeRequest {
+                target_width: 48,
+                target_height: 48,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            true,
+        )
+        .expect("composite crimson frame 2");
+    let cpx = &crimson_out.readback_bgra[((24 * 48 + 24) * 4)..((24 * 48 + 24) * 4 + 4)];
+    assert!(
+        cpx[2] >= 150 && cpx[1] <= 70 && cpx[0] <= 90 && cpx[3] == 255,
+        "Expected vivid crimson #cc2233 on live changing page frame 2, got BGRA {:?}",
+        cpx
+    );
+
+    // Frame 3: Stale resize generation frame MUST be rejected AND released immediately (0 leaks)!
+    // Also trigger a real viewport resize on ladybird-hub so it paints a fresh frame at 360x220!
+    bridge.lease_pool().lock().unwrap().bump_resize_generation();
+    hub.set_viewport(view_id, 360, 220, 2.0)
+        .expect("resize hub viewport");
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#1144cc\"></body></html>",
+    )
+    .expect("load blue");
+    let f3 = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive frame 3");
+    let before_stale = hub.release_stats().releases_sent;
+    let stale_desc = make_desc(f3.width, f3.height, f3.device_pixel_ratio, 1, 3);
+    let stale_res = bridge.publish_zero_copy_hub_frame(stale_desc, f3);
+    assert!(matches!(
+        stale_res,
+        Err(SurfaceBridgeError::Contract(
+            FrameImportError::StaleGeneration { .. }
+        ))
+    ));
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        before_stale + 1,
+        "rejected stale frame MUST immediately release its backing store once (0 leaks)"
+    );
+
+    // Duplicate manual release suppression check on a fresh frame at new viewport size:
+    hub.set_viewport(view_id, 380, 240, 2.0)
+        .expect("resize hub viewport 2");
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#22aaee\"></body></html>",
+    )
+    .expect("load cyan");
+    let f4 = hub
+        .recv_next_presented_frame(view_id, false, Duration::from_secs(15))
+        .expect("receive frame 4");
+    assert!(f4.release_once());
+    assert!(!f4.release_once(), "duplicate release MUST be suppressed");
+    drop(f4);
+    assert!(
+        hub.release_stats().duplicate_releases_suppressed >= 1,
+        "expected suppressed duplicate release count >= 1"
+    );
+
     hub.close_view(view_id);
 }

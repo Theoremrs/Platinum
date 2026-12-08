@@ -18,7 +18,7 @@ pub use driver::{
     LadybirdDriverError, LadybirdSupervisor, LivePageHandle,
 };
 #[cfg(target_os = "macos")]
-pub use hub_macos::{LadybirdHubClient, PresentedHubFrame};
+pub use hub_macos::{HubBackingStoreLease, HubReleaseStats, LadybirdHubClient, PresentedHubFrame};
 pub use surface::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12,
     DRM_FORMAT_XRGB8888, GpuCompositeRequest, GpuCompositeResult, ImportedRgbaFrame,
@@ -31,4 +31,4 @@ pub use surface_linux::{
     LinuxDmaBufHandle, LinuxMemfdBacking, LinuxNativeBacking, LinuxSharedSurfaceBridge,
 };
 #[cfg(target_os = "macos")]
-pub use surface_macos::{IosurfaceBacking, MetalIosurfaceBridge};
+pub use surface_macos::{CvPixelBufferHandle, IosurfaceBacking, MetalIosurfaceBridge};

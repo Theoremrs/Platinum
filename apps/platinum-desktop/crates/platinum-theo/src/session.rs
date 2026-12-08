@@ -164,6 +164,10 @@ pub struct AnchoredRuneAttachment {
     pub environment_id: EnvironmentId,
     pub anchored_page_id: Option<BrowserPageId>,
     pub active_form_id: Option<ProgramId>,
+    #[serde(default)]
+    pub program_revision: u64,
+    #[serde(default)]
+    pub epoch: u64,
     pub bound_resources: Vec<ResourceRef>,
     /// Honest runtime status of the standalone Rune native window binary.
     pub native_rune_window_connected: bool,
@@ -374,6 +378,11 @@ impl TheoParticipantSession {
         &self,
         presentation_id: PresentationId,
     ) -> AnchoredRuneAttachment {
+        let (program_revision, epoch) = self
+            .active_form_id
+            .as_ref()
+            .and_then(|id| self.forms.projection(id))
+            .map_or((0, 1), |p| (p.revision.value(), p.epoch.0.max(1)));
         AnchoredRuneAttachment {
             protocol_version: "platinum.theo-rune-bridge/1".into(),
             presentation_id,
@@ -382,9 +391,12 @@ impl TheoParticipantSession {
             environment_id: self.environment_id.clone(),
             anchored_page_id: self.anchored_page_id.clone(),
             active_form_id: self.active_form_id.clone(),
+            program_revision,
+            epoch,
             bound_resources: self.bound_resources.clone(),
             native_rune_window_connected: false,
-            status_note: "Shared session contract ready; connects to standalone apps/theo-rune over platinum.theo-rune-bridge/1 Unix IPC".into(),
+            status_note: "Disconnected; awaiting live platinum.theo-rune-bridge/1 session sync"
+                .into(),
         }
     }
 }
