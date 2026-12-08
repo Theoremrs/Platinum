@@ -87,6 +87,11 @@ Mutation controls, each run against a copy and then restored:
 - **M14:** the observer no longer returned focus after the Lab was left. The same test failed
   reopening the Lab by its key after the Settings round: "missing ElementId
   Name("design-lab-scope-workbench")".
+- **M15:** `chosen()` painted the selection without the pressed state.
+  `design_lab_segmented_choices_announce_their_selection` failed after its positive control:
+  "design-lab-mode-make announces its selection", left `None`, right `Some(true)`.
+- **M16:** `chosen()` announced every choice as pressed. The same test failed: "design-lab-mode-graph
+  announces its selection", left `Some(true)`, right `Some(false)`.
 
 The first full evidence run at P-GLASS changed the committed `glass-grid`, `glass-grid-story` and
 `glass-fallback-reduced-transparency` collages (13,915, 27,559 and 55,129 pixels), all in text. Run
@@ -303,9 +308,17 @@ the HTTP route, and a person running the sequence with captures of each step.
   the kit theme. The Lab draws their material, geometry and elevation on its specimens.
 - The Lab's own chrome follows the revision's palette through the kit theme. It has no composer-like
   surface of its own.
-- The kit's `Button::selected` is not exposed through accessibility semantics or the test observer,
-  so segmented choices in the Lab announce their label but not their selection. AccessKit is not
-  exercised headless.
+- Segmented choices now announce their selection. The kit's `Selectable::selected` only paints;
+  its button group also sets `toggled`, AccessKit's pressed state. Every one of the Lab's 17
+  choices and on/off buttons now goes through one `chosen()` builder that does both, so it is a
+  toggle button whose pressed state follows the selection. The kit's test observer reads the
+  AccessKit node the platform adapter receives (`checked` is the node's toggled state).
+  `design_lab_segmented_choices_announce_their_selection` covers the mode, scope and inspector
+  segments, with a positive control: the segment is observed with its label "Make". Before the fix
+  it failed with "design-lab-mode-make announces its selection", left `None`, right `Some(true)`.
+  After it, `--test ui` passed 64 with 1 ignored and clippy reported no warnings. M15 and M16 are
+  its mutations. VoiceOver itself was not run: what a person hears from a pressed toggle is the
+  adapter's mapping, not observed here.
 - Theorem UI's Settings lists `surface-raised` but its schema rejects it. This predates this work.
   The projector no longer emits it.
 - The Lab's Pattern Language call has not reached a running Theorem server (PL-AT-01), and the Lab
@@ -502,6 +515,11 @@ They block these tests:
 
 ### Found and not fixed
 
+- **A desktop SCM test is flaky.** `multi_repo_git_selected_hunk_commit_and_stale_head_refusal`
+  (from #29) failed 1 of 3 runs alone and 1 of 3 full `--test ui` runs on the integrated head:
+  `git ["add", "external.txt"] failed: fatal: Unable to create '.../repo-alpha/.git/index.lock':
+  File exists.` It looks like the test's `git add` racing the app's own git refresh on the same
+  repository. It belongs to the desktop lane and is left to it.
 - **The particle collage is not reproducible.** `lab/gpu-particles.png` depends on wall-clock
   timing. The seal's "reproduced byte for byte across four runs" held at `b0130bb`, but not on the
   loaded machine at `6004b98`. A time-stepped capture would make it stable.

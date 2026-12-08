@@ -7309,6 +7309,51 @@ mod design_lab_acceptance {
         }
     }
 
+    /// The Lab's segmented choices and on/off buttons tell assistive technology which one is
+    /// on, not only what each is called. Each is a toggle button whose pressed state follows
+    /// the selection, as the kit's own button group marks its segments. The observer reads the
+    /// AccessKit node the platform adapter gets, so this is what VoiceOver is given.
+    #[gpui_kit::test]
+    fn design_lab_segmented_choices_announce_their_selection(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, _lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let pressed = |window: &Window, id: &str| window.find(id.to_string()).checked();
+
+            // Positive control: the segment is observed, with the label it already announced.
+            assert_eq!(
+                window.find("design-lab-mode-make").label(),
+                Some("Make"),
+                "the mode segment is observed by its label"
+            );
+            for (id, on) in [
+                ("design-lab-mode-make", true),
+                ("design-lab-mode-graph", false),
+                ("design-lab-mode-understand", false),
+                ("design-lab-scope-specimen", true),
+                ("design-lab-scope-workbench", false),
+                ("design-lab-inspector-toggle", true),
+            ] {
+                assert_eq!(
+                    pressed(window, id),
+                    Some(on),
+                    "{id} announces its selection"
+                );
+            }
+
+            // The pressed state follows the selection, not the build.
+            window.click("design-lab-mode-graph", cx);
+            window.render_frame(cx);
+            assert_eq!(pressed(window, "design-lab-mode-graph"), Some(true));
+            assert_eq!(pressed(window, "design-lab-mode-make"), Some(false));
+            window.click("design-lab-inspector-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(pressed(window, "design-lab-inspector-toggle"), Some(false));
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn dl_at_05_pointer_targets_follow_the_painted_corner_and_handles_are_enlarged(
         cx: &mut TestAppContext,

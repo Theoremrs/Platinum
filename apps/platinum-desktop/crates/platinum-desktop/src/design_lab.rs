@@ -62,6 +62,19 @@ use dl::{Limits, Recipe, ResolveOptions, ResolvedDesign, Role};
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::design_paint;
 
+/// A Lab choice, painted selected and announced as a pressed toggle. The kit's
+/// `Selectable::selected` only paints; its button group adds `toggled` so assistive
+/// technology hears which segment is on, and every Lab choice does the same.
+trait Choice {
+    fn chosen(self, on: bool) -> Self;
+}
+
+impl Choice for Button {
+    fn chosen(self, on: bool) -> Self {
+        self.selected(on).toggled(on)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod gpu_bench;
 #[cfg(target_os = "macos")]
@@ -902,7 +915,7 @@ impl DesignLabView {
             .small()
             .ghost()
             .label(kind.label())
-            .selected(current == kind)
+            .chosen(current == kind)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.set_stage_backdrop(kind, cx);
             }))
@@ -928,7 +941,7 @@ impl DesignLabView {
                     .small()
                     .ghost()
                     .label("Move")
-                    .selected(moving)
+                    .chosen(moving)
                     .disabled(current == StageBackdrop::Plain)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_backdrop_moving(!moving, cx);
@@ -1930,7 +1943,7 @@ impl DesignLabView {
                             .small()
                             .ghost()
                             .label("Specimens")
-                            .selected(!workbench)
+                            .chosen(!workbench)
                             .tooltip("Preview only on the Lab's specimens")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.set_scope(PreviewScope::Specimen, window, cx);
@@ -1941,7 +1954,7 @@ impl DesignLabView {
                             .small()
                             .ghost()
                             .label("Whole workbench")
-                            .selected(workbench)
+                            .chosen(workbench)
                             .tooltip("Preview on the running workbench until you discard or leave")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.set_scope(PreviewScope::Workbench, window, cx);
@@ -2011,7 +2024,7 @@ impl DesignLabView {
                     .ghost()
                     .icon(IconName::Layers)
                     .tooltip("Library")
-                    .selected(self.library_open)
+                    .chosen(self.library_open)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.library_open = !this.library_open;
                         cx.notify();
@@ -2023,7 +2036,7 @@ impl DesignLabView {
                     .ghost()
                     .icon(IconName::PanelRight)
                     .tooltip("Inspector")
-                    .selected(self.inspector_open)
+                    .chosen(self.inspector_open)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.inspector_open = !this.inspector_open;
                         cx.notify();
@@ -2069,7 +2082,7 @@ impl DesignLabView {
                 .small()
                 .ghost()
                 .label(label)
-                .selected(on)
+                .chosen(on)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let mut next = this.conditions;
                     f(&mut next);
@@ -2121,7 +2134,7 @@ impl DesignLabView {
                 .small()
                 .ghost()
                 .label(label)
-                .selected(self.mode == mode)
+                .chosen(self.mode == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.mode = mode;
                     cx.notify();
@@ -3068,7 +3081,7 @@ impl DesignLabView {
                     .xsmall()
                     .ghost()
                     .label(capitalize(mode))
-                    .selected(icon_mode == mode)
+                    .chosen(icon_mode == mode)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.edit(
                             Edit::SetParam {
@@ -3144,7 +3157,7 @@ impl DesignLabView {
                     .xsmall()
                     .ghost()
                     .label(label)
-                    .selected(op == family)
+                    .chosen(op == family)
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             this.replace_operator(
@@ -3213,7 +3226,7 @@ impl DesignLabView {
                     .xsmall()
                     .ghost()
                     .label(label)
-                    .selected(op == family)
+                    .chosen(op == family)
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             let c = ParamValue::text(&color);
@@ -3303,7 +3316,7 @@ impl DesignLabView {
                         .xsmall()
                         .ghost()
                         .label(capitalize(choice))
-                        .selected(level == choice)
+                        .chosen(level == choice)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.edit(
                                 Edit::SetParam {
@@ -3602,7 +3615,7 @@ impl DesignLabView {
                 .xsmall()
                 .ghost()
                 .label("Inherit")
-                .selected(bound.is_none())
+                .chosen(bound.is_none())
                 .on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         this.edit(
@@ -3630,7 +3643,7 @@ impl DesignLabView {
                     .xsmall()
                     .ghost()
                     .label(id)
-                    .selected(selected)
+                    .chosen(selected)
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             this.edit(
@@ -3683,7 +3696,7 @@ impl DesignLabView {
                                 .xsmall()
                                 .ghost()
                                 .label("1x")
-                                .selected(scale == 1.0)
+                                .chosen(scale == 1.0)
                                 .tooltip("The image is at 1 pixel per point")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.infer_scale = 1.0;
@@ -3695,7 +3708,7 @@ impl DesignLabView {
                                 .xsmall()
                                 .ghost()
                                 .label("2x")
-                                .selected(scale == 2.0)
+                                .chosen(scale == 2.0)
                                 .tooltip("The image is a Retina capture")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.infer_scale = 2.0;
@@ -4225,7 +4238,7 @@ impl DesignLabView {
                 .xsmall()
                 .ghost()
                 .label(role_label(r))
-                .selected(r == role)
+                .chosen(r == role)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_role(r, cx))),
             );
         }
