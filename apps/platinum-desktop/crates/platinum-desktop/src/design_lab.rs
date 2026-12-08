@@ -1,0 +1,4311 @@
+//! The Design Lab (SPEC-THEOREM-DESIGN-LAB-1.0 section 6; `DL-007` to `DL-012`).
+//!
+//! One candidate recipe, held by a [`DesignEditor`], is edited four ways that all share
+//! it: guided controls (Make), the graph editor (Graph), direct manipulation of the
+//! composer specimen's corner and light handles, and inference from a screenshot
+//! (Understand). Every edit is applied to a copy and resolved first; only an edit that
+//! resolves is accepted and staged through [`DesktopController::stage_design`]. A refused
+//! edit changes nothing and says why.
+//!
+//! Specimens paint the candidate's resolved values directly through
+//! [`crate::design_paint`] (the documented data-color exception), so the default specimen
+//! scope never touches the running workbench. The Lab's own chrome keeps the committed kit
+//! theme, so a broken candidate never breaks the controls that undo, discard or restore it
+//! (`DL-AT-14`).
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div,
+    prelude::FluentBuilder as _, px,
+};
+use platinum_core::design::{
+    ActivationAuthority, DesignRefusal, PreviewScope, corner_radius, dl, resolve_recipe,
+};
+use platinum_core::design_editor::{
+    DesignEditor, number_param, param_range, pattern_from_role, set_number, text_param,
+};
+
+use dl::graph::{Node, ParamKind, ParamValue, Unit, operator};
+use dl::infer::{InferOptions, Inference, Origin};
+use dl::motion::{Drag, MotionPreference, Spring, SpringSpec};
+use dl::palette::{ColorOrigin, ColorRole, PaletteDiagnostic, Pin, ResolvedScheme, Scheme};
+use dl::pattern::{CompositionDiagnostic, Pattern};
+use dl::recipe::{Edit, Scope, Slot, SlotOrigin};
+use dl::{Limits, Recipe, ResolveOptions, ResolvedDesign, Role};
+
+use crate::controller::{ActiveSurface, DesktopController};
+use crate::design_paint;
+
+actions!(
+    design_lab,
+    [
+        Undo,
+        Redo,
+        Close,
+        StepUp,
+        StepDown,
+        StepUpLarge,
+        StepDownLarge
+    ]
+);
+
+/// Key context of the Lab surface.
+pub const LAB_CONTEXT: &str = "DesignLab";
+/// Key context of a focused direct-manipulation handle.
+pub const HANDLE_CONTEXT: &str = "DesignLabHandle";
+/// Composer specimen size at the wide and narrow conditions, in logical pixels.
+pub const COMPOSER_WIDE: (f32, f32) = (460.0, 132.0);
+pub const COMPOSER_NARROW: (f32, f32) = (296.0, 132.0);
+/// Stage width at the wide and narrow conditions.
+pub const STAGE_WIDE: f32 = 540.0;
+pub const STAGE_NARROW: f32 = 344.0;
+/// Visible handle diameter and its deliberately larger pointer target (`DL-AT-05`).
+pub const HANDLE_VISUAL: f32 = 10.0;
+pub const HANDLE_TARGET: f32 = 24.0;
+/// Light dial diameter.
+pub const DIAL: f32 = 72.0;
+/// Motion specimen track length and puck size.
+pub const TRACK: f32 = 240.0;
+pub const PUCK: f32 = 28.0;
+/// Fastest release speed handed to the motion specimen's spring, in points per second.
+pub const MAX_THROW: f64 = 3000.0;
+
+/// Bind the Lab's keys. They carry no Platinum keymap metadata, so reloading the
+/// user's keymap keeps them.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-z", Undo, Some(LAB_CONTEXT)),
+        KeyBinding::new("shift-cmd-z", Redo, Some(LAB_CONTEXT)),
+        KeyBinding::new("escape", Close, Some(LAB_CONTEXT)),
+        KeyBinding::new("up", StepUp, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("right", StepUp, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("down", StepDown, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("left", StepDown, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("shift-up", StepUpLarge, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("shift-right", StepUpLarge, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("shift-down", StepDownLarge, Some(HANDLE_CONTEXT)),
+        KeyBinding::new("shift-left", StepDownLarge, Some(HANDLE_CONTEXT)),
+    ]);
+}
+
+/// Which editor the center column shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabMode {
+    /// Guided controls for the selected role.
+    Make,
+    /// Every node and parameter, and the role bindings.
+    Graph,
+    /// Inference from a screenshot and saving a role as a pattern.
+    Understand,
+}
+
+/// Conditions the specimens are shown under. They change only the Lab's specimens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conditions {
+    pub dark: bool,
+    pub narrow: bool,
+    pub reduced_motion: bool,
+    pub reduced_transparency: bool,
+}
+
+/// A direct-manipulation handle on the composer specimen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    Corner,
+    Light,
+}
+
+struct HandleDrag {
+    handle: Handle,
+    pointer: Point<Pixels>,
+    value: f64,
+    angle: f64,
+    gesture: String,
+}
+
+struct Puck {
+    x: f64,
+    drag: Option<Drag>,
+    spring: Option<Spring>,
+    last_frame: Option<Instant>,
+    epoch: Instant,
+}
+
+#[derive(Clone, Debug)]
+enum Notice {
+    Info(String),
+    Refused(String),
+    /// Activation found a different active design than the one the Lab started from.
+    Stale {
+        current: Option<String>,
+    },
+}
+
+/// Kit theme colors the Lab chrome uses, copied once per frame.
+#[derive(Clone, Copy)]
+struct Chrome {
+    foreground: Hsla,
+    muted: Hsla,
+    border: Hsla,
+    background: Hsla,
+    secondary: Hsla,
+    primary: Hsla,
+    ring: Hsla,
+}
+
+/// The Design Lab surface.
+pub struct DesignLabView {
+    controller: Entity<DesktopController>,
+    focus_handle: FocusHandle,
+    corner_focus: FocusHandle,
+    light_focus: FocusHandle,
+    puck_focus: FocusHandle,
+    editor: DesignEditor,
+    resolved: Result<ResolvedDesign, DesignRefusal>,
+    program_id: Option<String>,
+    /// The active revision this editing session is based on (`None`: built-in theme).
+    base_seen: Option<String>,
+    selected_role: Role,
+    selected_param: Option<(String, String)>,
+    mode: LabMode,
+    conditions: Conditions,
+    inspector_open: bool,
+    library_open: bool,
+    notice: Option<Notice>,
+    handle_drag: Option<HandleDrag>,
+    drag_serial: u64,
+    composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    dial_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    puck: Puck,
+    specimen_row: usize,
+    pointer_roles: Vec<Role>,
+    infer_scale: f64,
+    inference: Option<Result<Inference, String>>,
+    name_input: Entity<InputState>,
+    canvas_input: Entity<InputState>,
+    accent_input: Entity<InputState>,
+    value_input: Entity<InputState>,
+    composer_input: Entity<InputState>,
+    search_input: Entity<InputState>,
+    /// Whether the Lab was the workbench's surface at the last controller change.
+    was_open: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DesignLabView {
+    /// Build the Lab. Nothing is staged until the first edit or scope change.
+    pub fn new(
+        controller: Entity<DesktopController>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (editor, base_seen) = editor_from_store(&controller, cx);
+        let name = editor.name().to_string();
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Design name")
+                .default_value(name)
+        });
+        let canvas_input = cx.new(|cx| InputState::new(window, cx).placeholder("#f5f2eb"));
+        let accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7b3a2c"));
+        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
+        let composer_input = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+
+        let subscriptions = vec![
+            cx.observe_in(&controller, window, |this, _, window, cx| {
+                this.follow_store(window, cx);
+            }),
+            cx.subscribe_in(
+                &name_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.editor.set_name(state.read(cx).value().to_string());
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &canvas_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let value = state.read(cx).value().trim().to_string();
+                        this.set_palette_text("canvas", &value, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &accent_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let value = state.read(cx).value().trim().to_string();
+                        this.set_palette_text("accent", &value, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &value_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.apply_value_input(window, cx);
+                    }
+                },
+            ),
+        ];
+
+        let mut this = Self {
+            controller,
+            focus_handle: cx.focus_handle(),
+            corner_focus: cx.focus_handle(),
+            light_focus: cx.focus_handle(),
+            puck_focus: cx.focus_handle(),
+            editor,
+            resolved: Err(DesignRefusal::Invalid("not resolved yet".into())),
+            program_id: None,
+            base_seen,
+            selected_role: Role::Composer,
+            selected_param: None,
+            mode: LabMode::Make,
+            conditions: Conditions::default(),
+            inspector_open: true,
+            library_open: false,
+            notice: None,
+            handle_drag: None,
+            drag_serial: 0,
+            composer_bounds: Rc::new(Cell::new(None)),
+            dial_bounds: Rc::new(Cell::new(None)),
+            puck: Puck {
+                x: 0.0,
+                drag: None,
+                spring: None,
+                last_frame: None,
+                epoch: Instant::now(),
+            },
+            specimen_row: 0,
+            pointer_roles: Vec::new(),
+            infer_scale: 1.0,
+            inference: None,
+            name_input,
+            canvas_input,
+            accent_input,
+            value_input,
+            composer_input,
+            search_input,
+            was_open: false,
+            _subscriptions: subscriptions,
+        };
+        this.conditions.dark = this.controller.read(cx).appearance.active().mode
+            == platinum_core::appearance::AppearanceMode::Dark;
+        this.refresh(cx);
+        this.sync_inputs(window, cx);
+        this
+    }
+
+    // ---- Read access (mounted tests and agents read the same state the UI shows) ----
+
+    /// The candidate being edited.
+    pub fn editor(&self) -> &DesignEditor {
+        &self.editor
+    }
+
+    /// The candidate resolved under the Lab's conditions, or why it does not resolve.
+    pub fn resolved(&self) -> Result<&ResolvedDesign, &DesignRefusal> {
+        self.resolved.as_ref()
+    }
+
+    pub fn selected_role(&self) -> Role {
+        self.selected_role
+    }
+
+    pub fn mode(&self) -> LabMode {
+        self.mode
+    }
+
+    pub fn conditions(&self) -> Conditions {
+        self.conditions
+    }
+
+    /// Roles chosen by pointer on the stage, oldest first (`DL-AT-05` hit testing).
+    pub fn pointer_roles(&self) -> &[Role] {
+        &self.pointer_roles
+    }
+
+    /// Motion specimen puck position in logical pixels along its track.
+    pub fn puck_position(&self) -> f64 {
+        self.puck.x
+    }
+
+    /// True when the puck is neither dragged nor animating.
+    pub fn puck_at_rest(&self) -> bool {
+        self.puck.drag.is_none() && self.puck.spring.is_none()
+    }
+
+    /// The notice the Lab shows, if any.
+    pub fn notice_text(&self) -> Option<String> {
+        self.notice.as_ref().map(|n| match n {
+            Notice::Info(text) | Notice::Refused(text) => text.clone(),
+            Notice::Stale { current } => stale_text(current.as_deref()),
+        })
+    }
+
+    /// The accent color field in Make mode (`DL-AT-07` drives it like a person would).
+    pub fn accent_input(&self) -> Entity<InputState> {
+        self.accent_input.clone()
+    }
+
+    /// The graph editor's value field for the selected parameter.
+    pub fn graph_value_input(&self) -> Entity<InputState> {
+        self.value_input.clone()
+    }
+
+    /// The last inference result.
+    pub fn inference(&self) -> Option<&Result<Inference, String>> {
+        self.inference.as_ref()
+    }
+
+    // ---- Store following ----
+
+    /// Follow the store while this session has no edits: a revision activated or
+    /// restored elsewhere (Settings, another agent) becomes the new starting point.
+    fn follow_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pristine = !self.editor.can_undo() && !self.editor.can_redo();
+        let (committed, has_candidate, dark) = {
+            let store = &self.controller.read(cx).appearance;
+            (
+                store.committed_design().and_then(|d| d.revision.clone()),
+                store.design_candidate().is_some(),
+                store.active().mode == platinum_core::appearance::AppearanceMode::Dark,
+            )
+        };
+        let _ = dark;
+        // Every route that opens the Lab (command palette, Settings, menu, key) lands with
+        // the Lab focused, so its keys work at once.
+        let open = self.controller.read(cx).active_surface == ActiveSurface::DesignLab;
+        if open && !self.was_open && !self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.was_open = open;
+        if pristine && !has_candidate && committed.as_deref() != self.editor.parent() {
+            let (editor, base) = editor_from_store(&self.controller, cx);
+            self.editor = editor;
+            self.base_seen = base;
+            self.refresh(cx);
+            self.sync_inputs(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &App) {
+        let options = self.specimen_options(cx);
+        self.resolved = resolve_recipe(self.editor.recipe(), &options);
+        self.program_id = self.editor.recipe().program_id().ok();
+    }
+
+    /// The store's options plus the Lab's conditions. Reduced transparency here is the
+    /// specimen condition; the workbench keeps the system setting.
+    fn specimen_options(&self, cx: &App) -> ResolveOptions {
+        let mut options = self.controller.read(cx).appearance.design_options().clone();
+        options.reduced_transparency |= self.conditions.reduced_transparency;
+        let (w, h) = self.composer_size();
+        let mut context = options
+            .contexts
+            .get(&Role::Composer)
+            .cloned()
+            .unwrap_or_else(|| options.default_context.clone());
+        context.width = f64::from(w);
+        context.height = f64::from(h);
+        options.contexts.insert(Role::Composer, context);
+        options
+    }
+
+    fn composer_size(&self) -> (f32, f32) {
+        if self.conditions.narrow {
+            COMPOSER_NARROW
+        } else {
+            COMPOSER_WIDE
+        }
+    }
+
+    fn scheme(&self) -> Scheme {
+        if self.conditions.dark {
+            Scheme::Dark
+        } else {
+            Scheme::Light
+        }
+    }
+
+    fn scope(&self, cx: &App) -> PreviewScope {
+        self.controller
+            .read(cx)
+            .appearance
+            .design_candidate()
+            .map(|c| c.scope)
+            .unwrap_or_default()
+    }
+
+    /// The published revision whose program equals the candidate, if any.
+    fn saved_revision(&self, cx: &App) -> Option<String> {
+        let parent = self.editor.parent()?;
+        let library = self.controller.read(cx).appearance.design_library();
+        let revision = library.revision(parent)?;
+        (Some(&revision.program_id) == self.program_id.as_ref()).then(|| parent.to_string())
+    }
+
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let recipe = self.editor.recipe();
+        let palette = recipe.palette.clone();
+        let canvas = text_param(recipe, &palette, "canvas")
+            .unwrap_or_default()
+            .to_string();
+        let accent = text_param(recipe, &palette, "accent")
+            .unwrap_or_default()
+            .to_string();
+        let name = self.editor.name().to_string();
+        for (state, value) in [
+            (&self.canvas_input, canvas),
+            (&self.accent_input, accent),
+            (&self.name_input, name),
+        ] {
+            if state.read(cx).value().as_ref() != value.as_str() {
+                state.update(cx, |s, cx| s.set_value(value, window, cx));
+            }
+        }
+        if let Some((node, param)) = self.selected_param.clone() {
+            let value = self
+                .editor
+                .recipe()
+                .graph
+                .get(&node)
+                .and_then(|n| n.params.get(&param))
+                .map(editable_value)
+                .or_else(|| number_param(self.editor.recipe(), &node, &param).map(format_number))
+                .unwrap_or_default();
+            if self.value_input.read(cx).value().as_ref() != value.as_str() {
+                self.value_input
+                    .update(cx, |s, cx| s.set_value(value, window, cx));
+            }
+        }
+    }
+
+    // ---- Editing ----
+
+    /// Apply one edit: on a copy first, then resolve, then accept and stage. A refusal
+    /// leaves the candidate, the staged preview and the specimens as they were.
+    fn edit(
+        &mut self,
+        edit: Edit,
+        gesture: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next = match self.editor.recipe().apply(&edit, &Limits::default()) {
+            Ok(next) => next,
+            Err(err) => {
+                self.refuse(DesignRefusal::Invalid(err.to_string()), cx);
+                return false;
+            }
+        };
+        if let Err(refusal) = resolve_recipe(&next, &self.specimen_options(cx)) {
+            self.refuse(refusal, cx);
+            return false;
+        }
+        let applied = match gesture {
+            Some(gesture) => self.editor.apply_in_gesture(gesture, &edit).map(|_| ()),
+            None => self.editor.apply(&edit).map(|_| ()),
+        };
+        if let Err(refusal) = applied {
+            self.refuse(refusal, cx);
+            return false;
+        }
+        self.changed(window, cx);
+        true
+    }
+
+    /// Replace the whole candidate as one undo step (a starter, a pattern, an inference).
+    fn replace_recipe(
+        &mut self,
+        recipe: Recipe,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(refusal) = resolve_recipe(&recipe, &self.specimen_options(cx)) {
+            self.refuse(refusal, cx);
+            return false;
+        }
+        if let Err(refusal) = self.editor.replace(recipe) {
+            self.refuse(refusal, cx);
+            return false;
+        }
+        self.changed(window, cx);
+        true
+    }
+
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.notice, Some(Notice::Stale { .. })) {
+            self.notice = None;
+        }
+        self.refresh(cx);
+        let scope = self.scope(cx);
+        self.stage(scope, window, cx);
+        self.sync_inputs(window, cx);
+        cx.notify();
+    }
+
+    fn stage(&mut self, scope: PreviewScope, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.editor.name().to_string();
+        let recipe = self.editor.recipe().clone();
+        let result = self.controller.update(cx, |ctrl, cx| {
+            ctrl.stage_design(&name, recipe, scope, Some(window), cx)
+        });
+        if let Err(refusal) = result {
+            self.refuse(refusal, cx);
+        }
+    }
+
+    fn refuse(&mut self, refusal: DesignRefusal, cx: &mut Context<Self>) {
+        self.notice = Some(Notice::Refused(refusal.to_string()));
+        cx.notify();
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.undo() {
+            self.changed(window, cx);
+        }
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.redo() {
+            self.changed(window, cx);
+        }
+    }
+
+    fn set_scope(&mut self, scope: PreviewScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.stage(scope, window, cx);
+        cx.notify();
+    }
+
+    fn set_conditions(&mut self, conditions: Conditions, cx: &mut Context<Self>) {
+        self.conditions = conditions;
+        if conditions.reduced_motion
+            && let Some(spring) = self.puck.spring.take()
+        {
+            self.puck.x = spring.target;
+        }
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    /// Drop the candidate and its preview, and start again from the committed design.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller
+            .update(cx, |ctrl, cx| ctrl.cancel_design_preview(Some(window), cx));
+        let (editor, base) = editor_from_store(&self.controller, cx);
+        self.editor = editor;
+        self.base_seen = base;
+        self.notice = None;
+        self.refresh(cx);
+        self.sync_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Publish the candidate as an immutable revision. Publishing does not activate.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let name = self.editor.name().trim().to_string();
+        let recipe = self.editor.recipe().clone();
+        let parent = self.editor.parent().map(str::to_string);
+        let result = self.controller.update(cx, |ctrl, cx| {
+            let result = ctrl.appearance.publish_design(&name, recipe, parent);
+            cx.notify();
+            result
+        });
+        match result {
+            Ok(revision) => {
+                self.editor.set_parent(Some(revision.id.clone()));
+                self.notice = Some(Notice::Info(format!(
+                    "Saved \"{}\" as revision {}. It is not active yet.",
+                    revision.name,
+                    short_id(&revision.id)
+                )));
+                self.refresh(cx);
+                cx.notify();
+            }
+            Err(refusal) => self.refuse(refusal, cx),
+        }
+    }
+
+    /// Make the saved revision active against the base this session started from.
+    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(revision) = self.saved_revision(cx) else {
+            return;
+        };
+        let base = self.base_seen.clone();
+        let result = self.controller.update(cx, |ctrl, cx| {
+            ctrl.activate_design(
+                &revision,
+                base.as_deref(),
+                ActivationAuthority::user("design-lab.activate"),
+                Some(window),
+                cx,
+            )
+        });
+        match result {
+            Ok(receipt) => {
+                self.base_seen = receipt.revision.clone();
+                self.notice = Some(Notice::Info(format!(
+                    "\"{}\" is active (receipt {}).",
+                    receipt.name.clone().unwrap_or_default(),
+                    receipt.sequence
+                )));
+                cx.notify();
+            }
+            Err(DesignRefusal::StaleBase { current, .. }) => {
+                self.notice = Some(Notice::Stale { current });
+                cx.notify();
+            }
+            Err(refusal) => self.refuse(refusal, cx),
+        }
+    }
+
+    /// Accept the design that is active now as this session's base (`DL-010`
+    /// reconciliation after a stale-base refusal).
+    fn rebase(&mut self, cx: &mut Context<Self>) {
+        self.base_seen = self
+            .controller
+            .read(cx)
+            .appearance
+            .design_selection()
+            .active
+            .clone();
+        self.notice = Some(Notice::Info(format!(
+            "Now based on {}. Activate again to replace it.",
+            self.base_seen
+                .as_deref()
+                .map(|id| format!("revision {}", short_id(id)))
+                .unwrap_or_else(|| "the built-in theme".to_string())
+        )));
+        cx.notify();
+    }
+
+    fn restore(
+        &mut self,
+        target: Option<String>,
+        control: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base = self
+            .controller
+            .read(cx)
+            .appearance
+            .design_selection()
+            .active
+            .clone();
+        let result = self.controller.update(cx, |ctrl, cx| {
+            ctrl.restore_design(
+                target.as_deref(),
+                base.as_deref(),
+                ActivationAuthority::user(control),
+                Some(window),
+                cx,
+            )
+        });
+        match result {
+            Ok(receipt) => {
+                self.base_seen = receipt.revision.clone();
+                self.notice = Some(Notice::Info(match receipt.name {
+                    Some(name) => format!("Restored \"{name}\"."),
+                    None => "Restored the built-in theme.".to_string(),
+                }));
+                cx.notify();
+            }
+            Err(refusal) => self.refuse(refusal, cx),
+        }
+    }
+
+    fn load_revision(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self
+            .controller
+            .read(cx)
+            .appearance
+            .design_library()
+            .revision(id)
+            .cloned();
+        let Some(revision) = revision else {
+            return;
+        };
+        if self.replace_recipe(revision.recipe.clone(), window, cx) {
+            self.editor.set_parent(Some(revision.id.clone()));
+            self.editor.set_name(revision.name.clone());
+            self.refresh(cx);
+            self.sync_inputs(window, cx);
+        }
+    }
+
+    fn load_starter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replace_recipe(Recipe::calm(), window, cx) {
+            self.editor.set_parent(None);
+            self.editor.set_name("Calm");
+            self.refresh(cx);
+            self.sync_inputs(window, cx);
+        }
+    }
+
+    fn apply_pattern(&mut self, pattern: Pattern, window: &mut Window, cx: &mut Context<Self>) {
+        let applied = dl::pattern::apply_patterns(
+            self.editor.recipe(),
+            &[(&pattern, BTreeMap::new())],
+            &Limits::default(),
+        );
+        match applied {
+            Ok((recipe, diagnostics)) => {
+                if self.replace_recipe(recipe, window, cx) {
+                    self.notice = Some(Notice::Info(if diagnostics.is_empty() {
+                        format!("Applied \"{}\".", pattern.name)
+                    } else {
+                        format!(
+                            "Applied \"{}\". {}",
+                            pattern.name,
+                            diagnostics
+                                .iter()
+                                .map(composition_text)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    }));
+                }
+            }
+            Err(err) => self.refuse(DesignRefusal::Invalid(err.to_string()), cx),
+        }
+    }
+
+    /// Save the selected role's construction as a reusable pattern.
+    fn save_role_pattern(&mut self, cx: &mut Context<Self>) {
+        let role = self.selected_role;
+        let name = format!(
+            "{} {}",
+            self.editor.name().trim(),
+            role_label(role).to_lowercase()
+        );
+        let id = slug(&name);
+        let result = pattern_from_role(self.editor.recipe(), role, &id, &name).and_then(|p| {
+            self.controller.update(cx, |ctrl, cx| {
+                let saved = ctrl.appearance.save_pattern(p);
+                cx.notify();
+                saved
+            })
+        });
+        match result {
+            Ok(_) => {
+                self.notice = Some(Notice::Info(format!("Saved pattern \"{name}\".")));
+                cx.notify();
+            }
+            Err(refusal) => self.refuse(refusal, cx),
+        }
+    }
+
+    /// Import a design bundle as a new revision and open it. The import is not active.
+    pub fn import_bundle(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.controller.update(cx, |ctrl, cx| {
+            let result = ctrl.appearance.import_design(bytes, None);
+            cx.notify();
+            result
+        });
+        match result {
+            Ok((revision, report)) => {
+                self.load_revision(&revision.id, window, cx);
+                let mut text = format!("Imported \"{}\".", revision.name);
+                if !report.unsupported.is_empty() {
+                    text.push_str(&format!(
+                        " Kept {} unsupported field(s) without using them.",
+                        report.unsupported.len()
+                    ));
+                }
+                if !report.missing_capabilities.is_empty() {
+                    text.push_str(&format!(
+                        " Uses fallbacks for: {}.",
+                        report.missing_capabilities.join(", ")
+                    ));
+                }
+                self.notice = Some(Notice::Info(text));
+                cx.notify();
+            }
+            Err(refusal) => self.refuse(refusal, cx),
+        }
+    }
+
+    fn prompt_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import design".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let bytes = std::fs::read(&path);
+                let _ = this.update_in(cx, |this, window, cx| match bytes {
+                    Ok(bytes) => this.import_bundle(&bytes, window, cx),
+                    Err(err) => this.refuse(DesignRefusal::Import(err.to_string()), cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_export(&mut self, cx: &mut Context<Self>) {
+        let Some(revision) = self.saved_revision(cx) else {
+            self.notice = Some(Notice::Info("Save a revision to export it.".into()));
+            cx.notify();
+            return;
+        };
+        let bytes = match self.controller.read(cx).appearance.export_design(&revision) {
+            Ok(bytes) => bytes,
+            Err(refusal) => return self.refuse(refusal, cx),
+        };
+        let directory = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let suggested = format!("{}.design.json", slug(self.editor.name()));
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let written = std::fs::write(&path, &bytes);
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(match written {
+                        Ok(()) => Notice::Info(format!("Exported to {}.", path.display())),
+                        Err(err) => Notice::Refused(format!("Could not export: {err}")),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_infer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Infer from image".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let bytes = std::fs::read(&path);
+                let _ = this.update_in(cx, |this, _, cx| match bytes {
+                    Ok(bytes) => this.infer_png(&bytes, cx),
+                    Err(err) => {
+                        this.inference = Some(Err(err.to_string()));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Infer recipe candidates for the selected role from a PNG screenshot.
+    pub fn infer_png(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let options = InferOptions {
+            scale: self.infer_scale,
+            scheme: self.scheme(),
+            role: self.selected_role,
+            ..InferOptions::default()
+        };
+        self.inference = Some(
+            dl::raster::Image::from_png(bytes)
+                .and_then(|image| dl::infer::infer(&image, &options, &Limits::default()))
+                .map_err(|err| err.to_string()),
+        );
+        cx.notify();
+    }
+
+    fn set_palette_text(
+        &mut self,
+        param: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = self.editor.recipe().palette.clone();
+        self.edit(
+            Edit::SetParam {
+                node,
+                param: param.to_string(),
+                value: ParamValue::text(value),
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn set_param_number(
+        &mut self,
+        node: &str,
+        param: &str,
+        value: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match set_number(self.editor.recipe(), node, param, value) {
+            Some(edit) => {
+                self.edit(edit, None, window, cx);
+            }
+            None => self.refuse(
+                DesignRefusal::Invalid(format!("{node}.{param} is not a number parameter")),
+                cx,
+            ),
+        }
+    }
+
+    fn select_param(
+        &mut self,
+        node: String,
+        param: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_param = Some((node, param));
+        self.mode = LabMode::Graph;
+        self.sync_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Apply the graph editor's value field to the selected parameter, by its kind.
+    fn apply_value_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((node, param)) = self.selected_param.clone() else {
+            return;
+        };
+        let text = self.value_input.read(cx).value().trim().to_string();
+        let kind = self
+            .editor
+            .recipe()
+            .graph
+            .get(&node)
+            .and_then(|n| operator(&n.op, n.version))
+            .and_then(|op| op.params.iter().find(|p| p.name == param))
+            .map(|p| p.kind);
+        match kind {
+            Some(ParamKind::Number { .. }) => match text.parse::<f64>() {
+                Ok(value) => self.set_param_number(&node, &param, value, window, cx),
+                Err(_) => self.refuse(
+                    DesignRefusal::Invalid(format!("\"{text}\" is not a number")),
+                    cx,
+                ),
+            },
+            Some(ParamKind::Ref(_)) => {
+                self.edit(
+                    Edit::SetParam {
+                        node,
+                        param,
+                        value: ParamValue::reference(text.trim_start_matches("→ ").trim()),
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            Some(_) => {
+                self.edit(
+                    Edit::SetParam {
+                        node,
+                        param,
+                        value: ParamValue::text(&text),
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            None => self.refuse(
+                DesignRefusal::Invalid(format!("{node} has no parameter {param}")),
+                cx,
+            ),
+        }
+    }
+
+    fn step_selected_param(&mut self, direction: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((node, param)) = self.selected_param.clone() else {
+            return;
+        };
+        let recipe = self.editor.recipe();
+        let (Some(value), Some(range)) = (
+            number_param(recipe, &node, &param),
+            param_range(recipe, &node, &param),
+        ) else {
+            return;
+        };
+        let value = value + direction * step_for(range.unit, range.min, range.max);
+        self.set_param_number(&node, &param, value, window, cx);
+    }
+
+    /// Replace a node's operator, keeping the parameters the new operator shares.
+    fn replace_operator(
+        &mut self,
+        node_id: &str,
+        op: &'static str,
+        defaults: &[(&'static str, ParamValue)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.editor.recipe().graph.get(node_id).cloned() else {
+            return;
+        };
+        if current.op == op {
+            return;
+        }
+        let Some(def) = operator(op, 1) else {
+            return;
+        };
+        let mut node = Node::new(op);
+        for param in def.params {
+            if let Some(value) = current.params.get(param.name) {
+                node = node.with(param.name, value.clone());
+            } else if let Some((_, value)) = defaults.iter().find(|(name, _)| *name == param.name) {
+                node = node.with(param.name, value.clone());
+            }
+        }
+        self.edit(
+            Edit::AddNode {
+                node: node_id.to_string(),
+                value: node,
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// Give the selected role its own copy of a shared node, as one undo step (`DL-009`:
+    /// edits are scoped to a role unless the definition is explicitly shared).
+    fn detach(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        let role = self.selected_role;
+        let recipe = self.editor.recipe();
+        let Some((node_id, _)) = recipe.binding(role, slot) else {
+            return;
+        };
+        let Some(node) = recipe.graph.get(&node_id).cloned() else {
+            return;
+        };
+        let mut new_id = format!("{}.{}", role.as_str(), slot_label(slot).to_lowercase());
+        let mut n = 2;
+        while recipe.graph.contains_key(&new_id) {
+            new_id = format!("{}.{}{n}", role.as_str(), slot_label(slot).to_lowercase());
+            n += 1;
+        }
+        let limits = Limits::default();
+        let next = recipe
+            .apply(
+                &Edit::AddNode {
+                    node: new_id.clone(),
+                    value: node,
+                },
+                &limits,
+            )
+            .and_then(|r| {
+                r.apply(
+                    &Edit::Bind {
+                        role,
+                        slot,
+                        node: Some(new_id),
+                    },
+                    &limits,
+                )
+            });
+        match next {
+            Ok(recipe) => {
+                self.replace_recipe(recipe, window, cx);
+            }
+            Err(err) => self.refuse(DesignRefusal::Invalid(err.to_string()), cx),
+        }
+    }
+
+    fn pick_role(&mut self, role: Role, cx: &mut Context<Self>) {
+        self.selected_role = role;
+        cx.notify();
+    }
+
+    fn pointer_pick(&mut self, role: Role, cx: &mut Context<Self>) {
+        self.pointer_roles.push(role);
+        self.pick_role(role, cx);
+    }
+
+    // ---- Direct manipulation ----
+
+    fn handle_focus(&self, handle: Handle) -> &FocusHandle {
+        match handle {
+            Handle::Corner => &self.corner_focus,
+            Handle::Light => &self.light_focus,
+        }
+    }
+
+    /// The node and parameter a handle edits: the radius of the composer's bound shape,
+    /// or the angle of the recipe's light.
+    fn handle_target(&self, handle: Handle) -> Option<(String, &'static str)> {
+        let recipe = self.editor.recipe();
+        let target = match handle {
+            Handle::Corner => (recipe.binding(Role::Composer, Slot::Shape)?.0, "radius"),
+            Handle::Light => (recipe.lighting.clone()?, "angle"),
+        };
+        param_range(recipe, &target.0, target.1).map(|_| target)
+    }
+
+    /// A handle's current value, read from the candidate.
+    pub fn handle_value(&self, handle: Handle) -> Option<f64> {
+        let (node, param) = self.handle_target(handle)?;
+        number_param(self.editor.recipe(), &node, param)
+    }
+
+    fn max_corner(&self) -> f64 {
+        let (w, h) = self.composer_size();
+        f64::from(w.min(h)) / 2.0
+    }
+
+    fn set_handle(
+        &mut self,
+        handle: Handle,
+        value: f64,
+        gesture: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((node, param)) = self.handle_target(handle) else {
+            return;
+        };
+        let value = match handle {
+            Handle::Corner => value.clamp(0.0, self.max_corner()),
+            Handle::Light => wrap_degrees(value),
+        };
+        if let Some(edit) = set_number(self.editor.recipe(), &node, param, value) {
+            self.edit(edit, gesture.as_deref(), window, cx);
+        }
+    }
+
+    fn step_handle(
+        &mut self,
+        handle: Handle,
+        direction: f64,
+        large: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step = match (handle, large) {
+            (Handle::Corner, false) => 1.0,
+            (Handle::Corner, true) => 8.0,
+            (Handle::Light, false) => 5.0,
+            (Handle::Light, true) => 15.0,
+        };
+        if let Some(value) = self.handle_value(handle) {
+            self.set_handle(handle, value + direction * step, None, window, cx);
+        }
+    }
+
+    fn dial_angle(&self, position: Point<Pixels>) -> Option<f64> {
+        let bounds = self.dial_bounds.get()?;
+        let center = bounds.center();
+        let dx = f64::from(position.x - center.x);
+        let dy = f64::from(position.y - center.y);
+        Some((-dy).atan2(dx).to_degrees())
+    }
+
+    fn begin_handle_drag(
+        &mut self,
+        handle: Handle,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let Some(value) = self.handle_value(handle) else {
+            return;
+        };
+        let focus = self.handle_focus(handle).clone();
+        window.focus(&focus, cx);
+        self.drag_serial += 1;
+        self.handle_drag = Some(HandleDrag {
+            handle,
+            pointer: event.position,
+            value,
+            angle: self.dial_angle(event.position).unwrap_or(0.0),
+            gesture: format!("{handle:?}-{}", self.drag_serial),
+        });
+        cx.notify();
+    }
+
+    fn on_pointer_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            if self.handle_drag.is_some() || self.puck.drag.is_some() {
+                self.end_drags(cx);
+            }
+            return;
+        }
+        if let Some(drag) = &self.handle_drag {
+            let (handle, gesture) = (drag.handle, drag.gesture.clone());
+            let value = match handle {
+                Handle::Corner => {
+                    let dx = f64::from(event.position.x - drag.pointer.x);
+                    let dy = f64::from(event.position.y - drag.pointer.y);
+                    drag.value + (dy - dx) / 2.0
+                }
+                Handle::Light => {
+                    let Some(angle) = self.dial_angle(event.position) else {
+                        return;
+                    };
+                    drag.value + wrap_degrees(angle - drag.angle)
+                }
+            };
+            self.set_handle(handle, value, Some(gesture), window, cx);
+        }
+        if let Some(drag) = self.puck.drag.as_mut() {
+            let t = self.puck.epoch.elapsed().as_secs_f64();
+            self.puck.x = drag
+                .update(f64::from(event.position.x), t)
+                .clamp(0.0, f64::from(TRACK - PUCK));
+            cx.notify();
+        }
+    }
+
+    fn end_drags(&mut self, cx: &mut Context<Self>) {
+        if self.handle_drag.take().is_some() {
+            self.editor.end_gesture();
+        }
+        if let Some(drag) = self.puck.drag.take() {
+            let end = f64::from(TRACK - PUCK);
+            let target = if self.puck.x > end / 2.0 { end } else { 0.0 };
+            self.settle_puck(Some(drag), target);
+        }
+        cx.notify();
+    }
+
+    fn motion_spec(&self) -> SpringSpec {
+        self.resolved
+            .as_ref()
+            .ok()
+            .and_then(|d| d.roles.get(&Role::Composer))
+            .map(|r| r.motion.clone())
+            .unwrap_or_default()
+    }
+
+    fn begin_puck_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        window.focus(&self.puck_focus.clone(), cx);
+        // Interrupt any animation from where the puck is now (`DL-007`).
+        self.puck.spring = None;
+        self.puck.last_frame = None;
+        let t = self.puck.epoch.elapsed().as_secs_f64();
+        self.puck.drag = Some(Drag::begin(self.puck.x, f64::from(event.position.x), t));
+        cx.notify();
+    }
+
+    fn settle_puck(&mut self, drag: Option<Drag>, target: f64) {
+        if self.conditions.reduced_motion {
+            self.puck.x = target;
+            self.puck.spring = None;
+            return;
+        }
+        let mut spring = self
+            .puck
+            .spring
+            .take()
+            .unwrap_or_else(|| Spring::new(self.motion_spec(), self.puck.x));
+        match drag {
+            Some(drag) => {
+                drag.release(&mut spring, self.puck.x, target);
+                // Pointer events that arrive in a burst can report an absurd speed; a throw
+                // never leaves the track (`DL-007`: no unrequested jumps).
+                spring.velocity = spring.velocity.clamp(-MAX_THROW, MAX_THROW);
+            }
+            None => spring.retarget(target),
+        }
+        self.puck.spring = Some(spring);
+    }
+
+    fn advance_puck(&mut self, window: &mut Window) {
+        let Some(spring) = self.puck.spring.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = self
+            .puck
+            .last_frame
+            .map(|t| (now - t).as_secs_f64())
+            .unwrap_or(1.0 / 60.0)
+            .min(1.0 / 30.0);
+        self.puck.last_frame = Some(now);
+        let preference = if self.conditions.reduced_motion {
+            MotionPreference::Reduced
+        } else {
+            MotionPreference::Full
+        };
+        spring.step(dt, preference);
+        self.puck.x = spring.position;
+        if spring.is_settled() {
+            self.puck.x = spring.target;
+            self.puck.spring = None;
+            self.puck.last_frame = None;
+        } else {
+            window.request_animation_frame();
+        }
+    }
+
+    fn composer_pointer_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.composer_bounds.get() else {
+            return;
+        };
+        let Some(shape) = self
+            .resolved
+            .as_ref()
+            .ok()
+            .and_then(|d| d.roles.get(&Role::Composer))
+            .map(|r| r.shape.clone())
+        else {
+            return;
+        };
+        let local = (
+            f32::from(event.position.x - bounds.origin.x),
+            f32::from(event.position.y - bounds.origin.y),
+        );
+        // The pointer target follows the painted shape: a press in the clipped corner
+        // falls through to the ground behind it.
+        if design_paint::shape_contains(
+            &shape,
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            local,
+            0.0,
+        ) {
+            cx.stop_propagation();
+            self.pointer_pick(Role::Composer, cx);
+            let focus = self.composer_input.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    // ---- Rendering ----
+
+    fn chrome(cx: &App) -> Chrome {
+        let theme = cx.theme();
+        Chrome {
+            foreground: theme.foreground,
+            muted: theme.muted_foreground,
+            border: theme.border,
+            background: theme.background,
+            secondary: theme.secondary,
+            primary: theme.primary,
+            ring: theme.ring,
+        }
+    }
+
+    fn render_header(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let store = &self.controller.read(cx).appearance;
+        let scope = store.design_candidate().map(|c| c.scope);
+        let active = store.design_selection().active.clone();
+        let saved = self.saved_revision(cx);
+        let is_active = saved.is_some() && saved == active;
+        let dirty = self.editor.can_undo() || scope.is_some();
+        let can_save =
+            self.resolved.is_ok() && !self.editor.name().trim().is_empty() && saved.is_none();
+        let workbench = scope == Some(PreviewScope::Workbench);
+        h_flex()
+            .id("design-lab-header")
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(chrome.border)
+            .child(
+                div()
+                    .w(px(200.0))
+                    .child(Input::new(&self.name_input).small()),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("design-lab-scope-specimen")
+                            .small()
+                            .ghost()
+                            .label("Specimens")
+                            .selected(!workbench)
+                            .tooltip("Preview only on the Lab's specimens")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.set_scope(PreviewScope::Specimen, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("design-lab-scope-workbench")
+                            .small()
+                            .ghost()
+                            .label("Whole workbench")
+                            .selected(workbench)
+                            .tooltip("Preview on the running workbench until you discard or leave")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.set_scope(PreviewScope::Workbench, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("design-lab-undo")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Undo2)
+                    .tooltip("Undo (⌘Z)")
+                    .disabled(!self.editor.can_undo())
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.undo(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("design-lab-redo")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Redo2)
+                    .tooltip("Redo (⇧⌘Z)")
+                    .disabled(!self.editor.can_redo())
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.redo(window, cx)),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("design-lab-cancel")
+                    .small()
+                    .outline()
+                    .label("Discard changes")
+                    .disabled(!dirty)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.discard(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("design-lab-save")
+                    .small()
+                    .label("Save revision")
+                    .map(|b| if can_save { b.primary() } else { b.outline() })
+                    .disabled(!can_save)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
+            )
+            .child(
+                Button::new("design-lab-activate")
+                    .small()
+                    .label(if is_active { "Active" } else { "Activate" })
+                    .map(|b| {
+                        if saved.is_some() && !is_active {
+                            b.primary()
+                        } else {
+                            b.outline()
+                        }
+                    })
+                    .disabled(saved.is_none() || is_active)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.activate(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("design-lab-library-toggle")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Layers)
+                    .tooltip("Library")
+                    .selected(self.library_open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.library_open = !this.library_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("design-lab-inspector-toggle")
+                    .small()
+                    .ghost()
+                    .icon(IconName::PanelRight)
+                    .tooltip("Inspector")
+                    .selected(self.inspector_open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.inspector_open = !this.inspector_open;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.notice.clone()?;
+        Some(match notice {
+            Notice::Info(text) => Alert::info("design-lab-notice", text)
+                .small()
+                .into_any_element(),
+            Notice::Refused(text) => Alert::warning("design-lab-notice", text)
+                .title("Not applied")
+                .small()
+                .into_any_element(),
+            Notice::Stale { current } => v_flex()
+                .gap_2()
+                .child(
+                    Alert::warning("design-lab-notice", stale_text(current.as_deref()))
+                        .title("Active design changed")
+                        .small(),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("design-lab-rebase")
+                            .small()
+                            .outline()
+                            .label("Use the current design as the base")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.rebase(cx))),
+                    ),
+                )
+                .into_any_element(),
+        })
+    }
+
+    fn render_conditions(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.conditions;
+        let toggle = |id: &'static str, label: &'static str, on: bool, f: fn(&mut Conditions)| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .selected(on)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let mut next = this.conditions;
+                    f(&mut next);
+                    this.set_conditions(next, cx);
+                }))
+        };
+        h_flex()
+            .id("design-lab-conditions")
+            .flex_wrap()
+            .gap_1()
+            .child(toggle("design-lab-scheme-light", "Light", !c.dark, |c| {
+                c.dark = false
+            }))
+            .child(toggle("design-lab-scheme-dark", "Dark", c.dark, |c| {
+                c.dark = true
+            }))
+            .child(div().w(px(8.0)))
+            .child(toggle("design-lab-width-wide", "Wide", !c.narrow, |c| {
+                c.narrow = false
+            }))
+            .child(toggle("design-lab-width-narrow", "Narrow", c.narrow, |c| {
+                c.narrow = true
+            }))
+            .child(div().w(px(8.0)))
+            .child(toggle(
+                "design-lab-reduced-motion",
+                "Reduce motion",
+                c.reduced_motion,
+                |c| c.reduced_motion = !c.reduced_motion,
+            ))
+            .child(toggle(
+                "design-lab-reduced-transparency",
+                "Reduce transparency",
+                c.reduced_transparency,
+                |c| c.reduced_transparency = !c.reduced_transparency,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome.muted)
+                    .child("High contrast is not modelled; see the contrast report."),
+            )
+            .into_any_element()
+    }
+
+    fn render_modes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab = |id: &'static str, label: &'static str, mode: LabMode| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .selected(self.mode == mode)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mode = mode;
+                    cx.notify();
+                }))
+        };
+        h_flex()
+            .gap_1()
+            .child(tab("design-lab-mode-make", "Make", LabMode::Make))
+            .child(tab("design-lab-mode-graph", "Graph", LabMode::Graph))
+            .child(tab(
+                "design-lab-mode-understand",
+                "Understand",
+                LabMode::Understand,
+            ))
+            .into_any_element()
+    }
+
+    /// A surface painted from one role's resolved shape, material and elevation.
+    fn role_surface(
+        &self,
+        id: &'static str,
+        role: Role,
+        design: &ResolvedDesign,
+        width: Option<f32>,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let base = div()
+            .id(id)
+            .relative()
+            .flex_shrink_0()
+            .h(px(height))
+            .when_some(width, |el, w| el.w(px(w)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.pointer_pick(role, cx);
+                }),
+            );
+        let Some(resolved) = design.roles.get(&role) else {
+            return base;
+        };
+        let palette = design.palette_for(role).scheme(self.scheme());
+        let shape = resolved.shape.clone();
+        let fill = design_paint::material_fill(&resolved.effective_material, palette);
+        let stroke = design_paint::role_color(palette, ColorRole::Separator);
+        let short_side = width.unwrap_or(f32::MAX).min(height);
+        let radius = corner_radius(&shape)
+            .map(|r| (r as f32).min(short_side / 2.0))
+            .unwrap_or(0.0);
+        base.rounded(px(radius))
+            .shadow(design_paint::shadows(
+                &resolved.elevation,
+                self.conditions.dark,
+            ))
+            .text_color(design_paint::role_color(palette, ColorRole::TextPrimary))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let fallback = fill.clone();
+                        if !design_paint::paint_shape(&shape, bounds, fill, window) {
+                            window.paint_quad(
+                                gpui_kit::fill(bounds, fallback).corner_radii(px(radius)),
+                            );
+                        }
+                        design_paint::stroke_shape(&shape, bounds, px(1.0), stroke, window);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+
+    fn render_stage(
+        &self,
+        design: &ResolvedDesign,
+        chrome: Chrome,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scheme = self.scheme();
+        let palette = design.palette.scheme(scheme).clone();
+        let ground = design.roles.get(&Role::WorkspaceGround);
+        let ground_palette = design.palette_for(Role::WorkspaceGround).scheme(scheme);
+        let ground_fill = ground
+            .map(|g| design_paint::material_fill(&g.effective_material, ground_palette))
+            .unwrap_or_else(|| design_paint::role_color(ground_palette, ColorRole::Canvas).into());
+        let stage_width = if self.conditions.narrow {
+            STAGE_NARROW
+        } else {
+            STAGE_WIDE
+        };
+        let text = design_paint::role_color(&palette, ColorRole::TextPrimary);
+        let secondary = design_paint::role_color(&palette, ColorRole::TextSecondary);
+        v_flex()
+            .id("design-lab-stage")
+            .w(px(stage_width))
+            .flex_shrink_0()
+            .gap_4()
+            .p_5()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(chrome.border)
+            .bg(ground_fill)
+            .text_color(text)
+            .role(AxRole::Group)
+            .aria_label("Specimens")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.pointer_pick(Role::WorkspaceGround, cx);
+                }),
+            )
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(self.render_composer(design, chrome, window, cx))
+                    .child(self.render_light_dial(chrome, window, cx)),
+            )
+            .child(self.render_toolbar(design, cx))
+            .child(
+                h_flex()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(self.render_rows(design, cx))
+                    .child(self.render_popover(design, secondary, cx)),
+            )
+            .child(self.render_status(&palette))
+            .child(self.render_search(design, secondary, cx))
+            .child(self.render_terminal(design, cx))
+            .child(self.render_type(design, cx))
+            .child(self.render_motion(&palette, chrome, window, cx))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_composer(
+        &self,
+        design: &ResolvedDesign,
+        chrome: Chrome,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (w, h) = self.composer_size();
+        let Some(role) = design.roles.get(&Role::Composer) else {
+            return div().into_any_element();
+        };
+        let palette = design
+            .palette_for(Role::Composer)
+            .scheme(self.scheme())
+            .clone();
+        let shape = role.shape.clone();
+        let fill = design_paint::material_fill(&role.effective_material, &palette);
+        let stroke = design_paint::role_color(&palette, ColorRole::ControlBorder);
+        let radius_visual = corner_radius(&shape)
+            .map(|r| (r as f32).min(w.min(h) / 2.0))
+            .unwrap_or(0.0);
+        let bounds_cell = self.composer_bounds.clone();
+        let muted = design_paint::role_color(&palette, ColorRole::TextSecondary);
+        let corner = self.handle_value(Handle::Corner);
+        let max = self.max_corner();
+        div()
+            .id("design-lab-specimen-composer")
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .flex_shrink_0()
+            .rounded(px(radius_visual))
+            .shadow(design_paint::shadows(&role.elevation, self.conditions.dark))
+            .role(AxRole::Group)
+            .aria_label("Composer specimen")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.composer_pointer_down(event, window, cx);
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                    move |bounds, _, window, _| {
+                        let fallback = fill.clone();
+                        if !design_paint::paint_shape(&shape, bounds, fill, window) {
+                            window.paint_quad(
+                                gpui_kit::fill(bounds, fallback).corner_radii(px(radius_visual)),
+                            );
+                        }
+                        design_paint::stroke_shape(&shape, bounds, px(1.0), stroke, window);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .p(px(16.0))
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(Input::new(&self.composer_input).appearance(false)),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(Icon::new(IconName::Paperclip).small().text_color(muted))
+                            .child(self.render_send(&palette)),
+                    ),
+            )
+            .when_some(corner, |el, value| {
+                el.child(self.render_corner_handle(value, max, w, chrome, window, cx))
+            })
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_send(&self, palette: &ResolvedScheme) -> AnyElement {
+        let bg = design_paint::role_color(palette, ColorRole::ActionAccent);
+        let icon = palette.hex(ColorRole::IconSend).to_string();
+        div()
+            .id("design-lab-specimen-send")
+            .size(px(30.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(bg)
+            .role(AxRole::Button)
+            .aria_label("Send")
+            .child(icon_swatch(
+                "design-lab-icon-send",
+                "Send icon",
+                IconName::Send,
+                &icon,
+            ))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_corner_handle(
+        &self,
+        value: f64,
+        max: f64,
+        width: f32,
+        chrome: Chrome,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let r = (value.min(max)) as f32;
+        let (x, y) = (width - r, r);
+        let focused = self.corner_focus.is_focused(window);
+        div()
+            .id("design-lab-corner-handle")
+            .absolute()
+            .left(px(x - HANDLE_TARGET / 2.0))
+            .top(px(y - HANDLE_TARGET / 2.0))
+            .size(px(HANDLE_TARGET))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .track_focus(&self.corner_focus)
+            .key_context(HANDLE_CONTEXT)
+            .role(AxRole::Slider)
+            .aria_label("Corner radius")
+            .aria_value(format!("{} px", format_number(value)))
+            .aria_numeric_value(value)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(max)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.begin_handle_drag(Handle::Corner, event, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &StepUp, window, cx| {
+                this.step_handle(Handle::Corner, 1.0, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &StepDown, window, cx| {
+                this.step_handle(Handle::Corner, -1.0, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &StepUpLarge, window, cx| {
+                this.step_handle(Handle::Corner, 1.0, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &StepDownLarge, window, cx| {
+                this.step_handle(Handle::Corner, -1.0, true, window, cx);
+            }))
+            .child(handle_dot(chrome, focused))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_light_dial(
+        &self,
+        chrome: Chrome,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(angle) = self.handle_value(Handle::Light) else {
+            return div().into_any_element();
+        };
+        // Absolute children sit inside the dial's 1 point border: place the handle about the
+        // inner box's center, the same center the pointer math reads from `dial_bounds`.
+        let inner = DIAL - 2.0;
+        let radius = inner / 2.0 - 9.0;
+        let rad = angle.to_radians();
+        let hx = inner / 2.0 + radius * rad.cos() as f32;
+        let hy = inner / 2.0 - radius * rad.sin() as f32;
+        let bounds_cell = self.dial_bounds.clone();
+        let focused = self.light_focus.is_focused(window);
+        v_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("design-lab-light-dial")
+                    .test_support()
+                    .relative()
+                    .size(px(DIAL))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(chrome.border)
+                    .bg(chrome.background)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Sun).small().text_color(chrome.muted)),
+                    )
+                    .child(
+                        div()
+                            .id("design-lab-light-handle")
+                            .absolute()
+                            .left(px(hx - HANDLE_TARGET / 2.0))
+                            .top(px(hy - HANDLE_TARGET / 2.0))
+                            .size(px(HANDLE_TARGET))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .track_focus(&self.light_focus)
+                            .key_context(HANDLE_CONTEXT)
+                            .role(AxRole::Slider)
+                            .aria_label("Light angle")
+                            .aria_value(format!("{}°", format_number(angle)))
+                            .aria_numeric_value(angle)
+                            .aria_min_numeric_value(-180.0)
+                            .aria_max_numeric_value(180.0)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.begin_handle_drag(Handle::Light, event, window, cx);
+                                }),
+                            )
+                            .on_action(cx.listener(|this, _: &StepUp, window, cx| {
+                                this.step_handle(Handle::Light, 1.0, false, window, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &StepDown, window, cx| {
+                                this.step_handle(Handle::Light, -1.0, false, window, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &StepUpLarge, window, cx| {
+                                this.step_handle(Handle::Light, 1.0, true, window, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &StepDownLarge, window, cx| {
+                                this.step_handle(Handle::Light, -1.0, true, window, cx);
+                            }))
+                            .child(handle_dot(chrome, focused))
+                            .test_support(),
+                    ),
+            )
+            .child(div().text_xs().text_color(chrome.muted).child("Light"))
+            .into_any_element()
+    }
+
+    fn render_toolbar(&self, design: &ResolvedDesign, cx: &mut Context<Self>) -> AnyElement {
+        self.role_surface(
+            "design-lab-specimen-toolbar",
+            Role::Toolbar,
+            design,
+            Some(208.0),
+            40.0,
+            cx,
+        )
+        .role(AxRole::Toolbar)
+        .aria_label("Toolbar specimen")
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .px_1()
+                .gap_1()
+                .child(
+                    Button::new("design-lab-specimen-tool-search")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Search)
+                        .tooltip("Search"),
+                )
+                .child(
+                    Button::new("design-lab-specimen-tool-files")
+                        .ghost()
+                        .small()
+                        .icon(IconName::FolderTree)
+                        .tooltip("Files"),
+                )
+                .child(
+                    Button::new("design-lab-specimen-tool-terminal")
+                        .ghost()
+                        .small()
+                        .icon(IconName::SquareTerminal)
+                        .tooltip("Terminal"),
+                )
+                .child(
+                    Button::new("design-lab-specimen-tool-review")
+                        .ghost()
+                        .small()
+                        .icon(IconName::FileDiff)
+                        .tooltip("Review"),
+                )
+                .child(
+                    Button::new("design-lab-specimen-tool-settings")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Settings)
+                        .tooltip("Settings"),
+                ),
+        )
+        .test_support()
+        .into_any_element()
+    }
+
+    fn render_rows(&self, design: &ResolvedDesign, cx: &mut Context<Self>) -> AnyElement {
+        let scheme = self.scheme();
+        let nav = design.palette_for(Role::Navigation).scheme(scheme).clone();
+        let rows = [
+            ("Home", IconName::House, ColorRole::IconHome, "home"),
+            (
+                "Projects",
+                IconName::Folder,
+                ColorRole::IconFolder,
+                "folder",
+            ),
+            ("Profile", IconName::User, ColorRole::IconProfile, "profile"),
+        ];
+        let row_radius = design
+            .roles
+            .get(&Role::Row)
+            .and_then(|r| corner_radius(&r.shape))
+            .map(|r| (r as f32).min(14.0))
+            .unwrap_or(0.0);
+        let selection = design_paint::role_color(&nav, ColorRole::Selection);
+        let selected_icon = nav.hex(ColorRole::IconSelection).to_string();
+        let mut list = v_flex().absolute().inset_0().p_1().gap_1();
+        for (i, (label, icon, color_role, key)) in rows.into_iter().enumerate() {
+            let selected = self.specimen_row == i;
+            let hex = if selected {
+                selected_icon.clone()
+            } else {
+                nav.hex(color_role).to_string()
+            };
+            let icon_id: SharedString = if selected {
+                "design-lab-icon-selection".into()
+            } else {
+                format!("design-lab-icon-{key}").into()
+            };
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("design-lab-specimen-row-{i}")))
+                    .h(px(28.0))
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(row_radius))
+                    .when(selected, |el| el.bg(selection))
+                    .role(AxRole::ListItem)
+                    .aria_label(label)
+                    .aria_selected(selected)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.specimen_row = i;
+                            this.pointer_pick(Role::Row, cx);
+                        }),
+                    )
+                    .child(icon_swatch(icon_id, format!("{label} icon"), icon, &hex))
+                    .child(div().text_sm().child(label))
+                    .test_support(),
+            );
+        }
+        self.role_surface(
+            "design-lab-specimen-nav",
+            Role::Navigation,
+            design,
+            Some(184.0),
+            104.0,
+            cx,
+        )
+        .role(AxRole::List)
+        .aria_label("Navigation specimen")
+        .child(list)
+        .test_support()
+        .into_any_element()
+    }
+
+    fn render_popover(
+        &self,
+        design: &ResolvedDesign,
+        secondary: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.role_surface(
+            "design-lab-specimen-popover",
+            Role::Popover,
+            design,
+            Some(200.0),
+            104.0,
+            cx,
+        )
+        .role(AxRole::Group)
+        .aria_label("Popover specimen")
+        .child(
+            v_flex()
+                .absolute()
+                .inset_0()
+                .p_3()
+                .gap_1()
+                .child(div().text_sm().font_medium().child("Rename thread"))
+                .child(div().text_sm().child("Move to project…"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(secondary)
+                        .child("Floating elevation"),
+                ),
+        )
+        .test_support()
+        .into_any_element()
+    }
+
+    fn render_status(&self, palette: &ResolvedScheme) -> AnyElement {
+        let chips = [
+            (
+                "warning",
+                "Warning",
+                IconName::TriangleAlert,
+                ColorRole::AttentionFg,
+                ColorRole::AttentionBg,
+            ),
+            (
+                "error",
+                "Error",
+                IconName::OctagonX,
+                ColorRole::DangerFg,
+                ColorRole::DangerBg,
+            ),
+            (
+                "success",
+                "Success",
+                IconName::CircleCheck,
+                ColorRole::SuccessFg,
+                ColorRole::SuccessBg,
+            ),
+            (
+                "approval",
+                "Needs approval",
+                IconName::ShieldCheck,
+                ColorRole::ApprovalFg,
+                ColorRole::ApprovalBg,
+            ),
+        ];
+        let mut row = h_flex()
+            .id("design-lab-specimen-status")
+            .flex_wrap()
+            .gap_2();
+        for (key, label, icon, fg, bg) in chips {
+            let fg_color = design_paint::role_color(palette, fg);
+            row = row.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "design-lab-specimen-status-{key}"
+                    )))
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.0))
+                    .bg(design_paint::role_color(palette, bg))
+                    .text_color(fg_color)
+                    .text_xs()
+                    .role(AxRole::Status)
+                    .aria_label(format!("{label} status"))
+                    .aria_value(fg.status_cue().unwrap_or_default())
+                    .child(Icon::new(icon).xsmall().text_color(fg_color))
+                    .child(label)
+                    .test_support(),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_search(
+        &self,
+        design: &ResolvedDesign,
+        secondary: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.role_surface(
+            "design-lab-specimen-search",
+            Role::Input,
+            design,
+            Some(240.0),
+            34.0,
+            cx,
+        )
+        .aria_label("Search specimen")
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .px_2()
+                .gap_1()
+                .child(Icon::new(IconName::Search).small().text_color(secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.search_input).small().appearance(false)),
+                ),
+        )
+        .test_support()
+        .into_any_element()
+    }
+
+    fn render_terminal(&self, design: &ResolvedDesign, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        self.role_surface(
+            "design-lab-specimen-terminal",
+            Role::TerminalHost,
+            design,
+            None,
+            76.0,
+            cx,
+        )
+        .w_full()
+        .aria_label("Terminal specimen")
+        .child(
+            v_flex()
+                .absolute()
+                .inset_0()
+                .p_2()
+                .font_family(mono)
+                .text_xs()
+                .child("$ cargo test --locked")
+                .child("running 42 tests")
+                .child("test result: ok. 42 passed; 0 failed"),
+        )
+        .test_support()
+        .into_any_element()
+    }
+
+    fn render_type(&self, design: &ResolvedDesign, cx: &mut Context<Self>) -> AnyElement {
+        let palette = design
+            .palette_for(Role::Content)
+            .scheme(self.scheme())
+            .clone();
+        self.role_surface(
+            "design-lab-specimen-type",
+            Role::Content,
+            design,
+            None,
+            72.0,
+            cx,
+        )
+        .w_full()
+        .aria_label("Type specimen")
+        .child(
+            v_flex()
+                .absolute()
+                .inset_0()
+                .p_3()
+                .gap_1()
+                .child(div().text_base().font_semibold().child("Plan the release"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(design_paint::role_color(&palette, ColorRole::TextSecondary))
+                        .child("Secondary text stays readable on this surface."),
+                ),
+        )
+        .test_support()
+        .into_any_element()
+    }
+
+    fn render_motion(
+        &self,
+        palette: &ResolvedScheme,
+        chrome: Chrome,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = design_paint::role_color(palette, ColorRole::ActionAccent);
+        let focused = self.puck_focus.is_focused(window);
+        let end = f64::from(TRACK - PUCK);
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .id("design-lab-motion-track")
+                    .relative()
+                    .w(px(TRACK))
+                    .h(px(PUCK + 8.0))
+                    .rounded_full()
+                    .bg(design_paint::role_color(palette, ColorRole::Separator))
+                    .child(
+                        div()
+                            .id("design-lab-motion-puck")
+                            .absolute()
+                            .top(px(4.0))
+                            .left(px(self.puck.x as f32))
+                            .size(px(PUCK))
+                            .rounded_full()
+                            .bg(accent)
+                            .border_2()
+                            .border_color(if focused { chrome.ring } else { accent })
+                            .cursor_pointer()
+                            .track_focus(&self.puck_focus)
+                            .key_context(HANDLE_CONTEXT)
+                            .role(AxRole::Slider)
+                            .aria_label("Motion specimen")
+                            .aria_value(format!("{} px", format_number(self.puck.x.round())))
+                            .aria_numeric_value(self.puck.x)
+                            .aria_min_numeric_value(0.0)
+                            .aria_max_numeric_value(end)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.begin_puck_drag(event, window, cx);
+                                }),
+                            )
+                            .on_action(cx.listener(move |this, _: &StepUp, window, cx| {
+                                this.settle_puck(None, end);
+                                window.refresh();
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|this, _: &StepDown, window, cx| {
+                                this.settle_puck(None, 0.0);
+                                window.refresh();
+                                cx.notify();
+                            }))
+                            .test_support(),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(design_paint::role_color(palette, ColorRole::TextSecondary))
+                    .child(if self.conditions.reduced_motion {
+                        "Drag or use the arrow keys. Reduced motion: moves without animating."
+                    } else {
+                        "Drag, throw or reverse. Arrow keys move it."
+                    }),
+            )
+            .into_any_element()
+    }
+
+    // ---- Mode panels ----
+
+    fn stepper(
+        &self,
+        node: &str,
+        param: &'static str,
+        label: &'static str,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let recipe = self.editor.recipe();
+        let range = param_range(recipe, node, param)?;
+        let value = number_param(recipe, node, param)?;
+        let step = step_for(range.unit, range.min, range.max);
+        let key = format!("{node}-{param}");
+        let down_node = node.to_string();
+        let up_node = node.to_string();
+        Some(
+            h_flex()
+                .gap_2()
+                .min_w_0()
+                .child(div().w(px(96.0)).text_sm().child(label))
+                .child(
+                    Button::new(SharedString::from(format!("design-lab-step-{key}-down")))
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::Minus)
+                        .tooltip(format!("Decrease {}", label.to_lowercase()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.set_param_number(&down_node, param, value - step, window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("design-lab-value-{key}")))
+                        .min_w(px(64.0))
+                        .text_sm()
+                        .text_center()
+                        .role(AxRole::Label)
+                        .aria_label(label)
+                        .aria_value(format_with_unit(value, range.unit))
+                        .child(format_with_unit(value, range.unit))
+                        .test_support(),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("design-lab-step-{key}-up")))
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .tooltip(format!("Increase {}", label.to_lowercase()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.set_param_number(&up_node, param, value + step, window, cx);
+                        })),
+                )
+                .child(div().text_xs().text_color(chrome.muted).child(format!(
+                    "{} to {}",
+                    format_with_unit(range.min.max(-9999.0), range.unit),
+                    format_with_unit(range.max.min(9999.0), range.unit)
+                )))
+                .into_any_element(),
+        )
+    }
+
+    fn section(title: &str, chrome: Chrome) -> gpui_kit::Div {
+        v_flex()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(chrome.border)
+            .child(div().text_sm().font_semibold().child(title.to_string()))
+    }
+
+    fn shared_note(
+        &self,
+        slot: Slot,
+        design: &ResolvedDesign,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let recipe = self.editor.recipe();
+        let (node, _) = recipe.binding(self.selected_role, slot)?;
+        let others: Vec<Role> = Role::ALL
+            .into_iter()
+            .filter(|r| *r != self.selected_role)
+            .filter(|r| recipe.binding(*r, slot).is_some_and(|(n, _)| n == node))
+            .filter(|r| design.roles.contains_key(r))
+            .collect();
+        if others.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(div().text_xs().text_color(chrome.muted).child(format!(
+                            "{node} is shared with {}.",
+                            others.iter().map(|r| role_label(*r)).collect::<Vec<_>>().join(", ")
+                        )))
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "design-lab-detach-{}",
+                        slot_label(slot).to_lowercase()
+                    )))
+                    .xsmall()
+                    .outline()
+                    .label("Make separate")
+                    .tooltip(format!(
+                        "Give {} its own {}",
+                        role_label(self.selected_role),
+                        slot_label(slot).to_lowercase()
+                    ))
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.detach(slot, window, cx);
+                        },
+                    )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_make(
+        &self,
+        design: &ResolvedDesign,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let recipe = self.editor.recipe();
+        let role = self.selected_role;
+        let palette_node = recipe.palette.clone();
+        let icon_mode = text_param(recipe, &palette_node, "icon_mode")
+            .unwrap_or("harmonized")
+            .to_string();
+        let mut panel = v_flex().id("design-lab-make").gap_3().min_w_0();
+
+        // Colors.
+        let mut modes = h_flex().gap_1();
+        for mode in ["unified", "harmonized", "independent"] {
+            let node = palette_node.clone();
+            modes = modes.child(
+                Button::new(SharedString::from(format!("design-lab-icon-mode-{mode}")))
+                    .xsmall()
+                    .ghost()
+                    .label(capitalize(mode))
+                    .selected(icon_mode == mode)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.edit(
+                            Edit::SetParam {
+                                node: node.clone(),
+                                param: "icon_mode".into(),
+                                value: ParamValue::text(mode),
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        panel = panel.child(
+            Self::section("Colors", chrome)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(96.0)).text_sm().child("Canvas"))
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .child(Input::new(&self.canvas_input).small()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(96.0)).text_sm().child("Accent"))
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .child(Input::new(&self.accent_input).small()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(chrome.muted)
+                                .child("Press Return to apply"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(96.0)).text_sm().child("Icons"))
+                        .child(modes),
+                ),
+        );
+
+        // Shape.
+        if let Some((node, _)) = recipe.binding(role, Slot::Shape) {
+            let op = recipe
+                .graph
+                .get(&node)
+                .map(|n| n.op.clone())
+                .unwrap_or_default();
+            let families: [(&str, &'static str); 5] = [
+                ("Rounded", "shape.rounded_rect"),
+                ("Continuous", "shape.continuous_rect"),
+                ("Superellipse", "shape.truncated_superellipse"),
+                ("Capsule", "shape.capsule"),
+                ("Sharp", "shape.rect"),
+            ];
+            let mut row = h_flex().gap_1().flex_wrap();
+            for (label, family) in families {
+                let node = node.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!(
+                        "design-lab-shape-{}",
+                        label.to_lowercase()
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .selected(op == family)
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.replace_operator(
+                                &node,
+                                family,
+                                &[("radius", ParamValue::px(12.0))],
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+            let mut section = Self::section(&format!("Shape · {}", role_label(role)), chrome)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child(format!("{node} ({op})")),
+                )
+                .child(row);
+            for (param, label) in [
+                ("radius", "Corner"),
+                ("smoothing", "Smoothing"),
+                ("exponent", "Exponent"),
+                ("amount", "Inset"),
+            ] {
+                if let Some(stepper) = self.stepper(&node, param, label, chrome, cx) {
+                    section = section.child(stepper);
+                }
+            }
+            if let Some(note) = self.shared_note(Slot::Shape, design, chrome, cx) {
+                section = section.child(note);
+            }
+            panel = panel.child(section);
+        }
+
+        // Material.
+        if let Some((node, _)) = recipe.binding(role, Slot::Material) {
+            let op = recipe
+                .graph
+                .get(&node)
+                .map(|n| n.op.clone())
+                .unwrap_or_default();
+            let color = ["role", "tint", "from"]
+                .iter()
+                .find_map(|p| text_param(recipe, &node, p))
+                .unwrap_or("elevated")
+                .to_string();
+            let families: [(&str, &'static str); 5] = [
+                ("Pigment", "material.pigment"),
+                ("Paper", "material.paper"),
+                ("Gradient", "material.gradient"),
+                ("Frost", "material.frost"),
+                ("Glass", "material.glass"),
+            ];
+            let mut row = h_flex().gap_1().flex_wrap();
+            for (label, family) in families {
+                let node = node.clone();
+                let color = color.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!(
+                        "design-lab-material-{}",
+                        label.to_lowercase()
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .selected(op == family)
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            let c = ParamValue::text(&color);
+                            this.replace_operator(
+                                &node,
+                                family,
+                                &[
+                                    ("role", c.clone()),
+                                    ("tint", c.clone()),
+                                    ("from", c),
+                                    ("to", ParamValue::text("panel")),
+                                ],
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+            let effective = design
+                .roles
+                .get(&role)
+                .map(|r| (&r.material_origin, r.material != r.effective_material));
+            let mut section = Self::section(&format!("Material · {}", role_label(role)), chrome)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child(format!("{node} ({op})")),
+                )
+                .child(row);
+            if let Some((SlotOrigin::Fallback { reason, .. }, _)) = effective {
+                section = section.child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child(format!("Drawn as a fallback: {reason}")),
+                );
+            }
+            for (param, label) in [
+                ("opacity", "Opacity"),
+                ("tint_opacity", "Tint"),
+                ("blur", "Blur"),
+                ("refraction", "Refraction"),
+                ("edge_light", "Edge light"),
+                ("grain", "Grain"),
+            ] {
+                if let Some(stepper) = self.stepper(&node, param, label, chrome, cx) {
+                    section = section.child(stepper);
+                }
+            }
+            if let Some(note) = self.shared_note(Slot::Material, design, chrome, cx) {
+                section = section.child(note);
+            }
+            panel = panel.child(section);
+        }
+
+        // Elevation.
+        if let Some((node, _)) = recipe.binding(role, Slot::Elevation) {
+            let level = text_param(recipe, &node, "level")
+                .unwrap_or("raised")
+                .to_string();
+            let mut row = h_flex().gap_1().flex_wrap();
+            for choice in ["ground", "recessed", "raised", "floating", "overlay"] {
+                let node = node.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!("design-lab-elevation-{choice}")))
+                        .xsmall()
+                        .ghost()
+                        .label(capitalize(choice))
+                        .selected(level == choice)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.edit(
+                                Edit::SetParam {
+                                    node: node.clone(),
+                                    param: "level".into(),
+                                    value: ParamValue::text(choice),
+                                },
+                                None,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            let mut section =
+                Self::section(&format!("Elevation · {}", role_label(role)), chrome).child(row);
+            if let Some(resolved) = design.roles.get(&role) {
+                section = section.child(
+                    div()
+                        .id("design-lab-elevation-profile")
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child(elevation_text(&resolved.elevation))
+                        .test_support(),
+                );
+            }
+            if let Some(note) = self.shared_note(Slot::Elevation, design, chrome, cx) {
+                section = section.child(note);
+            }
+            panel = panel.child(section);
+        }
+
+        // Light.
+        if let Some(light) = recipe.lighting.clone() {
+            let mut section = Self::section("Light", chrome);
+            for (param, label) in [
+                ("angle", "Angle"),
+                ("intensity", "Strength"),
+                ("softness", "Softness"),
+            ] {
+                if let Some(stepper) = self.stepper(&light, param, label, chrome, cx) {
+                    section = section.child(stepper);
+                }
+            }
+            panel = panel.child(section);
+        }
+
+        // Motion.
+        let motion_node = recipe
+            .binding(role, Slot::Motion)
+            .or_else(|| recipe.binding(Role::WorkspaceGround, Slot::Motion))
+            .map(|(n, _)| n);
+        if let Some(node) = motion_node {
+            let mut section = Self::section("Motion", chrome);
+            for (param, label) in [
+                ("stiffness", "Stiffness"),
+                ("damping", "Damping"),
+                ("mass", "Mass"),
+            ] {
+                if let Some(stepper) = self.stepper(&node, param, label, chrome, cx) {
+                    section = section.child(stepper);
+                }
+            }
+            panel = panel.child(section);
+        }
+
+        // Contrast.
+        let scheme = design.palette.scheme(self.scheme());
+        let mut report = v_flex().id("design-lab-contrast").gap_1();
+        for (fg, bg, ratio, target) in dl::palette::contrast_report(scheme) {
+            let pass = ratio + 1e-9 >= target;
+            report = report.child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "{} on {}",
+                        color_label(fg),
+                        color_label(bg).to_lowercase()
+                    )))
+                    .child(div().child(format!("{ratio:.2}:1 (needs {target}:1)")))
+                    .child(if pass {
+                        Tag::success().xsmall().child("Meets")
+                    } else {
+                        Tag::danger().xsmall().child("Below")
+                    }),
+            );
+        }
+        panel = panel.child(Self::section("Contrast", chrome).child(report));
+        panel.into_any_element()
+    }
+
+    fn render_graph(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let recipe = self.editor.recipe();
+        let mut panel = v_flex().id("design-lab-graph").gap_3().min_w_0();
+
+        if let Some((node, param)) = self.selected_param.clone() {
+            let hint = param_range(recipe, &node, &param)
+                .map(|r| {
+                    format!(
+                        "{} to {}",
+                        format_with_unit(r.min.max(-9999.0), r.unit),
+                        format_with_unit(r.max.min(9999.0), r.unit)
+                    )
+                })
+                .or_else(|| {
+                    recipe
+                        .graph
+                        .get(&node)
+                        .and_then(|n| operator(&n.op, n.version))
+                        .and_then(|op| op.params.iter().find(|p| p.name == param))
+                        .map(|p| kind_hint(p.kind))
+                })
+                .unwrap_or_default();
+            panel = panel.child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(format!("{node} · {param}")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("design-lab-graph-decrement")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Minus)
+                                    .tooltip("Decrease")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.step_selected_param(-1.0, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(160.0))
+                                    .child(Input::new(&self.value_input).small()),
+                            )
+                            .child(
+                                Button::new("design-lab-graph-increment")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Increase")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.step_selected_param(1.0, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("design-lab-graph-apply")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Apply")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.apply_value_input(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("design-lab-graph-reset")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Use default")
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            if let Some((node, param)) = this.selected_param.clone()
+                                            {
+                                                this.edit(
+                                                    Edit::ClearParam { node, param },
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(chrome.muted).child(hint)),
+            );
+        } else {
+            panel = panel.child(
+                div()
+                    .text_sm()
+                    .text_color(chrome.muted)
+                    .child("Choose a parameter to edit it."),
+            );
+        }
+
+        // Nodes.
+        let mut nodes = v_flex().gap_2();
+        for (id, node) in &recipe.graph {
+            let mut params = v_flex().gap_0p5();
+            if let Some(def) = operator(&node.op, node.version) {
+                for param in def.params {
+                    let set = node.params.get(param.name);
+                    let shown = match set {
+                        Some(value) => format_value(value),
+                        None => param
+                            .default
+                            .filter(|d| d.is_finite())
+                            .map(|d| format!("{} (default)", format_number(d)))
+                            .unwrap_or_else(|| "unset".to_string()),
+                    };
+                    let selected = self
+                        .selected_param
+                        .as_ref()
+                        .is_some_and(|(n, p)| n == id && p == param.name);
+                    let node_id = id.clone();
+                    let name = param.name.to_string();
+                    params = params.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "design-lab-graph-param-{id}-{}",
+                                param.name
+                            )))
+                            .gap_2()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(selected, |el| el.bg(chrome.secondary))
+                            .role(AxRole::Button)
+                            .aria_label(format!("{id} {}", param.name))
+                            .aria_value(shown.clone())
+                            .aria_selected(selected)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.select_param(node_id.clone(), name.clone(), window, cx);
+                            }))
+                            .child(div().w(px(96.0)).child(param.name))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(chrome.muted)
+                                    .child(shown),
+                            )
+                            .test_support(),
+                    );
+                }
+            }
+            nodes = nodes.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().font_medium().child(id.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(chrome.muted)
+                                    .child(node.op.clone()),
+                            )
+                            .when_some(node.pattern.clone(), |el, p| {
+                                el.child(Tag::secondary().xsmall().child(format!("from {p}")))
+                            }),
+                    )
+                    .child(params),
+            );
+        }
+        panel = panel.child(Self::section("Nodes", chrome).child(nodes));
+
+        // Bindings for the selected role.
+        let role = self.selected_role;
+        let mut bindings = v_flex().gap_2();
+        for slot in [Slot::Shape, Slot::Material, Slot::Elevation, Slot::Motion] {
+            let bound = recipe
+                .roles
+                .get(&role)
+                .and_then(|b| b.slots.get(&slot))
+                .cloned();
+            let mut row = h_flex()
+                .gap_1()
+                .flex_wrap()
+                .child(div().w(px(72.0)).text_xs().child(slot_label(slot)));
+            let compatible: Vec<String> = recipe
+                .graph
+                .iter()
+                .filter(|(_, n)| {
+                    operator(&n.op, n.version).is_some_and(|op| op.output == slot.port())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "design-lab-bind-{}-{}-inherit",
+                    role.as_str(),
+                    slot_label(slot).to_lowercase()
+                )))
+                .xsmall()
+                .ghost()
+                .label("Inherit")
+                .selected(bound.is_none())
+                .on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.edit(
+                            Edit::Bind {
+                                role,
+                                slot,
+                                node: None,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    },
+                )),
+            );
+            for id in compatible {
+                let selected = bound.as_deref() == Some(id.as_str());
+                let target = id.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!(
+                        "design-lab-bind-{}-{}-{id}",
+                        role.as_str(),
+                        slot_label(slot).to_lowercase()
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .label(id.clone())
+                    .selected(selected)
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.edit(
+                                Edit::Bind {
+                                    role,
+                                    slot,
+                                    node: Some(target.clone()),
+                                },
+                                None,
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+            bindings = bindings.child(row);
+        }
+        panel = panel.child(
+            Self::section(&format!("Bindings · {}", role_label(role)), chrome).child(bindings),
+        );
+        panel.into_any_element()
+    }
+
+    fn render_understand(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = v_flex().id("design-lab-understand").gap_3().min_w_0();
+        let scale = self.infer_scale;
+        panel = panel.child(
+            Self::section(&format!("Infer {} from a screenshot", role_label(self.selected_role).to_lowercase()), chrome)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child("Choose a PNG of one surface on its ground. Inference proposes candidates; nothing changes until you use one."),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("design-lab-infer")
+                                .small()
+                                .outline()
+                                .icon(IconName::Image)
+                                .label("Infer from image…")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.prompt_infer(window, cx))),
+                        )
+                        .child(div().w(px(8.0)))
+                        .child(
+                            Button::new("design-lab-infer-scale-1")
+                                .xsmall()
+                                .ghost()
+                                .label("1x")
+                                .selected(scale == 1.0)
+                                .tooltip("The image is at 1 pixel per point")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.infer_scale = 1.0;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("design-lab-infer-scale-2")
+                                .xsmall()
+                                .ghost()
+                                .label("2x")
+                                .selected(scale == 2.0)
+                                .tooltip("The image is a Retina capture")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.infer_scale = 2.0;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+        match &self.inference {
+            Some(Ok(inference)) => {
+                let mut list = v_flex().gap_2();
+                for (i, candidate) in inference.candidates.iter().enumerate() {
+                    let recipe = candidate.recipe.clone();
+                    let mut estimates = v_flex().gap_0p5();
+                    for estimate in &candidate.estimates {
+                        estimates = estimates.child(
+                            h_flex()
+                                .gap_2()
+                                .text_xs()
+                                .child(div().w(px(110.0)).child(estimate.name.clone()))
+                                .child(div().flex_1().min_w_0().child(estimate.value.clone()))
+                                .child(
+                                    Tag::secondary()
+                                        .xsmall()
+                                        .child(origin_label(&estimate.origin)),
+                                )
+                                .when_some(estimate.interval, |el, (lo, hi)| {
+                                    el.child(
+                                        div()
+                                            .text_color(chrome.muted)
+                                            .child(format!("{lo:.1} to {hi:.1}")),
+                                    )
+                                }),
+                        );
+                    }
+                    list = list.child(
+                        v_flex()
+                            .id(SharedString::from(format!("design-lab-candidate-{i}")))
+                            .gap_1()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(chrome.border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_sm()
+                                            .font_medium()
+                                            .child(candidate.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(chrome.muted)
+                                            .child(format!("residual {:.2}", candidate.residual)),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "design-lab-candidate-use-{i}"
+                                        )))
+                                        .xsmall()
+                                        .outline()
+                                        .label("Use")
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                this.replace_recipe(recipe.clone(), window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(estimates),
+                    );
+                }
+                let mut section = Self::section(
+                    &format!(
+                        "{} candidate(s), {:?}",
+                        inference.candidates.len(),
+                        inference.method
+                    ),
+                    chrome,
+                )
+                .child(list);
+                if !inference.unidentifiable.is_empty() {
+                    section =
+                        section.child(div().text_xs().text_color(chrome.muted).child(format!(
+                            "Not identifiable from this image: {}.",
+                            inference.unidentifiable.join(", ")
+                        )));
+                }
+                if !inference.next_evidence.is_empty() {
+                    section = section.child(div().text_xs().text_color(chrome.muted).child(
+                        format!("To narrow it down: {}.", inference.next_evidence.join("; ")),
+                    ));
+                }
+                panel = panel.child(section);
+            }
+            Some(Err(err)) => {
+                panel = panel.child(
+                    Alert::warning("design-lab-infer-error", err.clone())
+                        .title("Could not infer")
+                        .small(),
+                );
+            }
+            None => {}
+        }
+        panel = panel.child(
+            Self::section("Reuse", chrome).child(
+                h_flex().child(
+                    Button::new("design-lab-save-pattern")
+                        .small()
+                        .outline()
+                        .label(format!(
+                            "Save {} as pattern",
+                            role_label(self.selected_role).to_lowercase()
+                        ))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.save_role_pattern(cx)),
+                        ),
+                ),
+            ),
+        );
+        panel.into_any_element()
+    }
+
+    fn render_library(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let store = &self.controller.read(cx).appearance;
+        let selection = store.design_selection().clone();
+        let revisions: Vec<(String, String)> = store
+            .design_library()
+            .in_order()
+            .map(|r| (r.id.clone(), r.name.clone()))
+            .collect();
+        let saved_patterns: Vec<Pattern> =
+            store.design_library().patterns.values().cloned().collect();
+        let parent = self.editor.parent().map(str::to_string);
+        let mut list = v_flex().gap_0p5();
+        for (id, name) in revisions.into_iter().rev() {
+            let is_active = selection.active.as_deref() == Some(id.as_str());
+            let is_last_good = selection.last_good.as_deref() == Some(id.as_str());
+            let open = parent.as_deref() == Some(id.as_str());
+            let target = id.clone();
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "design-lab-revision-{}",
+                        short_id(&id)
+                    )))
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(open, |el| el.bg(chrome.secondary))
+                    .role(AxRole::ListItem)
+                    .aria_label(format!("Revision {name}"))
+                    .aria_selected(open)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.load_revision(&target, window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(name))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(chrome.muted)
+                                    .child(short_id(&id).to_string()),
+                            ),
+                    )
+                    .when(is_active, |el| {
+                        el.child(Tag::success().xsmall().child("Active"))
+                    })
+                    .when(is_last_good, |el| {
+                        el.child(Tag::secondary().xsmall().child("Last good"))
+                    })
+                    .test_support(),
+            );
+        }
+        let mut patterns = v_flex().gap_0p5();
+        let all_patterns: Vec<Pattern> = dl::pattern::starter_patterns()
+            .into_iter()
+            .chain(saved_patterns)
+            .collect();
+        for pattern in all_patterns {
+            let id = pattern.id.clone();
+            let name = pattern.name.clone();
+            let applies: Vec<String> = pattern.applies_to.iter().map(|r| role_label(*r)).collect();
+            patterns = patterns.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(chrome.muted)
+                                    .truncate()
+                                    .child(applies.join(", ")),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("design-lab-pattern-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Apply")
+                            .tooltip(format!("Apply \"{name}\" to the candidate"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.apply_pattern(pattern.clone(), window, cx);
+                            })),
+                    ),
+            );
+        }
+        v_flex()
+            .id("design-lab-library")
+            .test_support()
+            .w(px(232.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_3()
+            .p_3()
+            .border_r_1()
+            .border_color(chrome.border)
+            .child(div().text_sm().font_semibold().child("Revisions"))
+            .child(
+                if list_is_empty(&selection, parent.as_deref())
+                    && store.design_library().history.is_empty()
+                {
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child("No saved revisions yet.")
+                        .into_any_element()
+                } else {
+                    list.into_any_element()
+                },
+            )
+            .child(div().text_sm().font_semibold().child("Starters"))
+            .child(
+                h_flex().child(
+                    Button::new("design-lab-starter-calm")
+                        .small()
+                        .ghost()
+                        .label("Calm")
+                        .tooltip("Start from the Calm recipe")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.load_starter(window, cx)
+                        })),
+                ),
+            )
+            .child(div().text_sm().font_semibold().child("Patterns"))
+            .child(patterns)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("design-lab-import")
+                            .small()
+                            .outline()
+                            .icon(IconName::Download)
+                            .label("Import…")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.prompt_import(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("design-lab-export")
+                            .small()
+                            .outline()
+                            .icon(IconName::Upload)
+                            .label("Export…")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.prompt_export(cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_inspector(
+        &self,
+        design: &ResolvedDesign,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let role = self.selected_role;
+        let recipe = self.editor.recipe();
+        let mut roles = h_flex().flex_wrap().gap_1();
+        for r in Role::ALL {
+            roles = roles.child(
+                Button::new(SharedString::from(format!(
+                    "design-lab-role-{}",
+                    r.as_str()
+                )))
+                .xsmall()
+                .ghost()
+                .label(role_label(r))
+                .selected(r == role)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_role(r, cx))),
+            );
+        }
+        let mut body = v_flex().gap_3();
+        match recipe.inspect(design, role) {
+            Ok(inspection) => {
+                let revision = self
+                    .saved_revision(cx)
+                    .map(|id| format!("revision {}", short_id(&id)))
+                    .unwrap_or_else(|| "unsaved candidate".to_string());
+                body = body.child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(div().text_base().font_semibold().child(role_label(role)))
+                        .child(div().text_xs().text_color(chrome.muted).child(format!(
+                            "{} · {revision} · program {}",
+                            inspection.recipe,
+                            short_id(&inspection.program_id)
+                        ))),
+                );
+                let resolved = &inspection.resolved;
+                let mut slots = v_flex().gap_0p5();
+                for (slot, origin) in [
+                    (Slot::Shape, &resolved.shape_origin),
+                    (Slot::Material, &resolved.material_origin),
+                    (Slot::Elevation, &resolved.elevation_origin),
+                    (Slot::Motion, &resolved.motion_origin),
+                ] {
+                    slots = slots.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "design-lab-inspector-slot-{}",
+                                slot_label(slot).to_lowercase()
+                            )))
+                            .gap_2()
+                            .text_xs()
+                            .aria_label(slot_label(slot))
+                            .aria_value(slot_origin_text(origin))
+                            .child(div().w(px(72.0)).child(slot_label(slot)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(chrome.muted)
+                                    .child(slot_origin_text(origin)),
+                            )
+                            .test_support(),
+                    );
+                }
+                body = body.child(Self::section("Where it comes from", chrome).child(slots));
+
+                let mut params = v_flex().gap_0p5();
+                for p in &inspection.parameters {
+                    let node = p.node.clone();
+                    let param = p.param.clone();
+                    let shown = format_value(&p.value);
+                    params = params.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "design-lab-inspector-param-{}-{}",
+                                p.node, p.param
+                            )))
+                            .gap_2()
+                            .px_1()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .cursor_pointer()
+                            .role(AxRole::Button)
+                            .aria_label(format!("{} {}", p.node, p.param))
+                            .aria_value(shown.clone())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.select_param(node.clone(), param.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .truncate()
+                                    .child(format!("{}.{}", p.node, p.param)),
+                            )
+                            .child(div().flex_1().min_w_0().child(shown))
+                            .when_some(p.pattern.clone(), |el, pattern| {
+                                el.child(Tag::secondary().xsmall().child(pattern))
+                            })
+                            .test_support(),
+                    );
+                }
+                body = body.child(Self::section("Parameters", chrome).child(params));
+
+                if !inspection.shared_with.is_empty() {
+                    let mut shared = h_flex().flex_wrap().gap_1();
+                    for r in &inspection.shared_with {
+                        shared = shared.child(Tag::secondary().xsmall().child(role_label(*r)));
+                    }
+                    body = body.child(
+                        Self::section("Editing these also changes", chrome).child(
+                            div()
+                                .id("design-lab-inspector-shared")
+                                .test_support()
+                                .child(shared),
+                        ),
+                    );
+                }
+
+                let pinned: Vec<ColorRole> = recipe
+                    .pins
+                    .iter()
+                    .filter(|p| p.scope == Scope::Global)
+                    .map(|p| p.role)
+                    .collect();
+                let mut colors = v_flex().gap_0p5();
+                for (color_role, hex, origin) in &inspection.colors {
+                    let color_role = *color_role;
+                    let is_pinned = pinned.contains(&color_role);
+                    let pin_hex = hex.clone();
+                    colors = colors.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "design-lab-color-{}",
+                                color_role.as_str()
+                            )))
+                            .gap_2()
+                            .text_xs()
+                            .aria_label(color_label(color_role))
+                            .aria_value(hex.clone())
+                            .child(
+                                div()
+                                    .size(px(14.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(chrome.border)
+                                    .bg(design_paint::color(hex)),
+                            )
+                            .child(div().w(px(96.0)).truncate().child(color_label(color_role)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(chrome.muted)
+                                    .truncate()
+                                    .child(color_origin_text(origin)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "design-lab-pin-{}",
+                                    color_role.as_str()
+                                )))
+                                .xsmall()
+                                .ghost()
+                                .icon(if is_pinned {
+                                    IconName::PinOff
+                                } else {
+                                    IconName::Pin
+                                })
+                                .tooltip(if is_pinned {
+                                    "Unpin: derive it again"
+                                } else {
+                                    "Pin this color"
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        let pin = (!is_pinned).then(|| Pin::both(&pin_hex));
+                                        this.edit(
+                                            Edit::Pin {
+                                                scope: Scope::Global,
+                                                role: color_role,
+                                                pin,
+                                            },
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .test_support(),
+                    );
+                }
+                body = body.child(Self::section("Colors", chrome).child(colors));
+            }
+            Err(err) => {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child(err.to_string()),
+                );
+            }
+        }
+        v_flex()
+            .id("design-lab-inspector")
+            .w(px(312.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_3()
+            .p_3()
+            .border_l_1()
+            .border_color(chrome.border)
+            .aria_label("Inspector")
+            .child(roles)
+            .child(body)
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_diagnostics(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let store = &self.controller.read(cx).appearance;
+        let selection = store.design_selection().clone();
+        let recovery = store.design_recovery().cloned();
+        let candidate_scope = store.design_candidate().map(|c| c.scope);
+        let last_receipt = selection.receipts.last().cloned();
+        let last_good = selection
+            .last_good
+            .clone()
+            .filter(|id| selection.active.as_deref() != Some(id.as_str()));
+        let palette_notes: Vec<String> = self
+            .resolved
+            .as_ref()
+            .map(|d| {
+                d.palette
+                    .diagnostics
+                    .iter()
+                    .map(palette_diagnostic_text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut strip = v_flex()
+            .id("design-lab-diagnostics")
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(chrome.border)
+            .text_xs()
+            .text_color(chrome.muted);
+        strip = strip.child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .child(format!(
+                    "Program {}",
+                    self.program_id.as_deref().map(short_id).unwrap_or("none")
+                ))
+                .child(format!(
+                    "Based on {}",
+                    self.base_seen
+                        .as_deref()
+                        .map(|id| format!("revision {}", short_id(id)))
+                        .unwrap_or_else(|| "the built-in theme".into())
+                ))
+                .child(match candidate_scope {
+                    Some(PreviewScope::Workbench) => "Previewing on the whole workbench",
+                    Some(PreviewScope::Specimen) => "Previewing on specimens",
+                    None => "Nothing staged",
+                })
+                .when_some(last_receipt, |el, r| {
+                    el.child(format!(
+                        "Last change: receipt {} by {}",
+                        r.sequence,
+                        authority_text(&r.authority)
+                    ))
+                }),
+        );
+        for note in palette_notes {
+            strip = strip.child(div().child(note));
+        }
+        if let Err(refusal) = &self.resolved {
+            strip = strip.child(
+                div()
+                    .text_color(chrome.foreground)
+                    .child(format!("The candidate does not resolve: {refusal}")),
+            );
+        }
+        if let Some(recovery) = recovery {
+            strip = strip.child(
+                Alert::warning(
+                    "design-lab-recovery",
+                    format!(
+                        "{} could not be shown: {}",
+                        short_id(&recovery.failed),
+                        recovery.reason
+                    ),
+                )
+                .title("Design recovery")
+                .small(),
+            );
+        }
+        let has_active = selection.active.is_some();
+        strip = strip.when(has_active || last_good.is_some(), |el| {
+            el.child(
+                h_flex()
+                    .gap_1()
+                    .when(has_active, |el| {
+                        el.child(
+                            Button::new("design-lab-restore-builtin")
+                                .xsmall()
+                                .outline()
+                                .label("Use built-in theme")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.restore(None, "design-lab.restore-builtin", window, cx);
+                                })),
+                        )
+                    })
+                    .when_some(last_good, |el, id| {
+                        el.child(
+                            Button::new("design-lab-restore-last-good")
+                                .xsmall()
+                                .outline()
+                                .label("Restore last good")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.restore(
+                                        Some(id.clone()),
+                                        "design-lab.restore-last-good",
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+        });
+        strip.into_any_element()
+    }
+}
+
+impl EventEmitter<DismissEvent> for DesignLabView {}
+
+impl Focusable for DesignLabView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DesignLabView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_puck(window);
+        let chrome = Self::chrome(cx);
+        let compact = window.viewport_size().width < px(1180.0);
+        let show_library = !compact || self.library_open;
+        let header = self.render_header(chrome, cx);
+        let notice = self.render_notice(cx);
+        let conditions = self.render_conditions(chrome, cx);
+        let modes = self.render_modes(cx);
+        let library = show_library.then(|| self.render_library(chrome, cx));
+        let diagnostics = self.render_diagnostics(chrome, cx);
+        let (stage, panel, inspector) = match &self.resolved {
+            Ok(design) => {
+                let design = design.clone();
+                let stage = self.render_stage(&design, chrome, window, cx);
+                let panel = match self.mode {
+                    LabMode::Make => self.render_make(&design, chrome, cx),
+                    LabMode::Graph => self.render_graph(chrome, cx),
+                    LabMode::Understand => self.render_understand(chrome, cx),
+                };
+                let inspector = self
+                    .inspector_open
+                    .then(|| self.render_inspector(&design, chrome, cx));
+                (stage, panel, inspector)
+            }
+            Err(refusal) => (
+                Alert::warning("design-lab-unresolved", refusal.to_string())
+                    .title("The candidate does not resolve")
+                    .into_any_element(),
+                self.render_graph(chrome, cx),
+                None,
+            ),
+        };
+        v_flex()
+            .id("design-lab")
+            .key_context(LAB_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(chrome.background)
+            .text_color(chrome.foreground)
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
+            .on_action(cx.listener(|this, _: &Close, window, cx| {
+                this.controller
+                    .update(cx, |ctrl, cx| ctrl.leave_focused_surface(Some(window), cx));
+                // The workbench hands focus back to what is now shown: the Lab is no longer
+                // in the frame, so an action dispatched from it would find no route.
+                cx.emit(DismissEvent);
+            }))
+            .on_mouse_move(cx.listener(Self::on_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drags(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drags(cx)),
+            )
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .children(library)
+                    .child(
+                        v_flex()
+                            .id("design-lab-center")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_3()
+                            .p_4()
+                            .child(h_flex().flex_wrap().gap_3().child(modes).child(conditions))
+                            .children(notice)
+                            .child(stage)
+                            .child(panel),
+                    )
+                    .children(inspector),
+            )
+            .child(diagnostics)
+            .test_support()
+    }
+}
+
+// ---- Helpers ----
+
+fn editor_from_store(
+    controller: &Entity<DesktopController>,
+    cx: &App,
+) -> (DesignEditor, Option<String>) {
+    let store = &controller.read(cx).appearance;
+    let base = store.design_selection().active.clone();
+    let mut editor = match store.committed_design() {
+        Some(design) => DesignEditor::new(
+            design.name.clone(),
+            design.recipe.clone(),
+            design.revision.clone(),
+        ),
+        None => DesignEditor::new("Calm", Recipe::calm(), None),
+    };
+    // A candidate left from an earlier visit is unsaved work: reopen it one undo step
+    // away from the committed design.
+    if let Some(candidate) = store.design_candidate() {
+        if candidate.design.recipe != *editor.recipe() {
+            let _ = editor.replace(candidate.design.recipe.clone());
+        }
+        editor.set_name(candidate.design.name.clone());
+    }
+    (editor, base)
+}
+
+fn handle_dot(chrome: Chrome, focused: bool) -> impl IntoElement {
+    div()
+        .size(px(HANDLE_VISUAL))
+        .rounded_full()
+        .bg(chrome.background)
+        .border_2()
+        .border_color(if focused { chrome.ring } else { chrome.primary })
+}
+
+fn icon_swatch(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: IconName,
+    hex: &str,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .role(AxRole::Image)
+        .aria_label(label)
+        .aria_value(hex.to_string())
+        .child(Icon::new(icon).small().text_color(design_paint::color(hex)))
+        .test_support()
+}
+
+fn list_is_empty(
+    selection: &platinum_core::design::DesignSelection,
+    _parent: Option<&str>,
+) -> bool {
+    selection.active.is_none() && selection.last_good.is_none()
+}
+
+/// The first 12 characters of a content id, for display.
+fn short_id(id: &str) -> &str {
+    let id = id.strip_prefix("sha256:").unwrap_or(id);
+    &id[..id.len().min(12)]
+}
+
+fn stale_text(current: Option<&str>) -> String {
+    match current {
+        Some(id) => format!(
+            "Revision {} became active after you started. Activating would replace it.",
+            short_id(id)
+        ),
+        None => "The built-in theme became active after you started. Activating would replace it."
+            .to_string(),
+    }
+}
+
+fn wrap_degrees(value: f64) -> f64 {
+    let wrapped = (value + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 { 180.0 } else { wrapped }
+}
+
+fn step_for(unit: Unit, min: f64, max: f64) -> f64 {
+    match unit {
+        Unit::Px => 1.0,
+        Unit::Degrees => 5.0,
+        Unit::Ratio => 0.05,
+        Unit::Seconds => 0.05,
+        Unit::None => {
+            let span = max - min;
+            if span <= 2.0 {
+                0.05
+            } else if span <= 100.0 {
+                1.0
+            } else {
+                10.0
+            }
+        }
+    }
+}
+
+fn format_number(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        format!("{}", value.round() as i64)
+    } else {
+        let text = format!("{value:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn format_with_unit(value: f64, unit: Unit) -> String {
+    match unit {
+        Unit::Px => format!("{} px", format_number(value)),
+        Unit::Degrees => format!("{}°", format_number(value)),
+        Unit::Seconds => format!("{} s", format_number(value)),
+        Unit::Ratio | Unit::None => format_number(value),
+    }
+}
+
+fn format_value(value: &ParamValue) -> String {
+    match value {
+        ParamValue::Number { value, unit } => format_with_unit(*value, unit.unwrap_or(Unit::None)),
+        ParamValue::Text { value } => value.clone(),
+        ParamValue::Expr { .. } => "expression".to_string(),
+        ParamValue::Ref { node } => format!("→ {node}"),
+    }
+}
+
+/// A parameter's value as the graph editor's text field shows it.
+fn editable_value(value: &ParamValue) -> String {
+    match value {
+        ParamValue::Number { value, .. } => format_number(*value),
+        ParamValue::Text { value } => value.clone(),
+        ParamValue::Expr { .. } => String::new(),
+        ParamValue::Ref { node } => node.clone(),
+    }
+}
+
+fn kind_hint(kind: ParamKind) -> String {
+    match kind {
+        ParamKind::Number { .. } => "A number".to_string(),
+        ParamKind::Choice(options) => format!("One of: {}", options.join(", ")),
+        ParamKind::Color => "A color, such as #7b3a2c".to_string(),
+        ParamKind::ColorRole => "A color role, such as elevated or panel".to_string(),
+        ParamKind::Ref(_) => "Another node's id".to_string(),
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        "design".to_string()
+    } else {
+        out
+    }
+}
+
+/// Sentence-case name of a role.
+pub fn role_label(role: Role) -> String {
+    capitalize(&role.as_str().replace('_', " "))
+}
+
+fn color_label(role: ColorRole) -> String {
+    capitalize(&role.as_str().replace('_', " "))
+}
+
+fn slot_label(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Shape => "Shape",
+        Slot::Material => "Material",
+        Slot::Elevation => "Elevation",
+        Slot::Motion => "Motion",
+    }
+}
+
+fn scheme_label(scheme: Scheme) -> &'static str {
+    match scheme {
+        Scheme::Light => "light",
+        Scheme::Dark => "dark",
+    }
+}
+
+fn with_pattern(text: String, pattern: &Option<String>) -> String {
+    match pattern {
+        Some(pattern) => format!("{text}, from pattern {pattern}"),
+        None => text,
+    }
+}
+
+fn slot_origin_text(origin: &SlotOrigin) -> String {
+    match origin {
+        SlotOrigin::Bound { node, pattern } => with_pattern(format!("Bound to {node}"), pattern),
+        SlotOrigin::Inherited {
+            from,
+            node,
+            pattern,
+        } => with_pattern(
+            format!(
+                "Inherited from {} ({node})",
+                role_label(*from).to_lowercase()
+            ),
+            pattern,
+        ),
+        SlotOrigin::Default => "Default".to_string(),
+        SlotOrigin::Fallback { node, reason } => match node {
+            Some(node) => format!("Fallback for {node}: {reason}"),
+            None => format!("Fallback: {reason}"),
+        },
+    }
+}
+
+fn color_origin_text(origin: &ColorOrigin) -> String {
+    match origin {
+        ColorOrigin::Seed { field } => format!("From {field}"),
+        ColorOrigin::Derived { from, rule } => {
+            format!(
+                "Derived from {} ({rule})",
+                color_label(*from).to_lowercase()
+            )
+        }
+        ColorOrigin::Status { hue } => format!("Status hue {hue:.0}°"),
+        ColorOrigin::Pinned { scope } => format!("Pinned ({scope})"),
+        ColorOrigin::ContrastSolved {
+            from,
+            against,
+            target,
+        } => format!(
+            "From {}, adjusted to {target}:1 against {}",
+            color_label(*from).to_lowercase(),
+            color_label(*against).to_lowercase()
+        ),
+    }
+}
+
+fn palette_diagnostic_text(diagnostic: &PaletteDiagnostic) -> String {
+    match diagnostic {
+        PaletteDiagnostic::UnsatisfiablePin {
+            role,
+            scheme,
+            against,
+            ratio,
+            target,
+            suggestion,
+        } => format!(
+            "The pinned {} reaches {ratio:.2}:1 against {} in {} (needs {target}:1). {suggestion}",
+            color_label(*role).to_lowercase(),
+            color_label(*against).to_lowercase(),
+            scheme_label(*scheme)
+        ),
+        PaletteDiagnostic::ContrastUnreachable {
+            role,
+            scheme,
+            ratio,
+            target,
+        } => format!(
+            "{} reaches only {ratio:.2}:1 in {} (needs {target}:1).",
+            color_label(*role),
+            scheme_label(*scheme)
+        ),
+        PaletteDiagnostic::AccentNearStatus {
+            status,
+            hue_distance,
+        } => format!(
+            "The accent is {hue_distance:.0}° from {}; status relies on its glyph and label.",
+            color_label(*status).to_lowercase()
+        ),
+        PaletteDiagnostic::InvalidPin { role, value } => format!(
+            "The pin for {} (\"{value}\") is not a color.",
+            color_label(*role).to_lowercase()
+        ),
+    }
+}
+
+fn composition_text(diagnostic: &CompositionDiagnostic) -> String {
+    match diagnostic {
+        CompositionDiagnostic::Conflict(conflict) => format!(
+            "{} and {} disagree on {} ({} vs {}).",
+            conflict.earlier,
+            conflict.later,
+            conflict.target,
+            conflict.earlier_value,
+            conflict.later_value
+        ),
+        CompositionDiagnostic::OutsideApplicability { pattern, role } => format!(
+            "{pattern} changed {}, which it does not declare.",
+            role_label(*role).to_lowercase()
+        ),
+        CompositionDiagnostic::Replaced {
+            pattern,
+            node,
+            old_op,
+            new_op,
+        } => format!("{pattern} replaced {node} ({old_op} with {new_op})."),
+    }
+}
+
+fn origin_label(origin: &Origin) -> &'static str {
+    match origin {
+        Origin::Observed => "Observed",
+        Origin::Fitted => "Fitted",
+        Origin::Prior => "Prior",
+        Origin::Unidentifiable => "Not identifiable",
+    }
+}
+
+fn elevation_text(elevation: &dl::material::ResolvedElevation) -> String {
+    let shadow = |s: &Option<dl::material::Shadow>| {
+        s.map(|s| {
+            format!(
+                "y {} blur {} opacity {}",
+                format_number(s.offset_y),
+                format_number(s.blur),
+                format_number(s.opacity)
+            )
+        })
+        .unwrap_or_else(|| "none".into())
+    };
+    format!(
+        "Height {} px. Contact: {}. Ambient: {}.",
+        format_number(elevation.height),
+        shadow(&elevation.contact),
+        shadow(&elevation.ambient)
+    )
+}
+
+fn authority_text(authority: &ActivationAuthority) -> String {
+    serde_json::to_value(authority)
+        .ok()
+        .and_then(|v| {
+            v.get("control")
+                .or_else(|| v.get("agent"))
+                .and_then(|c| c.as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| "an unknown authority".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn degrees_wrap_into_one_turn() {
+        assert_eq!(wrap_degrees(190.0), -170.0);
+        assert_eq!(wrap_degrees(-190.0), 170.0);
+        assert_eq!(wrap_degrees(-180.0), 180.0);
+        assert_eq!(wrap_degrees(90.0), 90.0);
+    }
+
+    #[test]
+    fn numbers_format_without_noise() {
+        assert_eq!(format_number(14.0), "14");
+        assert_eq!(format_number(0.6), "0.6");
+        assert_eq!(format_number(1.25), "1.25");
+        assert_eq!(format_with_unit(14.0, Unit::Px), "14 px");
+    }
+
+    #[test]
+    fn slugs_are_stable() {
+        assert_eq!(slug("Calm composer"), "calm-composer");
+        assert_eq!(slug("  "), "design");
+        assert_eq!(short_id("sha256:0123456789abcdef"), "0123456789ab");
+    }
+}

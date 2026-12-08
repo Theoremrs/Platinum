@@ -18,6 +18,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::appearance::{AppearanceMode, DensityTier};
+use platinum_core::design::ActivationAuthority;
 use platinum_core::ids::EnvironmentId;
 use platinum_core::keybindings::format_chord_macos;
 use platinum_core::parity::layer1_parity_inventory;
@@ -183,6 +184,7 @@ impl SettingsView {
         let conn_url_state = self.conn_url_input.clone();
         let this_view = cx.entity();
         let auth_state_label = format!("{:?}", ctrl_read.auth_state);
+        let design_status = DesignStatus::read(ctrl_read);
 
         vec![
             SettingPage::new("General")
@@ -463,6 +465,20 @@ impl SettingsView {
                                 },
                             ),
                         ),
+                    ]),
+                    SettingGroup::new().title("Design").items(vec![
+                        SettingItem::new(
+                            "Design recipe",
+                            SettingField::render({
+                                let c = ctrl_ref.clone();
+                                let status = design_status;
+                                move |_, _, cx| render_design_status(&status, &c, cx)
+                            }),
+                        )
+                        .description(
+                            "Make, inspect and save designs in the Design Lab. Restoring always works, even when a saved design no longer opens.",
+                        )
+                        .layout(Axis::Vertical),
                     ]),
                     SettingGroup::new().title("Typography & Spacing").items(vec![
                         SettingItem::new(
@@ -1381,6 +1397,156 @@ impl SettingsView {
 
 /// Visual mini-UI swatch card painted directly from the preset's canonical `ResolvedPalette`
 /// so preview thumbnails always match the exact tokens applied to the live app (`P4-02`, `P4-AT-12`).
+/// What the Design group in Appearance shows, read once per render.
+#[derive(Clone)]
+struct DesignStatus {
+    /// Name of the design painted now, and its revision when saved.
+    showing: Option<(String, Option<String>)>,
+    active: Option<String>,
+    last_good: Option<(String, String)>,
+    recovery: Option<String>,
+}
+
+impl DesignStatus {
+    fn read(ctrl: &DesktopController) -> Self {
+        let store = &ctrl.appearance;
+        let selection = store.design_selection();
+        let showing = store
+            .committed_design()
+            .map(|d| (d.name.clone(), d.revision.clone()));
+        let last_good = selection.last_good.as_ref().and_then(|id| {
+            store
+                .design_library()
+                .revision(id)
+                .map(|r| (id.clone(), r.name.clone()))
+        });
+        let recovery = store.design_recovery().map(|r| {
+            let showing = match &r.showing {
+                Some(_) => "the last good design",
+                None => "the built-in theme",
+            };
+            format!(
+                "The active design could not open ({}). Showing {showing}.",
+                r.reason
+            )
+        });
+        Self {
+            showing,
+            active: selection.active.clone(),
+            last_good,
+            recovery,
+        }
+    }
+}
+
+fn short_revision(id: &str) -> &str {
+    let id = id.strip_prefix("sha256:").unwrap_or(id);
+    &id[..id.len().min(10)]
+}
+
+/// The Design group: what is active, recovery, and the routes to the Lab and back to the
+/// built-in theme. It uses only the built-in controls, so it stays usable whatever the
+/// active design looks like (`DL-010`).
+fn render_design_status(
+    status: &DesignStatus,
+    controller: &Entity<DesktopController>,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let theme = cx.theme();
+    let summary = match &status.showing {
+        Some((name, Some(rev))) => format!("{name} (revision {})", short_revision(rev)),
+        Some((name, None)) => name.clone(),
+        None => "Built-in theme".to_string(),
+    };
+    let c_open = controller.clone();
+    let c_builtin = controller.clone();
+    let c_last_good = controller.clone();
+    let active_for_builtin = status.active.clone();
+    let active_for_last_good = status.active.clone();
+    let can_restore_builtin = status.active.is_some();
+    let last_good = status
+        .last_good
+        .clone()
+        .filter(|(id, _)| status.active.as_deref() != Some(id.as_str()));
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            div()
+                .id("platinum-design-status")
+                .test_support()
+                .text_sm()
+                .child(summary),
+        )
+        .when_some(status.recovery.clone(), |el, message| {
+            el.child(Alert::warning("platinum-design-recovery", message).title("Design recovery"))
+        })
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("platinum-open-design-lab")
+                        .small()
+                        .outline()
+                        .icon(IconName::Palette)
+                        .label("Design Lab…")
+                        .on_click(move |_, _, cx| {
+                            c_open.update(cx, |ctrl, cx| ctrl.open_design_lab(cx));
+                        }),
+                )
+                .when(can_restore_builtin, |el| {
+                    el.child(
+                        Button::new("platinum-design-restore-builtin")
+                            .small()
+                            .outline()
+                            .label("Use built-in theme")
+                            .on_click(move |_, window, cx| {
+                                let base = active_for_builtin.clone();
+                                c_builtin.update(cx, |ctrl, cx| {
+                                    if let Err(err) = ctrl.restore_design(
+                                        None,
+                                        base.as_deref(),
+                                        ActivationAuthority::user("settings.design.builtin"),
+                                        Some(window),
+                                        cx,
+                                    ) {
+                                        ctrl.last_error = Some(err.to_string());
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                })
+                .when_some(last_good, |el, (id, name)| {
+                    el.child(
+                        Button::new("platinum-design-restore-last-good")
+                            .small()
+                            .outline()
+                            .label(format!("Restore \"{name}\""))
+                            .on_click(move |_, window, cx| {
+                                let base = active_for_last_good.clone();
+                                let target = id.clone();
+                                c_last_good.update(cx, |ctrl, cx| {
+                                    if let Err(err) = ctrl.restore_design(
+                                        Some(&target),
+                                        base.as_deref(),
+                                        ActivationAuthority::user("settings.design.last_good"),
+                                        Some(window),
+                                        cx,
+                                    ) {
+                                        ctrl.last_error = Some(err.to_string());
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                }),
+        )
+        .text_color(theme.foreground)
+        .into_any_element()
+}
+
 fn render_theme_swatch_card(
     preset: &ThemePresetSpec,
     is_selected: bool,

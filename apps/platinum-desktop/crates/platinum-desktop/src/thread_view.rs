@@ -107,7 +107,9 @@ impl Render for ThreadWorkspaceView {
             ActiveSurface::Home => self.render_home(cx).into_any_element(),
             ActiveSurface::Onboarding => self.render_onboarding(cx).into_any_element(),
             ActiveSurface::Thread => self.render_thread(cx).into_any_element(),
-            ActiveSurface::Devices | ActiveSurface::Settings => div().into_any_element(),
+            ActiveSurface::Devices | ActiveSurface::Settings | ActiveSurface::DesignLab => {
+                div().into_any_element()
+            }
         }
     }
 }

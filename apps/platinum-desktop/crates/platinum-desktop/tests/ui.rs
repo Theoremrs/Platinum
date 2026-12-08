@@ -5977,3 +5977,866 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
     })
     .unwrap();
 }
+
+/// Mounted acceptance tests for the Design Lab (SPEC-THEOREM-DESIGN-LAB-1.0, `DL-AT-05`,
+/// `DL-AT-07`, `DL-AT-09` to `DL-AT-13`, `DL-AT-15`). Every test drives the real workbench in a
+/// headless GPUI window through its own routes, element ids, pointer and keyboard.
+mod design_lab_acceptance {
+    use super::*;
+
+    use gpui_kit::{
+        App, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+        PlatformInput, Point, Window, point,
+    };
+    use platinum_core::design::{ActivationAuthority, PreviewScope};
+    use platinum_desktop::design_lab::{DesignLabView, Handle, LabMode, PUCK, TRACK};
+
+    const PUCK_END: f64 = (TRACK - PUCK) as f64;
+
+    /// A tall window so every specimen is on screen without scrolling.
+    fn mount_lab(
+        cx: &mut TestAppContext,
+        profile_dir: &Path,
+    ) -> (
+        AnyWindowHandle,
+        Entity<WorkbenchView>,
+        Entity<DesktopController>,
+        Entity<DesignLabView>,
+    ) {
+        let (window, view, controller) = mount_workbench(cx, profile_dir, Vec::new());
+        cx.simulate_window_resize(window, size(px(1440.0), px(1800.0)));
+        // Focus the workbench as a launched window does, so its keys and menu actions route.
+        cx.update_window(window, |_, w, cx| {
+            let focus = view.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        let lab = cx.update(|cx| view.read(cx).design_lab());
+        (window, view, controller, lab)
+    }
+
+    /// Open the Lab with its bound key (`alt-cmd-,`, the same action as the app menu item).
+    fn open_lab_by_key(window: &mut Window, cx: &mut App) {
+        window.render_frame(cx);
+        window.press("alt-cmd-,", cx);
+        window.render_frame(cx);
+    }
+
+    fn value_of(window: &Window, id: &str) -> String {
+        window
+            .find(id.to_string())
+            .value()
+            .unwrap_or_else(|| panic!("{id} exposes no value"))
+            .to_string()
+    }
+
+    fn center(window: &Window, id: &str) -> Point<Pixels> {
+        window.find(id.to_string()).bounds().center()
+    }
+
+    fn move_to(window: &mut Window, position: Point<Pixels>, pressed: bool, cx: &mut App) {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: pressed.then_some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    }
+
+    fn press_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
+        move_to(window, position, false, cx);
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    }
+
+    fn release_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    }
+
+    /// Type into a kit input the way a person does: focus it, select all, type, Return.
+    /// Replace a field's text and press Enter, each key in its own event cycle as the
+    /// platform delivers them: the field's `PressEnter` reaches its subscriber when the
+    /// cycle's effects flush, so this cannot run inside a caller's window update.
+    fn submit_text(
+        cx: &mut TestAppContext,
+        win: AnyWindowHandle,
+        input: &Entity<gpui_kit::component::input::InputState>,
+        text: &str,
+    ) {
+        cx.update_window(win, |_, window, cx| {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("cmd-a", cx);
+            window.input(text, cx);
+            assert_eq!(
+                input.read(cx).value().as_str(),
+                text,
+                "typed into the field"
+            );
+        })
+        .unwrap();
+        cx.update_window(win, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// One delivered key: its handlers and anything they defer run before the next step.
+    fn press_flushed(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
+        cx.update_window(win, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// Render real frames until the motion specimen rests (the spring runs on wall time).
+    fn settle_puck(window: &mut Window, lab: &Entity<DesignLabView>, cx: &mut App) {
+        for _ in 0..400 {
+            if lab.read(cx).puck_at_rest() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(8));
+            window.render_frame(cx);
+        }
+        panic!("the motion specimen did not come to rest");
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_11_lab_opens_by_command_key_and_settings_and_its_specimens_respond(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Route 1: the command palette.
+            window.click("platinum-tb-cmd", cx);
+            window.render_frame(cx);
+            window.click("cmd-open-design-lab", cx);
+            window.render_frame(cx);
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::DesignLab);
+            assert_eq!(
+                window.find_all("design-lab").len(),
+                1,
+                "one Lab, mounted in the workbench shell"
+            );
+            assert!(window.find("design-lab-specimen-composer").visible());
+
+            // Route 2: the bound key (the app menu's action).
+            open_lab_by_key(window, cx);
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::DesignLab);
+        })
+        .unwrap();
+
+        // Escape leaves the Lab and hands focus back, so the next shortcut routes.
+        press_flushed(cx, win, "escape");
+        cx.update(|cx| {
+            assert_ne!(
+                controller.read(cx).active_surface,
+                ActiveSurface::DesignLab,
+                "Escape leaves the Lab"
+            )
+        });
+        press_flushed(cx, win, "cmd-,");
+
+        cx.update_window(win, |_, window, cx| {
+            // Route 3: Settings > Appearance > Design > Open Design Lab.
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
+            window.within("0-1").click("sidebar-item", cx);
+            window.render_frame(cx);
+            window.click("platinum-open-design-lab", cx);
+            window.render_frame(cx);
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::DesignLab);
+
+            // Real specimens respond to the pointer: a navigation row selects by fill and
+            // picks its role in the inspector.
+            window.click("design-lab-specimen-row-2", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("design-lab-specimen-row-2").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("design-lab-specimen-row-0").selected(),
+                Some(false)
+            );
+            assert_eq!(lab.read(cx).selected_role(), dl_role("row"));
+
+            // Light and dark: the specimens repaint from the candidate's other scheme. The Lab
+            // starts in the app's own scheme (Dark by default), so begin from Light.
+            window.click("design-lab-scheme-light", cx);
+            window.render_frame(cx);
+            assert!(!lab.read(cx).conditions().dark);
+            let light_send = value_of(window, "design-lab-icon-send");
+            window.click("design-lab-scheme-dark", cx);
+            window.render_frame(cx);
+            assert!(lab.read(cx).conditions().dark);
+            let dark_send = value_of(window, "design-lab-icon-send");
+            assert_ne!(light_send, dark_send, "dark specimens use the dark scheme");
+            window.click("design-lab-scheme-light", cx);
+            window.render_frame(cx);
+            assert_eq!(value_of(window, "design-lab-icon-send"), light_send);
+
+            // Narrow and wide: the composer specimen takes the narrow width.
+            let wide = window
+                .find("design-lab-specimen-composer")
+                .bounds()
+                .size
+                .width;
+            window.click("design-lab-width-narrow", cx);
+            window.render_frame(cx);
+            let narrow = window
+                .find("design-lab-specimen-composer")
+                .bounds()
+                .size
+                .width;
+            assert!(
+                narrow < wide,
+                "narrow {narrow:?} is narrower than wide {wide:?}"
+            );
+            window.click("design-lab-width-wide", cx);
+            window.render_frame(cx);
+
+            // Keyboard: the corner handle steps by one point with an arrow key.
+            window.click("design-lab-corner-handle", cx);
+            window.render_frame(cx);
+            let before = lab.read(cx).handle_value(Handle::Corner).expect("corner");
+            window.press("up", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).handle_value(Handle::Corner),
+                Some(before + 1.0)
+            );
+            assert_eq!(
+                value_of(window, "design-lab-corner-handle"),
+                format!("{} px", before + 1.0)
+            );
+            window.press("cmd-z", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(before));
+        })
+        .unwrap();
+
+        // A narrow window hides the library behind its toggle.
+        cx.simulate_window_resize(win, size(px(1000.0), px(1800.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("design-lab-library").is_none());
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.find("design-lab-library").visible());
+        })
+        .unwrap();
+    }
+
+    fn dl_role(name: &str) -> platinum_core::design::dl::Role {
+        platinum_core::design::dl::Role::ALL
+            .into_iter()
+            .find(|r| r.as_str() == name)
+            .expect("role")
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_12_corner_handle_inspector_and_graph_editor_share_one_parameter(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        let inspector = "design-lab-inspector-param-surface.shape-radius";
+        let start = cx
+            .update_window(win, |_, window, cx| {
+                open_lab_by_key(window, cx);
+                assert_eq!(value_of(window, "design-lab-corner-handle"), "14 px");
+                assert_eq!(value_of(window, inspector), "14 px");
+                // The dependency origin is visible: the composer's shape is a shared node.
+                assert!(
+                    value_of(window, "design-lab-inspector-slot-shape")
+                        .starts_with("Bound to surface.shape"),
+                    "slot origin names the bound node"
+                );
+                assert!(window.find("design-lab-inspector-shared").visible());
+
+                // Drag the corner handle inward: +12 px of radius, one gesture.
+                let start = center(window, "design-lab-corner-handle");
+                window.drag(start, point(start.x - px(12.0), start.y + px(12.0)), cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(26.0));
+                assert_eq!(value_of(window, "design-lab-corner-handle"), "26 px");
+                assert_eq!(value_of(window, inspector), "26 px");
+                // The handle follows the corner it controls.
+                let moved = center(window, "design-lab-corner-handle");
+                assert!((f32::from(moved.x - start.x) + 12.0).abs() < 0.5);
+                assert!((f32::from(moved.y - start.y) - 12.0).abs() < 0.5);
+
+                // The whole drag is one undo step.
+                window.press("cmd-z", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(14.0));
+                window.press("shift-cmd-z", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(26.0));
+
+                // The inspector's row opens the same parameter in the graph editor.
+                window.click(inspector, cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).mode(), LabMode::Graph);
+                let value_input = lab.read(cx).graph_value_input();
+                assert_eq!(value_input.read(cx).value().as_str(), "26");
+                start
+            })
+            .unwrap();
+
+        let value_input = cx.update(|cx| lab.read(cx).graph_value_input());
+        submit_text(cx, win, &value_input, "31");
+        cx.update_window(win, |_, window, cx| {
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(31.0));
+            assert_eq!(value_of(window, "design-lab-corner-handle"), "31 px");
+            assert_eq!(value_of(window, inspector), "31 px");
+            assert_eq!(
+                value_of(window, "design-lab-graph-param-surface.shape-radius"),
+                "31 px"
+            );
+            let after_graph = center(window, "design-lab-corner-handle");
+            assert!((f32::from(after_graph.x - start.x) + 17.0).abs() < 0.5);
+
+            window.click("design-lab-graph-increment", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(32.0));
+
+            // Undo walks back through graph edits and the drag; redo returns. Focus is still
+            // in the value field, where cmd-z belongs to the field's own text, so the walk
+            // uses the Lab's Undo and Redo controls.
+            for expected in [31.0, 26.0, 14.0] {
+                window.click("design-lab-undo", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(expected));
+            }
+            for expected in [26.0, 31.0, 32.0] {
+                window.click("design-lab-redo", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(expected));
+            }
+
+            // The light handle edits the light's angle the graph editor shows.
+            let dial = window.find("design-lab-light-dial").bounds();
+            let handle = center(window, "design-lab-light-handle");
+            let start_angle = lab.read(cx).handle_value(Handle::Light).expect("light");
+            let c = dial.center();
+            let radius =
+                (f32::from(handle.x - c.x).powi(2) + f32::from(handle.y - c.y).powi(2)).sqrt();
+            window.drag(handle, point(c.x + px(radius), c.y), cx);
+            window.render_frame(cx);
+            let angle = lab.read(cx).handle_value(Handle::Light).expect("light");
+            assert!(
+                angle.abs() < 1.0,
+                "dragged to 0 degrees from {start_angle}, got {angle}"
+            );
+            assert_eq!(value_of(window, "design-lab-graph-param-light-angle"), "0°");
+            window.press("cmd-z", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Light), Some(start_angle));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_13_specimen_candidate_leaves_the_workbench_alone_until_previewed(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+
+        let committed_primary = cx.update(|cx| Theme::global(cx).primary);
+        let send_before = cx
+            .update_window(win, |_, window, cx| {
+                open_lab_by_key(window, cx);
+                value_of(window, "design-lab-icon-send")
+            })
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            // The specimens show the candidate; the workbench does not.
+            assert_ne!(value_of(window, "design-lab-icon-send"), send_before);
+            let store = &controller.read(cx).appearance;
+            assert_eq!(
+                store.design_candidate().map(|c| c.scope),
+                Some(PreviewScope::Specimen)
+            );
+            assert!(!controller.read(cx).workbench_preview_active());
+            assert_eq!(Theme::global(cx).primary, committed_primary);
+
+            // An explicit workbench preview changes appearance only.
+            window.click("design-lab-scope-workbench", cx);
+            window.render_frame(cx);
+            assert!(controller.read(cx).workbench_preview_active());
+            assert_ne!(Theme::global(cx).primary, committed_primary);
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_library()
+                    .revisions
+                    .is_empty()
+            );
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .is_none()
+            );
+
+            // Discard returns the exact committed appearance.
+            window.click("design-lab-cancel", cx);
+            window.render_frame(cx);
+            assert!(!controller.read(cx).workbench_preview_active());
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+            assert_eq!(Theme::global(cx).primary, committed_primary);
+            assert_eq!(value_of(window, "design-lab-icon-send"), send_before);
+        })
+        .unwrap();
+
+        // Preview again and leave it previewed across a restart.
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-scope-workbench", cx);
+            window.render_frame(cx);
+            assert_ne!(Theme::global(cx).primary, committed_primary);
+        })
+        .unwrap();
+
+        drop(lab);
+        close_workbench(cx, win, view, controller);
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_candidate().is_none(), "a draft is not saved");
+            assert!(
+                store.effective_design().is_none(),
+                "a draft never activates"
+            );
+            assert!(store.design_library().revisions.is_empty());
+            assert_eq!(Theme::global(cx).primary, committed_primary);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_05_pointer_targets_follow_the_painted_corner_and_handles_are_enlarged(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let handle = window.find("design-lab-corner-handle").bounds();
+            assert_eq!(
+                handle.size.width,
+                px(24.0),
+                "the handle's target is 24 points"
+            );
+
+            // A press 11 points from the dot's center, outside the 10 point dot but inside the
+            // target, takes the handle and selects nothing behind it.
+            window.click_at("design-lab-corner-handle", point(px(1.0), px(1.0)), cx);
+            window.render_frame(cx);
+            assert!(lab.read(cx).pointer_roles().is_empty());
+            for _ in 0..6 {
+                window.press("shift-up", cx);
+            }
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(62.0));
+
+            let composer = window.find("design-lab-specimen-composer").bounds();
+            let (w, h) = (composer.size.width, composer.size.height);
+            let hit = |window: &mut Window, x: Pixels, y: Pixels, cx: &mut App| {
+                window.click_at("design-lab-specimen-composer", point(x, y), cx);
+                window.render_frame(cx);
+                *lab.read(cx).pointer_roles().last().expect("a pick")
+            };
+            let ground = dl_role("workspace_ground");
+            let composer_role = dl_role("composer");
+            // Outside the 62 point curve at the top-right and bottom-right corners: the press
+            // falls through to the ground behind the composer.
+            assert_eq!(hit(window, w - px(2.0), px(2.0), cx), ground);
+            assert_eq!(hit(window, w - px(2.0), h - px(2.0), cx), ground);
+            assert_eq!(hit(window, px(2.0), h - px(2.0), cx), ground);
+            // Inside the curve and on the straight edges: the composer.
+            assert_eq!(hit(window, w - px(40.0), h - px(40.0), cx), composer_role);
+            assert_eq!(hit(window, w / 2.0, px(1.0), cx), composer_role);
+            assert_eq!(hit(window, w / 2.0, h / 2.0, cx), composer_role);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_07_accent_edit_updates_every_icon_layer_and_status_keeps_its_cues(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        let icons = |window: &mut Window, cx: &mut App| {
+            // Row 0 (Home) starts selected; select row 1 to also read Home's own layer.
+            window.click("design-lab-specimen-row-0", cx);
+            window.render_frame(cx);
+            let selection = value_of(window, "design-lab-icon-selection");
+            let folder = value_of(window, "design-lab-icon-folder");
+            let profile = value_of(window, "design-lab-icon-profile");
+            let send = value_of(window, "design-lab-icon-send");
+            window.click("design-lab-specimen-row-1", cx);
+            window.render_frame(cx);
+            let home = value_of(window, "design-lab-icon-home");
+            [home, folder, send, profile, selection]
+        };
+        let cues = |window: &Window| {
+            ["warning", "error", "success", "approval"].map(|k| {
+                let chip = window.find(format!("design-lab-specimen-status-{k}"));
+                (
+                    chip.label().unwrap_or_default().to_string(),
+                    chip.value().unwrap_or_default().to_string(),
+                )
+            })
+        };
+
+        let before = cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            {
+                use platinum_core::design::dl::palette::{ColorOrigin, ColorRole};
+                let design = lab.read(cx).resolved().expect("resolves");
+                let origin = &design.palette.light.colors[&ColorRole::IconHome].origin;
+                assert!(
+                    matches!(origin, ColorOrigin::Derived { from: ColorRole::ActionAccent, rule } if rule.starts_with("accent hue")),
+                    "Calm harmonizes icon layers with the accent: {origin:?}"
+                );
+            }
+            icons(window, cx)
+        })
+        .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            let after = icons(window, cx);
+            for (i, name) in ["home", "folder", "send", "profile", "selection"]
+                .iter()
+                .enumerate()
+            {
+                assert_ne!(before[i], after[i], "{name} icon follows the accent");
+            }
+        })
+        .unwrap();
+
+        // A red accent sits near the error hue: status keeps distinct glyph cues and
+        // labels, and the Lab reports the proximity.
+        submit_text(cx, win, &accent, "#c0392b");
+        cx.update_window(win, |_, window, cx| {
+            let cues = cues(window);
+            for (i, (label, cue)) in cues.iter().enumerate() {
+                assert!(!cue.is_empty(), "{label} has a glyph cue");
+                for (other_label, other_cue) in &cues[i + 1..] {
+                    assert_ne!(label, other_label);
+                    assert_ne!(cue, other_cue, "{label} and {other_label} differ without color");
+                }
+            }
+            let near_status = lab
+                .read(cx)
+                .resolved()
+                .expect("resolves")
+                .palette
+                .diagnostics
+                .iter()
+                .any(|d| {
+                    matches!(
+                        d,
+                        platinum_core::design::dl::palette::PaletteDiagnostic::AccentNearStatus { .. }
+                    )
+                });
+            assert!(near_status, "a near-status accent is reported");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_09_motion_specimen_keeps_its_grip_reverses_interrupts_and_honours_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let puck = window.find("design-lab-motion-puck").bounds();
+            let grip = puck.center();
+            let size_before = puck.size;
+            assert_eq!(lab.read(cx).puck_position(), 0.0);
+
+            // Rapid drag right, reverse, release: the puck stays under the same grip point.
+            press_at(window, grip, cx);
+            window.render_frame(cx);
+            for dx in [30.0_f32, 90.0, 140.0, 100.0, 40.0] {
+                // Pointer events about one display frame apart, as a fast hand produces.
+                thread::sleep(Duration::from_millis(8));
+                move_to(window, point(grip.x + px(dx), grip.y), true, cx);
+                let x = lab.read(cx).puck_position();
+                assert!((x - f64::from(dx)).abs() < 0.01, "grip held at {dx}: {x}");
+            }
+            release_at(window, point(grip.x + px(40.0), grip.y), cx);
+            // Release does not jump: the spring starts where the hand let go.
+            assert!((lab.read(cx).puck_position() - 40.0).abs() < 0.01);
+            assert!(
+                !lab.read(cx).puck_at_rest(),
+                "released below half: it springs home"
+            );
+
+            // Interrupt mid-flight: grabbing it again holds it exactly where it is.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let in_flight = lab.read(cx).puck_position();
+            let at = window.find("design-lab-motion-puck").bounds().center();
+            press_at(window, at, cx);
+            assert!((lab.read(cx).puck_position() - in_flight).abs() < 0.01);
+            assert!(!lab.read(cx).puck_at_rest(), "the grab holds it");
+            // Throw it to the far end.
+            thread::sleep(Duration::from_millis(8));
+            move_to(window, point(at.x + px(150.0), at.y), true, cx);
+            release_at(window, point(at.x + px(150.0), at.y), cx);
+            settle_puck(window, &lab, cx);
+            assert_eq!(lab.read(cx).puck_position(), PUCK_END);
+            let size_after = window.find("design-lab-motion-puck").bounds().size;
+            assert_eq!(size_before, size_after, "no unrequested scale change");
+
+            // Reduced motion: the same gesture lands without animating, and keys still work.
+            window.click("design-lab-reduced-motion", cx);
+            window.render_frame(cx);
+            let at = window.find("design-lab-motion-puck").bounds().center();
+            press_at(window, at, cx);
+            move_to(window, point(at.x - px(150.0), at.y), true, cx);
+            release_at(window, point(at.x - px(150.0), at.y), cx);
+            assert!(lab.read(cx).puck_at_rest());
+            assert_eq!(lab.read(cx).puck_position(), 0.0);
+            window.render_frame(cx);
+            window.press("right", cx);
+            assert!(lab.read(cx).puck_at_rest());
+            assert_eq!(lab.read(cx).puck_position(), PUCK_END);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_10_15_live_work_survives_design_preview_activation_and_restore(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap");
+                ctrl.create_thread(Some("Design continuity".to_string()), cx)
+                    .expect("create thread");
+                ctrl.open_terminal(tmp.path().to_path_buf(), 24, 80, cx)
+                    .expect("open real pty");
+            });
+        });
+        let pid = cx.update(|cx| {
+            controller
+                .read(cx)
+                .active_terminal_snapshot()
+                .expect("terminal")
+                .pid
+        });
+        let draft = "Keep this draft while the design changes";
+
+        let (thread, threads, terminal, composer_rect) = cx
+            .update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let composer = view.read(cx).composer(cx);
+                let textarea = composer.read(cx).textarea_state();
+                let focus = textarea.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                window.render_frame(cx);
+                window.input(draft, cx);
+                window.render_frame(cx);
+                let obs = controller.read(cx).observe(cx);
+                let rect = window.find("platinum-send-btn").bounds();
+
+                // Late previews arrive while the person types (DL-AT-10): the composer keeps
+                // its anchor, its focus, its text and its send action.
+                let calm = platinum_core::design::dl::Recipe::calm();
+                for accent in ["#1f6feb", "#2e8b57", "#7b3a2c"] {
+                    let mut recipe = calm.clone();
+                    if let Some(node) = recipe.graph.get_mut("palette") {
+                        node.params.insert(
+                            "accent".into(),
+                            platinum_core::design::dl::graph::ParamValue::text(accent),
+                        );
+                    }
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.stage_design("Late", recipe, PreviewScope::Workbench, Some(window), cx)
+                            .expect("stage")
+                    });
+                    window.render_frame(cx);
+                    window.input(" ", cx);
+                    window.render_frame(cx);
+                    assert!(focus.is_focused(window), "focus stays in the composer");
+                    assert_eq!(window.find("platinum-send-btn").bounds(), rect);
+                    assert!(window.find("platinum-send-btn").visible());
+                }
+                controller.update(cx, |ctrl, cx| ctrl.cancel_design_preview(Some(window), cx));
+                window.render_frame(cx);
+                assert_eq!(window.find("platinum-send-btn").bounds(), rect);
+                assert_eq!(
+                    textarea.read(cx).value().as_str(),
+                    format!("{draft}   "),
+                    "typing during previews landed in the same draft"
+                );
+                (
+                    obs.active_thread,
+                    obs.thread_count,
+                    obs.active_terminal_id,
+                    rect,
+                )
+            })
+            .unwrap();
+
+        // Open the Lab, make, save and activate a design, then return to the conversation.
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            assert_eq!(
+                platinum_core::design_editor::text_param(
+                    lab.read(cx).editor().recipe(),
+                    "palette",
+                    "accent"
+                ),
+                Some("#1f6feb"),
+                "the accent edit is part of the saved design"
+            );
+            window.click("design-lab-save", cx);
+            window.render_frame(cx);
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .is_some(),
+                "the saved revision is active"
+            );
+        })
+        .unwrap();
+        press_flushed(cx, win, "escape");
+        cx.update(|cx| assert_eq!(controller.read(cx).active_surface, ActiveSurface::Thread));
+
+        let check = |cx: &mut TestAppContext, when: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let obs = controller.read(cx).observe(cx);
+                assert_eq!(obs.active_thread, thread, "{when}: same conversation");
+                assert_eq!(
+                    obs.thread_count, threads,
+                    "{when}: no duplicate conversation"
+                );
+                assert_eq!(obs.active_terminal_id, terminal, "{when}: same terminal");
+                assert_eq!(
+                    controller.read(cx).all_terminal_snapshots().len(),
+                    1,
+                    "{when}: no respawned terminal"
+                );
+                let composer = view.read(cx).composer(cx);
+                let textarea = composer.read(cx).textarea_state();
+                assert_eq!(
+                    textarea.read(cx).value().as_str(),
+                    format!("{draft}   "),
+                    "{when}: draft kept"
+                );
+                assert_eq!(
+                    window.find("platinum-send-btn").bounds(),
+                    composer_rect,
+                    "{when}: composer anchor kept"
+                );
+            })
+            .unwrap();
+            assert!(process_is_alive(pid), "{when}: PTY process alive");
+        };
+        check(cx, "after activation");
+
+        // An agent-style activation and restore while the composer holds focus.
+        cx.update_window(win, |_, window, cx| {
+            let composer = view.read(cx).composer(cx);
+            let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            let active = controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone();
+            controller.update(cx, |ctrl, cx| {
+                ctrl.restore_design(
+                    None,
+                    active.as_deref(),
+                    ActivationAuthority::user("test.restore"),
+                    Some(window),
+                    cx,
+                )
+                .expect("restore built-in")
+            });
+            window.render_frame(cx);
+            assert!(focus.is_focused(window), "focus survives restore");
+            assert!(controller.read(cx).appearance.effective_design().is_none());
+        })
+        .unwrap();
+        check(cx, "after restore");
+
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                let _ = ctrl.terminate_terminal_process(cx);
+            });
+        });
+        server.shutdown();
+    }
+}

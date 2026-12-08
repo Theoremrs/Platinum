@@ -4,6 +4,8 @@ pub mod actions;
 pub mod command_palette;
 pub mod composer;
 pub mod controller;
+pub mod design_lab;
+pub mod design_paint;
 pub mod devices_view;
 pub mod files_view;
 pub mod git_review_view;

@@ -13,6 +13,9 @@ use platinum_core::connections::{
     ActiveRunAttachment, AdmissionRefused, SavedEnvironmentDescriptor, TurnAdmission,
     WorkspaceConnectionsStore,
 };
+use platinum_core::design::{
+    ActivationAuthority, ActivationReceipt, DesignRefusal, PreviewScope, dl,
+};
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
     VoiceDeliveryOutcome,
@@ -81,6 +84,8 @@ pub enum ActiveSurface {
     Thread,
     Devices,
     Settings,
+    /// The Design Lab (SPEC-THEOREM-DESIGN-LAB-1.0 section 6).
+    DesignLab,
 }
 
 /// Human-friendly display name for known setting keys (keeps raw storage keys
@@ -334,6 +339,7 @@ impl DesktopController {
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
+            appearance.design_library_quarantined(),
             onboarding.quarantined(),
             panels.quarantined(),
             drafts.quarantined(),
@@ -2611,12 +2617,23 @@ impl DesktopController {
         candidate.mode = preset.mode;
         candidate.theme_name = preset.id.to_string();
         candidate.semantic_overrides = preset.to_overrides();
+        // A preset is the built-in theme path: while a design is active its palette would
+        // hide the preset, so the preview shows the theme path and committing restores it.
+        candidate.design.active = None;
         if preview_only {
-            self.appearance.begin_preview(candidate.clone())?;
+            self.appearance.begin_preview(candidate)?;
         } else {
-            self.appearance.commit(candidate.clone())?;
+            if let Some(active) = self.appearance.design_selection().active.clone() {
+                self.appearance.restore_design(
+                    None,
+                    Some(&active),
+                    ActivationAuthority::user("settings.theme-preset"),
+                )?;
+            }
+            self.appearance.commit(candidate)?;
         }
-        apply_appearance_to_theme(&candidate, window, cx);
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
         cx.notify();
         Ok(())
     }
@@ -3015,6 +3032,136 @@ impl DesktopController {
 
     pub fn export_theme_json(&self) -> Result<String> {
         Ok(self.appearance.export_theme_json()?)
+    }
+
+    // ---- Design recipes (SPEC-THEOREM-DESIGN-LAB-1.0 `DL-008`, `DL-010`) ----
+
+    /// Show the Design Lab. Every route (menu, keybinding, command palette, Settings) comes
+    /// here. Panels, terminal processes and drafts stay as they are.
+    pub fn open_design_lab(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = false;
+        self.command_palette_open = false;
+        self.active_surface = ActiveSurface::DesignLab;
+        cx.notify();
+    }
+    //
+    // Staging, activation and restore change what the workbench may paint, so each one
+    // re-applies the theme. Publishing, saving patterns and export/import change only the
+    // library and are called on `self.appearance` directly.
+
+    /// Validate and stage `recipe` as the Design Lab candidate. `Specimen` scope leaves the
+    /// workbench as it is; `Workbench` scope previews the candidate on the real workbench.
+    /// A refused recipe leaves the previous candidate and everything shown unchanged.
+    pub fn stage_design(
+        &mut self,
+        name: &str,
+        recipe: dl::Recipe,
+        scope: PreviewScope,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DesignRefusal> {
+        let was_workbench = self.workbench_preview_active();
+        self.appearance.stage_design(name, recipe, scope)?;
+        if was_workbench || scope == PreviewScope::Workbench {
+            let active = self.appearance.active().clone();
+            apply_appearance_to_theme(&active, window, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Drop the Design Lab candidate and any workbench preview of it.
+    pub fn cancel_design_preview(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let was_workbench = self.workbench_preview_active();
+        self.appearance.cancel_design_preview();
+        if was_workbench {
+            let active = self.appearance.active().clone();
+            apply_appearance_to_theme(&active, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Leave Settings, Devices or the Design Lab for the conversation (or Home). A workbench
+    /// preview belongs to the Lab, so leaving the Lab keeps the candidate as a specimen
+    /// preview and the workbench returns to the committed appearance.
+    pub fn leave_focused_surface(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.active_surface == ActiveSurface::DesignLab && self.workbench_preview_active() {
+            if let Some(candidate) = self.appearance.design_candidate().cloned() {
+                let _ = self.stage_design(
+                    &candidate.design.name,
+                    candidate.design.recipe,
+                    PreviewScope::Specimen,
+                    window,
+                    cx,
+                );
+            }
+        }
+        self.active_surface = if self.active_thread.is_some() {
+            ActiveSurface::Thread
+        } else {
+            ActiveSurface::Home
+        };
+        cx.notify();
+    }
+
+    /// True while a design candidate is previewed on the whole workbench.
+    pub fn workbench_preview_active(&self) -> bool {
+        self.appearance
+            .design_candidate()
+            .is_some_and(|c| c.scope == PreviewScope::Workbench)
+    }
+
+    /// Make a published revision active against the base the caller saw.
+    pub fn activate_design(
+        &mut self,
+        revision: &str,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        let receipt = self
+            .appearance
+            .activate_design(revision, expected_base, authority)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(receipt)
+    }
+
+    /// Return to a published revision, or to the built-in theme path with `None`. Works
+    /// even when the active design no longer resolves.
+    pub fn restore_design(
+        &mut self,
+        target: Option<&str>,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        let receipt = self
+            .appearance
+            .restore_design(target, expected_base, authority)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(receipt)
+    }
+
+    /// Tell the appearance owner which host capabilities designs can use (for example
+    /// `backdrop`) and whether reduced transparency is on.
+    pub fn set_design_environment(
+        &mut self,
+        capabilities: BTreeSet<String>,
+        reduced_transparency: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance
+            .set_design_environment(capabilities, reduced_transparency);
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
     }
 
     // ---- Onboarding (`PTD-016`, `PTD-AT-13`) ----
