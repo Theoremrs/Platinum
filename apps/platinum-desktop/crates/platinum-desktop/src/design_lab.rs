@@ -45,12 +45,12 @@ use platinum_core::design::{
     ActivationAuthority, ApplyReceipt, AuthorizedDesign, DesignRefusal, PreviewScope,
     corner_radius, dl, resolve_recipe,
 };
+use platinum_core::design_capture::{
+    CaptureRect, CaptureSize, MAX_CAPTURE_BYTES, check_file_size, crop_png, probe_png,
+};
 use platinum_core::design_editor::{
     DesignEditor, compose_role, number_param, param_range, pattern_from_role, set_number,
     text_param,
-};
-use platinum_core::design_capture::{
-    CaptureRect, CaptureSize, MAX_CAPTURE_BYTES, check_file_size, crop_png, probe_png,
 };
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
@@ -66,7 +66,7 @@ use dl::pattern::{CompositionDiagnostic, Pattern};
 use dl::recipe::{Edit, Scope, Slot, SlotOrigin};
 use dl::{Limits, Recipe, ResolveOptions, ResolvedDesign, Role};
 
-use crate::controller::{ActiveSurface, DesktopController};
+use crate::controller::{ActiveSurface, DesktopController, PatternLanguageDestination};
 use crate::design_paint;
 
 /// A Lab choice, painted selected and announced as a pressed toggle. The kit's
@@ -321,6 +321,8 @@ pub struct SentCapture {
 /// receipt are kept when inference fails.
 #[derive(Debug, Clone)]
 pub struct ServiceRun {
+    /// The Theorem environment the selection was sent to.
+    pub destination: PatternLanguageDestination,
     pub sent: SentCapture,
     pub evidence: ImportedEvidence,
     pub import_receipt: CallReceipt,
@@ -334,6 +336,7 @@ const EXTRACTOR: &str = concat!("platinum-design-lab/", env!("CARGO_PKG_VERSION"
 /// The crop runs on a blocking thread; a failed inference keeps the evidence and its receipt.
 async fn ask_service(
     client: &PatternLanguageClient,
+    destination: PatternLanguageDestination,
     capture: &LabCapture,
 ) -> Result<ServiceRun, String> {
     let (image, rect) = (capture.image.clone(), capture.selection);
@@ -378,6 +381,7 @@ async fn ask_service(
         .await
         .map_err(describe_service_error);
     Ok(ServiceRun {
+        destination,
         sent: SentCapture {
             rect,
             source: crop.source,
@@ -414,6 +418,23 @@ pub struct SharedDesign {
     /// This Mac's active revision when the selection was read: the base an apply is
     /// checked against, so a design activated here since then is not silently replaced.
     pub base: Option<String>,
+    /// The Theorem environment it was read from.
+    pub source: PatternLanguageDestination,
+}
+
+/// How the Lab's destination differs from `then`, for a refusal: the destination is the
+/// active environment and its connection (see [`PatternLanguageDestination`]).
+fn destination_change(
+    then: &PatternLanguageDestination,
+    now: Option<&PatternLanguageDestination>,
+) -> String {
+    match now {
+        None => "no Theorem environment is connected now".to_string(),
+        Some(now) if now.environment_id == then.environment_id => {
+            format!("\"{}\" has been connected again since", now.label)
+        }
+        Some(now) => format!("the Lab now sends to \"{}\"", now.label),
+    }
 }
 
 /// Read the workbench scope's selection and the program its revision holds. The program
@@ -1530,7 +1551,10 @@ impl DesignLabView {
             Err(refusal) => return self.refuse_capture(refusal.to_string(), cx),
         };
         self.capture = Some(LabCapture {
-            image: Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes)),
+            image: Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                bytes,
+            )),
             name: name.to_string(),
             size,
             selection: CaptureRect::whole(size),
@@ -1617,7 +1641,7 @@ impl DesignLabView {
                 controller.runtime_handle(),
             )
         };
-        let client = match client {
+        let (client, destination) = match client {
             Ok(client) => client,
             Err(err) => {
                 self.service = Some(Job::Done(Err(format!(
@@ -1629,16 +1653,37 @@ impl DesignLabView {
         };
         self.service = Some(Job::Running);
         cx.notify();
-        let call = runtime.spawn(async move { ask_service(&client, &capture).await });
+        let sent_to = destination.clone();
+        let call = runtime.spawn(async move { ask_service(&client, destination, &capture).await });
         cx.spawn(async move |this, cx| {
             let result = call
                 .await
                 .unwrap_or_else(|err| Err(format!("The Pattern Language call stopped: {err}")));
             let _ = this.update(cx, |this, cx| {
-                if this.capture_serial == serial {
-                    this.service = Some(Job::Done(result));
-                    cx.notify();
+                if this.capture_serial != serial {
+                    return;
                 }
+                // An answer from an environment the Lab no longer sends to is not shown as
+                // the current one; evidence already stored there is named, since it stays.
+                let now = this.controller.read(cx).pattern_language_destination();
+                let result = if now.as_ref() == Some(&sent_to) {
+                    result
+                } else {
+                    let kept = match &result {
+                        Ok(run) => format!(
+                            " The selection stays there as evidence {}.",
+                            short_id(&run.evidence.evidence_id)
+                        ),
+                        Err(_) => String::new(),
+                    };
+                    Err(format!(
+                        "Pattern Language answered from \"{}\", but {}, so the answer is not used.{kept} Ask again to use the current environment.",
+                        sent_to.label,
+                        destination_change(&sent_to, now.as_ref())
+                    ))
+                };
+                this.service = Some(Job::Done(result));
+                cx.notify();
             });
         })
         .detach();
@@ -1657,7 +1702,7 @@ impl DesignLabView {
                 controller.runtime_handle(),
             )
         };
-        let client = match client {
+        let (client, source) = match client {
             Ok(client) => client,
             Err(err) => {
                 self.shared = Some(Job::Done(Err(format!(
@@ -1676,20 +1721,39 @@ impl DesignLabView {
                 .await
                 .unwrap_or_else(|err| Err(format!("The Pattern Language call stopped: {err}")));
             let _ = this.update(cx, |this, cx| {
-                let base = this
-                    .controller
-                    .read(cx)
-                    .appearance
-                    .design_selection()
-                    .active
-                    .clone();
-                this.shared = Some(Job::Done(
-                    result.map(|desired| SharedDesign { desired, base }),
-                ));
+                let controller = this.controller.read(cx);
+                let now = controller.pattern_language_destination();
+                let base = controller.appearance.design_selection().active.clone();
+                this.shared = Some(Job::Done(if now.as_ref() == Some(&source) {
+                    result.map(|desired| SharedDesign {
+                        desired,
+                        base,
+                        source,
+                    })
+                } else {
+                    Err(format!(
+                        "The shared design was read from \"{}\", but {}, so it is not used. Check again.",
+                        source.label,
+                        destination_change(&source, now.as_ref())
+                    ))
+                }));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Why the shared design as read can no longer be previewed or applied: the Lab's
+    /// destination changed after it was read. `None` while it is still current.
+    fn shared_source_changed(&self, shared: &SharedDesign, cx: &App) -> Option<String> {
+        let now = self.controller.read(cx).pattern_language_destination();
+        (now.as_ref() != Some(&shared.source)).then(|| {
+            format!(
+                "The shared design was read from \"{}\", but {}. Check again before using it.",
+                shared.source.label,
+                destination_change(&shared.source, now.as_ref())
+            )
+        })
     }
 
     /// Preview the shared design on the whole workbench. The store refuses a recipe that
@@ -1698,6 +1762,11 @@ impl DesignLabView {
         let Some(Job::Done(Ok(shared))) = &self.shared else {
             return;
         };
+        if let Some(changed) = self.shared_source_changed(shared, cx) {
+            self.notice = Some(Notice::Refused(changed));
+            cx.notify();
+            return;
+        }
         let desired = shared.desired.clone();
         let result = self.controller.update(cx, |ctrl, cx| {
             ctrl.preview_authorized_design(&desired, Some(window), cx)
@@ -1720,7 +1789,12 @@ impl DesignLabView {
         let Some(Job::Done(Ok(shared))) = &self.shared else {
             return;
         };
-        let SharedDesign { desired, base } = shared.clone();
+        if let Some(changed) = self.shared_source_changed(shared, cx) {
+            self.shared_applied = Some(Err(changed));
+            cx.notify();
+            return;
+        }
+        let SharedDesign { desired, base, .. } = shared.clone();
         let result = self.controller.update(cx, |ctrl, cx| {
             ctrl.apply_authorized_design(&desired, base.as_deref(), Some(window), cx)
         });
@@ -2199,10 +2273,7 @@ impl DesignLabView {
     fn capture_point(&self, position: Point<Pixels>) -> Option<(f64, f64)> {
         let bounds = self.capture_bounds.get()?;
         let size = self.capture.as_ref()?.size;
-        let (width, height) = (
-            f64::from(bounds.size.width),
-            f64::from(bounds.size.height),
-        );
+        let (width, height) = (f64::from(bounds.size.width), f64::from(bounds.size.height));
         if width <= 0.0 || height <= 0.0 {
             return None;
         }
@@ -4422,6 +4493,12 @@ impl DesignLabView {
             ),
             chrome,
         )
+        .child(Self::destination_row(
+            "design-lab-inference-destination",
+            Tag::secondary().xsmall().child("This Mac"),
+            "Analyzed here. Nothing was sent.".into(),
+            chrome,
+        ))
         .child(
             div()
                 .id("design-lab-inference-method")
@@ -4477,33 +4554,73 @@ impl DesignLabView {
         section.into_any_element()
     }
 
-    fn render_pattern_language(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
-        let running = matches!(self.service, Some(Job::Running));
-        let mut section = Self::section("Pattern Language", chrome)
-            .id("design-lab-pattern-language")
+    /// Where a result comes from or a capture goes: a tag naming it and a line saying what
+    /// that means, so local and shared work are never confused.
+    fn destination_row(
+        id: &'static str,
+        tag: Tag,
+        text: String,
+        chrome: Chrome,
+    ) -> impl IntoElement {
+        h_flex()
+            .id(id)
+            .gap_1p5()
+            .items_start()
+            .child(tag)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .text_xs()
                     .text_color(chrome.muted)
-                    .child("Theorem's Pattern Language stores the selected pixels as evidence and records a design run you and Theo can both read. Nothing changes here until you use a result."),
+                    .child(text.clone())
+                    .test_text(text),
             )
-            .child(
-                h_flex().child(
-                    Button::new("design-lab-ask-pattern-language")
-                        .small()
-                        .outline()
-                        .label(if running {
-                            "Asking Pattern Language…"
-                        } else {
-                            "Ask Pattern Language"
-                        })
-                        .loading(running)
-                        .disabled(running)
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.ask_pattern_language(cx)),
-                        ),
+            .test_support()
+    }
+
+    fn render_pattern_language(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let running = matches!(self.service, Some(Job::Running));
+        let destination = self.controller.read(cx).pattern_language_destination();
+        let (tag, to) = match &destination {
+            Some(d) => (
+                Tag::info().xsmall().child(d.label.clone()),
+                format!(
+                    "Shared: sends the selected pixels to \"{}\", where Pattern Language stores them as evidence and records a design run you and Theo can both read. Nothing changes here until you use a result.",
+                    d.label
                 ),
-            );
+            ),
+            None => (
+                Tag::secondary().xsmall().child("Not connected"),
+                "No Theorem environment is connected, so nothing can be sent. The analysis above stays on this Mac.".to_string(),
+            ),
+        };
+        let mut section =
+            Self::section("Pattern Language", chrome)
+                .id("design-lab-pattern-language")
+                .child(Self::destination_row(
+                    "design-lab-pattern-language-destination",
+                    tag,
+                    to,
+                    chrome,
+                ))
+                .child(
+                    h_flex().child(
+                        Button::new("design-lab-ask-pattern-language")
+                            .small()
+                            .outline()
+                            .label(if running {
+                                "Asking Pattern Language…"
+                            } else {
+                                "Ask Pattern Language"
+                            })
+                            .loading(running)
+                            .disabled(running)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ask_pattern_language(cx)
+                            })),
+                    ),
+                );
         match &self.service {
             Some(Job::Done(Err(err))) => {
                 section = section.child(
@@ -4531,8 +4648,9 @@ impl DesignLabView {
                     )
                 };
                 let sent_note = format!(
-                    "Sent {what} ({} bytes, pixels only). Theorem stored it as evidence {}.",
+                    "Sent {what} ({} bytes, pixels only) to \"{}\". Theorem stored it as evidence {}.",
                     sent.bytes,
+                    service.destination.label,
                     short_id(&service.evidence.evidence_id)
                 );
                 section = section.child(
@@ -4578,13 +4696,13 @@ impl DesignLabView {
                         written += inferred.receipt.writes.len();
                         active_changed |= inferred.receipt.active_changed;
                         let run = &inferred.result;
-                let mut estimates = v_flex().gap_0p5();
-                for e in &run.estimates {
-                    estimates = estimates.child(Self::estimate_row(
-                        &e.name, &e.value, &e.origin, e.interval, chrome,
-                    ));
-                }
-                section = section
+                        let mut estimates = v_flex().gap_0p5();
+                        for e in &run.estimates {
+                            estimates = estimates.child(Self::estimate_row(
+                                &e.name, &e.value, &e.origin, e.interval, chrome,
+                            ));
+                        }
+                        section = section
                     .child(
                         div()
                             .id("design-lab-pattern-language-run")
@@ -4609,35 +4727,40 @@ impl DesignLabView {
                         )
                         .test_support(),
                     );
-                for (i, alt) in run.alternatives.iter().enumerate() {
-                    section = section.child(
-                        self.proposal(
-                            SharedString::from(format!("design-lab-pattern-language-alt-{i}")),
-                            capitalize(&alt.label),
-                            Some(short_id(&alt.program_id).to_string()),
-                            None,
-                            alt.recipe.clone(),
-                            cx,
-                        )
-                        .test_support(),
-                    );
-                }
-                if !run.unidentifiable.is_empty() {
-                    section =
-                        section.child(div().text_xs().text_color(chrome.muted).child(format!(
-                            "Not identifiable from this evidence: {}.",
-                            run.unidentifiable.join(", ")
-                        )));
-                }
-                if !run.next_evidence.is_empty() {
-                    section = section.child(div().text_xs().text_color(chrome.muted).child(
-                        format!("To narrow it down: {}.", run.next_evidence.join("; ")),
-                    ));
-                }
-                for note in run.failures.iter().chain(&run.limitations) {
-                    section =
-                        section.child(div().text_xs().text_color(chrome.muted).child(note.clone()));
-                }
+                        for (i, alt) in run.alternatives.iter().enumerate() {
+                            section = section.child(
+                                self.proposal(
+                                    SharedString::from(format!(
+                                        "design-lab-pattern-language-alt-{i}"
+                                    )),
+                                    capitalize(&alt.label),
+                                    Some(short_id(&alt.program_id).to_string()),
+                                    None,
+                                    alt.recipe.clone(),
+                                    cx,
+                                )
+                                .test_support(),
+                            );
+                        }
+                        if !run.unidentifiable.is_empty() {
+                            section = section.child(
+                                div().text_xs().text_color(chrome.muted).child(format!(
+                                    "Not identifiable from this evidence: {}.",
+                                    run.unidentifiable.join(", ")
+                                )),
+                            );
+                        }
+                        if !run.next_evidence.is_empty() {
+                            section =
+                                section.child(div().text_xs().text_color(chrome.muted).child(
+                                    format!("To narrow it down: {}.", run.next_evidence.join("; ")),
+                                ));
+                        }
+                        for note in run.failures.iter().chain(&run.limitations) {
+                            section = section.child(
+                                div().text_xs().text_color(chrome.muted).child(note.clone()),
+                            );
+                        }
                     }
                 }
                 section = section.child(div().text_xs().text_color(chrome.muted).child(
@@ -4710,10 +4833,11 @@ impl DesignLabView {
                     div()
                         .id("design-lab-shared-selection")
                         .child(muted(format!(
-                            "\"{}\", revision {}, approved by {}.",
+                            "\"{}\", revision {}, approved by {}, read from \"{}\".",
                             desired.recipe.name,
                             short_id(&desired.revision_id),
-                            desired.approved_by
+                            desired.approved_by,
+                            shared.source.label
                         )))
                         .test_support(),
                 );
