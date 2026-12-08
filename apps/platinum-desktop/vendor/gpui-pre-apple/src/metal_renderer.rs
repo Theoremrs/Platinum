@@ -3359,4 +3359,268 @@ mod tests {
             std::thread::yield_now();
         }
     }
+
+    // THEOREM PATCH (closeout step 4): a backdrop material never samples an
+    // imported frame. The frames are real IOSurface-backed 32BGRA buffers
+    // drawn through the surface path above; the glass is a renderer-owned
+    // backdrop that only blurs, so every pixel it changes is sampled.
+
+    /// The renderer's counters and diagnostics are process-wide, so the
+    /// backdrop tests run one at a time.
+    static BACKDROP_TESTS: Mutex<()> = Mutex::new(());
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point::new(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        }
+    }
+
+    /// A glass that only blurs: no refraction, rim, corners, tint or edge
+    /// light. Its sample margin is `ceil(blur_radius + 1)`.
+    fn blur_only(bounds: Bounds<ScaledPixels>, blur_radius: f32) -> PaintSurface {
+        PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            image_buffer: None,
+            custom: None,
+            backdrop: Some(BackdropMaterial {
+                blur_radius,
+                refraction: 0.0,
+                bezel: 0.0,
+                corner_radius: 0.0,
+                tint: gpui::transparent_black(),
+                edge_light: 0.0,
+                outline: None,
+            }),
+            corner_radii: Corners::default(),
+            metadata: SurfaceMetadata::default(),
+            release: None,
+        }
+    }
+
+    /// An opaque imported frame of one colour filling `bounds`.
+    fn imported_frame(bounds: Bounds<ScaledPixels>, pixel: [u8; 4]) -> PaintSurface {
+        let image_buffer = bgra_buffer(
+            bounds.size.width.0 as usize,
+            bounds.size.height.0 as usize,
+            |_, _| pixel,
+        );
+        paint_surface(
+            image_buffer,
+            bounds,
+            bounds,
+            metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque),
+        )
+    }
+
+    fn opaque_quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+        Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            ..Default::default()
+        }
+    }
+
+    /// One frame's pixels and what the renderer decided for its backdrops.
+    struct BackdropFrame {
+        image: RgbaImage,
+        /// The scene's surfaces in draw order: `frame` or `glass`.
+        surfaces: Vec<&'static str>,
+        /// This renderer's diagnostics for the frame.
+        diagnostics: Vec<RenderDiagnosticKind>,
+        captures: u64,
+        fallbacks: u64,
+    }
+
+    /// Renders what `paint` inserts over an opaque white `side` square.
+    fn render_backdrop_frame(side: i32, paint: impl FnOnce(&mut Scene)) -> BackdropFrame {
+        let _serial = BACKDROP_TESTS.lock();
+        let frame = rect(0.0, 0.0, side as f32, side as f32);
+        let mut scene = Scene::default();
+        scene.insert_primitive(opaque_quad(frame, gpui::white()));
+        paint(&mut scene);
+        scene.finish();
+        let surfaces = scene
+            .surfaces
+            .iter()
+            .map(|surface| match surface.backdrop {
+                Some(_) => "glass",
+                None => "frame",
+            })
+            .collect();
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let before = custom_pass::stats();
+        let image = renderer
+            .render_scene_to_image(&scene, size(DevicePixels(side), DevicePixels(side)))
+            .unwrap();
+        let counted = custom_pass::stats().since(&before);
+        let diagnostics = custom_pass::take_diagnostics()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.renderer_id == renderer.renderer_id())
+            .map(|diagnostic| diagnostic.kind)
+            .collect();
+        BackdropFrame {
+            image,
+            surfaces,
+            diagnostics,
+            captures: counted.backdrop_captures,
+            fallbacks: counted.backdrop_fallbacks,
+        }
+    }
+
+    const RED_RGB: [u8; 3] = [255, 0, 0];
+    const WHITE_RGB: [u8; 3] = [255, 255, 255];
+
+    /// The glass misses the frame, but its sample margin does not: blur 8
+    /// reads 9 device pixels beyond its left edge at x = 42, into the frame,
+    /// which ends at x = 40.
+    #[test]
+    fn backdrop_never_samples_an_imported_frame_within_its_sample_margin() {
+        let drawn = render_backdrop_frame(96, |scene| {
+            scene.insert_primitive(imported_frame(rect(0.0, 0.0, 40.0, 96.0), RED));
+            scene.insert_primitive(blur_only(rect(42.0, 16.0, 48.0, 64.0), 8.0));
+        });
+        assert_eq!(
+            drawn.surfaces,
+            ["frame", "glass"],
+            "the frame is drawn first"
+        );
+        assert_near(rgb(&drawn.image, 20, 48), RED_RGB, "the frame itself");
+        for x in 42..=45 {
+            assert_near(
+                rgb(&drawn.image, x, 48),
+                WHITE_RGB,
+                &format!("glass at x = {x}, beside the frame"),
+            );
+        }
+        assert_eq!(
+            drawn.diagnostics,
+            [RenderDiagnosticKind::BackdropOverExternalSurface]
+        );
+        assert_eq!(
+            (drawn.captures, drawn.fallbacks),
+            (0, 1),
+            "(captures, fallbacks)"
+        );
+    }
+
+    /// The glass lies over the frame's edge: drawn as its tint, the edge
+    /// stays exactly where the frame put it.
+    #[test]
+    fn backdrop_never_samples_an_imported_frame_beneath_it() {
+        let drawn = render_backdrop_frame(96, |scene| {
+            scene.insert_primitive(imported_frame(rect(0.0, 0.0, 40.0, 96.0), RED));
+            scene.insert_primitive(blur_only(rect(24.0, 16.0, 48.0, 64.0), 8.0));
+        });
+        assert_eq!(
+            drawn.surfaces,
+            ["frame", "glass"],
+            "the frame is drawn first"
+        );
+        assert_near(
+            rgb(&drawn.image, 38, 48),
+            RED_RGB,
+            "under the glass, inside the frame",
+        );
+        assert_near(
+            rgb(&drawn.image, 42, 48),
+            WHITE_RGB,
+            "under the glass, beside the frame",
+        );
+        assert_eq!(
+            drawn.diagnostics,
+            [RenderDiagnosticKind::BackdropOverExternalSurface]
+        );
+        assert_eq!(
+            (drawn.captures, drawn.fallbacks),
+            (0, 1),
+            "(captures, fallbacks)"
+        );
+    }
+
+    /// Positive control for the pixel oracle: the same geometry with GPUI's
+    /// own red quad where the frame was. The glass samples it, and the red
+    /// bleeds into the columns the tests above require to stay white.
+    #[test]
+    fn backdrop_samples_gpui_content_in_the_same_place() {
+        let drawn = render_backdrop_frame(96, |scene| {
+            scene.insert_primitive(opaque_quad(rect(0.0, 0.0, 40.0, 96.0), gpui::red()));
+            scene.insert_primitive(blur_only(rect(42.0, 16.0, 48.0, 64.0), 8.0));
+        });
+        let [_, green, blue] = rgb(&drawn.image, 42, 48);
+        assert!(
+            green < 240 && blue < 240,
+            "glass at x = 42 shows no sampled red: {:?}",
+            rgb(&drawn.image, 42, 48)
+        );
+        assert!(drawn.diagnostics.is_empty(), "{:?}", drawn.diagnostics);
+        assert_eq!(
+            (drawn.captures, drawn.fallbacks),
+            (1, 0),
+            "(captures, fallbacks)"
+        );
+    }
+
+    /// Positive control for the exclusion: a frame in the same scene, but
+    /// outside the glass's sample area, leaves the glass sampling, and it
+    /// blurs the black edge under it.
+    #[test]
+    fn backdrop_away_from_an_imported_frame_still_samples() {
+        let drawn = render_backdrop_frame(128, |scene| {
+            scene.insert_primitive(imported_frame(rect(0.0, 0.0, 32.0, 128.0), RED));
+            scene.insert_primitive(opaque_quad(rect(80.0, 0.0, 48.0, 128.0), gpui::black()));
+            scene.insert_primitive(blur_only(rect(64.0, 32.0, 40.0, 64.0), 8.0));
+        });
+        assert_eq!(
+            drawn.surfaces,
+            ["frame", "glass"],
+            "the frame is drawn first"
+        );
+        assert_near(rgb(&drawn.image, 16, 64), RED_RGB, "the frame itself");
+        let [white_side, ..] = rgb(&drawn.image, 77, 64);
+        let [black_side, ..] = rgb(&drawn.image, 83, 64);
+        assert!(
+            white_side < 230 && black_side > 25,
+            "the glass did not blur the edge at x = 80: {white_side} and {black_side}"
+        );
+        assert!(drawn.diagnostics.is_empty(), "{:?}", drawn.diagnostics);
+        assert_eq!(
+            (drawn.captures, drawn.fallbacks),
+            (1, 0),
+            "(captures, fallbacks)"
+        );
+    }
+
+    /// Only frames drawn before the glass are excluded: one painted after it
+    /// is not in the texture when the glass samples.
+    #[test]
+    fn backdrop_painted_before_an_imported_frame_still_samples() {
+        let drawn = render_backdrop_frame(96, |scene| {
+            scene.insert_primitive(blur_only(rect(42.0, 16.0, 48.0, 64.0), 8.0));
+            scene.insert_primitive(imported_frame(rect(0.0, 0.0, 40.0, 96.0), RED));
+        });
+        assert_eq!(
+            drawn.surfaces,
+            ["glass", "frame"],
+            "the glass is drawn first"
+        );
+        assert_near(rgb(&drawn.image, 20, 48), RED_RGB, "the frame itself");
+        assert_near(
+            rgb(&drawn.image, 42, 48),
+            WHITE_RGB,
+            "glass beside the frame",
+        );
+        assert!(drawn.diagnostics.is_empty(), "{:?}", drawn.diagnostics);
+        assert_eq!(
+            (drawn.captures, drawn.fallbacks),
+            (1, 0),
+            "(captures, fallbacks)"
+        );
+    }
 }

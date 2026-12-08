@@ -183,6 +183,12 @@ pub enum RenderDiagnosticKind {
     /// A backdrop fell back to its tint because its sample area overlaps a
     /// native view, whose pixels are not in GPUI's texture.
     BackdropOverNativeView,
+    /// THEOREM PATCH (closeout step 4, LB-01): a backdrop fell back to its
+    /// tint because its sample area, sample margin included, overlaps a
+    /// surface drawn earlier in the frame from a CoreVideo buffer made outside
+    /// GPUI (a browser engine's frame, a screen capture, protected media). A
+    /// material never reads those pixels.
+    BackdropOverExternalSurface,
     /// A backdrop fell back because the drawable cannot be read.
     BackdropFramebufferOnly,
     /// A backdrop fell back because its sample area exceeds the limits.
