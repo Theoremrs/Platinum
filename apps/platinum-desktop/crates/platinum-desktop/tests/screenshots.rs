@@ -120,6 +120,24 @@ fn save_shot(
     );
 }
 
+/// Save a shot of role glass and print what the renderer did while drawing it: how many
+/// backdrops it sampled and how many fell back to the tint. A glass shot then says
+/// whether the glass sampled anything, which a uniform background can hide.
+fn save_glass_shot(
+    cx: &mut HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    out_dir: &Path,
+    filename: &str,
+) {
+    let before = gpui_apple::custom_pass::stats();
+    save_shot(cx, handle, out_dir, filename);
+    let drawn = gpui_apple::custom_pass::stats().since(&before);
+    println!(
+        "    backdrops sampled {}, tint fallbacks {}",
+        drawn.backdrop_captures, drawn.backdrop_fallbacks
+    );
+}
+
 /// Click a control by its element id, as a person would, and draw the result.
 fn click(cx: &mut HeadlessAppContext, handle: gpui_kit::AnyWindowHandle, id: &str) {
     cx.update_window(handle, |_, window, cx| {
@@ -149,10 +167,14 @@ fn click_in_lab(cx: &mut HeadlessAppContext, handle: gpui_kit::AnyWindowHandle, 
 }
 
 /// Scroll the Lab's center column with the pointer over it, as a trackpad does; a
-/// positive `dy` moves toward its top. The point lies in the center column of the
-/// 1440x900 window.
+/// positive `dy` moves toward its top. The point is (700, 500) in a 1440x900 window,
+/// scaled with the window so it stays in the center column at other sizes.
 fn scroll_lab(window: &mut gpui_kit::Window, dy: f32, cx: &mut gpui_kit::App) {
-    let position = point(px(700.0), px(500.0));
+    let viewport = window.viewport_size();
+    let position = point(
+        viewport.width * (700.0 / 1440.0),
+        viewport.height * (500.0 / 900.0),
+    );
     window.dispatch_event(
         gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
             position,
@@ -479,6 +501,20 @@ fn capture_all(out_dir: &Path) {
         )
         .expect("open offscreen Metal window")
     });
+    // What this host draws, reported as the app reports it once its window is open:
+    // without it every design resolves as if the renderer sampled no backdrop.
+    let host = platinum_desktop::gpu::design_host();
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_design_environment(
+                host.capabilities,
+                host.reduced_transparency,
+                Some(window),
+                cx,
+            )
+        })
+    })
+    .unwrap();
 
     let main_thread_key = cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
@@ -1111,6 +1147,89 @@ fn capture_all(out_dir: &Path) {
         min_handle,
         out_dir,
         "25-design-lab-minimum-880x560-light.png",
+    );
+
+    // Shots 26-29: the composer's role glass. In the main window the composer takes
+    // glass over the stage's stripes, in light and in dark; the material status names
+    // what the renderer drew. The glass is then previewed on the whole workbench, and
+    // the Lab is drawn again in a wide 1920x1200 window.
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| ctrl.open_design_lab(cx));
+        window.activate_window();
+    })
+    .unwrap();
+    click_in_lab(&mut cx, handle, "design-lab-mode-make");
+    click(&mut cx, handle, "design-lab-role-composer");
+    click_in_lab(&mut cx, handle, "design-lab-material-glass");
+    click_in_lab(&mut cx, handle, "design-lab-backdrop-stripes");
+    cx.update_window(handle, |_, window, cx| scroll_lab(window, 10_000.0, cx))
+        .unwrap();
+    save_glass_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "26-design-lab-composer-glass-stripes-light.png",
+    );
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            let _ = ctrl.set_theme_mode(AppearanceMode::Dark, Some(window), cx);
+        });
+    })
+    .unwrap();
+    save_glass_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "27-design-lab-composer-glass-stripes-dark.png",
+    );
+    click(&mut cx, handle, "design-lab-scope-workbench");
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.select_thread(main_thread_key.clone(), cx)
+        });
+    });
+    save_glass_shot(
+        &mut cx,
+        handle,
+        out_dir,
+        "28-thread-composer-glass-preview-dark.png",
+    );
+
+    let ctrl_wide = controller.clone();
+    let (wide_handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1920.0), px(1200.0)),
+                ))),
+                focus: true,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_wide.clone(), window, cx)),
+        )
+        .expect("open wide 1920x1200 window")
+    });
+    cx.update_window(wide_handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| ctrl.open_design_lab(cx));
+        window.activate_window();
+    })
+    .unwrap();
+    click_in_lab(&mut cx, wide_handle, "design-lab-mode-make");
+    click(&mut cx, wide_handle, "design-lab-role-composer");
+    click_in_lab(&mut cx, wide_handle, "design-lab-material-glass");
+    click_in_lab(&mut cx, wide_handle, "design-lab-backdrop-stripes");
+    cx.update_window(wide_handle, |_, window, cx| {
+        scroll_lab(window, 10_000.0, cx)
+    })
+    .unwrap();
+    save_glass_shot(
+        &mut cx,
+        wide_handle,
+        out_dir,
+        "29-design-lab-composer-glass-1920x1200-dark.png",
     );
 
     // Clean shutdown of OS PTY and loopback servers.

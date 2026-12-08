@@ -121,6 +121,26 @@ and texture identities, and the second Lab particle count (378,579) differed, so
 `/Volumes/SSD Samsung/lanes/design-lab-1.0/screenshots/2220bc3/`. They are outside the repository
 and are not evidence for any row.
 
+The screenshot generator now also draws the role glass in whole windows, because the Metal cases
+crop to the composer. It reports the host's backdrop capability the way `main.rs` does once its
+window is open; before, every design in its shots resolved as if the renderer sampled nothing. Its
+Lab scroll point now scales with the window. Each glass shot prints the renderer's counters for
+the frame it captured:
+
+| Shot | Window | Backdrops sampled | Tint fallbacks |
+| --- | --- | --- | --- |
+| 26, the composer's glass over stripes, light | 1440 x 900 | 3 | 0 |
+| 27, the same in dark | 1440 x 900 | 3 | 0 |
+| 28, the thread with the candidate previewed on the whole workbench | 1440 x 900 | 1 | 0 |
+| 29, the Lab in a wide window | 1920 x 1200 | 3 | 0 |
+
+The Lab samples three backdrops because the composer's material is shared with Input and Popover,
+whose specimens take it too. Shot 25 is the 880 x 560 minimum. The shots are under
+`/Volumes/SSD Samsung/lanes/design-lab-1.0/screenshots/b69c072-glass/`, outside the repository, and
+are not evidence for any row. Shot 28 also found a defect, recorded under known gaps: the thread
+shows the workbench preview because `select_thread` left the Lab without the demotion that Back and
+Escape apply. Clippy on the generator's target reports no warnings.
+
 ## Oracle classes
 
 - **unit/property:** in-process functions and proptest sweeps.
@@ -262,6 +282,10 @@ the HTTP route, and a person running the sequence with captures of each step.
   the kit theme. The Lab draws their material, geometry and elevation on its specimens.
 - The Lab's own chrome follows the revision's palette through the kit theme. It has no composer-like
   surface of its own.
+- A workbench preview outlives the Lab when the Lab is left by any path other than Back or Escape.
+  `leave_focused_surface` turns the candidate back into a specimen preview, but thread selection
+  (the command palette), Home, Settings and Devices set the surface directly, so the whole workbench
+  keeps the unsaved candidate's appearance outside the Lab.
 - The kit's `Button::selected` is not exposed through accessibility semantics or the test observer,
   so segmented choices in the Lab announce their label but not their selection. AccessKit is not
   exercised headless.
