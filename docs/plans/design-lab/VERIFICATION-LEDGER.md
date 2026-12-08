@@ -18,7 +18,8 @@ Each row stands for what its test actually exercised, and nothing more.
 | --- | --- | --- |
 | P | Platinum, `feat/design-lab-1.0` | `b0130bb` |
 | T-IR | Theorem, `feat/pattern-language-1.0`: `theorem-design-language`, vendored byte-for-byte into P | `732db3ee30` |
-| T-PL | Theorem, `feat/pattern-language-1.0`: Pattern Language service, registry, reconstruction domain | see the Pattern Language section |
+| P-PL | Platinum, `feat/design-lab-1.0`: the Lab's Pattern Language client and material inference | `7ea9c9f` |
+| T-PL | Theorem, `feat/pattern-language-1.0`: Pattern Language service, registry, reconstruction domain, native door (`6a048f485a`). The branch head `6f3539ea36` adds documentation only. | `50ef07de97` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 
 Commands for P run from `apps/platinum-desktop`, on macOS 27 (Darwin 27.0.0), Apple silicon,
@@ -28,13 +29,15 @@ Rust 1.100.0. Each one sets `CARGO_TARGET_DIR` to a dedicated target directory.
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| P, mounted UI | `cargo test --locked -p platinum-desktop --test ui` | 56 passed, 0 failed, 1 ignored (`pass4_at_23_smoke_t3_replay_...`, a Pass 4 T3 oracle smoke test that needs `PLATINUM_T3_ORACLE_REPO`; it predates this spec) |
-| P, desktop library | `cargo test --locked -p platinum-desktop --lib` | 17 passed |
-| P, design store | `cargo test --locked -p platinum-core --test design_store` | 5 passed |
+| P, mounted UI | `cargo test --locked -p platinum-desktop --test ui` | At P-PL: 59 passed, 0 failed, 1 ignored. At `b0130bb`: 56 passed (57 at `2220bc3`). The ignored test is `pass4_at_23_smoke_t3_replay_...`, a Pass 4 T3 oracle smoke test that needs `PLATINUM_T3_ORACLE_REPO`; it predates this spec. |
+| P, desktop library | `cargo test --locked -p platinum-desktop --lib` | 17 passed (P-PL) |
+| P, design store | `cargo test --locked -p platinum-core --test design_store` | 5 passed (P-PL) |
+| P, core library | `cargo test --locked -p platinum-core --lib` | 62 passed (P-PL), including the 2 `design_infer` tests |
+| P, Theorem client | `cargo test --locked -p platinum-theorem --lib` | 22 passed (P-PL), including the 5 `pattern_language` tests |
 | P, Metal | `PLATINUM_GPU_EVIDENCE=1 cargo test --locked -p platinum-desktop --test gpu` | 17 cases: 16 passed, 0 failed, 1 blocked (`GPU-AT-03-ladybird`) |
 | P, production dependencies | `cargo tree --locked -p platinum-desktop --edges normal` | 0 forbidden crates |
 | W, web consumer | `bun test src/lib/design-projection.test.ts src/routes/settings/appearance.test.tsx` | 9 passed, 0 failed, 123 assertions |
-| T-IR | `cargo test --locked -p theorem-design-language` | see the Pattern Language section |
+| T-IR | `cargo test --offline --locked -p theorem-design-language`, rerun at `50ef07de97` (the crate is unchanged since `732db3ee30`) | 59 lib, 4 `inference`, 7 `material` and 13 `properties` tests passed, 0 failed |
 
 The Metal evidence (`evidence/gpu/acceptance.json` and the collages) was written from the tree
 committed as `b0130bb`. At `1298909`, a second evidence run reproduced all four workbench collages and
@@ -56,6 +59,14 @@ Mutation controls, each run against a copy and then restored:
 - **M6:** the specimen stage and the mode panel stacked in one column, as before `2220bc3`. Only
   `design_lab_mode_panel_is_in_view_when_its_mode_is_chosen` failed: "the panel is not beside the
   stage", with the Make panel at y = 941 in a 900-tall window.
+- **M7:** the Lab's `infer_capture` returned the shape inference without the material inference,
+  as before P-PL. Both `design_infer` core tests failed, and
+  `design_lab_understand_keeps_the_materials_one_capture_allows` failed with
+  `[Estimate { name: "material", value: "pigment", origin: Observed }]`.
+- **M8:** the Understand title went back to `"{count} shape candidate(s), {:?}"` over the fitter's
+  `Method`, which printed the whole struct. The test's positive control ("shape candidate" is
+  painted text) passed, and `design_lab_understand_keeps_the_materials_one_capture_allows` failed
+  with "the method is described in words, not as a debug dump".
 
 An earlier form of `DL-AT-13-workbench` compared the built-in theme with a candidate. It passed
 under M3, because the candidate's palette changed the composer's colors whatever the surface did.
@@ -101,6 +112,8 @@ and are not evidence for any row.
   are read directly.
 - **real web:** the Theorem UI consumer in its own bun test runner (happy-dom). It checks
   attributes and computed values, not pixels.
+- **in-process service:** the real service, session and store, called in the test's process (for
+  the native door, through `call_tool_native`). It is not the HTTP route and not a running server.
 - **live registry/owner:** a real registry, session and owner in a running service.
 
 String goldens and drift-locks are never used to discharge a visual claim.
@@ -147,12 +160,67 @@ Native GPU rows come from one run of
 
 ## Pattern Language (PL)
 
-Not recorded yet. The Pattern Language lane (T-PL) is still running, so PL-AT-01 through PL-AT-09
-are **not run** at this revision of the ledger.
+The service rows come from T-PL. Commands run from Theorem's `rustyredcore_THG` as
+`cargo test --offline --locked ...`, in the pooled target slot-1, over RedCore memory stores.
+
+- **Rerun for this ledger at `50ef07de97`:** `-p theorem-pattern-language`, 4 lib and 19
+  integration tests passed, 0 failed. `-p reconstruction-engine --lib --test it`, 21 and 16 passed,
+  0 failed. The 16 are 5 for UI design and 11 in the existing files: generic domains (concept,
+  mechanism, refusal) 3, creature determinism 3, procedural facts 4, SceneOS wiring 1.
+- **The lane's own run, not rerun:** `-p api --lib pattern_language` at `6a048f485a`, 5 passed.
+  The `pattern-language` skill pack's tests in `theorem-harness-runtime`, 8 passed. The registry
+  tests, 10 passed. These are marked "(lane's run)" below.
+
+The Lab rows come from P-PL, from `apps/platinum-desktop` as in the Design Lab section.
+
+| Test | Req | Rev | Command | Oracle | Result / artifact | Status | Limitations |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| PL-AT-01 | PL-001 | T-PL, P-PL | T: `-p api --lib pattern_language`.<br>P: `cargo test --locked -p platinum-theorem --lib pattern_language`; `cargo test --locked -p platinum-desktop --test ui design_lab_says_why_pattern_language_cannot_answer` | in-process service, unit/property, mounted native | T (lane's run, 5 passed): `pattern_language` is in the agent registry with its schema. An authorized session inspects, imports and infers through `call_tool_native`, the function the HTTP route calls. Scopes map to operation permissions, and refusals come back in band. Activation needs the deployment's verifier and a valid user signature.<br>P (5 passed): the Lab's client sends the service's request to `POST /api/environment/v1/tools/pattern_language/call` and decodes `{operation, result, receipt}` from the route's envelope. It names the service's error and remedy, rejects an answer for another operation, and reports a result over the inline budget by its fetch handle. Mounted: with no Theorem environment connected, "Ask Pattern Language" says why and stages nothing. | pass (in-process door, Lab client); not run (HTTP) | No test sends a request over the HTTP route, and the Lab has not reached a real Pattern Language service. No server binary exists at T-PL, and a debug server build does not fit in the 2.8 GiB left on the disk. The running local node (started 2026-12-04) predates the capability. The client's envelope decoding is tested against fixtures written to the shapes in `api/src/native_invoke.rs` and the api's result budget, not against a live response. |
+| PL-AT-02 | PL-002 | T-PL | `-p theorem-pattern-language --test it evidence` | in-process service | 5 passed. A capture import records its content hash, provenance and observation metadata, and keeps only the selection. Instructions embedded in a source fact stay inert data. Cross-scope references are refused before any read. A missing reference refuses the whole inference before any evidence is used. Unknown fields and operations are refused. | pass | Fixture captures. "Authorized" is a session permission in the memory store, not a real identity provider. |
+| PL-AT-03 | PL-003 | T-PL | `-p reconstruction-engine --lib --test it` | in-process service, filesystem | `ui_design_runs_the_real_pipeline_and_reopens_its_receipts`: a UI design run goes through the real executor and persistence. The run is reopened, and its design manifest and its evidence, prior and merge receipts are read back. The projection is deterministic. With no evidence the prior is used and the ambiguity is reported. Material-only evidence still reports motion as unidentifiable. The material inference supersedes the shape fit's material claim. The 11 existing integration tests pass. | pass | The old scene-atoms projection was not checked byte for byte, because no golden output was captured before the change. The existing domains are held only by their own tests. |
+| PL-AT-04 | PL-004, PL-005 | T-PL | `-p theorem-pattern-language --test it inference::pl_at_04` | in-process service | A known synthetic program is rendered, imported and inferred. Identifiable parameters come back within the frozen tolerances. A size, backing scale and scheme never shown to the fitter are rendered from the inferred program by the forward renderer and compared with the reference, by features and by pixel diff. Unidentifiable variables are logged, not invented. | pass | Synthetic program. The forward renderer is the design language's CPU rasterizer, not the Metal renderer. |
+| PL-AT-05 | PL-004 | T-PL, P-PL | T: `... material::pl_at_05` (2 tests).<br>P: `cargo test --locked -p platinum-core --lib design_infer`; `cargo test --locked -p platinum-desktop --test ui design_lab_understand_keeps_the_materials_one_capture_allows` | in-process service, unit/property, mounted native | T: one frame keeps the plausible materials and names the distinguishing observation. A registered grid frame narrows the material to frost at opacity 0.70, within 0.10, and the saved run names that frame. An authorized stylesheet fact narrows it with source provenance. Nothing claims motion or hidden state. The first run failed 2 of 19: one capture carried both `pigment (observed)` and the material inference's estimate. Fixed in `cc4f32a051`.<br>P: the Lab's Understand mode runs the material inference as well. A flat composer capture keeps pigment and frost as alternatives, each a recipe that resolves. The capture has one material estimate, marked unidentifiable, and asks for a high-frequency backdrop as the next evidence. Choosing frost stages a candidate whose composer material is frost. | pass | Narrowing is tested with a second registered still frame and a stylesheet fact. No video is decoded, so the video half is not run. The Lab narrows only through the service; on its own it shows the alternatives one frame allows.<br>M7 (the Lab returned the shape inference alone) failed both core tests, and the mounted test with `material: pigment, origin: Observed`. |
+| PL-AT-06 | PL-004, PL-005, PL-007 | T-PL | `... inference::pl_at_06`; `PL_AT_06_REPORT=<path>` keeps the report | in-process service | The reference is a recorded TheoremWeb voice-composer capture, checked byte for byte against its provenance record and fitted with the frozen defaults, untuned. The report gives the feature residuals and the ambiguities. Report sha256 `18be11aa97971698f419cdbb40d2e3eb64ba746572f7cffdbf4a4f42a427e0a2` (lane's run). | pass | One reference, from a first-party surface. Reported as ambiguity: border-only surfaces cannot be represented, material classification leans toward gradient on real captures, and four corner families can tie. The report is a scratch file and is not checked in. |
+| PL-AT-07 | PL-006 | T-PL | `... composition::pl_at_07` | in-process service | Related-corners and raised-functional-surface are composed into a new pattern, then saved, generated and reused at another aspect and density without a rebuild. The sequence and the parameter lineage are recorded. | pass (service); not run (through the Lab) | The row asks for composition through the Lab. The Lab has no control that calls the service's `compose`. |
+| PL-AT-08 | PL-007 | T-PL | `... validation::pl_at_08` (7 tests) | in-process service | Low contrast, missing focus (in the palette and in the consumer stylesheet), a surface over the editor, and a square editor inside a rounded composer are each found at the consumer they belong to. Unavailable checks return pending or unsupported, never passed. The Calm control has no failed claims, and a dense capsule program passes on its own terms. | pass | The GPUI and browser checks stay pending by design. The validator does not drive the mounted app. |
+| PL-AT-09 | PL-008, PL-009 | T-PL | `... lifecycle::pl_at_09` (2 tests); the skill pack's tests (lane's run, 8 passed) | in-process service | Inferring, generating, validating and comparing change no active configuration. A named immutable revision is published and stays inactive. Unauthorized activation and a stale base are refused. An approved activation, checked by a deterministic verifier, writes a receipt that is read back after a store restart. | pass (in process); blocked (HTTP) | Over HTTP, activation is refused with `approval_verifier_unavailable`: no production host passes a verifier to `call_tool_native`. The approval is checked for tenant and time, and is not bound to a revision id. |
+
+Other T-PL checks:
+
+- **Fails, unresolved:** `planning_pack_content_hashes_match_canonical_payloads` shows hash drift on
+  all five planning packs. T-PL does not touch those payloads, but the test was not run at the base
+  revision, so it is not known to predate the lane.
+- **Changed expectation:** `fresh_lazy_bring_up_lists_eight_active_packs` became
+  `...nine...` and asserts 9. With the new pattern-language pack there are nine active packs, four
+  engineering and five planning, by the lane's count.
+- **Catalog:** the checked-in catalog had 74 records while the source produced 116, because 42
+  reviewed-tool descriptors were added on 2026-11-29 without a regeneration. The lane regenerated
+  it; the count assertions are now 117 records (63 routed, 54 provider-only).
+- **Not run:** regenerating `cli-surface.generated.json`, which is probably stale after the registry
+  change (the theorem-cli build does not fit on the disk); the api `skill_corpus` integration test;
+  clippy.
 
 ## Integrated witness (PL-AT-10)
 
-**Not run.** It needs the Pattern Language service from T-PL.
+**Not run.** Each step of the witness, with what covers it so far:
+
+1. A real thread, unsent draft, live terminal, active run and Ladybird page. DL-AT-15 and the Metal
+   workbench case cover a real thread on a loopback Theorem, the draft, focus and the terminal.
+   There is no active run ID, and no Ladybird page (the branch is absent).
+2. The Lab by its command, colors, inherited roles, a pinned icon role, the composer's shape and
+   shadow: DL-AT-07, 11, 12 and 13, mounted and Metal.
+3. Particles, moving-grid refraction, reduced transparency, profiling: GPU-AT-02, 05 and 06
+   offscreen. The live profile (GPU-AT-08) is blocked.
+4. Pattern Language from the Lab: "Ask Pattern Language" imports the capture and runs `infer`
+   through the native route (PL-AT-01, P-PL), and the service's runs are traced (PL-AT-03). It has
+   not run end to end, because no Theorem server at T-PL is available.
+5. Compose, preview, publish, activate: composition through the Lab is not built (PL-AT-07), and
+   activation over HTTP is blocked (PL-AT-09). The Lab's own preview, activate and restore path is
+   covered mounted (DL-AT-13, 14, 15).
+6. A bad revision, restore, reopen, export and import, the web consumer: DL-AT-14 and DL-AT-16.
+
+The witness needs a Theorem server at T-PL or later with the Lab connected, an approval verifier on
+the HTTP route, and a person running the sequence with captures of each step.
 
 ## Known gaps carried forward
 
@@ -168,6 +236,9 @@ are **not run** at this revision of the ledger.
   exercised headless.
 - Theorem UI's Settings lists `surface-raised` but its schema rejects it. This predates this work.
   The projector no longer emits it.
+- The Lab's Pattern Language call has not reached a running Theorem server (PL-AT-01), and the Lab
+  has no control for the service's `compose` (PL-AT-07). The Lab stages the service's proposals; it
+  never activates through the service.
 - There is no terminal-UI or Rune consumer. `docs/plans/design-lab/projections.md` records their
   contracts only.
 - Thinking Sand is unpublished. GPU-001 is an independent implementation of the proposal's shape.
