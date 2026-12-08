@@ -1,6 +1,6 @@
 use crate::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ObjectFit,
-    Pixels, Style, StyleRefinement, Styled, Window,
+    Pixels, Style, StyleRefinement, Styled, SurfaceMetadata, SurfaceRelease, Window,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
@@ -27,6 +27,9 @@ impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
 pub struct Surface {
     source: SurfaceSource,
     object_fit: ObjectFit,
+    // THEOREM PATCH: producer metadata and the release value, passed to the scene.
+    metadata: SurfaceMetadata,
+    release: Option<SurfaceRelease>,
     style: StyleRefinement,
 }
 
@@ -36,6 +39,8 @@ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
         object_fit: ObjectFit::Contain,
+        metadata: SurfaceMetadata::default(),
+        release: None,
         style: Default::default(),
     }
 }
@@ -44,6 +49,20 @@ impl Surface {
     /// Set the object fit for the image.
     pub fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.object_fit = object_fit;
+        self
+    }
+
+    /// THEOREM PATCH: how the producer laid out the buffer: its row order and
+    /// what its alpha channel means. The default is top-down and opaque.
+    pub fn metadata(mut self, metadata: SurfaceMetadata) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// THEOREM PATCH: a value held by every frame that paints this buffer
+    /// until the GPU has finished reading it (see [`SurfaceRelease`]).
+    pub fn release(mut self, release: SurfaceRelease) -> Self {
+        self.release = Some(release);
         self
     }
 }
@@ -110,8 +129,18 @@ impl Element for Surface {
                     CVPixelBufferGetHeight(surface).into(),
                 );
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
-                // TODO: Add support for corner_radii
-                window.paint_surface(new_bounds, surface.clone());
+                // THEOREM PATCH: the style's corner radii round the surface,
+                // as an image's do.
+                let mut style = Style::default();
+                style.refine(&self.style);
+                let corner_radii = style.corner_radii.to_pixels(window.rem_size());
+                window.paint_surface(
+                    new_bounds,
+                    surface.clone(),
+                    corner_radii,
+                    self.metadata,
+                    self.release.clone(),
+                );
             }
             #[allow(unreachable_patterns)]
             _ => {}

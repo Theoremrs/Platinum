@@ -6,8 +6,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, BackdropMaterial, Bounds, ContentMask, DevicePixels, Hsla, PaintSurface,
-    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BackdropMaterial, Bounds, ContentMask, Corners, DevicePixels, Hsla,
+    PaintSurface, PaintedPath, Point, PrimitiveBatch, ScaledPixels, Scene, Size, SurfaceAlpha,
+    SurfaceRowOrder, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -17,7 +18,8 @@ use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSRange, NSString};
 #[cfg(target_os = "macos")]
@@ -149,6 +151,8 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    // THEOREM PATCH: BGRA surfaces, drawn from one texture.
+    surfaces_bgra_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     // THEOREM PATCH (GPU-001, GPU-005): custom pass compositing and backdrop materials.
     custom_surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -375,6 +379,16 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             true,
         )?;
+        // THEOREM PATCH: BGRA surfaces.
+        let surfaces_bgra_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "surfaces_bgra",
+            "surface_vertex",
+            "surface_bgra_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
         // Blending is off so that the transparent output replaces what was drawn beneath it.
         let native_views_pipeline_state = build_pipeline_state(
             &device,
@@ -473,6 +487,7 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            surfaces_bgra_pipeline_state,
             native_views_pipeline_state,
             custom_surfaces_pipeline_state,
             backdrop_blur_pipeline_state,
@@ -677,11 +692,29 @@ impl MetalRenderer {
             ..FrameTiming::default()
         });
         let custom_span = custom.span.clone();
+        // THEOREM PATCH (LB-01): each surface's release value is held with its
+        // textures until this frame's GPU work completes, which is when its
+        // producer may reuse the buffer.
+        let surface_releases: Vec<_> = scene
+            .surfaces
+            .iter()
+            .filter_map(|surface| surface.release.clone())
+            .collect();
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, custom.textures)));
+        let frame_resources = Cell::new(Some((
+            writer.finish(),
+            surface_textures,
+            custom.textures,
+            surface_releases,
+        )));
         let block = RcBlock::new(
             move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures, _custom_textures)) =
+                if let Some((
+                    instance_buffer,
+                    _surface_textures,
+                    _custom_textures,
+                    _surface_releases,
+                )) =
                     frame_resources.take()
                 {
                     instance_buffer_pool.lock().release(instance_buffer);
@@ -1928,71 +1961,92 @@ impl MetalRenderer {
             let Some(image_buffer) = surface.image_buffer.as_deref() else {
                 continue;
             };
-            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
             bump(&COUNTERS.image_buffer_surfaces, 1);
+            let width = CVPixelBufferGetWidth(image_buffer);
+            let height = CVPixelBufferGetHeight(image_buffer);
             let texture_size = size(
-                DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
-                DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
+                DevicePixels::from(width as i32),
+                DevicePixels::from(height as i32),
             );
+            // THEOREM PATCH: a content region outside the buffer fails the
+            // frame, as an unsupported format does; it is never clamped.
+            surface_content(surface)?;
 
+            // THEOREM PATCH: the size is passed in, since a buffer with one
+            // plane reports no plane sizes.
+            let plane_texture =
+                |plane, format, width, height| -> Result<CFRetained<CVMetalTexture>> {
+                    let mut texture = ptr::null_mut();
+                    // SAFETY: The buffer has this plane in this format and size, and the output pointer is writable.
+                    let status = unsafe {
+                        CVMetalTextureCache::create_texture_from_image(
+                            None,
+                            &self.core_video_texture_cache,
+                            image_buffer,
+                            None,
+                            format,
+                            width,
+                            height,
+                            plane,
+                            ptr::NonNull::from(&mut texture),
+                        )
+                    };
+                    anyhow::ensure!(
+                        status == kCVReturnSuccess,
+                        "creating CoreVideo Metal texture for plane {plane}: status {status}"
+                    );
+                    let texture =
+                        ptr::NonNull::new(texture).context("retrieving CoreVideo Metal texture")?;
+                    // SAFETY: The successful create call transfers ownership of this non-null texture.
+                    Ok(unsafe { CFRetained::from_raw(texture) })
+                };
+
+            // THEOREM PATCH: a BGRA buffer is one plane, drawn by
+            // `surface_bgra_fragment` as its metadata describes; a YCbCr buffer
+            // is two. Any other format is refused, never reinterpreted.
             let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
-            anyhow::ensure!(
-                pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                "unsupported surface pixel format: {pixel_format:#x}"
-            );
-
-            let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
-                let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
-                let height = CVPixelBufferGetHeightOfPlane(image_buffer, plane);
-                let mut texture = ptr::null_mut();
-                // SAFETY: The buffer has two planes matching these formats and dimensions, and the output pointer is writable.
-                let status = unsafe {
-                    CVMetalTextureCache::create_texture_from_image(
-                        None,
-                        &self.core_video_texture_cache,
-                        image_buffer,
-                        None,
-                        format,
-                        width,
-                        height,
+            let textures = if pixel_format == kCVPixelFormatType_32BGRA {
+                command_encoder.setRenderPipelineState(&self.surfaces_bgra_pipeline_state);
+                vec![plane_texture(0, MTLPixelFormat::BGRA8Unorm, width, height)?]
+            } else if pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+                let plane = |plane, format| {
+                    plane_texture(
                         plane,
-                        ptr::NonNull::from(&mut texture),
+                        format,
+                        CVPixelBufferGetWidthOfPlane(image_buffer, plane),
+                        CVPixelBufferGetHeightOfPlane(image_buffer, plane),
                     )
                 };
-                anyhow::ensure!(
-                    status == kCVReturnSuccess,
-                    "creating CoreVideo Metal texture for plane {plane}: status {status}"
-                );
-                let texture =
-                    ptr::NonNull::new(texture).context("retrieving CoreVideo Metal texture")?;
-                // SAFETY: The successful create call transfers ownership of this non-null texture.
-                Ok(unsafe { CFRetained::from_raw(texture) })
+                vec![
+                    plane(0, MTLPixelFormat::R8Unorm)?,
+                    plane(1, MTLPixelFormat::RG8Unorm)?,
+                ]
+            } else {
+                anyhow::bail!("unsupported surface pixel format: {pixel_format:#x}");
             };
-            let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
-            let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
-            let y_metal_texture =
-                CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
-            let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
-                .context("retrieving chroma Metal texture")?;
 
-            // SAFETY: The size is copied from a live value, and both planes match their shader texture slots.
-            // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
+            // SAFETY: The size is copied from a live value.
             unsafe {
                 command_encoder.setVertexBytes_length_atIndex(
                     ptr::NonNull::from(&texture_size).cast(),
                     mem::size_of_val(&texture_size),
                     SurfaceInputIndex::TextureSize as usize,
                 );
-                command_encoder.setFragmentTexture_atIndex(
-                    Some(&y_metal_texture),
-                    SurfaceInputIndex::YTexture as usize,
-                );
-                command_encoder.setFragmentTexture_atIndex(
-                    Some(&cb_cr_metal_texture),
-                    SurfaceInputIndex::CbCrTexture as usize,
-                );
             }
-            surface_textures.extend([y_texture, cb_cr_texture]);
+            for (texture, slot) in textures
+                .iter()
+                .zip([SurfaceInputIndex::YTexture, SurfaceInputIndex::CbCrTexture])
+            {
+                let metal_texture = CVMetalTextureGetTexture(texture)
+                    .context("retrieving surface Metal texture")?;
+                // SAFETY: Each plane matches its shader texture slot. The frame
+                // completion handler retains the CoreVideo wrappers until GPU reads finish.
+                unsafe {
+                    command_encoder.setFragmentTexture_atIndex(Some(&metal_texture), slot as usize);
+                }
+            }
+            surface_textures.extend(textures);
 
             // SAFETY: This draws one instance within the uploaded scene's surface range.
             unsafe {
@@ -2343,6 +2397,34 @@ struct InstanceBindings {
     native_views: InstanceBinding,
 }
 
+/// THEOREM PATCH: the region of a surface's buffer that holds its frame: the
+/// producer's content region, or the whole buffer, refused when it does not
+/// lie inside the buffer or is empty.
+fn surface_content(surface: &PaintSurface) -> Result<Bounds<DevicePixels>> {
+    // THEOREM PATCH (GPU-001 with LB-01): a custom or backdrop surface has no
+    // buffer, so it has no content region to sample.
+    let Some(image_buffer) = surface.image_buffer.as_deref() else {
+        return Ok(Bounds::default());
+    };
+    let width = CVPixelBufferGetWidth(image_buffer);
+    let height = CVPixelBufferGetHeight(image_buffer);
+    let Some(content) = surface.metadata.content else {
+        return Ok(Bounds {
+            origin: Point::default(),
+            size: size(DevicePixels(width as i32), DevicePixels(height as i32)),
+        });
+    };
+    let fits = |origin: DevicePixels, extent: DevicePixels, limit: usize| {
+        origin.0 >= 0 && extent.0 > 0 && i64::from(origin.0) + i64::from(extent.0) <= limit as i64
+    };
+    anyhow::ensure!(
+        fits(content.origin.x, content.size.width, width)
+            && fits(content.origin.y, content.size.height, height),
+        "surface content {content:?} is empty or lies outside its {width}x{height} buffer"
+    );
+    Ok(content)
+}
+
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
     let mut path_paints = Vec::with_capacity(scene.paths.len());
     let mut path_curves = Vec::new();
@@ -2362,11 +2444,20 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
+            corner_radii: surface.corner_radii,
+            row_order: surface.metadata.row_order,
+            alpha: surface.metadata.alpha,
+            // An invalid region is refused when the surface is drawn.
+            content: surface_content(surface).unwrap_or_default(),
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+                corner_radii: Corners::default(),
+                row_order: SurfaceRowOrder::default(),
+                alpha: SurfaceAlpha::default(),
+                content: Bounds::default(),
             }
         }))?,
     })
@@ -2610,6 +2701,12 @@ enum PathTileInputIndex {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    // THEOREM PATCH: rounded corners and the producer's metadata.
+    pub corner_radii: Corners<ScaledPixels>,
+    pub row_order: SurfaceRowOrder,
+    pub alpha: SurfaceAlpha,
+    /// The region of the buffer to sample, in pixels.
+    pub content: Bounds<DevicePixels>,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -2648,12 +2745,14 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Point;
+    use gpui::{Quad, SurfaceMetadata};
     use objc2_core_foundation::{CFDictionary, CFType};
     use objc2_core_video::{
-        CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+        kCVPixelFormatType_32BGRA,
     };
     use objc2_metal::MTLCommandBufferStatus;
 
@@ -2719,6 +2818,9 @@ mod tests {
             image_buffer: Some(image_buffer.clone()),
             custom: None,
             backdrop: None,
+            corner_radii: Corners::default(),
+            metadata: SurfaceMetadata::default(),
+            release: None,
         });
         drop(image_buffer);
         scene.finish();
@@ -2771,5 +2873,490 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    // THEOREM PATCH (LB-AT-01): deterministic BGRA frames through the Metal path.
+
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    /// An IOSurface-backed buffer of `format`, without contents.
+    fn io_surface_buffer(width: usize, height: usize, format: u32) -> CFRetained<CVPixelBuffer> {
+        let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
+        let attributes = CFDictionary::from_slices(
+            &[surface_properties_key],
+            &[&*CFDictionary::<CFType, CFType>::empty()],
+        );
+        let mut image_buffer = ptr::null_mut();
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                width,
+                height,
+                format,
+                Some(attributes.as_opaque()),
+                ptr::NonNull::from(&mut image_buffer),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess, "creating a {format:#x} buffer");
+        unsafe { CFRetained::from_raw(ptr::NonNull::new(image_buffer).unwrap()) }
+    }
+
+    /// A 32BGRA buffer whose pixel `x` of row `y` in memory, row 0 first,
+    /// holds the BGRA bytes `pixel(x, y)`.
+    fn bgra_buffer(
+        width: usize,
+        height: usize,
+        pixel: impl Fn(usize, usize) -> [u8; 4],
+    ) -> CFRetained<CVPixelBuffer> {
+        let image_buffer = io_surface_buffer(width, height, kCVPixelFormatType_32BGRA);
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty()),
+                kCVReturnSuccess
+            );
+            let base = CVPixelBufferGetBaseAddress(&image_buffer).cast::<u8>();
+            let bytes_per_row = CVPixelBufferGetBytesPerRow(&image_buffer);
+            for y in 0..height {
+                let row = slice::from_raw_parts_mut(base.add(y * bytes_per_row), width * 4);
+                for (x, bytes) in row.chunks_exact_mut(4).enumerate() {
+                    bytes.copy_from_slice(&pixel(x, y));
+                }
+            }
+            assert_eq!(
+                CVPixelBufferUnlockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty()),
+                kCVReturnSuccess
+            );
+        }
+        image_buffer
+    }
+
+    fn square(origin: f32, side: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point::new(ScaledPixels(origin), ScaledPixels(origin)),
+            size: size(ScaledPixels(side), ScaledPixels(side)),
+        }
+    }
+
+    /// Renders `surfaces` over an opaque white quad filling a `side` square frame.
+    fn render_over_white(side: i32, surfaces: Vec<PaintSurface>) -> Result<RgbaImage> {
+        let frame = square(0.0, side as f32);
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds: frame,
+            content_mask: ContentMask { bounds: frame },
+            background: gpui::white().into(),
+            ..Default::default()
+        });
+        for surface in surfaces {
+            scene.insert_primitive(surface);
+        }
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.render_scene_to_image(&scene, size(DevicePixels(side), DevicePixels(side)))
+    }
+
+    fn rgb(image: &RgbaImage, x: u32, y: u32) -> [u8; 3] {
+        let image::Rgba([red, green, blue, _]) = *image.get_pixel(x, y);
+        [red, green, blue]
+    }
+
+    fn assert_near(actual: [u8; 3], expected: [u8; 3], at: &str) {
+        let close = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3);
+        assert!(close, "{at}: {actual:?}, expected {expected:?}");
+    }
+
+    /// A surface filling `bounds`, clipped to `mask`.
+    fn paint_surface(
+        image_buffer: CFRetained<CVPixelBuffer>,
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        metadata: SurfaceMetadata,
+    ) -> PaintSurface {
+        PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds: mask },
+            image_buffer: Some(image_buffer),
+            custom: None,
+            backdrop: None,
+            corner_radii: Corners::default(),
+            metadata,
+            release: None,
+        }
+    }
+
+    fn metadata(row_order: SurfaceRowOrder, alpha: SurfaceAlpha) -> SurfaceMetadata {
+        SurfaceMetadata {
+            row_order,
+            alpha,
+            content: None,
+        }
+    }
+
+    #[test]
+    fn render_bgra_surface_rows_in_the_producer_order() {
+        // Red rows first in memory, blue rows after.
+        let render = |row_order| {
+            let image_buffer = bgra_buffer(16, 16, |_, y| if y < 8 { RED } else { BLUE });
+            let bounds = square(0.0, 16.0);
+            let surface = paint_surface(
+                image_buffer,
+                bounds,
+                bounds,
+                metadata(row_order, SurfaceAlpha::Opaque),
+            );
+            render_over_white(16, vec![surface]).unwrap()
+        };
+        let top_down = render(SurfaceRowOrder::TopDown);
+        assert_near(rgb(&top_down, 8, 2), [255, 0, 0], "top-down, top");
+        assert_near(rgb(&top_down, 8, 13), [0, 0, 255], "top-down, bottom");
+        let bottom_up = render(SurfaceRowOrder::BottomUp);
+        assert_near(rgb(&bottom_up, 8, 2), [0, 0, 255], "bottom-up, top");
+        assert_near(rgb(&bottom_up, 8, 13), [255, 0, 0], "bottom-up, bottom");
+    }
+
+    /// A grey YCbCr buffer: each row's luma from `luma_of_row`, no chroma.
+    fn ycbcr_buffer(side: usize, luma_of_row: impl Fn(usize) -> u8) -> CFRetained<CVPixelBuffer> {
+        let image_buffer =
+            io_surface_buffer(side, side, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        unsafe {
+            CVPixelBufferLockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty());
+            let luma = CVPixelBufferGetBaseAddressOfPlane(&image_buffer, 0).cast::<u8>();
+            let luma_stride = CVPixelBufferGetBytesPerRowOfPlane(&image_buffer, 0);
+            for y in 0..side {
+                slice::from_raw_parts_mut(luma.add(y * luma_stride), side).fill(luma_of_row(y));
+            }
+            let chroma = CVPixelBufferGetBaseAddressOfPlane(&image_buffer, 1).cast::<u8>();
+            let chroma_length = CVPixelBufferGetBytesPerRowOfPlane(&image_buffer, 1)
+                * CVPixelBufferGetHeightOfPlane(&image_buffer, 1);
+            slice::from_raw_parts_mut(chroma, chroma_length).fill(128);
+            CVPixelBufferUnlockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty());
+        }
+        image_buffer
+    }
+
+    #[test]
+    fn render_ycbcr_surface_rows_in_the_producer_order() {
+        // Bright luma rows first in memory, dark rows after.
+        let render = |row_order| {
+            let image_buffer = ycbcr_buffer(16, |y| if y < 8 { 235 } else { 16 });
+            let bounds = square(0.0, 16.0);
+            let surface = paint_surface(
+                image_buffer,
+                bounds,
+                bounds,
+                metadata(row_order, SurfaceAlpha::Opaque),
+            );
+            render_over_white(16, vec![surface]).unwrap()
+        };
+        let top_down = render(SurfaceRowOrder::TopDown);
+        assert!(rgb(&top_down, 8, 2)[0] > 200 && rgb(&top_down, 8, 13)[0] < 40);
+        let bottom_up = render(SurfaceRowOrder::BottomUp);
+        assert!(rgb(&bottom_up, 8, 2)[0] < 40 && rgb(&bottom_up, 8, 13)[0] > 200);
+    }
+
+    #[test]
+    fn render_ycbcr_surface_never_filters_in_pixels_beyond_its_content() {
+        // Bright rows 4 to 19 hold the frame; the rows around them are stale
+        // and dark. Magnified three times, its top and bottom rows stay bright.
+        let image_buffer = ycbcr_buffer(24, |y| if (4..20).contains(&y) { 235 } else { 16 });
+        let bounds = square(0.0, 48.0);
+        let mut surface = paint_surface(
+            image_buffer,
+            bounds,
+            bounds,
+            metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque),
+        );
+        surface.metadata.content = Some(Bounds {
+            origin: Point::new(DevicePixels(0), DevicePixels(4)),
+            size: size(DevicePixels(24), DevicePixels(16)),
+        });
+        let image = render_over_white(48, vec![surface]).unwrap();
+        for y in [0, 47] {
+            let [red, ..] = rgb(&image, 24, y);
+            assert!(red > 200, "row {y}: {red}");
+        }
+    }
+
+    #[test]
+    fn render_ycbcr_surface_clipped_by_its_corners() {
+        let bounds = square(0.0, 16.0);
+        let mut rounded = paint_surface(
+            ycbcr_buffer(16, |_| 16),
+            bounds,
+            bounds,
+            metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque),
+        );
+        rounded.corner_radii = Corners {
+            top_left: ScaledPixels(8.0),
+            ..Corners::default()
+        };
+        let image = render_over_white(16, vec![rounded]).unwrap();
+        assert!(
+            rgb(&image, 0, 0)[0] > 240,
+            "rounded corner: {:?}",
+            rgb(&image, 0, 0)
+        );
+        assert!(
+            rgb(&image, 15, 0)[0] < 40,
+            "square corner: {:?}",
+            rgb(&image, 15, 0)
+        );
+        assert!(rgb(&image, 8, 8)[0] < 40, "middle: {:?}", rgb(&image, 8, 8));
+    }
+
+    #[test]
+    fn render_bgra_surface_alpha_as_the_producer_says() {
+        // Half-transparent red stored premultiplied, with a fully transparent
+        // first column, over white.
+        let render = |alpha| {
+            let image_buffer = bgra_buffer(16, 16, |x, _| {
+                if x == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 128, 128]
+                }
+            });
+            let bounds = square(0.0, 16.0);
+            let surface = paint_surface(
+                image_buffer,
+                bounds,
+                bounds,
+                metadata(SurfaceRowOrder::TopDown, alpha),
+            );
+            render_over_white(16, vec![surface]).unwrap()
+        };
+        let premultiplied = render(SurfaceAlpha::Premultiplied);
+        assert_near(rgb(&premultiplied, 8, 8), [255, 127, 127], "premultiplied");
+        assert_near(
+            rgb(&premultiplied, 0, 8),
+            [255, 255, 255],
+            "transparent edge",
+        );
+        // The same bytes read as straight alpha are a darker red at half opacity.
+        let straight = render(SurfaceAlpha::Straight);
+        assert_near(rgb(&straight, 8, 8), [191, 127, 127], "straight");
+        assert_near(
+            rgb(&straight, 0, 8),
+            [255, 255, 255],
+            "straight transparent edge",
+        );
+        // An opaque buffer's alpha channel is ignored.
+        let opaque = render(SurfaceAlpha::Opaque);
+        assert_near(rgb(&opaque, 8, 8), [128, 0, 0], "opaque");
+        assert_near(rgb(&opaque, 0, 8), [0, 0, 0], "opaque edge");
+    }
+
+    #[test]
+    fn render_bgra_surface_clipped_by_its_mask_and_corners() {
+        let opaque_red = metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque);
+        let bounds = square(0.0, 16.0);
+        let left_half = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(8.0), ScaledPixels(16.0)),
+        };
+        let masked = paint_surface(
+            bgra_buffer(16, 16, |_, _| RED),
+            bounds,
+            left_half,
+            opaque_red,
+        );
+        let image = render_over_white(16, vec![masked]).unwrap();
+        assert_near(rgb(&image, 4, 8), [255, 0, 0], "inside the mask");
+        assert_near(rgb(&image, 12, 8), [255, 255, 255], "outside the mask");
+
+        let mut rounded =
+            paint_surface(bgra_buffer(16, 16, |_, _| RED), bounds, bounds, opaque_red);
+        rounded.corner_radii = Corners {
+            top_left: ScaledPixels(8.0),
+            ..Corners::default()
+        };
+        let image = render_over_white(16, vec![rounded]).unwrap();
+        assert_near(rgb(&image, 0, 0), [255, 255, 255], "rounded corner");
+        assert_near(rgb(&image, 15, 0), [255, 0, 0], "square corner");
+        assert_near(rgb(&image, 8, 8), [255, 0, 0], "middle");
+    }
+
+    #[test]
+    fn render_bgra_surface_samples_only_its_content() {
+        // A 32x24 buffer whose top-left 16x16 holds the frame: red rows
+        // first in memory, then green. Everything else is stale blue.
+        let render = |content: Bounds<DevicePixels>, row_order| {
+            let image_buffer = bgra_buffer(32, 24, |x, y| match (x < 16, y) {
+                (true, 0..8) => RED,
+                (true, 8..16) => GREEN,
+                _ => BLUE,
+            });
+            let bounds = square(0.0, 16.0);
+            let mut surface = paint_surface(
+                image_buffer,
+                bounds,
+                bounds,
+                metadata(row_order, SurfaceAlpha::Opaque),
+            );
+            surface.metadata.content = Some(content);
+            render_over_white(16, vec![surface])
+        };
+        let region = |x, y, side| Bounds {
+            origin: Point::new(DevicePixels(x), DevicePixels(y)),
+            size: size(DevicePixels(side), DevicePixels(side)),
+        };
+        let frame = region(0, 0, 16);
+        let top_down = render(frame, SurfaceRowOrder::TopDown).unwrap();
+        for (x, y, expected, at) in [
+            (1, 1, [255, 0, 0], "top-left"),
+            (14, 6, [255, 0, 0], "top-right"),
+            (1, 9, [0, 255, 0], "bottom-left"),
+            (14, 14, [0, 255, 0], "bottom-right"),
+        ] {
+            assert_near(rgb(&top_down, x, y), expected, at);
+        }
+        // Row order applies within the region: its last row is drawn first.
+        let bottom_up = render(frame, SurfaceRowOrder::BottomUp).unwrap();
+        assert_near(rgb(&bottom_up, 8, 2), [0, 255, 0], "bottom-up, top");
+        assert_near(rgb(&bottom_up, 8, 13), [255, 0, 0], "bottom-up, bottom");
+        // The region's origin selects where the frame is.
+        let elsewhere = render(region(16, 8, 16), SurfaceRowOrder::TopDown).unwrap();
+        assert_near(rgb(&elsewhere, 8, 8), [0, 0, 255], "offset region");
+        // A region outside the buffer, or empty, is refused, not clamped.
+        for outside in [
+            region(17, 0, 16),
+            region(0, 9, 16),
+            region(-1, 0, 16),
+            region(0, -1, 16),
+            region(0, 0, 0),
+        ] {
+            let error = render(outside, SurfaceRowOrder::TopDown).unwrap_err();
+            assert!(
+                error.to_string().contains("outside its 32x24 buffer"),
+                "{outside:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_bgra_surface_at_one_and_two_device_pixels_per_pixel() {
+        let opaque = metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque);
+        // Red rows above blue, and a blue first column, so both axes show.
+        let pattern = |x: usize, y: usize| if x == 0 || y >= 8 { BLUE } else { RED };
+        for scale in [1.0, 2.0] {
+            let side = 16.0 * scale;
+            let bounds = square(0.0, side);
+            let surface = paint_surface(bgra_buffer(16, 16, pattern), bounds, bounds, opaque);
+            let image = render_over_white(side as i32, vec![surface]).unwrap();
+            let at = |x: f32, y: f32| rgb(&image, (x * scale) as u32, (y * scale) as u32);
+            assert_near(at(8.0, 3.0), [255, 0, 0], &format!("{scale}x upper half"));
+            assert_near(at(8.0, 12.0), [0, 0, 255], &format!("{scale}x lower half"));
+            assert_near(
+                at(0.25, 3.0),
+                [0, 0, 255],
+                &format!("{scale}x first column"),
+            );
+        }
+    }
+
+    #[test]
+    fn render_bgra_surface_never_filters_in_pixels_beyond_its_content() {
+        // A red frame in the middle of a buffer whose other pixels are stale
+        // blue, drawn magnified: the filter must not reach across the
+        // frame's edges into the stale pixels.
+        let image_buffer = bgra_buffer(32, 24, |x, y| {
+            let inside = (8..24).contains(&x) && (4..20).contains(&y);
+            if inside { RED } else { BLUE }
+        });
+        let side = 64.0;
+        let bounds = square(0.0, side);
+        let mut surface = paint_surface(
+            image_buffer,
+            bounds,
+            bounds,
+            metadata(SurfaceRowOrder::TopDown, SurfaceAlpha::Opaque),
+        );
+        surface.metadata.content = Some(Bounds {
+            origin: Point::new(DevicePixels(8), DevicePixels(4)),
+            size: size(DevicePixels(16), DevicePixels(16)),
+        });
+        let image = render_over_white(side as i32, vec![surface]).unwrap();
+        let last = side as u32 - 1;
+        for (x, y) in [(0, 0), (last, 0), (0, last), (last, last), (0, 32), (32, 0)] {
+            assert_near(
+                rgb(&image, x, y),
+                [255, 0, 0],
+                &format!("edge pixel ({x}, {y})"),
+            );
+        }
+    }
+
+    #[test]
+    fn render_refuses_an_unsupported_surface_format() {
+        // A half-float RGBA buffer, the kind an extended-range producer writes.
+        const RGBA_HALF: u32 = u32::from_be_bytes(*b"RGhA");
+        let image_buffer = io_surface_buffer(16, 16, RGBA_HALF);
+        let bounds = square(0.0, 16.0);
+        let surface = paint_surface(image_buffer, bounds, bounds, SurfaceMetadata::default());
+        let error = render_over_white(16, vec![surface]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported surface pixel format: 0x52476841"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn surface_release_waits_for_the_gpu_to_finish_the_frame() {
+        let release: gpui::SurfaceRelease = Arc::new(());
+        let released = Arc::downgrade(&release);
+        let bounds = square(0.0, 16.0);
+        let mut surface = paint_surface(
+            bgra_buffer(16, 16, |_, _| RED),
+            bounds,
+            bounds,
+            SurfaceMetadata::default(),
+        );
+        surface.release = Some(release);
+        let mut scene = Scene::default();
+        scene.insert_primitive(surface);
+        scene.finish();
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(16);
+            descriptor.setHeight(16);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        let target_texture = renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .unwrap();
+        let command_buffer = renderer
+            .render_frame(
+                &scene,
+                &target_texture,
+                size(DevicePixels(16), DevicePixels(16)),
+            )
+            .unwrap();
+        // Neither the scene nor the renderer's own handles are what keep it.
+        drop(scene);
+        drop(renderer);
+        assert!(released.upgrade().is_some(), "released before the GPU ran");
+
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
+        // The completion handler may run just after the wait returns.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while released.upgrade().is_some() {
+            assert!(std::time::Instant::now() < deadline, "never released");
+            std::thread::yield_now();
+        }
     }
 }

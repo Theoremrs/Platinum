@@ -5674,15 +5674,26 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
+    ///
+    /// THEOREM PATCH: the surface is rounded off by `corner_radii`, as
+    /// `paint_quad` rounds a quad, drawn as its producer laid it out
+    /// (`metadata`), and `release`, when given, is held until the GPU has
+    /// finished reading this frame's buffer (see [`crate::SurfaceRelease`]).
     pub fn paint_surface(
         &mut self,
         bounds: Bounds<Pixels>,
         image_buffer: CFRetained<CVPixelBuffer>,
+        corner_radii: Corners<Pixels>,
+        metadata: crate::SurfaceMetadata,
+        release: Option<crate::SurfaceRelease>,
     ) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
 
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(bounds.size)
+            .scale(self.scale_factor());
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
         self.next_frame.scene.insert_primitive(PaintSurface {
@@ -5692,6 +5703,9 @@ impl Window {
             image_buffer: Some(image_buffer),
             custom: None,
             backdrop: None,
+            corner_radii,
+            metadata,
+            release,
         });
     }
 
@@ -5720,6 +5734,9 @@ impl Window {
             image_buffer: None,
             custom: Some(surface),
             backdrop: None,
+            corner_radii: Corners::default(),
+            metadata: crate::SurfaceMetadata::default(),
+            release: None,
         });
     }
 
@@ -5765,6 +5782,9 @@ impl Window {
             image_buffer: None,
             custom: None,
             backdrop: Some(material),
+            corner_radii: Corners::default(),
+            metadata: crate::SurfaceMetadata::default(),
+            release: None,
         });
     }
 
