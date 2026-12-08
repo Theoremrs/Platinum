@@ -6,9 +6,10 @@
 //! [`crate::design`]).
 
 use crate::design::{
-    ActivationAction, ActivationAuthority, ActivationReceipt, DesignCandidate, DesignLibrary,
-    DesignRecovery, DesignRefusal, DesignSelection, DesignSource, EffectiveDesign, LibraryFile,
-    MAX_RECEIPTS, PreviewScope, corner_radius, dl, resolve_recipe, resolve_revision,
+    ActivationAction, ActivationAuthority, ActivationReceipt, ApplyReceipt, AuthorizedDesign,
+    DesignCandidate, DesignLibrary, DesignRecovery, DesignRefusal, DesignSelection, DesignSource,
+    DesiredVsEffective, EffectiveDesign, LibraryFile, MAX_RECEIPTS, PreviewScope, Readback,
+    corner_radius, dl, projected_roles, resolve_recipe, resolve_revision,
 };
 use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
@@ -1471,6 +1472,135 @@ impl AppearanceStore {
         }
         self.library.replace(next)?;
         Ok((revision, report))
+    }
+
+    // ---- Shared designs (closeout step 3): the service authorizes, this store applies ----
+
+    /// Compare the design a shared scope selected with what the workbench paints when no
+    /// preview is open. The desired design is resolved on this host to name the roles it
+    /// would draw differently.
+    pub fn desired_vs_effective(
+        &self,
+        desired: &AuthorizedDesign,
+    ) -> Result<DesiredVsEffective, DesignRefusal> {
+        desired.check()?;
+        let resolved = resolve_recipe(&desired.recipe, &self.design_options)?;
+        let effective_program = self
+            .committed_design()
+            .map(|design| design.resolved.program_id.clone());
+        Ok(DesiredVsEffective {
+            applied: effective_program.as_deref() == Some(desired.program_id.as_str()),
+            desired_program: desired.program_id.clone(),
+            effective_program,
+            projected: projected_roles(&resolved),
+        })
+    }
+
+    /// Preview a shared scope's authorized design on the workbench. The program is checked
+    /// against the selection first. Nothing is saved and nothing becomes active.
+    pub fn stage_authorized(
+        &mut self,
+        desired: &AuthorizedDesign,
+    ) -> Result<&DesignCandidate, DesignRefusal> {
+        desired.check()?;
+        self.stage_design(
+            &desired.recipe.name,
+            desired.recipe.clone(),
+            PreviewScope::Workbench,
+        )
+    }
+
+    /// Commit a shared scope's authorized design as the active design, then read the
+    /// stored appearance back. The program is checked against the selection, the base is
+    /// checked before anything is written, the revision is kept in the local library under
+    /// the program's own id, and the selection and its receipt (authority: the service's
+    /// receipt and approver) land in one atomic write. A refusal changes nothing. Once the
+    /// write succeeds the receipt is returned; whether storage read back as written is in
+    /// `read_back_as_written`, never a refusal.
+    pub fn apply_authorized(
+        &mut self,
+        desired: &AuthorizedDesign,
+        expected_base: Option<&str>,
+    ) -> Result<ApplyReceipt, DesignRefusal> {
+        desired.check()?;
+        let current = self.committed.design.active.clone();
+        if expected_base != current.as_deref() {
+            return Err(DesignRefusal::StaleBase {
+                expected: expected_base.map(str::to_string),
+                current,
+            });
+        }
+        let revision = self.publish_design(&desired.recipe.name, desired.recipe.clone(), None)?;
+        let local = self.activate_design(&revision.id, expected_base, desired.authority())?;
+        let readback = self.read_back();
+        let read_back_as_written = readback.active.as_deref() == Some(revision.id.as_str())
+            && readback.program_id.as_deref() == Some(desired.program_id.as_str())
+            && readback.last_receipt.as_ref() == Some(&local);
+        let projected = self
+            .committed_design()
+            .map(|design| projected_roles(&design.resolved))
+            .unwrap_or_default();
+        Ok(ApplyReceipt {
+            local,
+            revision: revision.id,
+            scope: desired.scope.clone(),
+            service_revision: desired.revision_id.clone(),
+            service_receipt: desired.receipt_id.clone(),
+            program_id: desired.program_id.clone(),
+            readback,
+            read_back_as_written,
+            projected,
+        })
+    }
+
+    /// The active revision, its program and the newest receipt, read from the stored files
+    /// (memory for an in-memory store). A file that cannot be read is named in `error`.
+    fn read_back(&self) -> Readback {
+        let Some(path) = &self.storage_path else {
+            let active = self.committed.design.active.clone();
+            return Readback {
+                persisted: false,
+                program_id: active
+                    .as_deref()
+                    .and_then(|id| self.library.library.revision(id))
+                    .map(|rev| rev.program_id.clone()),
+                active,
+                last_receipt: self.committed.design.receipts.last().cloned(),
+                error: None,
+            };
+        };
+        let stored = || -> Result<(AppearanceConfig, DesignLibrary), String> {
+            let read = |path: &Path| {
+                std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))
+            };
+            let config = serde_json::from_slice(&read(path)?)
+                .map_err(|e| format!("reading the appearance: {e}"))?;
+            let library = serde_json::from_slice(&read(&path.with_file_name(DESIGN_LIBRARY_FILE))?)
+                .map_err(|e| format!("reading the design library: {e}"))?;
+            Ok((config, library))
+        };
+        match stored() {
+            Ok((config, library)) => {
+                let active = config.design.active.clone();
+                Readback {
+                    persisted: true,
+                    program_id: active
+                        .as_deref()
+                        .and_then(|id| library.revision(id))
+                        .map(|rev| rev.program_id.clone()),
+                    active,
+                    last_receipt: config.design.receipts.last().cloned(),
+                    error: None,
+                }
+            }
+            Err(error) => Readback {
+                persisted: true,
+                active: None,
+                program_id: None,
+                last_receipt: None,
+                error: Some(error),
+            },
+        }
     }
 
     fn change_selection(

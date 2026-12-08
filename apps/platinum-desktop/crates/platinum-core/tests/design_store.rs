@@ -402,3 +402,225 @@ fn dl_at_16_bundle_round_trip_keeps_pins_patterns_and_opaque_data() {
     let again: Value = serde_json::from_slice(&other.export_design(&imported.id).unwrap()).unwrap();
     assert_eq!(again["recipe"]["graph"]["future"]["op"], "shape.blob");
 }
+
+// ---- Closeout step 3: a shared scope's authorized design, applied by this store ----
+
+use platinum_core::design::AuthorizedDesign;
+use platinum_core::design::dl::graph::Node;
+use platinum_core::design::dl::recipe::{Edit, Slot};
+
+/// Calm with glass on the composer, which the input inherits.
+fn glass_composer(name: &str) -> Recipe {
+    let limits = dl::Limits::default();
+    let mut recipe = Recipe::calm()
+        .apply(
+            &Edit::AddNode {
+                node: "glass".into(),
+                value: Node::new("material.glass").with("tint", ParamValue::text("panel")),
+            },
+            &limits,
+        )
+        .unwrap()
+        .apply(
+            &Edit::Bind {
+                role: dl::Role::Composer,
+                slot: Slot::Material,
+                node: Some("glass".into()),
+            },
+            &limits,
+        )
+        .unwrap();
+    recipe.name = name.into();
+    recipe
+}
+
+fn authorized(recipe: Recipe) -> AuthorizedDesign {
+    AuthorizedDesign {
+        scope: "workbench".into(),
+        revision_id: "service-revision-1".into(),
+        program_id: recipe.program_id().unwrap(),
+        receipt_id: "service-receipt-1".into(),
+        approved_by: "user:travis".into(),
+        recipe,
+    }
+}
+
+#[test]
+fn step_3_an_authorized_design_previews_then_commits_and_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("appearance.json");
+    let mut store = AppearanceStore::open(&path);
+    let desired = authorized(glass_composer("Shared glass"));
+
+    // Desired and effective differ before anything is applied; this host has no backdrop, so
+    // the composer and the input it feeds would be drawn as frost.
+    let before = store.desired_vs_effective(&desired).unwrap();
+    assert!(!before.applied);
+    assert_eq!(before.effective_program, None, "the built-in theme path");
+    let projected: Vec<_> = before
+        .projected
+        .iter()
+        .map(|p| (p.role, p.requested, p.effective))
+        .collect();
+    assert_eq!(
+        projected,
+        [
+            (dl::Role::Composer, "glass", "frost"),
+            (dl::Role::Input, "glass", "frost")
+        ]
+    );
+
+    // Preview: the workbench paints the program, nothing is saved or active.
+    store.stage_authorized(&desired).unwrap();
+    let shown = store.effective_design().expect("the preview paints");
+    assert_eq!(shown.source, DesignSource::Candidate);
+    assert_eq!(shown.resolved.program_id, desired.program_id);
+    assert_eq!(store.design_selection().active, None);
+    assert!(store.design_receipts().is_empty());
+    assert!(!path.exists(), "a preview writes nothing");
+
+    // Commit and read back.
+    let applied = store.apply_authorized(&desired, None).unwrap();
+    assert!(applied.read_back_as_written, "{:?}", applied.readback);
+    assert!(applied.readback.persisted);
+    assert_eq!(
+        applied.readback.active.as_deref(),
+        Some(applied.revision.as_str())
+    );
+    assert_eq!(
+        applied.readback.program_id.as_deref(),
+        Some(desired.program_id.as_str())
+    );
+    assert_eq!(applied.local.authority, desired.authority());
+    assert_eq!(applied.local.action, ActivationAction::Activate);
+    assert_eq!(
+        (
+            applied.service_revision.as_str(),
+            applied.service_receipt.as_str()
+        ),
+        ("service-revision-1", "service-receipt-1")
+    );
+    assert_eq!(applied.projected.len(), 2, "{:?}", applied.projected);
+    assert!(store.design_candidate().is_none(), "the preview ended");
+    assert_eq!(
+        store.effective_design().unwrap().source,
+        DesignSource::Active
+    );
+    assert!(store.desired_vs_effective(&desired).unwrap().applied);
+
+    // The stored file names the service's receipt and approver, and no credential.
+    let stored = read_json(&path);
+    let receipt = &stored["design"]["receipts"][0];
+    assert_eq!(
+        receipt["authority"],
+        json!({
+            "kind": "service", "scope": "workbench",
+            "receipt": "service-receipt-1", "approved_by": "user:travis",
+        })
+    );
+
+    // Another store opened on the same files paints the same program.
+    let reopened = AppearanceStore::open(&path);
+    assert_eq!(
+        reopened.design_selection().active.as_deref(),
+        Some(applied.revision.as_str())
+    );
+    assert_eq!(
+        reopened.committed_design().unwrap().resolved.program_id,
+        desired.program_id
+    );
+    assert_eq!(reopened.design_receipts(), std::slice::from_ref(&applied.local));
+}
+
+#[test]
+fn step_3_a_different_program_a_missing_approver_or_a_stale_base_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("appearance.json");
+    let mut store = AppearanceStore::open(&path);
+    let library = path.with_file_name(DESIGN_LIBRARY_FILE);
+
+    // The program read back is not the one the scope selected.
+    let mut swapped = authorized(glass_composer("Shared glass"));
+    swapped.program_id = accent("#ff0000").program_id().unwrap();
+    for refusal in [
+        store.stage_authorized(&swapped).map(|_| ()).unwrap_err(),
+        store
+            .apply_authorized(&swapped, None)
+            .map(|_| ())
+            .unwrap_err(),
+    ] {
+        assert!(matches!(refusal, DesignRefusal::Invalid(_)), "{refusal:?}");
+    }
+    let mut anonymous = authorized(glass_composer("Shared glass"));
+    anonymous.approved_by = " ".into();
+    assert!(matches!(
+        store.apply_authorized(&anonymous, None),
+        Err(DesignRefusal::Unauthorized(_))
+    ));
+    assert!(store.design_candidate().is_none());
+    assert!(
+        !path.exists() && !library.exists(),
+        "refusals write nothing"
+    );
+
+    // A person activated something else first: the apply's base is stale.
+    let mine = store
+        .publish_design("Mine", accent("#00aa55"), None)
+        .unwrap();
+    store.activate_design(&mine.id, None, user()).unwrap();
+    let library_before = fs::read(&library).unwrap();
+    let config_before = fs::read(&path).unwrap();
+    let desired = authorized(glass_composer("Shared glass"));
+    match store.apply_authorized(&desired, None) {
+        Err(DesignRefusal::StaleBase { expected, current }) => {
+            assert_eq!((expected, current), (None, Some(mine.id.clone())));
+        }
+        other => panic!("expected a stale base, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&library).unwrap(),
+        library_before,
+        "nothing published"
+    );
+    assert_eq!(fs::read(&path).unwrap(), config_before, "nothing activated");
+
+    // Positive control: the same design applies on the current base.
+    let applied = store.apply_authorized(&desired, Some(&mine.id)).unwrap();
+    assert!(applied.read_back_as_written);
+    assert_eq!(applied.local.base.as_deref(), Some(mine.id.as_str()));
+}
+
+#[test]
+fn step_3_the_projection_follows_the_host() {
+    let mut store = AppearanceStore::new_in_memory();
+    let desired = authorized(glass_composer("Shared glass"));
+    store.set_design_environment(BTreeSet::from(["backdrop".to_string()]), false);
+    assert!(
+        store
+            .desired_vs_effective(&desired)
+            .unwrap()
+            .projected
+            .is_empty()
+    );
+    store.set_design_environment(BTreeSet::from(["backdrop".to_string()]), true);
+    let reduced: Vec<_> = store
+        .desired_vs_effective(&desired)
+        .unwrap()
+        .projected
+        .iter()
+        .map(|p| (p.role, p.effective))
+        .collect();
+    assert_eq!(
+        reduced,
+        [
+            (dl::Role::Composer, "pigment"),
+            (dl::Role::Input, "pigment")
+        ]
+    );
+    let applied = store.apply_authorized(&desired, None).unwrap();
+    assert!(
+        !applied.readback.persisted,
+        "an in-memory store reads memory back"
+    );
+    assert!(applied.read_back_as_written);
+}

@@ -78,6 +78,16 @@ pub enum ActivationAuthority {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant: Option<String>,
     },
+    /// An activation Theorem's Pattern Language service made in a shared scope after
+    /// verifying the person's approval, applied here by the appearance owner. It names the
+    /// service's receipt and the approver, never a credential.
+    Service {
+        scope: String,
+        /// The service's activation receipt.
+        receipt: String,
+        /// The principal whose approval the service verified.
+        approved_by: String,
+    },
 }
 
 impl ActivationAuthority {
@@ -98,8 +108,135 @@ impl ActivationAuthority {
             Self::Agent { agent, .. } => Err(DesignRefusal::Unauthorized(format!(
                 "agent `{agent}` has no grant from the person to change the active design"
             ))),
+            Self::Service {
+                scope,
+                receipt,
+                approved_by,
+            } if [scope, receipt, approved_by]
+                .iter()
+                .all(|field| !field.trim().is_empty()) =>
+            {
+                Ok(())
+            }
+            Self::Service { .. } => Err(DesignRefusal::Unauthorized(
+                "a shared activation must name its scope, the service's receipt and the approver"
+                    .into(),
+            )),
         }
     }
+}
+
+/// A revision a shared scope selected under an approval the service verified, with the
+/// program read back from the service.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorizedDesign {
+    pub scope: String,
+    /// The service's revision id (the local library keeps its own id for the same program).
+    pub revision_id: String,
+    /// The program the selection names.
+    pub program_id: String,
+    /// The service's activation receipt.
+    pub receipt_id: String,
+    pub approved_by: String,
+    /// The revision's program as the service returned it.
+    pub recipe: Recipe,
+}
+
+impl AuthorizedDesign {
+    /// The authority a local commit of this design records.
+    pub fn authority(&self) -> ActivationAuthority {
+        ActivationAuthority::Service {
+            scope: self.scope.clone(),
+            receipt: self.receipt_id.clone(),
+            approved_by: self.approved_by.clone(),
+        }
+    }
+
+    /// The program read back must be the program the selection names, so what is shown
+    /// and applied is what was approved.
+    pub fn check(&self) -> Result<(), DesignRefusal> {
+        self.authority().check()?;
+        let program = self
+            .recipe
+            .program_id()
+            .map_err(|e| DesignRefusal::Invalid(e.to_string()))?;
+        if program != self.program_id {
+            return Err(DesignRefusal::Invalid(format!(
+                "the program read back ({program}) is not the program the {} scope selected ({})",
+                self.scope, self.program_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A role whose material this host draws differently from what the design asks for (for
+/// example glass drawn as frost without a backdrop, or under reduced transparency).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleProjection {
+    pub role: dl::Role,
+    pub requested: &'static str,
+    pub effective: &'static str,
+}
+
+/// The roles of `resolved` whose effective material differs from the requested one.
+pub fn projected_roles(resolved: &ResolvedDesign) -> Vec<RoleProjection> {
+    resolved
+        .roles
+        .values()
+        .filter(|r| r.material != r.effective_material)
+        .map(|r| RoleProjection {
+            role: r.role,
+            requested: r.material.kind_name(),
+            effective: r.effective_material.kind_name(),
+        })
+        .collect()
+}
+
+/// What the persisted appearance holds after an apply, read from storage rather than
+/// from memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Readback {
+    /// False for an in-memory store: nothing was written, so memory is what was read.
+    pub persisted: bool,
+    pub active: Option<String>,
+    /// The program of the active revision in the persisted library.
+    pub program_id: Option<String>,
+    /// The newest persisted receipt.
+    pub last_receipt: Option<ActivationReceipt>,
+    /// Why storage could not be read back, if it could not.
+    pub error: Option<String>,
+}
+
+/// What applying an authorized design did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApplyReceipt {
+    /// The local receipt, written atomically with the selection.
+    pub local: ActivationReceipt,
+    /// The local library revision holding the program.
+    pub revision: String,
+    pub scope: String,
+    /// The service's revision and activation receipt.
+    pub service_revision: String,
+    pub service_receipt: String,
+    pub program_id: String,
+    pub readback: Readback,
+    /// True when storage holds this revision as active, with this program and this receipt.
+    pub read_back_as_written: bool,
+    /// Roles this host draws differently from the design's request.
+    pub projected: Vec<RoleProjection>,
+}
+
+/// How the design a shared scope wants compares with what the workbench paints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesiredVsEffective {
+    pub desired_program: String,
+    /// The committed design's program; `None` is the built-in theme path.
+    pub effective_program: Option<String>,
+    /// The workbench paints the desired program.
+    pub applied: bool,
+    /// Roles of the desired design this host would draw differently.
+    pub projected: Vec<RoleProjection>,
 }
 
 /// What a receipt records.
