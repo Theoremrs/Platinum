@@ -1065,6 +1065,7 @@ async fn handle_get_thread(
         selected_branch,
         messages: st.messages.clone(),
         live_run: st.live_run.clone(),
+        figure_expression: None,
     })
     .into_response()
 }

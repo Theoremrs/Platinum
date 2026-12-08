@@ -531,6 +531,9 @@ pub struct WireThreadView {
     pub messages: Vec<WireChatMessage>,
     #[serde(default)]
     pub live_run: Option<WireLiveRun>,
+    /// Last accepted agent figure expression (`theorem_chat.rs` `figure_expression_for`, ADDENDUM-2 F3).
+    #[serde(default)]
+    pub figure_expression: Option<Value>,
 }
 
 impl WireThreadView {
@@ -571,6 +574,7 @@ impl WireThreadView {
 #[serde(rename_all = "camelCase")]
 pub struct WireMutationReceipt {
     pub receipt_id: String,
+    #[serde(default, alias = "idempotencyKeyHash")]
     pub idempotency_key: String,
     #[serde(default)]
     pub reused: bool,

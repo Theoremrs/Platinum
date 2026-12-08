@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 /// Canonical resource reference contract identifier from Theorem `origin/main`.
 pub const RESOURCE_REFERENCE_CONTRACT: &str = "theorem.resource-ref/1";
 
+/// Canonical Xanadu contract identifier from Theorem `origin/main` (PR #1295).
+pub const XANADU_CONTRACT: &str = "theorem.xanadu/1";
+
 /// Public wire state for resolved resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +90,7 @@ pub enum TypedResourceRef {
     },
 }
 
-/// Result of resolving a resource through `/api/resources/v1/resolve`.
+/// Result of resolving a resource through the local contract server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedResource {
@@ -97,6 +100,268 @@ pub struct ResolvedResource {
     pub title: Option<String>,
     #[serde(default)]
     pub preview: Option<Value>,
+}
+
+/// Revision value in `theorem.resource-ref/1` (`ResourceRevision`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TheoremResourceRevision {
+    Number(u64),
+    Text(String),
+}
+
+/// Owner-defined anchor inside a resource (`ResourceAnchor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TheoremResourceAnchor {
+    pub kind: String,
+    pub id: String,
+}
+
+/// Canonical `ResourceLocation` from Theorem `origin/main` (`theorem-surface-contracts/src/resource_api.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremResourceLocation {
+    pub resource: TypedResourceRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<TheoremResourceRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<TheoremResourceAnchor>,
+}
+
+impl TheoremResourceLocation {
+    /// Construct a live (unpinned) location referencing `resource`.
+    #[must_use]
+    pub fn live(resource: TypedResourceRef) -> Self {
+        Self {
+            resource,
+            range: None,
+            revision: None,
+            anchor: None,
+        }
+    }
+}
+
+/// Provider entry returned by `GET /api/resources/v1/providers`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremProviderDescriptor {
+    pub provider: String,
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub operations: Vec<String>,
+    #[serde(default)]
+    pub revisions: Option<String>,
+    #[serde(default)]
+    pub change_notifications: bool,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+}
+
+/// Catalog response from `GET /api/resources/v1/providers` (`theorem.resource-ref/1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremProviderCatalog {
+    pub contract: String,
+    pub providers: Vec<TheoremProviderDescriptor>,
+    #[serde(default)]
+    pub connectors: Vec<Value>,
+}
+
+/// Single resolved entry from `POST /api/resources/v1/resolve` on Theorem `origin/main`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremResolveResult {
+    pub index: u32,
+    #[serde(default)]
+    pub resolved: Option<Value>,
+    pub state: ResourceState,
+}
+
+/// Batch response from `POST /api/resources/v1/resolve` (`theorem.resource-ref/1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremResolveResponse {
+    pub contract: String,
+    pub results: Vec<TheoremResolveResult>,
+}
+
+/// Actor kind in `theorem.xanadu/1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TheoremXanaduActorKind {
+    Human,
+    Agent,
+    System,
+}
+
+/// Author or asserting actor in `theorem.xanadu/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduActor {
+    pub principal_id: String,
+    pub kind: TheoremXanaduActorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Visibility scope in `theorem.xanadu/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TheoremXanaduVisibility {
+    Private {
+        #[serde(rename = "ownerPrincipal")]
+        owner_principal: String,
+    },
+    Scope {
+        #[serde(rename = "scopeId")]
+        scope_id: String,
+    },
+    Tenant,
+}
+
+/// Annotation body in `theorem.xanadu/1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TheoremXanaduBody {
+    Textual {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+    },
+    Reference {
+        location: TheoremResourceLocation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        excerpt: Option<String>,
+        #[serde(
+            rename = "relationNote",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        relation_note: Option<String>,
+    },
+}
+
+/// Annotation target in `theorem.xanadu/1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduTarget {
+    pub location: TheoremResourceLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_state: Option<Value>,
+}
+
+/// Request body for `POST /api/xanadu/v1/annotations` on Theorem `origin/main`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduCreate {
+    pub author: TheoremXanaduActor,
+    pub motivation: String,
+    pub bodies: Vec<TheoremXanaduBody>,
+    pub targets: Vec<TheoremXanaduTarget>,
+    pub visibility: TheoremXanaduVisibility,
+}
+
+/// Lifecycle status of a `theorem.xanadu/1` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TheoremXanaduLifecycle {
+    Active,
+    Retracted {
+        #[serde(rename = "retractedAtMs")]
+        retracted_at_ms: i64,
+        #[serde(rename = "retractedBy")]
+        retracted_by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// Durable annotation record returned by Theorem `origin/main` `/api/xanadu/v1/annotations`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduAnnotation {
+    pub schema: String,
+    pub annotation_id: String,
+    pub tenant_id: String,
+    pub author: TheoremXanaduActor,
+    pub motivation: Value,
+    pub bodies: Vec<TheoremXanaduBody>,
+    pub targets: Vec<TheoremXanaduTarget>,
+    pub visibility: TheoremXanaduVisibility,
+    pub lifecycle: TheoremXanaduLifecycle,
+    pub revision: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Receipt proving an idempotent Xanadu mutation committed or replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduReceipt {
+    pub receipt_id: String,
+    pub operation: String,
+    pub target_id: String,
+    pub revision: u64,
+    pub reused: bool,
+    pub committed_at_ms: i64,
+}
+
+/// Receipt-backed envelope returned by mutating `/api/xanadu/v1/*` routes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduMutation<T> {
+    pub record: T,
+    pub receipt: TheoremXanaduReceipt,
+}
+
+/// Paginated list returned by `POST /api/xanadu/v1/annotations/{inbound,outbound}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduAnnotationPage {
+    pub items: Vec<TheoremXanaduAnnotation>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// Provenance origin claim for `POST /api/xanadu/v1/lineage/assert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TheoremXanaduOriginClaim {
+    Internal,
+    InferredExternal {
+        #[serde(
+            rename = "evidenceNote",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        evidence_note: Option<String>,
+    },
+    VerifiedExternal {
+        #[serde(rename = "sourceUri", default, skip_serializing_if = "Option::is_none")]
+        source_uri: Option<String>,
+    },
+}
+
+/// Single lineage assertion request item for `POST /api/xanadu/v1/lineage/assert`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheoremXanaduLineageCreate {
+    pub from: TheoremResourceLocation,
+    pub to: TheoremResourceLocation,
+    pub relation: String,
+    pub asserting_actor: TheoremXanaduActor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    pub origin_claim: TheoremXanaduOriginClaim,
+    pub visibility: TheoremXanaduVisibility,
 }
 
 /// Canonical durable Theorem object stored and versioned by the owner (`TR-PTL-14`, `TR-PTL-20`).
@@ -146,6 +411,7 @@ pub struct TheoremResourcesClient {
     http: reqwest::Client,
     base_url: String,
     bearer_token: String,
+    csrf_token: Option<String>,
 }
 
 impl TheoremResourcesClient {
@@ -155,7 +421,15 @@ impl TheoremResourcesClient {
             http: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             bearer_token: bearer_token.into(),
+            csrf_token: None,
         }
+    }
+
+    /// Attach a bootstrap `X-CSRF-Token` required by native Theorem `origin/main` mutations.
+    #[must_use]
+    pub fn with_csrf_token(mut self, csrf_token: impl Into<String>) -> Self {
+        self.csrf_token = Some(csrf_token.into());
+        self
     }
 
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -164,6 +438,24 @@ impl TheoremResourcesClient {
         } else {
             req.bearer_auth(&self.bearer_token)
         }
+    }
+
+    fn apply_mutation_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        idempotency_key: &str,
+        expected_revision: Option<u64>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self
+            .apply_auth(req)
+            .header("Idempotency-Key", idempotency_key);
+        if let Some(ref csrf) = self.csrf_token {
+            req = req.header("X-CSRF-Token", csrf);
+        }
+        if let Some(rev) = expected_revision {
+            req = req.header("If-Match", format!("\"{rev}\""));
+        }
+        req
     }
 
     async fn parse_owner_response<T: serde::de::DeserializeOwned>(
@@ -192,7 +484,7 @@ impl TheoremResourcesClient {
         }
     }
 
-    /// Resolve a `TypedResourceRef` via `POST /api/resources/v1/resolve`.
+    /// Resolve a `TypedResourceRef` via `POST /api/resources/v1/resolve` (local contract helper).
     pub async fn resolve(
         &self,
         resource: &TypedResourceRef,
@@ -204,6 +496,178 @@ impl TheoremResourcesClient {
         );
         let resp = req.send().await?.error_for_status()?;
         resp.json().await
+    }
+
+    /// List registered resource providers via `GET /api/resources/v1/providers`
+    /// (`theorem.resource-ref/1`, Theorem `origin/main` PR #1203).
+    pub async fn list_providers(&self) -> Result<TheoremProviderCatalog, TheoremOwnerError> {
+        let resp = self
+            .apply_auth(
+                self.http
+                    .get(format!("{}/api/resources/v1/providers", self.base_url)),
+            )
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Batch-resolve canonical `TheoremResourceLocation` references via
+    /// `POST /api/resources/v1/resolve` (`theorem.resource-ref/1`, Theorem `origin/main` PR #1203).
+    pub async fn resolve_locations(
+        &self,
+        references: &[TheoremResourceLocation],
+    ) -> Result<TheoremResolveResponse, TheoremOwnerError> {
+        let resp = self
+            .apply_auth(
+                self.http
+                    .post(format!("{}/api/resources/v1/resolve", self.base_url))
+                    .json(&json!({ "references": references })),
+            )
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Fetch the W3C Web Annotation / PROV-O interchange profile via
+    /// `GET /api/xanadu/v1/interchange/profile` (`theorem.xanadu/1`, Theorem `origin/main` PR #1295).
+    pub async fn xanadu_interchange_profile(&self) -> Result<Value, TheoremOwnerError> {
+        let resp = self
+            .apply_auth(self.http.get(format!(
+                "{}/api/xanadu/v1/interchange/profile",
+                self.base_url
+            )))
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Create an idempotent durable Xanadu annotation via `POST /api/xanadu/v1/annotations`
+    /// (`theorem.xanadu/1`, Theorem `origin/main` PR #1295).
+    pub async fn create_xanadu_annotation(
+        &self,
+        idempotency_key: &str,
+        create: &TheoremXanaduCreate,
+    ) -> Result<TheoremXanaduMutation<TheoremXanaduAnnotation>, TheoremOwnerError> {
+        let resp = self
+            .apply_mutation_headers(
+                self.http
+                    .post(format!("{}/api/xanadu/v1/annotations", self.base_url))
+                    .json(create),
+                idempotency_key,
+                None,
+            )
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Read a durable Xanadu annotation via `GET /api/xanadu/v1/annotations/{annotation_id}`.
+    pub async fn get_xanadu_annotation(
+        &self,
+        annotation_id: &str,
+    ) -> Result<TheoremXanaduAnnotation, TheoremOwnerError> {
+        let resp = self
+            .apply_auth(self.http.get(format!(
+                "{}/api/xanadu/v1/annotations/{}",
+                self.base_url, annotation_id
+            )))
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Export a durable Xanadu annotation as W3C Web Annotation JSON-LD via
+    /// `GET /api/xanadu/v1/annotations/{annotation_id}/export/w3c`.
+    pub async fn export_xanadu_annotation_w3c(
+        &self,
+        annotation_id: &str,
+    ) -> Result<Value, TheoremOwnerError> {
+        let resp = self
+            .apply_auth(self.http.get(format!(
+                "{}/api/xanadu/v1/annotations/{}/export/w3c",
+                self.base_url, annotation_id
+            )))
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// List inbound Xanadu annotations targeting `location` via
+    /// `POST /api/xanadu/v1/annotations/inbound`.
+    pub async fn list_inbound_xanadu_annotations(
+        &self,
+        location: &TheoremResourceLocation,
+        include_retracted: bool,
+    ) -> Result<TheoremXanaduAnnotationPage, TheoremOwnerError> {
+        let resp = self
+            .apply_auth(
+                self.http
+                    .post(format!(
+                        "{}/api/xanadu/v1/annotations/inbound",
+                        self.base_url
+                    ))
+                    .json(&json!({
+                        "location": location,
+                        "includeRetracted": include_retracted,
+                    })),
+            )
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Retract a Xanadu annotation with optimistic revision CAS (`If-Match`) via
+    /// `POST /api/xanadu/v1/annotations/{annotation_id}/retract`.
+    pub async fn retract_xanadu_annotation(
+        &self,
+        annotation_id: &str,
+        expected_revision: u64,
+        idempotency_key: &str,
+        reason: Option<&str>,
+    ) -> Result<TheoremXanaduMutation<TheoremXanaduAnnotation>, TheoremOwnerError> {
+        let resp = self
+            .apply_mutation_headers(
+                self.http
+                    .post(format!(
+                        "{}/api/xanadu/v1/annotations/{}/retract",
+                        self.base_url, annotation_id
+                    ))
+                    .json(&json!({ "reason": reason })),
+                idempotency_key,
+                Some(expected_revision),
+            )
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
+    }
+
+    /// Assert one or more typed Xanadu lineage edges via
+    /// `POST /api/xanadu/v1/lineage/assert` (`theorem.xanadu/1`).
+    pub async fn assert_xanadu_lineage(
+        &self,
+        idempotency_key: &str,
+        assertions: &[TheoremXanaduLineageCreate],
+    ) -> Result<Value, TheoremOwnerError> {
+        let resp = self
+            .apply_mutation_headers(
+                self.http
+                    .post(format!("{}/api/xanadu/v1/lineage/assert", self.base_url))
+                    .json(&json!({ "assertions": assertions })),
+                idempotency_key,
+                None,
+            )
+            .send()
+            .await
+            .map_err(|e| TheoremOwnerError::Disconnected(e.to_string()))?;
+        Self::parse_owner_response(resp).await
     }
 
     /// Ingest a real browser Keep capture with provenance via `POST /api/resources/v1/keep` (`TR-PTL-14`).
