@@ -10,7 +10,7 @@
   "results": [
     {
       "id": "GPU-AT-04a",
-      "title": "CPU Sdf2d port matches independent analytic distances",
+      "title": "CPU Sdf2d translation matches independent analytic distances",
       "status": "pass",
       "message": "",
       "measured": {

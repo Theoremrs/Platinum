@@ -28,7 +28,7 @@
     },
     {
       "id": "gpu/sdf-material",
-      "title": "SDF material (Makepad Sdf2d port)",
+      "title": "SDF material (translated from Makepad Sdf2d)",
       "oracle": "interaction",
       "fixture": {
         "seed": 7,

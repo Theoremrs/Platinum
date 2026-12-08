@@ -69,7 +69,7 @@ mod macos {
             return;
         }
         let mut run = Run::new();
-        run.case("GPU-AT-04a", "CPU Sdf2d port matches independent analytic distances", at04_cpu_vs_analytic);
+        run.case("GPU-AT-04a", "CPU Sdf2d translation matches independent analytic distances", at04_cpu_vs_analytic);
         run.case("GPU-AT-04b", "GPU SDF material matches the committed CPU references", at04_gpu_vs_reference);
         run.case("GPU-AT-04c", "live recipe edit replaces only the program buffer", at04_live_edit);
         run.case("GPU-AT-01", "custom surface on GPUI's device, oriented, no readback", at01_same_device_no_readback);

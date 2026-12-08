@@ -228,7 +228,7 @@ pub mod gpu {
             },
             Story {
                 id: "gpu/sdf-material",
-                title: "SDF material (Makepad Sdf2d port)",
+                title: "SDF material (translated from Makepad Sdf2d)",
                 oracle: OracleClass::Interaction,
                 fixture: Fixture::new(
                     SPECIMEN_SIZE.0 + 3.0 * super::GUTTER + super::CONTROLS_WIDTH,

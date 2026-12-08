@@ -5986,7 +5986,7 @@ mod design_lab_acceptance {
 
     use gpui_kit::{
         App, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-        PlatformInput, Point, Window, point,
+        PlatformInput, Point, ScrollDelta, Window, point,
     };
     use platinum_core::design::{ActivationAuthority, PreviewScope};
     use platinum_desktop::design_lab::{DesignLabView, Handle, LabMode, PUCK, TRACK};
@@ -7619,6 +7619,43 @@ mod design_lab_acceptance {
             platinum_desktop::gpu::glass::user_override(),
             platinum_desktop::gpu::glass::GlassOverride::Auto
         );
+
+        // At the app's minimum window size the stage and its controls stay inside the
+        // window: nothing of the mode is cut off at the right edge.
+        cx.simulate_window_resize(win, size(px(880.0), px(560.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-gpu-particles", cx);
+            window.render_frame(cx);
+            let viewport = f32::from(window.viewport_size().width);
+            for id in [
+                "design-lab-gpu-specimen",
+                "design-lab-gpu-particles-pause",
+                "design-lab-gpu-counters",
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(
+                    f32::from(bounds.origin.x) >= 0.0 && f32::from(bounds.right()) <= viewport,
+                    "{id} is cut off at the minimum window width: {bounds:?} in {viewport}"
+                );
+            }
+            // The controls wrap below the stage; the Lab's column scrolls them into view.
+            let height = f32::from(window.viewport_size().height);
+            window.scroll(
+                "design-lab-gpu-specimen",
+                ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+                cx,
+            );
+            window.render_frame(cx);
+            let pause = window.find("design-lab-gpu-particles-pause").bounds();
+            assert!(
+                f32::from(pause.bottom()) <= height,
+                "the pause control does not scroll into view: {pause:?} in {height}"
+            );
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Paused."));
+        })
+        .unwrap();
     }
 
     /// The appearance owner resolves designs against what the host can draw: a glass
