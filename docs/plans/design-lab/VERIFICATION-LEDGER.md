@@ -80,6 +80,13 @@ Mutation controls, each run against a copy and then restored:
 - **M10:** the role path sent no outline, so the pass fell back to the rounded rectangle. Only
   `DL-GLASS-lab` failed: "the superellipse composer's glass changed 15184 pixels outside its
   outline".
+- **M13:** the workbench's surface observer no longer ended a workbench preview when the Lab was
+  left. `dl_at_13_leaving_the_lab_by_any_path_ends_its_workbench_preview` passed its Escape round
+  (the control) and failed the Settings round: "Settings: the workbench preview ended with the
+  Lab".
+- **M14:** the observer no longer returned focus after the Lab was left. The same test failed
+  reopening the Lab by its key after the Settings round: "missing ElementId
+  Name("design-lab-scope-workbench")".
 
 The first full evidence run at P-GLASS changed the committed `glass-grid`, `glass-grid-story` and
 `glass-fallback-reduced-transparency` collages (13,915, 27,559 and 55,129 pixels), all in text. Run
@@ -131,15 +138,29 @@ the frame it captured:
 | --- | --- | --- | --- |
 | 26, the composer's glass over stripes, light | 1440 x 900 | 3 | 0 |
 | 27, the same in dark | 1440 x 900 | 3 | 0 |
-| 28, the thread with the candidate previewed on the whole workbench | 1440 x 900 | 1 | 0 |
+| 28, the thread with the candidate staged on the whole workbench | 1440 x 900 | 1 | 0 |
 | 29, the Lab in a wide window | 1920 x 1200 | 3 | 0 |
 
 The Lab samples three backdrops because the composer's material is shared with Input and Popover,
 whose specimens take it too. Shot 25 is the 880 x 560 minimum. The shots are under
 `/Volumes/SSD Samsung/lanes/design-lab-1.0/screenshots/b69c072-glass/`, outside the repository, and
-are not evidence for any row. Shot 28 also found a defect, recorded under known gaps: the thread
-shows the workbench preview because `select_thread` left the Lab without the demotion that Back and
-Escape apply. Clippy on the generator's target reports no warnings.
+are not evidence for any row. Clippy on the generator's target reports no warnings.
+
+Shot 28 found a defect, now fixed. The thread showed the workbench preview because `select_thread`
+left the Lab without the demotion that Back and Escape apply; the app menu, the palette and the
+sidebar left it the same way. Leaving the Lab also left keyboard focus on the unmounted Lab, so the
+workbench's keys stopped working until something was clicked. The workbench's surface observer now
+notices the Lab being left by any path: it ends a workbench preview chosen there and returns focus to
+the surface that replaced it. A preview staged on the workbench from outside the Lab, as an agent's
+late preview is (`DL-AT-10`), is not the Lab's and stays.
+`dl_at_13_leaving_the_lab_by_any_path_ends_its_workbench_preview` leaves the Lab by Escape (the
+control), Settings and Home, reopening it by its key each round. Before the fix it failed the
+Settings round: "Settings: the workbench preview ended with the Lab". After it, `--test ui` passed 63
+with 1 ignored, `--lib` passed 20, and the GPU cases `DL-AT-13-workbench` and `DL-GLASS-workbench`
+passed. M13 and M14 above are its mutations. Shot 28 now stages the candidate on the workbench
+after leaving the Lab, the outside path; rerun after the fix, it sampled 1 backdrop with 0 tint
+fallbacks, and shots 26, 27 and 29 sampled 3 each with none. That run is under
+`/Volumes/SSD Samsung/lanes/design-lab-1.0/screenshots/lifecycle-fix/`.
 
 ## Oracle classes
 
@@ -282,10 +303,6 @@ the HTTP route, and a person running the sequence with captures of each step.
   the kit theme. The Lab draws their material, geometry and elevation on its specimens.
 - The Lab's own chrome follows the revision's palette through the kit theme. It has no composer-like
   surface of its own.
-- A workbench preview outlives the Lab when the Lab is left by any path other than Back or Escape.
-  `leave_focused_surface` turns the candidate back into a specimen preview, but thread selection
-  (the command palette), Home, Settings and Devices set the surface directly, so the whole workbench
-  keeps the unsaved candidate's appearance outside the Lab.
 - The kit's `Button::selected` is not exposed through accessibility semantics or the test observer,
   so segmented choices in the Lab announce their label but not their selection. AccessKit is not
   exercised headless.

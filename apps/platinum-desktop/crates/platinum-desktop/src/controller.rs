@@ -3077,8 +3077,28 @@ impl DesktopController {
     /// preview belongs to the Lab, so leaving the Lab keeps the candidate as a specimen
     /// preview and the workbench returns to the committed appearance.
     pub fn leave_focused_surface(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self.active_surface == ActiveSurface::DesignLab
-            && self.workbench_preview_active()
+        if self.active_surface == ActiveSurface::DesignLab {
+            self.end_lab_workbench_preview(window, cx);
+        }
+        self.active_surface = if self.active_thread.is_some() {
+            ActiveSurface::Thread
+        } else {
+            ActiveSurface::Home
+        };
+        cx.notify();
+    }
+
+    /// The person left the Design Lab: a workbench preview chosen there goes back to the
+    /// specimens and the workbench returns to the committed appearance. Every path out of
+    /// the Lab ends here (Back and Escape directly; the menu, palette and sidebar through
+    /// the workbench's surface observer). A preview staged on the workbench from outside
+    /// the Lab, as an agent's late preview is, is not the Lab's and stays.
+    pub fn end_lab_workbench_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench_preview_active()
             && let Some(candidate) = self.appearance.design_candidate().cloned()
         {
             let _ = self.stage_design(
@@ -3089,12 +3109,6 @@ impl DesktopController {
                 cx,
             );
         }
-        self.active_surface = if self.active_thread.is_some() {
-            ActiveSurface::Thread
-        } else {
-            ActiveSurface::Home
-        };
-        cx.notify();
     }
 
     /// True while a design candidate is previewed on the whole workbench.

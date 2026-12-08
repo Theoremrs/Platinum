@@ -7241,6 +7241,74 @@ mod design_lab_acceptance {
         .unwrap();
     }
 
+    /// A whole-workbench preview chosen in the Lab stays in the Lab: whichever way the person
+    /// leaves (Escape, or the app menu's Settings and Home), the candidate goes back to the
+    /// specimens and the workbench shows the committed appearance again. Escape is the path
+    /// that already did this, so it is the control for the assertion. Each round reopens the
+    /// Lab by its key, so focus must also have come back to the workbench after each exit.
+    #[gpui_kit::test]
+    fn dl_at_13_leaving_the_lab_by_any_path_ends_its_workbench_preview(cx: &mut TestAppContext) {
+        use platinum_desktop::actions::{OpenHome, OpenSettings};
+        /// One way out of the Lab, named for the failure message.
+        type Exit = (&'static str, fn(&mut Window, &mut App));
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let committed_primary = cx.update(|cx| Theme::global(cx).primary);
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+
+        let exits: [Exit; 3] = [
+            ("Escape", |window, cx| window.press("escape", cx)),
+            ("Settings", |window, cx| {
+                window.dispatch_action(Box::new(OpenSettings), cx)
+            }),
+            ("Home", |window, cx| {
+                window.dispatch_action(Box::new(OpenHome), cx)
+            }),
+        ];
+        for (exit, leave) in exits {
+            cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+                .unwrap();
+            submit_text(cx, win, &accent, "#1f6feb");
+            cx.update_window(win, |_, window, cx| {
+                window.click("design-lab-scope-workbench", cx);
+                window.render_frame(cx);
+                assert!(
+                    controller.read(cx).workbench_preview_active(),
+                    "{exit}: previewed on the workbench"
+                );
+                assert_ne!(Theme::global(cx).primary, committed_primary);
+                leave(window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let ctrl = controller.read(cx);
+                assert_ne!(
+                    ctrl.active_surface,
+                    ActiveSurface::DesignLab,
+                    "{exit}: left"
+                );
+                assert!(
+                    !ctrl.workbench_preview_active(),
+                    "{exit}: the workbench preview ended with the Lab"
+                );
+                assert_eq!(
+                    ctrl.appearance.design_candidate().map(|c| c.scope),
+                    Some(PreviewScope::Specimen),
+                    "{exit}: the candidate is kept on the specimens"
+                );
+                assert_eq!(
+                    Theme::global(cx).primary,
+                    committed_primary,
+                    "{exit}: the workbench is back to the committed appearance"
+                );
+            })
+            .unwrap();
+        }
+    }
+
     #[gpui_kit::test]
     fn dl_at_05_pointer_targets_follow_the_painted_corner_and_handles_are_enlarged(
         cx: &mut TestAppContext,

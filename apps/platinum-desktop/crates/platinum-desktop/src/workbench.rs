@@ -63,6 +63,9 @@ pub struct WorkbenchView {
     /// person's sidebar width and terminal height, moving the composer, on every return.
     sidebar_split: Entity<ResizableState>,
     terminal_split: Entity<ResizableState>,
+    /// The surface this window last saw, so leaving the Design Lab is noticed whichever
+    /// path changed the controller's surface.
+    shown_surface: ActiveSurface,
     _subscriptions: [Subscription; 3],
 }
 
@@ -84,8 +87,25 @@ impl WorkbenchView {
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
+        let shown_surface = controller.read(cx).active_surface;
         let subscriptions = [
-            cx.observe(&controller, |_, _, cx| cx.notify()),
+            cx.observe_in(&controller, window, |this, controller, window, cx| {
+                // Leaving the Design Lab by any path (the menu, the palette, the sidebar)
+                // ends a workbench preview chosen there and returns focus to the surface
+                // that replaced it, as Back and Escape do; otherwise focus stays on the
+                // unmounted Lab and the workbench's keys stop working.
+                let surface = controller.read(cx).active_surface;
+                if this.shown_surface == ActiveSurface::DesignLab
+                    && surface != ActiveSurface::DesignLab
+                {
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.end_lab_workbench_preview(Some(window), cx)
+                    });
+                    this.focus_shown_surface(window, cx);
+                }
+                this.shown_surface = surface;
+                cx.notify();
+            }),
             // Match System follows macOS when its light/dark appearance changes.
             cx.observe_window_appearance(window, |this, window, cx| {
                 Self::apply_active_appearance(&this.controller, window, cx);
@@ -114,6 +134,7 @@ impl WorkbenchView {
             command_palette,
             sidebar_split: cx.new(|_| ResizableState::default()),
             terminal_split: cx.new(|_| ResizableState::default()),
+            shown_surface,
             _subscriptions: subscriptions,
         }
     }

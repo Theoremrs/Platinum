@@ -25,6 +25,7 @@ use gpui_kit::{
     px, size,
 };
 use platinum_core::appearance::AppearanceMode;
+use platinum_core::design::PreviewScope;
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
 use platinum_core::file_context::{FileContextMode, FileRootDomain};
 use platinum_core::ids::{EnvironmentId, MessageId, PartId, RequestId, RunId};
@@ -1182,12 +1183,33 @@ fn capture_all(out_dir: &Path) {
         out_dir,
         "27-design-lab-composer-glass-stripes-dark.png",
     );
-    click(&mut cx, handle, "design-lab-scope-workbench");
+    // Leaving the Lab ends a workbench preview chosen there, so the thread is shown
+    // with the candidate staged on the whole workbench from outside the Lab, as an
+    // agent's late preview stages it.
     cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
             ctrl.select_thread(main_thread_key.clone(), cx)
         });
     });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            let candidate = ctrl
+                .appearance
+                .design_candidate()
+                .cloned()
+                .expect("the composer glass is still the candidate");
+            ctrl.stage_design(
+                &candidate.design.name,
+                candidate.design.recipe,
+                PreviewScope::Workbench,
+                Some(window),
+                cx,
+            )
+            .expect("stage the composer glass on the workbench");
+        });
+    })
+    .unwrap();
     save_glass_shot(
         &mut cx,
         handle,
