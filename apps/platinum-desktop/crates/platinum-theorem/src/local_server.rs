@@ -15,7 +15,7 @@ use crate::chat_client::{
     WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
     WireTurnResponse,
 };
-use crate::pattern_language::{ActiveSelection, PATTERN_LANGUAGE_TOOL};
+use crate::pattern_language::{ActiveSelection, PATTERN_LANGUAGE_TOOL, TOOL_RESULT_FETCH_TOOL};
 use crate::resources::{
     CanonicalObjectRecord, KeepIngestionReceipt, ResolvedResource, ResourceState, TypedResourceRef,
 };
@@ -248,6 +248,35 @@ struct ScriptedPatternLanguage {
     revisions: BTreeMap<String, (dl::Recipe, String)>,
     selections: BTreeMap<String, ActiveSelection>,
     imports: Vec<ReceivedCapture>,
+    /// When set, answers over the budget are stored and returned as a truncation notice.
+    spill: Option<PatternLanguageSpill>,
+    /// Handle to the stored answer's compact JSON.
+    stored: BTreeMap<String, String>,
+    /// Every `tool_result_fetch` page asked for, as (handle, offset), oldest first.
+    fetches: Vec<(String, usize)>,
+}
+
+/// How the local owner stores Pattern Language answers too large to return inline, as the
+/// api's result budget does (closeout step 6): the answer's compact JSON is kept behind a
+/// `tool-blob:` handle, and `tool_result_fetch` reads it in pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternLanguageSpill {
+    /// Answers whose compact JSON is longer than this many bytes are stored.
+    pub budget: usize,
+    /// The most bytes one `tool_result_fetch` page returns, whatever the client asks for.
+    pub page_bytes: usize,
+    pub digest: SpillDigest,
+}
+
+/// The `spill_digest` the local owner stamps on a stored answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpillDigest {
+    /// The stored bytes' BLAKE3 digest, as the api's blob store stamps it.
+    Correct,
+    /// A digest of other bytes.
+    Wrong,
+    /// None, as the api's in-process store (no backend) returns its notice.
+    Absent,
 }
 
 /// A capture the local owner received through `import_evidence`, as it arrived.
@@ -851,6 +880,19 @@ impl LocalTheoremServer {
                 approved_by: approved_by.to_string(),
             },
         );
+    }
+
+    /// Store Pattern Language answers larger than `spill.budget` behind a fetch handle
+    /// instead of returning them (closeout step 6).
+    pub fn spill_pattern_language(&self, spill: PatternLanguageSpill) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.spill = Some(spill);
+    }
+
+    /// Every `tool_result_fetch` page the owner served, as (handle, offset), oldest first.
+    pub fn tool_result_fetches(&self) -> Vec<(String, usize)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.fetches.clone()
     }
 
     /// The captures Pattern Language's `import_evidence` received, oldest first (closeout
@@ -2502,6 +2544,9 @@ async fn handle_native_tool_call(
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
     }
+    if name == TOOL_RESULT_FETCH_TOOL {
+        return tool_result_fetch(&mut guard.pattern_language, &request);
+    }
     if name != PATTERN_LANGUAGE_TOOL {
         return problem(
             StatusCode::NOT_FOUND,
@@ -2527,11 +2572,8 @@ async fn handle_native_tool_call(
                 "edges": [],
                 "active_changed": false,
             });
-            (
-                true,
-                json!({"operation": operation, "result": result, "receipt": receipt}),
-                Value::Null,
-            )
+            let body = json!({"operation": operation, "result": result, "receipt": receipt});
+            (true, guard.pattern_language.budget(body), Value::Null)
         }
         Err((code, message)) => (
             false,
@@ -2549,6 +2591,95 @@ async fn handle_native_tool_call(
         "duration_ms": 0,
     }))
     .into_response()
+}
+
+impl ScriptedPatternLanguage {
+    /// `body`, or the truncation notice the api's result budget returns in its place.
+    fn budget(&mut self, body: Value) -> Value {
+        let text = body.to_string();
+        let Some(spill) = self.spill.filter(|spill| text.len() > spill.budget) else {
+            return body;
+        };
+        let handle = format!("tool-blob:{}", self.stored.len() + 1);
+        let digest = match spill.digest {
+            SpillDigest::Correct => json!(blake3::hash(text.as_bytes()).to_hex().as_str()),
+            SpillDigest::Wrong => json!(blake3::hash(b"some other answer").to_hex().as_str()),
+            SpillDigest::Absent => Value::Null,
+        };
+        let mut notice = json!({
+            "budgeted": true, "truncated": true, "spilled": true,
+            "tool_name": PATTERN_LANGUAGE_TOOL, "family": "pattern_language",
+            "original_bytes": text.len(), "returned_bytes": spill.budget,
+            "fetch_handle": handle, "spill_digest": digest,
+            "next_cursor": {"handle": handle, "offset": 0},
+            "message": "Tool result stored outside the graph; use tool_result_fetch to retrieve its bytes.",
+        });
+        if digest.is_null() {
+            notice
+                .as_object_mut()
+                .expect("object")
+                .remove("spill_digest");
+        }
+        self.stored.insert(handle, text);
+        notice
+    }
+}
+
+/// `tool_result_fetch` over the stored answers: one page from `offset`, at most `max_bytes`
+/// (and at most the script's page size), cut on a character boundary as the api cuts it.
+fn tool_result_fetch(script: &mut ScriptedPatternLanguage, request: &Value) -> Response {
+    let handle = request
+        .get("fetch_handle")
+        .or_else(|| request.get("handle"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_bytes = request
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(16 * 1024) as usize;
+    script.fetches.push((handle.clone(), offset));
+    let envelope = |ok: bool, result: Value, refusal: Value| {
+        Json(json!({
+            "schema": "theorem.native-invoke/1",
+            "capability_id": Value::Null,
+            "operation": TOOL_RESULT_FETCH_TOOL,
+            "ok": ok,
+            "result": result,
+            "refusal": refusal,
+            "duration_ms": 0,
+        }))
+        .into_response()
+    };
+    let Some(body) = script.stored.get(&handle) else {
+        return envelope(
+            false,
+            Value::Null,
+            json!({"code": "jsonrpc_-32602", "message": "tool result unavailable", "class": "usage"}),
+        );
+    };
+    let page = script
+        .spill
+        .map_or(max_bytes, |spill| spill.page_bytes.min(max_bytes));
+    let floor = |mut index: usize| {
+        index = index.min(body.len());
+        while index > 0 && !body.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    };
+    let start = floor(offset);
+    let end = floor(start.saturating_add(page));
+    envelope(
+        true,
+        json!({
+            "fetch_handle": handle, "offset": start,
+            "next_offset": (end < body.len()).then_some(end),
+            "total_bytes": body.len(), "text": &body[start..end], "spilled": true,
+        }),
+        Value::Null,
+    )
 }
 
 async fn handle_resolve_resource(

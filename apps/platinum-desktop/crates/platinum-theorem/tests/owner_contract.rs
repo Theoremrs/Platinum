@@ -1626,3 +1626,138 @@ mod local_server_fidelity {
         );
     }
 }
+
+/// Closeout step 6: a Pattern Language answer over the tool's inline budget comes back as a
+/// `tool_result_fetch` handle, and the client reads it back page by page. The stand-in
+/// stores it as the api's result budget does (compact JSON behind a `tool-blob:` handle,
+/// with its BLAKE3 digest) and cuts pages on character boundaries as the api cuts them.
+mod pattern_language_spill {
+    use platinum_core::design::dl;
+    use platinum_core::ids::EnvironmentId;
+    use platinum_theorem::chat_client::{TheoremChatClient, TheoremChatConfig};
+    use platinum_theorem::local_server::{
+        LocalProviderMode, LocalTheoremServer, PatternLanguageSpill, SpillDigest,
+    };
+    use platinum_theorem::pattern_language::{PatternLanguageClient, PatternLanguageError};
+
+    const TOKEN: &str = "spill-token";
+
+    async fn start(
+        spill: Option<PatternLanguageSpill>,
+    ) -> (LocalTheoremServer, PatternLanguageClient, dl::Recipe) {
+        let server = LocalTheoremServer::start(
+            "tenant-s",
+            "principal-s",
+            TOKEN,
+            None,
+            LocalProviderMode::default(),
+        )
+        .await
+        .expect("server");
+        let mut recipe = dl::Recipe::calm();
+        recipe.name = "Grüne Stille \u{2014} geteilt".into();
+        let program = recipe.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "rev-1",
+            &recipe,
+            &program,
+            "receipt-1",
+            "user:t",
+        );
+        if let Some(spill) = spill {
+            server.spill_pattern_language(spill);
+        }
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-s"),
+            server.base_url(),
+            TOKEN,
+        ))
+        .expect("client");
+        (server, PatternLanguageClient::new(client), recipe)
+    }
+
+    #[tokio::test]
+    async fn an_answer_within_the_budget_is_not_fetched() {
+        let (server, client, recipe) = start(None).await;
+        let program = client
+            .revision_program("rev-1")
+            .await
+            .expect("inline")
+            .result;
+        assert_eq!(program.recipe, recipe);
+        assert!(server.tool_result_fetches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stored_answer_is_read_back_in_pages() {
+        // 4 bytes holds any UTF-8 character, so every page makes progress. With no digest
+        // (the api's in-process store) the length alone shows the read is whole.
+        for (page_bytes, digest) in [4, 7, 97, 1 << 20]
+            .into_iter()
+            .flat_map(|page| [(page, SpillDigest::Correct), (page, SpillDigest::Absent)])
+        {
+            let (server, client, recipe) = start(Some(PatternLanguageSpill {
+                budget: 64,
+                page_bytes,
+                digest,
+            }))
+            .await;
+            let outcome = client.revision_program("rev-1").await.expect("read back");
+            assert_eq!(outcome.result.recipe, recipe, "page size {page_bytes}");
+            assert_eq!(outcome.receipt.operation, "generate");
+            let fetches = server.tool_result_fetches();
+            assert!(!fetches.is_empty(), "page size {page_bytes}");
+            assert!(
+                fetches.iter().all(|(h, _)| h == "tool-blob:1"),
+                "{fetches:?}"
+            );
+            if page_bytes == 1 << 20 {
+                assert_eq!(fetches.len(), 1, "one page holds it");
+            } else {
+                assert!(fetches.len() > 1, "page size {page_bytes}: {fetches:?}");
+            }
+        }
+    }
+
+    /// A server whose page is smaller than the next character returns no bytes; the client
+    /// stops instead of asking for the same page forever.
+    #[tokio::test]
+    async fn a_page_that_returns_no_bytes_is_refused() {
+        let (server, client, _recipe) = start(Some(PatternLanguageSpill {
+            budget: 64,
+            page_bytes: 1,
+            digest: SpillDigest::Correct,
+        }))
+        .await;
+        match client.revision_program("rev-1").await.unwrap_err() {
+            PatternLanguageError::Decode(message) => {
+                assert!(message.contains("returned no bytes at offset"), "{message}");
+            }
+            other => panic!("expected the stalled read refused, got {other:?}"),
+        }
+        let fetches = server.tool_result_fetches();
+        let last = fetches.last().expect("fetched").1;
+        assert_eq!(
+            fetches.iter().filter(|(_, offset)| *offset == last).count(),
+            1,
+            "the stalled offset was asked for once: {fetches:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_answer_that_does_not_match_its_digest_is_refused() {
+        let (_server, client, _recipe) = start(Some(PatternLanguageSpill {
+            budget: 64,
+            page_bytes: 97,
+            digest: SpillDigest::Wrong,
+        }))
+        .await;
+        match client.revision_program("rev-1").await.unwrap_err() {
+            PatternLanguageError::Decode(message) => {
+                assert!(message.contains("tool-blob:1 has digest"), "{message}");
+            }
+            other => panic!("expected the stored answer refused, got {other:?}"),
+        }
+    }
+}

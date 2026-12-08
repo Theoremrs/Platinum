@@ -110,6 +110,20 @@ pub fn builtin_theme_presets() -> Vec<ThemePresetSpec> {
     platinum_core::appearance::builtin_theme_presets()
 }
 
+/// Where a Pattern Language call goes: the Theorem environment, the server it is connected
+/// to, and the connection generation (see [`DesktopController::pattern_language_destination`]).
+/// Another environment becoming active, a connection to another server, a newer connect
+/// attempt or a revoked session each make it a different destination, so an answer can be
+/// checked against the destination it was asked of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternLanguageDestination {
+    pub environment_id: EnvironmentId,
+    /// The environment's name, as shown in the Lab.
+    pub label: String,
+    pub base_url: String,
+    generation: u64,
+}
+
 /// Live Theorem environment client & stream state.
 pub struct EnvironmentClientEntry {
     pub environment_id: EnvironmentId,
@@ -3017,16 +3031,34 @@ impl DesktopController {
 
     // ---- Design recipes (SPEC-THEOREM-DESIGN-LAB-1.0 `DL-008`, `DL-010`) ----
 
-    /// Theorem's Pattern Language service for the active environment (`PL-001`). The Lab
-    /// calls the same registered operations an agent does, over the native tool route; with
-    /// no connected environment there is no service to call, and the refusal says so.
-    pub fn pattern_language_client(&self) -> Result<PatternLanguageClient> {
+    /// Theorem's Pattern Language service for the active environment (`PL-001`), with the
+    /// destination its calls go to. The Lab calls the same registered operations an agent
+    /// does, over the native tool route; with no connected environment there is no service
+    /// to call, and the refusal says so.
+    pub fn pattern_language_client(
+        &self,
+    ) -> Result<(PatternLanguageClient, PatternLanguageDestination)> {
         let environment_id = self.active_environment.as_ref().ok_or_else(|| {
             anyhow!("no Theorem environment is connected; Pattern Language runs in Theorem")
         })?;
-        Ok(PatternLanguageClient::new(
-            self.connected_client(environment_id)?,
-        ))
+        let client = PatternLanguageClient::new(self.connected_client(environment_id)?);
+        let destination = self
+            .pattern_language_destination()
+            .ok_or_else(|| anyhow!("environment `{environment_id}` not connected"))?;
+        Ok((client, destination))
+    }
+
+    /// Where Pattern Language calls go now: the active environment, its server and the
+    /// connection generation. `None` with no connected environment.
+    pub fn pattern_language_destination(&self) -> Option<PatternLanguageDestination> {
+        let environment_id = self.active_environment.as_ref()?;
+        let environment = self.environments.get(environment_id)?;
+        Some(PatternLanguageDestination {
+            environment_id: environment_id.clone(),
+            label: environment.label.clone(),
+            base_url: environment.base_url.clone(),
+            generation: self.connection_generation(environment_id),
+        })
     }
 
     /// Show the Design Lab. Every route (menu, keybinding, command palette, Settings) comes

@@ -9180,7 +9180,10 @@ mod design_lab_acceptance {
         let refusal = |cx: &mut TestAppContext| -> String {
             cx.update(|cx| match lab.read(cx).inference() {
                 Some(Job::Done(Err(reason))) => {
-                    assert!(lab.read(cx).capture_selection().is_none(), "nothing is kept");
+                    assert!(
+                        lab.read(cx).capture_selection().is_none(),
+                        "nothing is kept"
+                    );
                     reason.clone()
                 }
                 other => panic!("expected a refusal, got {other:?}"),
@@ -9200,7 +9203,9 @@ mod design_lab_acceptance {
         settled(cx);
         let reason = refusal(cx);
         assert!(
-            reason.contains(&format!("the Lab reads images up to {MAX_CAPTURE_BYTES} bytes")),
+            reason.contains(&format!(
+                "the Lab reads images up to {MAX_CAPTURE_BYTES} bytes"
+            )),
             "{reason}"
         );
         // A header claiming more pixels than the Lab decodes is refused before decoding: the
@@ -9238,7 +9243,10 @@ mod design_lab_acceptance {
             width: 100,
             height: 100,
         };
-        assert_eq!(cx.update(|cx| lab.read(cx).capture_selection()), Some(whole));
+        assert_eq!(
+            cx.update(|cx| lab.read(cx).capture_selection()),
+            Some(whole)
+        );
         let of_whole = analyzed(cx);
         assert!(of_whole.is_ok(), "the surface is found: {of_whole:?}");
         cx.update_window(win, |_, window, cx| {
@@ -9275,7 +9283,10 @@ mod design_lab_acceptance {
             window.render_frame(cx);
         })
         .unwrap();
-        assert_eq!(cx.update(|cx| lab.read(cx).capture_selection()), Some(right));
+        assert_eq!(
+            cx.update(|cx| lab.read(cx).capture_selection()),
+            Some(right)
+        );
         settled(cx);
         match analyzed(cx) {
             Err(reason) => assert!(
@@ -9365,6 +9376,378 @@ mod design_lab_acceptance {
         .unwrap();
         settled(cx);
         assert_eq!(analyzed(cx), of_whole);
+        server.shutdown();
+    }
+
+    /// Closeout step 6: the Lab says where its work goes, local or shared, and an answer from
+    /// a Theorem environment it no longer sends to is not used. Switching the active
+    /// environment and connecting the same environment again each change the destination;
+    /// evidence already stored at the old one is named, and a shared design read there can
+    /// be neither previewed nor applied until it is read again.
+    #[gpui_kit::test]
+    fn step_6_the_lab_names_its_destination_and_drops_a_stale_answer(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+
+        const GROUND: [u8; 4] = [240, 240, 236, 255];
+        const SURFACE: [u8; 4] = [60, 90, 160, 255];
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        let (local, other) = (EnvironmentId::new("local"), EnvironmentId::new("other"));
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                for (id, label) in [(&local, "Local Theorem"), (&other, "Other Theorem")] {
+                    ctrl.connect_environment(
+                        id.clone(),
+                        label,
+                        server.base_url(),
+                        Some("tok".to_string()),
+                        cx,
+                    )
+                    .expect("bootstrap local theorem");
+                }
+            });
+            assert_eq!(
+                controller.read(cx).active_environment.as_ref(),
+                Some(&local),
+                "the first environment connected is the active one"
+            );
+        });
+        let select_in = |cx: &mut App, id: &EnvironmentId| {
+            controller
+                .update(cx, |ctrl, cx| ctrl.select_environment(id.clone(), cx))
+                .unwrap();
+        };
+        let select =
+            |cx: &mut TestAppContext, id: &EnvironmentId| cx.update(|cx| select_in(cx, id));
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        let answered = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).service_run(), Some(Job::Done(_))))
+            });
+            cx.update(|cx| match lab.read(cx).service_run() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished Pattern Language call, got {other:?}"),
+            })
+        };
+        let read_back = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+            cx.update(|cx| match lab.read(cx).shared_design() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished read of the shared design, got {other:?}"),
+            })
+        };
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (width, height) = (200u32, 100u32);
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let on_surface = (20..80).contains(&x) && (30..70).contains(&y);
+                rgba.extend_from_slice(if on_surface { &SURFACE } else { &GROUND });
+            }
+        }
+        let source = dl::raster::Image {
+            width,
+            height,
+            rgba,
+        }
+        .to_png()
+        .unwrap();
+        let file = tmp.path().join("surface.png");
+        std::fs::write(&file, &source).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(file.clone(), cx));
+        pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).inference(), Some(Job::Done(_))))
+        });
+
+        // Both destinations are named before anything is sent.
+        assert!(painted(cx, "Analyzed here. Nothing was sent."));
+        assert!(painted(
+            cx,
+            "Shared: sends the selected pixels to \"Local Theorem\", where Pattern Language stores them as evidence"
+        ));
+
+        // The active environment changes while Pattern Language is answering.
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.ask_pattern_language(cx));
+            select_in(cx, &other);
+        });
+        match answered(cx) {
+            Err(reason) => assert_eq!(
+                reason,
+                "Pattern Language answered from \"Local Theorem\", but the Lab now sends to \
+                 \"Other Theorem\", so the answer is not used. The selection stays there as \
+                 evidence evidence-1. Ask again to use the current environment."
+            ),
+            Ok(run) => panic!(
+                "an answer from \"{}\" was used after the Lab switched environments",
+                run.destination.label
+            ),
+        }
+        assert_eq!(
+            server.pattern_language_imports().len(),
+            1,
+            "the call reached Theorem before the switch was noticed"
+        );
+        assert!(painted(
+            cx,
+            "Shared: sends the selected pixels to \"Other Theorem\""
+        ));
+        assert!(painted(cx, "so the answer is not used."));
+
+        // Asked again with nothing changing, the answer is used and names where it went.
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.ask_pattern_language(cx)));
+        match answered(cx) {
+            Ok(run) => {
+                assert_eq!(run.destination.label, "Other Theorem");
+                assert_eq!(run.destination.environment_id, other);
+                assert_eq!(run.evidence.evidence_id, "evidence-2");
+            }
+            Err(reason) => panic!("the current environment's answer was refused: {reason}"),
+        }
+        assert!(painted(
+            cx,
+            "bytes, pixels only) to \"Other Theorem\". Theorem stored it as evidence evidence-2."
+        ));
+
+        // The same environment is connected again while it answers: a new connection is a
+        // new destination too.
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.ask_pattern_language(cx));
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment_async(
+                    other.clone(),
+                    "Other Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    false,
+                    cx,
+                )
+            });
+        });
+        match answered(cx) {
+            Err(reason) => assert!(
+                reason.contains(
+                    "answered from \"Other Theorem\", but \"Other Theorem\" has been connected \
+                     again since, so the answer is not used. The selection stays there as \
+                     evidence evidence-3."
+                ),
+                "{reason}"
+            ),
+            Ok(_) => panic!("an answer from a superseded connection was used"),
+        }
+        pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+            cx.update(|cx| controller.read(cx).connecting_environments.is_empty())
+        });
+
+        // The shared design: read from one environment, used only while it is current.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Shared calm".into();
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.read_shared_design(cx));
+            select_in(cx, &local);
+        });
+        match read_back(cx) {
+            Err(reason) => assert_eq!(
+                reason,
+                "The shared design was read from \"Other Theorem\", but the Lab now sends to \
+                 \"Local Theorem\", so it is not used. Check again."
+            ),
+            Ok(_) => panic!("a shared design read from another environment was used"),
+        }
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.read_shared_design(cx)));
+        match read_back(cx) {
+            Ok(read) => {
+                assert_eq!(read.source.label, "Local Theorem");
+                assert_eq!(read.desired.program_id, program);
+            }
+            Err(reason) => panic!("the current environment's shared design was refused: {reason}"),
+        }
+        assert!(painted(
+            cx,
+            "approved by user:travis, read from \"Local Theorem\"."
+        ));
+
+        select(cx, &other);
+        cx.update_window(win, |_, window, cx| {
+            lab.update(cx, |lab, cx| {
+                lab.preview_shared_design(window, cx);
+                lab.apply_shared_design(window, cx);
+            });
+        })
+        .unwrap();
+        let changed = "The shared design was read from \"Local Theorem\", but the Lab now sends \
+                       to \"Other Theorem\". Check again before using it.";
+        cx.update(|cx| {
+            assert_eq!(lab.read(cx).notice_text().as_deref(), Some(changed));
+            match lab.read(cx).shared_applied() {
+                Some(Err(reason)) => assert_eq!(reason, changed),
+                other => panic!("expected the apply to be refused, got {other:?}"),
+            }
+            let appearance = &controller.read(cx).appearance;
+            assert!(
+                appearance.design_candidate().is_none(),
+                "nothing was previewed"
+            );
+            assert_eq!(
+                appearance.design_selection().active,
+                None,
+                "nothing was applied"
+            );
+        });
+
+        // Positive control: back on the environment it was read from, the same apply works.
+        select(cx, &local);
+        cx.update_window(win, |_, window, cx| {
+            lab.update(cx, |lab, cx| lab.apply_shared_design(window, cx));
+        })
+        .unwrap();
+        cx.update(|cx| match lab.read(cx).shared_applied() {
+            Some(Ok(receipt)) => assert_eq!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .as_ref(),
+                Some(&receipt.revision)
+            ),
+            other => panic!("expected the shared design applied, got {other:?}"),
+        });
+        server.shutdown();
+    }
+
+    /// Closeout step 6, through the mounted Lab and the native tool route: a shared design
+    /// too large for the tool's inline budget comes back as a fetch handle, and the Lab reads
+    /// it back with `tool_result_fetch` in pages instead of failing. A stored answer whose
+    /// bytes do not match the digest Theorem stamped on it is refused, not used.
+    #[gpui_kit::test]
+    fn step_6_the_lab_reads_back_a_shared_design_too_large_to_return_inline(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::local_server::{PatternLanguageSpill, SpillDigest};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        // Multi-byte characters, so a page boundary can fall inside one.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Grüne Stille \u{2014} geteilt".into();
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        server.spill_pattern_language(PatternLanguageSpill {
+            budget: 256,
+            page_bytes: 97,
+            digest: SpillDigest::Correct,
+        });
+        let read = |cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("design-lab-shared-read", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+        };
+
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        read(cx);
+        cx.update(|cx| match lab.read(cx).shared_design() {
+            Some(Job::Done(Ok(read))) => {
+                assert_eq!(read.desired.program_id, program);
+                assert_eq!(read.desired.recipe, shared, "the whole recipe came back");
+                assert_eq!(read.desired.receipt_id, "service-receipt-1");
+            }
+            other => panic!("expected the shared design read back, got {other:?}"),
+        });
+        // Both answers (the scope and the revision's program) were stored and read in
+        // pages, each from offset 0 onward, in order.
+        let fetches = server.tool_result_fetches();
+        let handles: std::collections::BTreeSet<_> = fetches.iter().map(|(h, _)| h).collect();
+        assert_eq!(handles.len(), 2, "{fetches:?}");
+        for handle in handles {
+            let offsets: Vec<usize> = fetches
+                .iter()
+                .filter(|(h, _)| h == handle)
+                .map(|(_, offset)| *offset)
+                .collect();
+            assert!(
+                offsets.len() > 1,
+                "{handle} was read in one page: {offsets:?}"
+            );
+            assert_eq!(offsets[0], 0);
+            assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+        }
+
+        // A stored answer that is not the one Theorem described is refused.
+        server.spill_pattern_language(PatternLanguageSpill {
+            budget: 256,
+            page_bytes: 97,
+            digest: SpillDigest::Wrong,
+        });
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).shared_design() {
+                Some(Job::Done(Err(err))) => {
+                    assert!(err.contains("has digest"), "{err}");
+                    assert!(painted_contains(window, err), "the refusal is shown");
+                }
+                other => panic!("expected the corrupt answer refused, got {other:?}"),
+            }
+        })
+        .unwrap();
         server.shutdown();
     }
 
