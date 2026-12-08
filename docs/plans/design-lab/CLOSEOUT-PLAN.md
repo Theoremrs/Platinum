@@ -51,9 +51,10 @@ Each step lands as small commits with an oracle that fails before the change
 and passes after it. A row whose oracle did not run stays `not run`.
 
 1. **Role renderer (P, P0).** One projection from the resolved design's
-   effective material to GPUI paint: glass and frost through the renderer's
-   backdrop primitive with the design's own optical parameters, clipped to
-   the role's exact outline; paper grain drawn or named as degraded; the
+   effective material to GPUI paint: glass through the renderer's backdrop
+   primitive with the design's own optical parameters, clipped to the role's
+   exact outline (frost is the IR's translucent tint, with no backdrop
+   sampling, and paints as one); paper grain drawn or named as degraded; the
    effective capability shown per role. Oracles: a Metal pixel test that
    changes one optical parameter over a moving high-contrast backdrop in the
    Lab's composer specimen and in the workbench composer under preview, and

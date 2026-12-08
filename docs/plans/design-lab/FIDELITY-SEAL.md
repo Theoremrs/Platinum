@@ -1,6 +1,8 @@
 # Design Lab GPU evidence: fidelity seal
 
-Every collage the Design Lab GPU oracles emit is listed here, with its sha256 at Platinum `b0130bb`.
+Every collage the Design Lab GPU oracles emit is listed here, with its sha256 at Platinum `b0130bb`,
+or at `f87029c` (P-GLASS) for the five role glass collages. The P-GLASS evidence run reproduced
+every earlier collage byte for byte.
 The sealer opens each collage and signs the row.
 
 The agent that produced the collages viewed every one of them, and recorded below what it saw. That
@@ -41,6 +43,11 @@ Paths are relative to `apps/platinum-desktop`.
 | `evidence/collages/workbench/committed-and-preview.png` | `2d3645e24af705be1d3d1a9d891bc1eb048a1ff092c75321bca8440533927241` | static | built-in theme \| Calm previewed on the workbench \| heatmap | The whole window takes Calm's warmer palette, and the composer takes Calm's lighter surface with a visible outline. Layout, text and the composer's position are unchanged. The heatmap is red almost everywhere, as expected for a palette change. | | unsealed |
 | `evidence/collages/workbench/cancel-restores.png` | `bf2e23e9cc7c2216e65c1f83d314a0bdadeda1f5cc37dee99307967ab2713e12` | static | committed frame \| after Cancel \| heatmap | The two windows look identical, and the heatmap is all black (0 differing pixels). | | unsealed |
 | `evidence/collages/lab/gpu-skin.png` | `4cc83523e93665c52b31159b93b94c374f808ac3311c636a9bb0d46682bcceee` | static | the Lab's skin, one steady frame | A fine grain gradient with rounded corners. "Action on the skin" is drawn above the skin and is readable. | | unsealed |
+| `evidence/collages/lab/glass-blur-0-vs-16.png` | `b4cb8d110281b9a4c1897dd0578c74ea9f31593a061e9b72840f37f61e9f2d46` | static | the Lab's glass composer over stripes, blur 0 \| blur 16 \| heatmap (tolerance 0) | At blur 0 the stripes show through the composer, dimmed by its tint. At blur 16 they smooth to an almost even warm gray under the composer, and the stripes around it are unchanged. The heatmap is red across the composer's interior. It is black outside the composer and on the placeholder, the attachment icon and the send button. (P-GLASS `f87029c`) | | unsealed |
+| `evidence/collages/lab/glass-refraction-0-vs-12.png` | `1ce15a5b44a8fa8ffd96a179a01b546d63d86533253898859107955e83cb6a51` | static | the same composer, refraction 0 \| refraction 12 \| heatmap (tolerance 0) | With refraction 12 the stripes bend in a narrow band along the rim, most visibly at the left and right ends. The heatmap is red only in that band, and black in the deep interior and outside. (P-GLASS) | | unsealed |
+| `evidence/collages/lab/glass-follows-moving-backdrop.png` | `39ea475ca37936f82fb16df6cd9b655f199f418989981dd4d7c173d4b41448aa` | motion | the stripes at one phase \| moved \| heatmap (tolerance 0) | The stripes move both inside and outside the composer, so the heatmap is red everywhere except the composer's text and controls. This collage shows only that the glass follows the scene. That pigment does not follow it is measured (0 pixels in the band) and is not drawn. (P-GLASS) | | unsealed |
+| `evidence/collages/workbench/composer-glass.png` | `37a1d558cd8899a0b8cacf265e09fab4d7b74acea54da71104a71c7f06591745` | static | pigment candidate \| glass candidate, previewed on a real thread \| heatmap (tolerance 0) | By eye the two composers look almost the same: the workbench composer sits over the plain dark ground, so its glass samples a uniform scene. The heatmap is red across the composer's interior only. It is black outside it, on the "Local Theorem" footer and on the composer's text and controls. (P-GLASS) | | unsealed |
+| `evidence/collages/workbench/composer-edge-light.png` | `53a28999e0d9fda76fca9c0139aaf7a9de59ca17c9b3cf34f8fab47a9cc90205` | static | glass composer, edge light 0 \| edge light 0.8 \| heatmap (tolerance 0) | The two frames are hard to tell apart by eye. The heatmap is faint red only along the composer's rim, clearest at the four corners, and black in the interior and outside. The light is 1.5 device px wide. (P-GLASS) | | unsealed |
 
 ## To seal
 

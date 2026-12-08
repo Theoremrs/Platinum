@@ -19,6 +19,7 @@ Each row stands for what its test actually exercised, and nothing more.
 | P | Platinum, `feat/design-lab-1.0` | `b0130bb` |
 | T-IR | Theorem, `feat/pattern-language-1.0`: `theorem-design-language`, vendored byte-for-byte into P | `732db3ee30` |
 | P-PL | Platinum, `feat/design-lab-1.0`: the Lab's Pattern Language client and material inference | `7ea9c9f` |
+| P-GLASS | Platinum, `feat/design-lab-1.0`: the role renderer (closeout P0): outline-clipped backdrop (`a298c77`), role glass in the Lab and workbench composers (`37634f7`), its Metal cases and evidence | `f87029c` |
 | T-PL | Theorem, `feat/pattern-language-1.0`: Pattern Language service, registry, reconstruction domain, native door (`6a048f485a`). The branch head `6f3539ea36` adds documentation only. | `50ef07de97` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 
@@ -29,12 +30,12 @@ Rust 1.100.0. Each one sets `CARGO_TARGET_DIR` to a dedicated target directory.
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| P, mounted UI | `cargo test --locked -p platinum-desktop --test ui` | At P-PL: 59 passed, 0 failed, 1 ignored. At `b0130bb`: 56 passed (57 at `2220bc3`). The ignored test is `pass4_at_23_smoke_t3_replay_...`, a Pass 4 T3 oracle smoke test that needs `PLATINUM_T3_ORACLE_REPO`; it predates this spec. |
-| P, desktop library | `cargo test --locked -p platinum-desktop --lib` | 17 passed (P-PL) |
+| P, mounted UI | `cargo test --locked -p platinum-desktop --test ui` | At P-GLASS and at P-PL: 59 passed, 0 failed, 1 ignored. At `b0130bb`: 56 passed (57 at `2220bc3`). The ignored test is `pass4_at_23_smoke_t3_replay_...`, a Pass 4 T3 oracle smoke test that needs `PLATINUM_T3_ORACLE_REPO`; it predates this spec. |
+| P, desktop library | `cargo test --locked -p platinum-desktop --lib` | 20 passed (P-GLASS, adding the 3 `design_paint` outline tests); 17 passed (P-PL) |
 | P, design store | `cargo test --locked -p platinum-core --test design_store` | 5 passed (P-PL) |
 | P, core library | `cargo test --locked -p platinum-core --lib` | 62 passed (P-PL), including the 2 `design_infer` tests |
 | P, Theorem client | `cargo test --locked -p platinum-theorem --lib` | 22 passed (P-PL), including the 5 `pattern_language` tests |
-| P, Metal | `PLATINUM_GPU_EVIDENCE=1 cargo test --locked -p platinum-desktop --test gpu` | 17 cases: 16 passed, 0 failed, 1 blocked (`GPU-AT-03-ladybird`) |
+| P, Metal | `PLATINUM_GPU_EVIDENCE=1 cargo test --locked -p platinum-desktop --test gpu` | At P-GLASS: 19 cases, 18 passed, 0 failed, 1 blocked (`GPU-AT-03-ladybird`). At `b0130bb`: 17 cases, 16 passed, 1 blocked. |
 | P, production dependencies | `cargo tree --locked -p platinum-desktop --edges normal` | 0 forbidden crates |
 | W, web consumer | `bun test src/lib/design-projection.test.ts src/routes/settings/appearance.test.tsx` | 9 passed, 0 failed, 123 assertions |
 | T-IR | `cargo test --offline --locked -p theorem-design-language`, rerun at `50ef07de97` (the crate is unchanged since `732db3ee30`) | 59 lib, 4 `inference`, 7 `material` and 13 `properties` tests passed, 0 failed |
@@ -43,6 +44,11 @@ The Metal evidence (`evidence/gpu/acceptance.json` and the collages) was written
 committed as `b0130bb`. At `1298909`, a second evidence run reproduced all four workbench collages and
 every glass and Lab collage byte for byte. Only device and texture identities and the second Lab
 particle count (378,475 vs 378,300) changed in the record.
+
+At P-GLASS the record was rewritten by a full evidence run of the `f87029c` tree. It adds
+`DL-GLASS-lab` and `DL-GLASS-workbench` and five collages. Every collage committed before is
+byte-identical. In `GPU-AT-02-lab` the stage sits 36 pt lower (y 291.5, under the new "Behind the
+composer" row) and the second particle count is 378,536.
 
 Mutation controls, each run against a copy and then restored:
 
@@ -67,6 +73,20 @@ Mutation controls, each run against a copy and then restored:
   `Method`, which printed the whole struct. The test's positive control ("shape candidate" is
   painted text) passed, and `design_lab_understand_keeps_the_materials_one_capture_allows` failed
   with "the method is described in words, not as a debug dump".
+- **M9:** the role path drew no backdrop (the glass branch of `RoleSurface::paint_material` skipped
+  `paint_backdrop`). Both role cases failed: `DL-GLASS-lab` with "blur 16 did not soften the
+  backdrop: energy 0.0041618594 vs 0.0041618594 at blur 0", `DL-GLASS-workbench` with "edge light
+  0.8 lit only 0 rim pixels".
+- **M10:** the role path sent no outline, so the pass fell back to the rounded rectangle. Only
+  `DL-GLASS-lab` failed: "the superellipse composer's glass changed 15184 pixels outside its
+  outline".
+
+The first full evidence run at P-GLASS changed the committed `glass-grid`, `glass-grid-story` and
+`glass-fallback-reduced-transparency` collages (13,915, 27,559 and 55,129 pixels), all in text. Run
+alone, `GPU-AT-05` and `GPU-AT-06` reproduced them exactly; paired with each earlier case in turn,
+only `DL-GLASS-lab` changed them. Importing a design in the Lab writes its font size into the kit's
+global theme, the same leak the workbench case had (below). The Lab case now restores that theme.
+In the same pairing the change went from 13,915 pixels to 0.
 
 An earlier form of `DL-AT-13-workbench` compared the built-in theme with a candidate. It passed
 under M3, because the candidate's palette changed the composer's colors whatever the surface did.
@@ -149,11 +169,13 @@ Native GPU rows come from one run of
 | Test | Req | Rev | Case | Oracle | Result / artifact | Status | Limitations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | GPU-AT-01 | GPU-001, GPU-002 | P | `GPU-AT-01` | native GPU | The custom surface is drawn on GPUI's own device and queue, oriented correctly, with no CPU readback beyond the counted capture. | pass | Offscreen. The on-screen present path is GPU-AT-08 live. |
-| GPU-AT-02 | GPU-002, GPU-003 | P | `GPU-AT-02a`, `02b`, `02c`, `02-lab` | native GPU, mounted native | Story: particles animate beside working controls; bounds, clipping, edges and z-order hold; resize and scale changes work.<br>Native Lab (`02-lab`, 1280 x 800 window, stage at 248, 255.5, 480 x 240 pt): frames 400 ms apart differ in 406,765 and 378,475 pixels; 3 command buffers in 3 frames; 0 differing pixels and 0 command buffers while paused, still composited; the static skin re-encodes 0 in 4 frames with 220 distinct colors, and its button works; 0 custom work before the mode opens and after it is left.<br>Mounted (`gpu_003_...`): every control is driven, and at the 880 x 560 minimum window the stage and controls stay inside the window. The controls wrap below the stage, scroll into view, and still pause the field.<br>Collages `evidence/collages/lab/gpu-particles.png`, `lab/gpu-skin.png` (hashes in `FIDELITY-SEAL.md`). | pass | Sequence frames, not video. The on-screen window is not exercised (see GPU-AT-08). |
+| GPU-AT-02 | GPU-002, GPU-003 | P | `GPU-AT-02a`, `02b`, `02c`, `02-lab` | native GPU, mounted native | Story: particles animate beside working controls; bounds, clipping, edges and z-order hold; resize and scale changes work.<br>Native Lab (`02-lab`, 1280 x 800 window, stage at 248, 291.5, 480 x 240 pt at P-GLASS): frames 400 ms apart differ in 406,765 and 378,536 pixels; 3 command buffers in 3 frames; 0 differing pixels and 0 command buffers while paused, still composited; the static skin re-encodes 0 in 4 frames with 220 distinct colors, and its button works; 0 custom work before the mode opens and after it is left.<br>Mounted (`gpu_003_...`): every control is driven, and at the 880 x 560 minimum window the stage and controls stay inside the window. The controls wrap below the stage, scroll into view, and still pause the field.<br>Collages `evidence/collages/lab/gpu-particles.png`, `lab/gpu-skin.png` (hashes in `FIDELITY-SEAL.md`). | pass | Sequence frames, not video. The on-screen window is not exercised (see GPU-AT-08). |
 | GPU-AT-03 | GPU-002, GPU-007 | P | `GPU-AT-03`, `GPU-AT-03-ladybird` | native GPU | Two windows, then close and reopen: no wrong-context textures, no stale frames, no premature release. | blocked | The external Ladybird frame-lease regression is blocked: the Pass 5 Ladybird branch is absent on this head. |
 | GPU-AT-04 | GPU-004 | P | `GPU-AT-04a`, `04b`, `04c` | unit/property, native GPU | The CPU Sdf2d translation matches independent analytic distances. The GPU material matches the committed CPU references within 3 per 8-bit channel. A live recipe edit replaces only the program buffer, with no rebuild. | pass | Translated from Makepad `15cf31c` (MIT). Arbitrary Makepad DSL is unsupported. |
 | GPU-AT-05 | GPU-005 | P | `GPU-AT-05` | native GPU | A moving grid behind glass bends only inside the material. Only the earlier scene prefix is sampled, with no self-feedback or overlay sampling, and text stays as sharp as on the opaque fallback. | pass | Offscreen compositor capture. |
 | GPU-AT-06 | GPU-006 | P | `GPU-AT-06`, `GPU-HOST`; ui `design_host_backdrop_capability_reaches_the_lab` | native GPU, mounted native | Reduced transparency, an unsupported renderer and a device error each activate a named fallback that keeps focus, input, status and contrast.<br>`gpu::design_host()` reports `backdrop` only while glass can sample. The appearance owner and the Lab re-resolve when it changes (mutation-checked). | pass | Contrast is tested on the committed worst-case backdrops. |
+| Role glass, Lab (closeout P0) | GPU-005, GPU-006, DL-004 | P-GLASS | `DL-GLASS-lab`; lib `design_paint::tests` (3) | native GPU, unit/property | The Lab's composer specimen (1280 x 800, composer at 264.5, 232, 460 x 132 pt) paints the design's glass through the backdrop pass, over the stage's high-contrast stripes. One parameter changes at a time. Blur 0 vs 16: band energy 0.0041619 vs 0.0000256, 0 pixels changed in the ring outside the outline. Refraction 0 vs 12: 40,375 rim pixels change, 0 deep inside, 0 outside. A superellipse composer: 0 pixels outside its outline, 220,361 inside. Moving the stripes changes 33,440 glass band pixels and 0 pigment band pixels (54,384 in the ring around the pigment, the positive control). A repaint differs by 0 (no self-feedback). Text over the glass holds 7.05:1 against the darkest and lightest sampled pixels. Reduce transparency in the Lab, an unsupported renderer and the opaque override each name their fallback in `design-lab-material-status`, with 0 captures; restored, glass captures again. At backing scale 1 the blur still separates (0.0083347 vs 0.0000513) with 0 outside. A second window over a plain stage reads energy 0 while the first reads 0.0041619. The outline is the design's own (unit tests: moved into the window exactly; a 1,000-point outline decimated within 0.5 px; a boolean shape sends none). Collages `evidence/collages/lab/glass-*.png`. M9 and M10 fail it. | pass | Offscreen windows. Only glass samples the scene. Frost in the design language carries a role and an opacity and no optical parameters, so it paints a translucent tint, samples nothing, and says so. Paper grain is named as not drawn, and is not drawn. |
+| Role glass, workbench (closeout P0) | GPU-005, GPU-006, DL-010 | P-GLASS | `DL-GLASS-workbench` | native GPU | A real thread on a loopback Theorem; a glass candidate previewed in the workbench (composer surface at 428, 659.5, 672 x 106 pt). The glass composer differs from the pigment candidate in 269,920 pixels inside it and 0 away from it, with 1 capture (0 for the committed and pigment frames). Edge light 0 vs 0.8 at blur 16, refraction 8: 246 rim pixels change, all brighter, none darker; 0 deep inside; 0 outside. System reduce transparency: 0 captures. After Cancel, 0 pixels differ from the committed frame. Collages `evidence/collages/workbench/composer-glass.png`, `composer-edge-light.png`. M9 fails it. | pass | The workbench composer sits below the transcript over the plain ground, so its glass samples a uniform scene and blur and refraction cannot show there; they are measured in the Lab case. The rim light is 1.5 device px wide and clamps at white, which bounds the rim count. Offscreen windows. |
 | GPU-AT-07 | GPU-007 | P | `GPU-AT-07` | unit/property, native GPU | Oversized textures, excess particles, graph depth and iterations, unauthorized samples and code imports are refused before work. Stale results never install. Allocation is bounded and idle encodes nothing. | pass | none |
 | GPU-AT-08 | GPU-008 | P | `GPU-AT-08-offscreen`; `cargo run --locked -p platinum-desktop --example design_lab_profile` | native GPU | Offscreen: per-state p50, p95 and p99 for CPU, encode, UI and GPU. No custom-pass or backdrop work in the disabled and native-only states, and real work in the other three. | pass (offscreen); blocked (live) | The live on-screen profile, with present intervals and dropped frames, is blocked: the session was locked and the display asleep (`evidence/gpu/profile.md`). Thresholds are not owner-approved. |
 | GPU-AT-09 | GPU-001, GPU-008 | P | `cargo tree --locked -p platinum-desktop --edges normal`, the guard pattern from `scripts/bundle-macos.sh` | filesystem | 1297-line production tree, with 0 matches for servo, gstreamer, ladybird, t3-server, gpui-fast, theoremweb, platinum-t3-bridge or axum. | blocked | The dependency half passes. Ladybird feature and frame-lease tests are blocked: the branch is absent. No legacy GPUI 0.3.9 regression run exists on this head. The bundle script was not run (it signs). |
@@ -225,7 +247,8 @@ the HTTP route, and a person running the sequence with captures of each step.
 ## Known gaps carried forward
 
 - In the workbench, only the composer and the navigation sidebar draw their role's surface. The
-  composer draws its shape, material, outline and elevation. The sidebar draws its material, edge
+  composer draws its shape, material (glass through the backdrop pass, on its exact outline),
+  outline and elevation. A docked sidebar's glass samples its rectangle. The sidebar draws its material, edge
   color and elevation; its shape cannot show, because it meets the frame on three sides. The other roles (workspace ground, toolbar, row, status, input, content,
   popover, artifact, presence and the terminal and browser hosts) take the design's palette through
   the kit theme. The Lab draws their material, geometry and elevation on its specimens.
@@ -242,8 +265,17 @@ the HTTP route, and a person running the sequence with captures of each step.
 - There is no terminal-UI or Rune consumer. `docs/plans/design-lab/projections.md` records their
   contracts only.
 - Thinking Sand is unpublished. GPU-001 is an independent implementation of the proposal's shape.
-- In the Lab's GPU mode, the glass specimen lies over an almost uniform dark shader skin, so its
-  refraction barely shows in a screenshot. The glass collages measure the pass. A person checking
-  the specimen by eye needs a backdrop with more contrast, which the Lab does not offer yet.
+- In the Lab's GPU mode, the glass specimen still lies over an almost uniform dark shader skin.
+  The composer specimen now has its own choice of what lies behind it (plain, stripes or a
+  gradient, still or moving), which `DL-GLASS-lab` uses; the GPU-mode specimens do not.
+- The workbench composer does not overlap content until the floating-composer restyle, so in the
+  workbench its glass samples only the plain ground (see the workbench role row).
+- A boolean-shape role has no single outline, so its glass falls back to a frosted tint and says
+  why. Paper grain is described as not drawn natively; nothing draws it.
+- Only glass goes through the backdrop primitive. The design language defines `material.frost` as
+  "Translucent tint (no backdrop sampling)", with a role and an opacity, so frost paints that tint.
+  `CLOSEOUT-PLAN.md` step 1 first said "glass and frost" and now follows the IR. A blurred frost
+  would need a new operator parameter in `theorem-design-language` (T-IR).
 - `tests/gpu.rs`, `src/gpu/*.rs` and `stories.rs` carry formatting drift from their first commits.
-  This change formats only the files whose drift was its own.
+  P-GLASS formats `design_lab.rs` and `design_paint.rs` in full (both were clean before it) and
+  only its own lines in `tests/gpu.rs` (nightly rustfmt `--file-lines`).
