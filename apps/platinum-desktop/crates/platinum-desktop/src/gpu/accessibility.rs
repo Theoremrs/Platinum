@@ -18,12 +18,16 @@ static OVERRIDE: Mutex<Option<DisplaySettings>> = Mutex::new(None);
 
 /// Replaces the system settings (`Some`) or returns to them (`None`).
 pub fn set_override(settings: Option<DisplaySettings>) {
-    *OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+    *OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
 }
 
 /// The override in force, if any.
 pub fn override_settings() -> Option<DisplaySettings> {
-    *OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The settings specimens use: the override if set, else the system's.

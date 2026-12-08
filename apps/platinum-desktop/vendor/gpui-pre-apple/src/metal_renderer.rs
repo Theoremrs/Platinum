@@ -24,6 +24,8 @@ use objc2_core_video::{
 use objc2_foundation::{NSRange, NSString};
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
+#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+use objc2_metal::MTLRegion;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
@@ -33,8 +35,6 @@ use objc2_metal::{
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::MTLRegion;
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLResource, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
@@ -714,8 +714,7 @@ impl MetalRenderer {
                     _surface_textures,
                     _custom_textures,
                     _surface_releases,
-                )) =
-                    frame_resources.take()
+                )) = frame_resources.take()
                 {
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
@@ -1096,7 +1095,11 @@ impl MetalRenderer {
     /// scene has no custom surface.
     fn encode_custom_passes(&self, scene: &Scene) -> Result<CustomPassFrame> {
         let mut frame = CustomPassFrame::default();
-        if !scene.surfaces.iter().any(|surface| surface.custom.is_some()) {
+        if !scene
+            .surfaces
+            .iter()
+            .any(|surface| surface.custom.is_some())
+        {
             return Ok(frame);
         }
         bump(&COUNTERS.frames_with_custom, 1);
@@ -1141,8 +1144,10 @@ impl MetalRenderer {
         let command_buffer = OnceCell::new();
         // A pass carried by several surfaces encodes once; each surface
         // composites the texture that encode returned.
-        let mut encoded: Vec<(Arc<dyn MetalPass>, Option<Retained<ProtocolObject<dyn MTLTexture>>>)> =
-            Vec::new();
+        let mut encoded: Vec<(
+            Arc<dyn MetalPass>,
+            Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+        )> = Vec::new();
         for (index, pass, surface_size) in &accepted {
             let texture = match encoded.iter().find(|(done, _)| Arc::ptr_eq(done, pass)) {
                 Some((_, texture)) => texture.clone(),
@@ -1260,11 +1265,11 @@ impl MetalRenderer {
                 })
             } else if captures == LIMITS.max_backdrops_per_frame {
                 Some(RenderDiagnosticKind::BackdropBudgetExhausted)
-            } else if scene.native_views.iter().any(|view| {
-                region.overlaps(
-                    view.bounds.intersect(&view.content_mask.bounds),
-                )
-            }) {
+            } else if scene
+                .native_views
+                .iter()
+                .any(|view| region.overlaps(view.bounds.intersect(&view.content_mask.bounds)))
+            {
                 Some(RenderDiagnosticKind::BackdropOverNativeView)
             } else if scene.surfaces[..surface_index].iter().any(|earlier| {
                 // THEOREM PATCH (closeout step 4, LB-01): a CoreVideo frame
@@ -1526,7 +1531,10 @@ impl MetalRenderer {
             None => vec![[0.0, 0.0]],
         };
         let params = BackdropCompositeParams {
-            outline_len: material.outline.as_ref().map_or(0, |points| points.len() as u32),
+            outline_len: material
+                .outline
+                .as_ref()
+                .map_or(0, |points| points.len() as u32),
             ..params
         };
         let source = match (capture, &self.backdrop_textures) {

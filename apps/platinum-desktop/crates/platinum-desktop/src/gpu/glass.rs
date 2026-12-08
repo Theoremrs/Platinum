@@ -258,8 +258,13 @@ impl GlassEnvironment {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(tag = "resolved", rename_all = "kebab-case")]
 pub enum Resolved {
-    Material { material: GlassMaterial },
-    Fallback { fallback: Fallback, reason: FallbackReason },
+    Material {
+        material: GlassMaterial,
+    },
+    Fallback {
+        fallback: Fallback,
+        reason: FallbackReason,
+    },
 }
 
 impl Resolved {
@@ -334,7 +339,9 @@ fn exceeds_sampling_limit(material: &GlassMaterial, scale: f32, size: Size<Pixel
     #[cfg(not(target_os = "macos"))]
     let max = 0.0f32;
     let scale = scale.max(0.0);
-    let margin = material.backdrop(0.0, Hsla::default()).sample_margin_scaled(scale);
+    let margin = material
+        .backdrop(0.0, Hsla::default())
+        .sample_margin_scaled(scale);
     let width = f32::from(size.width) * scale + 2.0 * margin;
     let height = f32::from(size.height) * scale + 2.0 * margin;
     width.ceil() > max || height.ceil() > max
@@ -398,12 +405,8 @@ impl GlassPaint {
     ) -> Self {
         let surface = surface.alpha(1.0);
         let (tint_rgb, text_rgb) = (rgb(surface), rgb(text));
-        let required = contrast::min_tint_alpha(
-            text_rgb,
-            tint_rgb,
-            &WORST_CASE_BACKDROPS,
-            TEXT_CONTRAST,
-        );
+        let required =
+            contrast::min_tint_alpha(text_rgb, tint_rgb, &WORST_CASE_BACKDROPS, TEXT_CONTRAST);
         let wanted = match resolved {
             Resolved::Material { .. } => material.clamp(0.0, 1.0),
             Resolved::Fallback {
@@ -419,7 +422,10 @@ impl GlassPaint {
         let worst_contrast = WORST_CASE_BACKDROPS
             .iter()
             .map(|backdrop| {
-                contrast::stored_contrast_ratio(text_rgb, contrast::over(tint_rgb, tint_alpha, *backdrop))
+                contrast::stored_contrast_ratio(
+                    text_rgb,
+                    contrast::over(tint_rgb, tint_alpha, *backdrop),
+                )
             })
             .fold(f32::INFINITY, f32::min);
         Self {
@@ -584,52 +590,90 @@ mod tests {
         let panel = size(px(320.0), px(200.0));
         let material = GlassMaterial::REFRACTIVE_GLASS;
         let mut env = environment();
-        assert_eq!(resolve(material, &env, panel), Resolved::Material { material });
+        assert_eq!(
+            resolve(material, &env, panel),
+            Resolved::Material { material }
+        );
 
         env.renderer = RendererState::Unsupported;
         assert!(matches!(
             resolve(material, &env, panel),
-            Resolved::Fallback { fallback: Fallback::FrostedTint, reason: FallbackReason::UnsupportedRenderer }
+            Resolved::Fallback {
+                fallback: Fallback::FrostedTint,
+                reason: FallbackReason::UnsupportedRenderer
+            }
         ));
         env.renderer = RendererState::DeviceError;
         assert!(matches!(
             resolve(material, &env, panel),
-            Resolved::Fallback { fallback: Fallback::FrostedTint, reason: FallbackReason::DeviceError }
+            Resolved::Fallback {
+                fallback: Fallback::FrostedTint,
+                reason: FallbackReason::DeviceError
+            }
         ));
         env.settings.reduce_transparency = true;
         assert!(matches!(
             resolve(material, &env, panel),
-            Resolved::Fallback { fallback: Fallback::Opaque, reason: FallbackReason::ReducedTransparency }
+            Resolved::Fallback {
+                fallback: Fallback::Opaque,
+                reason: FallbackReason::ReducedTransparency
+            }
         ));
         env.user_override = GlassOverride::FrostedTint;
         assert!(matches!(
             resolve(material, &env, panel),
-            Resolved::Fallback { fallback: Fallback::FrostedTint, reason: FallbackReason::UserOverride }
+            Resolved::Fallback {
+                fallback: Fallback::FrostedTint,
+                reason: FallbackReason::UserOverride
+            }
         ));
 
         let env = environment();
         assert!(matches!(
             resolve(material, &env, size(px(1100.0), px(200.0))),
-            Resolved::Fallback { fallback: Fallback::FrostedTint, reason: FallbackReason::ResourceLimit }
+            Resolved::Fallback {
+                fallback: Fallback::FrostedTint,
+                reason: FallbackReason::ResourceLimit
+            }
         ));
     }
 
     #[test]
     fn every_paint_keeps_text_contrast() {
         let surfaces = [
-            (gpui_kit::hsla(0.0, 0.0, 0.98, 1.0), gpui_kit::hsla(0.0, 0.0, 0.09, 1.0)),
-            (gpui_kit::hsla(0.6, 0.1, 0.12, 1.0), gpui_kit::hsla(0.0, 0.0, 0.96, 1.0)),
+            (
+                gpui_kit::hsla(0.0, 0.0, 0.98, 1.0),
+                gpui_kit::hsla(0.0, 0.0, 0.09, 1.0),
+            ),
+            (
+                gpui_kit::hsla(0.6, 0.1, 0.12, 1.0),
+                gpui_kit::hsla(0.0, 0.0, 0.96, 1.0),
+            ),
         ];
         let resolutions = [
-            Resolved::Material { material: GlassMaterial::REFRACTIVE_GLASS },
-            Resolved::Material { material: GlassMaterial::ALPHA_FROST },
-            Resolved::Fallback { fallback: Fallback::FrostedTint, reason: FallbackReason::DeviceError },
-            Resolved::Fallback { fallback: Fallback::Opaque, reason: FallbackReason::ReducedTransparency },
+            Resolved::Material {
+                material: GlassMaterial::REFRACTIVE_GLASS,
+            },
+            Resolved::Material {
+                material: GlassMaterial::ALPHA_FROST,
+            },
+            Resolved::Fallback {
+                fallback: Fallback::FrostedTint,
+                reason: FallbackReason::DeviceError,
+            },
+            Resolved::Fallback {
+                fallback: Fallback::Opaque,
+                reason: FallbackReason::ReducedTransparency,
+            },
         ];
         for (surface, text) in surfaces {
             for resolved in resolutions {
                 let paint = GlassPaint::new(resolved, surface, text);
-                assert!(paint.worst_contrast >= TEXT_CONTRAST, "{resolved:?}: {}", paint.worst_contrast);
+                assert!(
+                    paint.worst_contrast >= TEXT_CONTRAST,
+                    "{resolved:?}: {}",
+                    paint.worst_contrast
+                );
                 assert!(contrast::holds(
                     rgb(text),
                     rgb(surface),

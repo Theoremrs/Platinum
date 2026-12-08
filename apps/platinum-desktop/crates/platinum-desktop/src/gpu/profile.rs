@@ -27,8 +27,8 @@ use gpui_apple::custom_pass::{FrameTiming, PresentEvent, RendererStats};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    Bounds, Context, IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window,
-    canvas, div, point, px, size,
+    Bounds, Context, IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window, canvas,
+    div, point, px, size,
 };
 use serde::Serialize;
 use serde_json::{Value, json};

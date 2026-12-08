@@ -755,11 +755,10 @@ pub fn resolve_palette(config: &AppearanceConfig, system_is_dark: bool) -> Resol
 pub fn palette_from_design(design: &EffectiveDesign, is_dark: bool) -> ResolvedPalette {
     use dl::Role;
     use dl::palette::{ColorRole as C, Scheme};
-    let scheme = design.resolved.palette.scheme(if is_dark {
-        Scheme::Dark
-    } else {
-        Scheme::Light
-    });
+    let scheme = design
+        .resolved
+        .palette
+        .scheme(if is_dark { Scheme::Dark } else { Scheme::Light });
     let hex = |role: C| scheme.hex(role).to_ascii_uppercase();
     let radius = |role: Role, min: u16, max: u16, fallback: u16| {
         design
@@ -1402,7 +1401,11 @@ impl AppearanceStore {
 
     /// Pin the revision recovery falls back to (`None` pins the built-in theme path), or
     /// `unpin` to let activation move it.
-    pub fn pin_last_good(&mut self, revision: Option<&str>, pinned: bool) -> Result<(), DesignRefusal> {
+    pub fn pin_last_good(
+        &mut self,
+        revision: Option<&str>,
+        pinned: bool,
+    ) -> Result<(), DesignRefusal> {
         if let Some(id) = revision {
             let rev = self
                 .library
@@ -1450,13 +1453,9 @@ impl AppearanceStore {
         let name = name
             .map(str::to_string)
             .unwrap_or_else(|| report.recipe.name.clone());
-        let revision = dl::bundle::Revision::new(
-            &name,
-            report.recipe.clone(),
-            None,
-            &dl::Limits::default(),
-        )
-        .map_err(|e| DesignRefusal::Import(e.to_string()))?;
+        let revision =
+            dl::bundle::Revision::new(&name, report.recipe.clone(), None, &dl::Limits::default())
+                .map_err(|e| DesignRefusal::Import(e.to_string()))?;
         resolve_revision(&revision, &self.design_options)
             .map_err(|e| DesignRefusal::Import(e.to_string()))?;
         let mut next = self.library.library.clone();

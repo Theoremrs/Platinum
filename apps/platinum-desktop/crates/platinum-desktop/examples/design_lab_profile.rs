@@ -35,9 +35,7 @@ mod live {
     use std::time::Duration;
 
     use gpui_apple::custom_pass::{self, RendererStats};
-    use gpui_kit::{
-        App, AppContext as _, Bounds, Entity, WindowBounds, WindowOptions, px, size,
-    };
+    use gpui_kit::{App, AppContext as _, Bounds, Entity, WindowBounds, WindowOptions, px, size};
     use platinum_desktop::gpu::profile::{
         FrameSample, ProfileState, ProfileWorkload, ROWS, WINDOW, WorkloadClock, measure,
     };
@@ -328,8 +326,11 @@ mod live {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../evidence/gpu");
         std::fs::create_dir_all(&dir).expect("create evidence/gpu");
         let json_path = dir.join("profile.json");
-        std::fs::write(&json_path, serde_json::to_string_pretty(document).unwrap() + "\n")
-            .expect("write profile.json");
+        std::fs::write(
+            &json_path,
+            serde_json::to_string_pretty(document).unwrap() + "\n",
+        )
+        .expect("write profile.json");
         std::fs::write(dir.join("profile.md"), markdown(document)).expect("write profile.md");
         println!("wrote {}", json_path.display());
     }

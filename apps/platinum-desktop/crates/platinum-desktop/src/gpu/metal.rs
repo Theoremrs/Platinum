@@ -410,18 +410,21 @@ impl<T> Targets<T> {
         {
             return Ok(Ensured::Kept);
         }
-        let texture = target_texture(device, width, height, label).inspect_err(|error| {
-            match error {
+        let texture =
+            target_texture(device, width, height, label).inspect_err(|error| match error {
                 TargetError::Rejected(rejection) => {
-                    tracing::warn!(pass = label, ?rejection, "pass target rejected before allocation");
+                    tracing::warn!(
+                        pass = label,
+                        ?rejection,
+                        "pass target rejected before allocation"
+                    );
                     PassCounters::bump(&counters.rejections);
                 }
                 TargetError::Allocation => {
                     tracing::warn!(pass = label, width, height, "pass target allocation failed");
                     PassCounters::bump(&counters.failures);
                 }
-            }
-        })?;
+            })?;
         PassCounters::bump(&counters.texture_allocations);
         let target = Target {
             device: device_address,

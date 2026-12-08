@@ -346,7 +346,9 @@ pub mod gpu {
                 ..ParticleConfig::default()
             })
             .expect("the default particle count is within the budget");
-            let clock = fixture.time.map_or(ParticleClock::Live, ParticleClock::Fixed);
+            let clock = fixture
+                .time
+                .map_or(ParticleClock::Live, ParticleClock::Fixed);
             cx.new(|_| Self {
                 field,
                 clock,
@@ -373,7 +375,11 @@ pub mod gpu {
                     cx,
                 ))
                 .child(caption(
-                    if suspended { "Animation paused" } else { "Animation running" },
+                    if suspended {
+                        "Animation paused"
+                    } else {
+                        "Animation running"
+                    },
                     cx,
                 ))
                 .child(
@@ -461,7 +467,10 @@ pub mod gpu {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(caption(format!("Skin action pressed {} times", self.presses), cx))
+                .child(caption(
+                    format!("Skin action pressed {} times", self.presses),
+                    cx,
+                ))
                 .child(
                     Button::new("gpu-skin-counters")
                         .label("Sample counters")
@@ -627,7 +636,10 @@ pub mod gpu {
         pub fn overlay_bounds() -> Bounds<Pixels> {
             let panel = Self::slot_bounds(0);
             Bounds::new(
-                point(panel.origin.x + px(PANEL_SIZE.0 - 56.0), panel.origin.y - px(14.0)),
+                point(
+                    panel.origin.x + px(PANEL_SIZE.0 - 56.0),
+                    panel.origin.y - px(14.0),
+                ),
                 size(px(96.0), px(32.0)),
             )
         }
@@ -686,7 +698,8 @@ pub mod gpu {
                 .fixture
                 .time
                 .unwrap_or_else(|| self.started.elapsed().as_secs_f64());
-            if self.fixture.time.is_none() && !crate::gpu::accessibility::effective().reduce_motion {
+            if self.fixture.time.is_none() && !crate::gpu::accessibility::effective().reduce_motion
+            {
                 window.request_animation_frame();
             }
             let theme = cx.theme();
@@ -887,54 +900,59 @@ pub mod gpu {
             );
             let panel_bounds = Self::panel_bounds();
             let acknowledged = self.acknowledged;
-            let specimen = div()
-                .size_full()
-                .relative()
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, _| {
-                            paint_backdrop(backdrop, bounds, extremes, window)
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(
-                    div()
+            let specimen =
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                paint_backdrop(backdrop, bounds, extremes, window)
+                            },
+                        )
                         .absolute()
-                        .left(panel_bounds.origin.x)
-                        .top(panel_bounds.origin.y)
-                        .child(
-                            GlassPanel::new(
-                                "gpu-fallback-panel",
-                                self.material,
-                                "Consent required",
-                                panel_bounds.size,
-                            )
-                            .environment(environment)
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(panel_bounds.origin.x)
+                            .top(panel_bounds.origin.y)
                             .child(
-                                Button::new("gpu-fallback-acknowledge")
-                                    .primary()
-                                    .label("Acknowledge")
-                                    .accessibility_label("Acknowledge the consent notice")
-                                    .track_focus(&self.acknowledge_focus)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.acknowledged = true;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().text_sm().child(if acknowledged {
-                                "Acknowledged"
-                            } else {
-                                "Not acknowledged"
-                            })),
-                        ),
-                );
+                                GlassPanel::new(
+                                    "gpu-fallback-panel",
+                                    self.material,
+                                    "Consent required",
+                                    panel_bounds.size,
+                                )
+                                .environment(environment)
+                                .child(
+                                    Button::new("gpu-fallback-acknowledge")
+                                        .primary()
+                                        .label("Acknowledge")
+                                        .accessibility_label("Acknowledge the consent notice")
+                                        .track_focus(&self.acknowledge_focus)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.acknowledged = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().text_sm().child(if acknowledged {
+                                    "Acknowledged"
+                                } else {
+                                    "Not acknowledged"
+                                })),
+                            ),
+                    );
             let controls = div().flex().flex_col().gap_2().child(caption(
                 format!(
                     "Reduce transparency {}; backdrop {:?}",
-                    if self.force_reduce_transparency { "forced on" } else { "from the system" },
+                    if self.force_reduce_transparency {
+                        "forced on"
+                    } else {
+                        "from the system"
+                    },
                     self.backdrop
                 ),
                 cx,

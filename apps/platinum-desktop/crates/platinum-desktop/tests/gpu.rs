@@ -38,8 +38,8 @@ mod macos {
     };
     use image::{Rgba, RgbaImage};
     use platinum_desktop::gpu::glass::{
-        self, Fallback, FallbackReason, GlassEnvironment, GlassMaterial, GlassOverride, Resolved,
-        RendererState,
+        self, Fallback, FallbackReason, GlassEnvironment, GlassMaterial, GlassOverride,
+        RendererState, Resolved,
     };
     use platinum_desktop::gpu::governor::{BUDGET, Rejection};
     use platinum_desktop::gpu::material::SdfMaterial;
@@ -69,25 +69,89 @@ mod macos {
             return;
         }
         let mut run = Run::new();
-        run.case("GPU-AT-04a", "CPU Sdf2d translation matches independent analytic distances", at04_cpu_vs_analytic);
-        run.case("GPU-AT-04b", "GPU SDF material matches the committed CPU references", at04_gpu_vs_reference);
-        run.case("GPU-AT-04c", "live recipe edit replaces only the program buffer", at04_live_edit);
-        run.case("GPU-AT-01", "custom surface on GPUI's device, oriented, no readback", at01_same_device_no_readback);
-        run.case("GPU-AT-02a", "particles animate beside working controls", at02_particles_motion_and_controls);
-        run.case("GPU-AT-02b", "bounds, clipping, transparent edges, z-order", at02_bounds_clipping_zorder);
-        run.case("GPU-AT-02c", "resize and backing-scale changes", at02_resize_and_scale);
-        run.case("GPU-AT-02-lab", "the native Lab's GPU mode draws with host passes beside working controls", at02_lab_gpu_mode);
-        run.case("GPU-HOST", "the host reports backdrop and reduce transparency to the appearance owner", design_host_reports_renderer);
+        run.case(
+            "GPU-AT-04a",
+            "CPU Sdf2d translation matches independent analytic distances",
+            at04_cpu_vs_analytic,
+        );
+        run.case(
+            "GPU-AT-04b",
+            "GPU SDF material matches the committed CPU references",
+            at04_gpu_vs_reference,
+        );
+        run.case(
+            "GPU-AT-04c",
+            "live recipe edit replaces only the program buffer",
+            at04_live_edit,
+        );
+        run.case(
+            "GPU-AT-01",
+            "custom surface on GPUI's device, oriented, no readback",
+            at01_same_device_no_readback,
+        );
+        run.case(
+            "GPU-AT-02a",
+            "particles animate beside working controls",
+            at02_particles_motion_and_controls,
+        );
+        run.case(
+            "GPU-AT-02b",
+            "bounds, clipping, transparent edges, z-order",
+            at02_bounds_clipping_zorder,
+        );
+        run.case(
+            "GPU-AT-02c",
+            "resize and backing-scale changes",
+            at02_resize_and_scale,
+        );
+        run.case(
+            "GPU-AT-02-lab",
+            "the native Lab's GPU mode draws with host passes beside working controls",
+            at02_lab_gpu_mode,
+        );
+        run.case(
+            "GPU-HOST",
+            "the host reports backdrop and reduce transparency to the appearance owner",
+            design_host_reports_renderer,
+        );
         run.case("DL-AT-13-workbench", "a workbench preview draws the candidate's composer and navigation; Cancel restores the exact pixels", dl_at13_workbench_preview);
         run.case("DL-GLASS-workbench", "a workbench preview paints the candidate's glass composer; edge light isolated; Cancel restores", dl_workbench_role_glass);
         run.case("DL-GLASS-lab", "the Lab's composer paints the design's glass: blur and refraction isolated, a moving backdrop, fallbacks, two windows, two scales", dl_lab_role_glass);
-        run.case("GPU-AT-03", "two windows, close and reopen", at03_two_windows);
-        run.case("GPU-AT-03-ladybird", "external Ladybird frame lease regression", at03_ladybird);
-        run.case("GPU-AT-05", "glass refracts only the earlier prefix, inside the material", at05_glass_grid);
-        run.case("GPU-AT-06", "named fallbacks keep focus, input, status and contrast", at06_fallbacks);
-        run.case("GPU-AT-07", "governance rejects before work; stale results never install", at07_governance);
-        run.case("GPU-AT-08-offscreen", "per-state frame cost of the frozen workload; no unused pass encoding", at08_offscreen_frame_cost);
-        run.case("STORIES", "story registry matches evidence/stories.json", stories_manifest);
+        run.case(
+            "GPU-AT-03",
+            "two windows, close and reopen",
+            at03_two_windows,
+        );
+        run.case(
+            "GPU-AT-03-ladybird",
+            "external Ladybird frame lease regression",
+            at03_ladybird,
+        );
+        run.case(
+            "GPU-AT-05",
+            "glass refracts only the earlier prefix, inside the material",
+            at05_glass_grid,
+        );
+        run.case(
+            "GPU-AT-06",
+            "named fallbacks keep focus, input, status and contrast",
+            at06_fallbacks,
+        );
+        run.case(
+            "GPU-AT-07",
+            "governance rejects before work; stale results never install",
+            at07_governance,
+        );
+        run.case(
+            "GPU-AT-08-offscreen",
+            "per-state frame cost of the frozen workload; no unused pass encoding",
+            at08_offscreen_frame_cost,
+        );
+        run.case(
+            "STORIES",
+            "story registry matches evidence/stories.json",
+            stories_manifest,
+        );
         run.finish();
     }
 
@@ -206,7 +270,10 @@ mod macos {
                     "results": results,
                 });
                 let path = evidence_dir().join("gpu/acceptance.json");
-                write_file(&path, serde_json::to_string_pretty(&document).unwrap().as_bytes());
+                write_file(
+                    &path,
+                    serde_json::to_string_pretty(&document).unwrap().as_bytes(),
+                );
                 println!("wrote {}", path.display());
             }
             println!(
@@ -214,7 +281,10 @@ mod macos {
                 self.results.len(),
                 self.results.iter().filter(|r| r.status == "pass").count(),
                 failed,
-                self.results.iter().filter(|r| r.status == "blocked").count(),
+                self.results
+                    .iter()
+                    .filter(|r| r.status == "blocked")
+                    .count(),
             );
             if failed > 0 {
                 std::process::exit(1);
@@ -456,10 +526,7 @@ mod macos {
         let mut heatmap = RgbaImage::new(a.width(), a.height());
         for (x, y, pa) in a.enumerate_pixels() {
             let pb = b.get_pixel(x, y);
-            let d = (0..3)
-                .map(|i| pa[i].abs_diff(pb[i]))
-                .max()
-                .unwrap_or(0);
+            let d = (0..3).map(|i| pa[i].abs_diff(pb[i])).max().unwrap_or(0);
             max = max.max(d);
             sum += d as u64;
             if d > tolerance {
@@ -470,7 +537,11 @@ mod macos {
                 Rgba([0, 0, 0, 255])
             } else {
                 let v = (64 + (d as u32 * 24).min(191)) as u8;
-                if d > tolerance { Rgba([v, 0, 0, 255]) } else { Rgba([v, v, 0, 255]) }
+                if d > tolerance {
+                    Rgba([v, 0, 0, 255])
+                } else {
+                    Rgba([v, v, 0, 255])
+                }
             };
             heatmap.put_pixel(x, y, heat);
         }
@@ -487,7 +558,10 @@ mod macos {
     fn collage(reference: &RgbaImage, render: &RgbaImage, heatmap: &RgbaImage) -> RgbaImage {
         let gutter = 8;
         let width = reference.width() + render.width() + heatmap.width() + 2 * gutter;
-        let height = reference.height().max(render.height()).max(heatmap.height());
+        let height = reference
+            .height()
+            .max(render.height())
+            .max(heatmap.height());
         let mut out = RgbaImage::from_pixel(width, height, Rgba([128, 128, 128, 255]));
         let mut x = 0;
         for part in [reference, render, heatmap] {
@@ -576,7 +650,9 @@ mod macos {
     // ------------------------------------------------------ CPU references
 
     fn reference_path(name: &str) -> PathBuf {
-        evidence_dir().join("refs").join(format!("sdf-{name}@{PIN}.png"))
+        evidence_dir()
+            .join("refs")
+            .join(format!("sdf-{name}@{PIN}.png"))
     }
 
     fn sdf_fixture(set: usize) -> Fixture {
@@ -662,7 +738,12 @@ mod macos {
         ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt() - r
     }
 
-    fn analytic_rounded_rect(p: (f64, f64), origin: (f64, f64), size: (f64, f64), radius: f64) -> f64 {
+    fn analytic_rounded_rect(
+        p: (f64, f64),
+        origin: (f64, f64),
+        size: (f64, f64),
+        radius: f64,
+    ) -> f64 {
         let half = (size.0 / 2.0, size.1 / 2.0);
         let center = (origin.0 + half.0, origin.1 + half.1);
         let q = (
@@ -736,8 +817,13 @@ mod macos {
                 reference.display()
             );
             let fixture = sdf_fixture(index);
-            let (report, reference_image, render) =
-                diff_story(driver, "gpu/sdf-material", &fixture, &reference, SDF_TOLERANCE)?;
+            let (report, reference_image, render) = diff_story(
+                driver,
+                "gpu/sdf-material",
+                &fixture,
+                &reference,
+                SDF_TOLERANCE,
+            )?;
             let collage_record = save_collage(
                 &format!("gpu/sdf-material@{name}"),
                 &collage(&reference_image, &render, &report.heatmap),
@@ -790,8 +876,14 @@ mod macos {
         let report = diff(&reference, &render, SDF_TOLERANCE);
         let changed = differing_pixels(&first, &second);
         driver.close(handle);
-        ensure!(after.buffer_uploads == before.buffer_uploads + 1, "uploads {before:?} -> {after:?}");
-        ensure!(after.pipeline_builds == before.pipeline_builds, "pipeline rebuilt: {before:?} -> {after:?}");
+        ensure!(
+            after.buffer_uploads == before.buffer_uploads + 1,
+            "uploads {before:?} -> {after:?}"
+        );
+        ensure!(
+            after.pipeline_builds == before.pipeline_builds,
+            "pipeline rebuilt: {before:?} -> {after:?}"
+        );
         ensure!(
             after.texture_allocations == before.texture_allocations,
             "target reallocated: {before:?} -> {after:?}"
@@ -802,7 +894,11 @@ mod macos {
             "the target texture changed"
         );
         ensure!(changed > 0, "the edit changed no pixels");
-        ensure!(report.over_tolerance == 0, "edited frame vs reference: max {}", report.max);
+        ensure!(
+            report.over_tolerance == 0,
+            "edited frame vs reference: max {}",
+            report.max
+        );
         Ok(json!({
             "before": before, "after": after,
             "changed_pixels": changed,
@@ -844,16 +940,39 @@ mod macos {
         let first = renderer_mid.since(&renderer_before);
         let rest = renderer_after.since(&renderer_mid);
         // One readback per capture and none from the pass itself.
-        ensure!(first.readbacks == 1, "first frame readbacks {}", first.readbacks);
-        ensure!(rest.readbacks == 2, "two more captures made {} readbacks", rest.readbacks);
-        ensure!(first.custom_command_buffers == 1, "first frame command buffers {}", first.custom_command_buffers);
+        ensure!(
+            first.readbacks == 1,
+            "first frame readbacks {}",
+            first.readbacks
+        );
+        ensure!(
+            rest.readbacks == 2,
+            "two more captures made {} readbacks",
+            rest.readbacks
+        );
+        ensure!(
+            first.custom_command_buffers == 1,
+            "first frame command buffers {}",
+            first.custom_command_buffers
+        );
         // Unchanged frames reuse the texture: no further pass command buffers.
-        ensure!(rest.custom_command_buffers == 0, "unchanged frames encoded {} buffers", rest.custom_command_buffers);
-        ensure!(rest.custom_surfaces_composited == 2, "composited {}", rest.custom_surfaces_composited);
+        ensure!(
+            rest.custom_command_buffers == 0,
+            "unchanged frames encoded {} buffers",
+            rest.custom_command_buffers
+        );
+        ensure!(
+            rest.custom_surfaces_composited == 2,
+            "composited {}",
+            rest.custom_surfaces_composited
+        );
         // The window background around the specimen is the theme's own color.
         let corner = image.get_pixel(2, 2);
         ensure!(
-            corner.0[..3].iter().zip(background).all(|(a, b)| a.abs_diff(b) <= 1),
+            corner.0[..3]
+                .iter()
+                .zip(background)
+                .all(|(a, b)| a.abs_diff(b) <= 1),
             "background {:?} vs theme {:?}",
             corner,
             background
@@ -877,7 +996,11 @@ mod macos {
             let fixture = at(1.0 + 0.4 * step as f64);
             let (handle, view) = driver.open_story("gpu/particles", &fixture);
             let field = driver.cx.update(|cx| {
-                view.downcast::<ParticlesStory>().unwrap().read(cx).field().clone()
+                view.downcast::<ParticlesStory>()
+                    .unwrap()
+                    .read(cx)
+                    .field()
+                    .clone()
             });
             let frame = driver.shot(handle);
             counters.push(field.stats());
@@ -888,19 +1011,37 @@ mod macos {
             .windows(2)
             .map(|pair| differing_pixels(&pair[0], &pair[1]))
             .collect();
-        ensure!(motion.iter().all(|&d| d > 500), "frames 400 ms apart barely differ: {motion:?}");
+        ensure!(
+            motion.iter().all(|&d| d > 500),
+            "frames 400 ms apart barely differ: {motion:?}"
+        );
 
         // The same time renders the same frame (deterministic fixture).
         let fixture = at(1.0);
         let (handle, view) = driver.open_story("gpu/particles", &fixture);
-        let again = crop(&driver.shot(handle), specimen_bounds(&fixture), fixture.scale);
-        ensure!(differing_pixels(&frames[0], &again) == 0, "same fixture, different frame");
+        let again = crop(
+            &driver.shot(handle),
+            specimen_bounds(&fixture),
+            fixture.scale,
+        );
+        ensure!(
+            differing_pixels(&frames[0], &again) == 0,
+            "same fixture, different frame"
+        );
 
         // Controls work beside the specimen.
-        let entity = view.downcast::<ParticlesStory>().map_err(|_| "not a ParticlesStory")?;
-        driver.with_window(handle, |window, cx| window.click("gpu-particles-toggle", cx));
-        let paused = driver.cx.update(|cx| entity.read(cx).field().is_suspended());
-        driver.with_window(handle, |window, cx| window.click("gpu-particles-counters", cx));
+        let entity = view
+            .downcast::<ParticlesStory>()
+            .map_err(|_| "not a ParticlesStory")?;
+        driver.with_window(handle, |window, cx| {
+            window.click("gpu-particles-toggle", cx)
+        });
+        let paused = driver
+            .cx
+            .update(|cx| entity.read(cx).field().is_suspended());
+        driver.with_window(handle, |window, cx| {
+            window.click("gpu-particles-counters", cx)
+        });
         let label = driver.with_window(handle, |window, cx| {
             window.render_frame(cx);
             window
@@ -965,7 +1106,8 @@ mod macos {
         // without scrolling.
         let fixture = Fixture::new(1280.0, 800.0);
         let (handle, view) = driver.open(&fixture, move |_, window, cx| {
-            cx.new(|cx| DesignLabView::new(controller, window, cx)).into()
+            cx.new(|cx| DesignLabView::new(controller, window, cx))
+                .into()
         });
         let lab = view
             .downcast::<DesignLabView>()
@@ -1026,10 +1168,24 @@ mod macos {
             .windows(2)
             .map(|pair| differing_pixels(&pair[0], &pair[1]))
             .collect();
-        ensure!(active, "the offscreen Lab window is not active, so the live field cannot run");
-        ensure!(motion.iter().all(|&d| d > 500), "Lab particle frames 400 ms apart barely differ: {motion:?}");
-        ensure!(running.custom_command_buffers >= 3, "the Lab's particles encoded {} GPU command buffers in 3 frames", running.custom_command_buffers);
-        ensure!(running.readbacks == 3, "{} readbacks for 3 captures", running.readbacks);
+        ensure!(
+            active,
+            "the offscreen Lab window is not active, so the live field cannot run"
+        );
+        ensure!(
+            motion.iter().all(|&d| d > 500),
+            "Lab particle frames 400 ms apart barely differ: {motion:?}"
+        );
+        ensure!(
+            running.custom_command_buffers >= 3,
+            "the Lab's particles encoded {} GPU command buffers in 3 frames",
+            running.custom_command_buffers
+        );
+        ensure!(
+            running.readbacks == 3,
+            "{} readbacks for 3 captures",
+            running.readbacks
+        );
 
         // The pause beside the specimen stops both the motion and the work.
         driver.with_window(handle, |window, cx| {
@@ -1042,9 +1198,19 @@ mod macos {
         let paused_frame = crop(&driver.shot(handle), stage, scale);
         let paused = custom_pass::stats().since(&before);
         let paused_motion = differing_pixels(&first, &paused_frame);
-        ensure!(paused_motion == 0, "a paused field still moved: {paused_motion} pixels");
-        ensure!(paused.custom_command_buffers == 0, "a paused field encoded {} command buffers", paused.custom_command_buffers);
-        ensure!(paused.custom_surfaces_composited >= 1, "the paused field stopped being drawn");
+        ensure!(
+            paused_motion == 0,
+            "a paused field still moved: {paused_motion} pixels"
+        );
+        ensure!(
+            paused.custom_command_buffers == 0,
+            "a paused field encoded {} command buffers",
+            paused.custom_command_buffers
+        );
+        ensure!(
+            paused.custom_surfaces_composited >= 1,
+            "the paused field stopped being drawn"
+        );
 
         // The static skin draws once and is reused; the button on it works.
         driver.with_window(handle, |window, cx| {
@@ -1057,15 +1223,27 @@ mod macos {
         );
         let skin = crop(&driver.shot(handle), stage, scale);
         let distinct = {
-            let mut colors: Vec<[u8; 3]> = skin.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
+            let mut colors: Vec<[u8; 3]> =
+                skin.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
             colors.sort_unstable();
             colors.dedup();
             colors.len()
         };
-        ensure!(distinct > 64, "the skin stage has only {distinct} colors; the shader did not draw");
+        ensure!(
+            distinct > 64,
+            "the skin stage has only {distinct} colors; the shader did not draw"
+        );
         let steady = present(driver, 4);
-        ensure!(steady.custom_command_buffers == 0, "the static skin re-encoded {} command buffers", steady.custom_command_buffers);
-        ensure!(steady.custom_surfaces_composited == 4, "the skin composited {} times in 4 frames", steady.custom_surfaces_composited);
+        ensure!(
+            steady.custom_command_buffers == 0,
+            "the static skin re-encoded {} command buffers",
+            steady.custom_command_buffers
+        );
+        ensure!(
+            steady.custom_surfaces_composited == 4,
+            "the skin composited {} times in 4 frames",
+            steady.custom_surfaces_composited
+        );
         let pressed = driver.with_window(handle, |window, cx| {
             window.click("design-lab-gpu-skin-action", cx);
             window.render_frame(cx);
@@ -2245,12 +2423,27 @@ mod macos {
         let after = gpu::design_host();
 
         let backdrop = |host: &gpu::DesignHost| host.capabilities.contains("backdrop");
-        ensure!(backdrop(&real), "the Metal renderer did not report backdrop: {real:?}");
-        ensure!(real.capabilities.len() == 1, "unexpected capability names: {real:?}");
-        ensure!(!backdrop(&unsupported), "an unsupported renderer reported backdrop");
+        ensure!(
+            backdrop(&real),
+            "the Metal renderer did not report backdrop: {real:?}"
+        );
+        ensure!(
+            real.capabilities.len() == 1,
+            "unexpected capability names: {real:?}"
+        );
+        ensure!(
+            !backdrop(&unsupported),
+            "an unsupported renderer reported backdrop"
+        );
         ensure!(!backdrop(&device_error), "a device error kept backdrop");
-        ensure!(reduced.reduced_transparency && backdrop(&reduced), "reduce transparency: {reduced:?}");
-        ensure!(after == real, "the host did not return to the real renderer: {after:?}");
+        ensure!(
+            reduced.reduced_transparency && backdrop(&reduced),
+            "reduce transparency: {reduced:?}"
+        );
+        ensure!(
+            after == real,
+            "the host did not return to the real renderer: {after:?}"
+        );
         Ok(json!({
             "real": format!("{real:?}"),
             "unsupported": format!("{unsupported:?}"),
@@ -2307,14 +2500,20 @@ mod macos {
                 }
             }
         }
-        ensure!(outside_mismatch == 0, "{outside_mismatch} of {ring} pixels around the specimen are not background");
+        ensure!(
+            outside_mismatch == 0,
+            "{outside_mismatch} of {ring} pixels around the specimen are not background"
+        );
         let floor = palette
             .iter()
             .chain(std::iter::once(&background))
             .map(|c| contrast::relative_luminance(c.map(|v| v as f32 / 255.0)))
             .fold(f32::INFINITY, f32::min);
         let specimen = crop(&frame, bounds, scale);
-        let darkest = specimen.pixels().map(luminance8).fold(f32::INFINITY, f32::min);
+        let darkest = specimen
+            .pixels()
+            .map(luminance8)
+            .fold(f32::INFINITY, f32::min);
         let painted = specimen.pixels().filter(|p| p.0[..3] != background).count();
         ensure!(painted > 1000, "only {painted} particle pixels");
         ensure!(
@@ -2326,9 +2525,12 @@ mod macos {
         let skin_fixture = stories::registry().get("gpu/shader-skin").unwrap().fixture;
         let (handle, view) = driver.open_story("gpu/shader-skin", &skin_fixture);
         let frame = driver.shot(handle);
-        let button = driver.with_window(handle, |window, _| window.find("gpu-skin-action").bounds());
+        let button =
+            driver.with_window(handle, |window, _| window.find("gpu-skin-action").bounds());
         driver.with_window(handle, |window, cx| window.click("gpu-skin-action", cx));
-        let skin_story = view.downcast::<SkinStory>().map_err(|_| "not a SkinStory")?;
+        let skin_story = view
+            .downcast::<SkinStory>()
+            .map_err(|_| "not a SkinStory")?;
         let presses = driver.cx.update(|cx| skin_story.read(cx).presses());
         let primary = driver.theme_color(|theme| theme.primary);
         let frame_again = driver.shot(handle);
@@ -2340,13 +2542,23 @@ mod macos {
             ((f32::from(button.origin.x) + 6.0) * 2.0) as u32,
             ((f32::from(button.center().y)) * 2.0) as u32,
         );
-        ensure!(presses == 1, "the button over the skin took {presses} presses");
         ensure!(
-            center.0[..3].iter().zip(primary).all(|(a, b)| a.abs_diff(b) <= 2),
+            presses == 1,
+            "the button over the skin took {presses} presses"
+        );
+        ensure!(
+            center.0[..3]
+                .iter()
+                .zip(primary)
+                .all(|(a, b)| a.abs_diff(b) <= 2),
             "button fill {center:?} vs theme primary {primary:?}: the skin is drawn over the control"
         );
         // A static skin encodes once and is reused afterwards.
-        ensure!(skin_stats.encodes == 1, "static skin encoded {} times", skin_stats.encodes);
+        ensure!(
+            skin_stats.encodes == 1,
+            "static skin encoded {} times",
+            skin_stats.encodes
+        );
         // The press changes the control itself (hover, focus ring) and the
         // caption beside the specimen; every skin pixel outside the control
         // and its 4 pt focus ring is identical across the press, and the
@@ -2355,13 +2567,25 @@ mod macos {
             button.origin - point(px(4.0), px(4.0)),
             button.size + size(px(8.0), px(8.0)),
         );
-        let skin_diff = differing_pixels_except(&frame, &frame_again, specimen_bounds(&skin_fixture), control, 2.0);
-        ensure!(skin_diff == 0, "the static skin changed outside the control across the press ({skin_diff} pixels)");
+        let skin_diff = differing_pixels_except(
+            &frame,
+            &frame_again,
+            specimen_bounds(&skin_fixture),
+            control,
+            2.0,
+        );
+        ensure!(
+            skin_diff == 0,
+            "the static skin changed outside the control across the press ({skin_diff} pixels)"
+        );
         let idle_diff = differing_pixels(
             &crop(&frame_again, specimen_bounds(&skin_fixture), 2.0),
             &crop(&frame_idle, specimen_bounds(&skin_fixture), 2.0),
         );
-        ensure!(idle_diff == 0, "the static skin changed between idle frames ({idle_diff} pixels)");
+        ensure!(
+            idle_diff == 0,
+            "the static skin changed between idle frames ({idle_diff} pixels)"
+        );
         Ok(json!({
             "pixels_checked_around_specimen": ring,
             "darkest_specimen_luminance": darkest,
@@ -2378,16 +2602,18 @@ mod macos {
         let fixture = story.fixture.at_time(Some(1.5));
         let (handle, view) = driver.open_story("gpu/particles", &fixture);
         let field = driver.cx.update(|cx| {
-            view.downcast::<ParticlesStory>().unwrap().read(cx).field().clone()
+            view.downcast::<ParticlesStory>()
+                .unwrap()
+                .read(cx)
+                .field()
+                .clone()
         });
         let _ = driver.shot(handle);
         let at_start = field.bindings();
         driver.resize(handle, 900.0, 420.0);
         let resized = driver.shot(handle);
         let after_resize = field.bindings();
-        driver
-            .cx
-            .simulate_window_scale_factor_change(handle, 1.0);
+        driver.cx.simulate_window_scale_factor_change(handle, 1.0);
         let rescaled = driver.shot(handle);
         let after_scale = field.bindings();
         driver.close(handle);
@@ -2401,11 +2627,28 @@ mod macos {
         let dims = |bindings: &[gpu::TargetBinding]| {
             bindings.first().map(|b| (b.width as u64, b.height as u64))
         };
-        ensure!(dims(&at_start) == Some(expect(fixture.width, fixture.height, 2.0)), "start {at_start:?}");
-        ensure!(dims(&after_resize) == Some(expect(900.0, 420.0, 2.0)), "after resize {after_resize:?}");
-        ensure!(dims(&after_scale) == Some(expect(900.0, 420.0, 1.0)), "after scale {after_scale:?}");
-        ensure!(resized.dimensions() == (1800, 840), "frame {:?}", resized.dimensions());
-        ensure!(rescaled.dimensions() == (900, 420), "frame {:?}", rescaled.dimensions());
+        ensure!(
+            dims(&at_start) == Some(expect(fixture.width, fixture.height, 2.0)),
+            "start {at_start:?}"
+        );
+        ensure!(
+            dims(&after_resize) == Some(expect(900.0, 420.0, 2.0)),
+            "after resize {after_resize:?}"
+        );
+        ensure!(
+            dims(&after_scale) == Some(expect(900.0, 420.0, 1.0)),
+            "after scale {after_scale:?}"
+        );
+        ensure!(
+            resized.dimensions() == (1800, 840),
+            "frame {:?}",
+            resized.dimensions()
+        );
+        ensure!(
+            rescaled.dimensions() == (900, 420),
+            "frame {:?}",
+            rescaled.dimensions()
+        );
         Ok(json!({
             "start": at_start, "after_resize": after_resize, "after_scale": after_scale,
             "stats": field.stats(),
@@ -2420,18 +2663,15 @@ mod macos {
 
     impl Render for MaterialView {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .bg(cx.theme().background)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(stories::GUTTER))
-                        .top(px(stories::GUTTER))
-                        .w(px(SPECIMEN_SIZE.0))
-                        .h(px(SPECIMEN_SIZE.1))
-                        .child(gpu::sdf_specimen(self.material.clone())),
-                )
+            div().size_full().bg(cx.theme().background).child(
+                div()
+                    .absolute()
+                    .left(px(stories::GUTTER))
+                    .top(px(stories::GUTTER))
+                    .w(px(SPECIMEN_SIZE.0))
+                    .h(px(SPECIMEN_SIZE.1))
+                    .child(gpu::sdf_specimen(self.material.clone())),
+            )
         }
     }
 
@@ -2448,7 +2688,11 @@ mod macos {
             })
         };
         let check = |frame: &RgbaImage| {
-            diff(&reference, &crop(frame, specimen_bounds(&fixture), 2.0), SDF_TOLERANCE)
+            diff(
+                &reference,
+                &crop(frame, specimen_bounds(&fixture), 2.0),
+                SDF_TOLERANCE,
+            )
         };
         let (a, _) = open(driver, shared.clone());
         let (b, _) = open(driver, shared.clone());
@@ -2457,10 +2701,21 @@ mod macos {
         let both = shared.bindings();
         let resident_both = shared.stats().resident_texture_bytes;
         ensure!(both.len() == 2, "bindings for two windows: {both:?}");
-        ensure!(both[0].renderer_id != both[1].renderer_id, "one renderer for two windows");
-        ensure!(both[0].texture != both[1].texture, "two windows share a texture");
+        ensure!(
+            both[0].renderer_id != both[1].renderer_id,
+            "one renderer for two windows"
+        );
+        ensure!(
+            both[0].texture != both[1].texture,
+            "two windows share a texture"
+        );
         let (ra, rb) = (check(&frame_a), check(&frame_b));
-        ensure!(ra.over_tolerance == 0 && rb.over_tolerance == 0, "window frames off reference: {} / {}", ra.max, rb.max);
+        ensure!(
+            ra.over_tolerance == 0 && rb.over_tolerance == 0,
+            "window frames off reference: {} / {}",
+            ra.max,
+            rb.max
+        );
 
         // Resize one window; the other keeps its target untouched.
         driver.resize(a, 720.0, 300.0);
@@ -2473,8 +2728,14 @@ mod macos {
             b_kept == both.iter().find(|x| x.renderer_id == b_id).copied(),
             "resizing window A changed window B's target: {both:?} -> {after_resize:?}"
         );
-        ensure!(check(&frame_a2).over_tolerance == 0, "resized window off reference");
-        ensure!(check(&frame_b2).over_tolerance == 0, "other window off reference after resize");
+        ensure!(
+            check(&frame_a2).over_tolerance == 0,
+            "resized window off reference"
+        );
+        ensure!(
+            check(&frame_b2).over_tolerance == 0,
+            "other window off reference after resize"
+        );
 
         // Close A: its target is released at the next encode; B still draws.
         driver.close(a);
@@ -2482,8 +2743,14 @@ mod macos {
         let after_close = shared.bindings();
         let resident_after_close = shared.stats().resident_texture_bytes;
         ensure!(after_close.len() == 1, "after close: {after_close:?}");
-        ensure!(resident_after_close * 2 == resident_both, "resident {resident_both} -> {resident_after_close}");
-        ensure!(check(&frame_b3).over_tolerance == 0, "surviving window off reference");
+        ensure!(
+            resident_after_close * 2 == resident_both,
+            "resident {resident_both} -> {resident_after_close}"
+        );
+        ensure!(
+            check(&frame_b3).over_tolerance == 0,
+            "surviving window off reference"
+        );
 
         // Reopen: a fresh renderer and target, correct first frame.
         let (c, _) = open(driver, shared.clone());
@@ -2492,7 +2759,10 @@ mod macos {
         driver.close(c);
         driver.close(b);
         ensure!(reopened.len() == 2, "after reopen: {reopened:?}");
-        ensure!(check(&frame_c).over_tolerance == 0, "reopened window's first frame off reference");
+        ensure!(
+            check(&frame_c).over_tolerance == 0,
+            "reopened window's first frame off reference"
+        );
         Ok(json!({
             "two_windows": both,
             "after_resize": after_resize,
@@ -2507,11 +2777,14 @@ mod macos {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
-        let present = manifest.to_lowercase().contains("ladybird") || lock.to_lowercase().contains("ladybird");
+        let present = manifest.to_lowercase().contains("ladybird")
+            || lock.to_lowercase().contains("ladybird");
         if present {
             return Err("a Ladybird crate is present: run its frame lease tests".into());
         }
-        Ok(json!({"blocked": "blocked: Pass 5 Ladybird branch absent on this head"}))
+        Ok(
+            json!({"blocked": "blocked: no Ladybird crate on this head to run its frame lease tests"}),
+        )
     }
 
     // ------------------------------------------------------------ GPU-AT-05
@@ -2542,19 +2815,25 @@ mod macos {
     /// `y` between `x0` and `x1`.
     /// Centers of the dark grid lines crossing row `y` between `x0` and `x1`.
     fn line_centers(frame: &RgbaImage, y: u32, x0: u32, x1: u32) -> Vec<f32> {
-        let lum: Vec<f32> = (x0..x1).map(|x| luminance8(frame.get_pixel(x, y))).collect();
+        let lum: Vec<f32> = (x0..x1)
+            .map(|x| luminance8(frame.get_pixel(x, y)))
+            .collect();
         centers_of(&lum, x0)
     }
 
     /// Centers of the dark grid lines crossing column `x` between `y0` and `y1`.
     fn line_centers_column(frame: &RgbaImage, x: u32, y0: u32, y1: u32) -> Vec<f32> {
-        let lum: Vec<f32> = (y0..y1).map(|y| luminance8(frame.get_pixel(x, y))).collect();
+        let lum: Vec<f32> = (y0..y1)
+            .map(|y| luminance8(frame.get_pixel(x, y)))
+            .collect();
         centers_of(&lum, y0)
     }
 
     fn centers_of(lum: &[f32], origin: u32) -> Vec<f32> {
         let x0 = origin;
-        let (lo, hi) = lum.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let (lo, hi) = lum.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
         let threshold = (lo + hi) / 2.0;
         let mut centers = Vec::new();
         let mut run: Option<(usize, f32, f32)> = None; // start, weighted sum, weight
@@ -2586,19 +2865,35 @@ mod macos {
             bezel: 22.0,
             edge_light: 0.0,
         };
-        let glass_frame = open_grid(driver, &fixture, [Slot::Material(sharp), Slot::Empty, Slot::Empty], false);
-        let control_frame = open_grid(driver, &fixture, [Slot::TintOnly(sharp), Slot::Empty, Slot::Empty], false);
+        let glass_frame = open_grid(
+            driver,
+            &fixture,
+            [Slot::Material(sharp), Slot::Empty, Slot::Empty],
+            false,
+        );
+        let control_frame = open_grid(
+            driver,
+            &fixture,
+            [Slot::TintOnly(sharp), Slot::Empty, Slot::Empty],
+            false,
+        );
         let captures = gpui_apple::custom_pass::stats();
 
         // 1. Outside the material the two frames are identical.
-        let (px0, py0) = ((f32::from(panel.origin.x) * scale) as u32, (f32::from(panel.origin.y) * scale) as u32);
+        let (px0, py0) = (
+            (f32::from(panel.origin.x) * scale) as u32,
+            (f32::from(panel.origin.y) * scale) as u32,
+        );
         let (px1, py1) = (
             px0 + (f32::from(panel.size.width) * scale) as u32,
             py0 + (f32::from(panel.size.height) * scale) as u32,
         );
         let spec = crop(&glass_frame, specimen, scale);
         let spec_control = crop(&control_frame, specimen, scale);
-        let (sx, sy) = ((f32::from(specimen.origin.x) * scale) as u32, (f32::from(specimen.origin.y) * scale) as u32);
+        let (sx, sy) = (
+            (f32::from(specimen.origin.x) * scale) as u32,
+            (f32::from(specimen.origin.y) * scale) as u32,
+        );
         let mut outside_diff = 0;
         for (x, y, p) in spec.enumerate_pixels() {
             let (gx, gy) = (x + sx, y + sy);
@@ -2607,7 +2902,10 @@ mod macos {
                 outside_diff += 1;
             }
         }
-        ensure!(outside_diff == 0, "{outside_diff} pixels outside the material differ from the control");
+        ensure!(
+            outside_diff == 0,
+            "{outside_diff} pixels outside the material differ from the control"
+        );
 
         // 2. Grid intersections in both axes: vertical lines along a row below
         //    the panel text, horizontal lines down a column below it. Lines
@@ -2619,7 +2917,12 @@ mod macos {
         let half_period = GRID_SPACING * scale / 2.0;
         // Entries are (depth from the nearest edge, control position, displacement).
         type Pairs = Vec<(f32, f32, Option<f32>)>;
-        let pair = |control: &[f32], glass: &[f32], lo: u32, hi: u32, rim: &mut Pairs, center: &mut Pairs| {
+        let pair = |control: &[f32],
+                    glass: &[f32],
+                    lo: u32,
+                    hi: u32,
+                    rim: &mut Pairs,
+                    center: &mut Pairs| {
             for &c in control {
                 let d = glass
                     .iter()
@@ -2636,7 +2939,8 @@ mod macos {
         };
         // The grid moves 30 pt/s in both axes: eight phases 0.1 s apart put
         // lines at every depth of the bezel across one grid period.
-        let (mut rim, mut center, mut rim_y, mut center_y) = (Pairs::new(), Pairs::new(), Pairs::new(), Pairs::new());
+        let (mut rim, mut center, mut rim_y, mut center_y) =
+            (Pairs::new(), Pairs::new(), Pairs::new(), Pairs::new());
         let row = py0 + (140.0 * scale) as u32;
         let column = px0 + (120.0 * scale) as u32;
         let below_text = py0 + (100.0 * scale) as u32;
@@ -2646,8 +2950,18 @@ mod macos {
                 (glass_frame.clone(), control_frame.clone())
             } else {
                 (
-                    open_grid(driver, &phased, [Slot::Material(sharp), Slot::Empty, Slot::Empty], false),
-                    open_grid(driver, &phased, [Slot::TintOnly(sharp), Slot::Empty, Slot::Empty], false),
+                    open_grid(
+                        driver,
+                        &phased,
+                        [Slot::Material(sharp), Slot::Empty, Slot::Empty],
+                        false,
+                    ),
+                    open_grid(
+                        driver,
+                        &phased,
+                        [Slot::TintOnly(sharp), Slot::Empty, Slot::Empty],
+                        false,
+                    ),
                 )
             };
             // Start inside the panel's 1-point border.
@@ -2669,31 +2983,64 @@ mod macos {
             );
         }
         let matched_max = |pairs: &[(f32, f32, Option<f32>)]| {
-            pairs.iter().filter_map(|(_, _, d)| d.map(f32::abs)).fold(0.0f32, f32::max)
+            pairs
+                .iter()
+                .filter_map(|(_, _, d)| d.map(f32::abs))
+                .fold(0.0f32, f32::max)
         };
         for (axis, rim, center) in [("x", &rim, &center), ("y", &rim_y, &center_y)] {
-            ensure!(!center.is_empty() && !rim.is_empty(), "{axis}: lines found: rim {rim:?} center {center:?}");
-            ensure!(matched_max(rim) >= 1.0, "{axis}: no matched refraction at the rim: {rim:?}");
             ensure!(
-                center.iter().all(|(_, _, d)| d.is_some_and(|d| d.abs() <= 0.75)),
+                !center.is_empty() && !rim.is_empty(),
+                "{axis}: lines found: rim {rim:?} center {center:?}"
+            );
+            ensure!(
+                matched_max(rim) >= 1.0,
+                "{axis}: no matched refraction at the rim: {rim:?}"
+            );
+            ensure!(
+                center
+                    .iter()
+                    .all(|(_, _, d)| d.is_some_and(|d| d.abs() <= 0.75)),
                 "{axis}: center lines displaced or lost: {center:?}"
             );
         }
-        let (rim_max, center_max) = (matched_max(&rim).max(matched_max(&rim_y)), matched_max(&center).max(matched_max(&center_y)));
+        let (rim_max, center_max) = (
+            matched_max(&rim).max(matched_max(&rim_y)),
+            matched_max(&center).max(matched_max(&center_y)),
+        );
 
         // 3. The material samples the current prefix: the grid moving moves
         //    what shows through.
-        let later = open_grid(driver, &grid_fixture(1.4), [Slot::Material(sharp), Slot::Empty, Slot::Empty], false);
+        let later = open_grid(
+            driver,
+            &grid_fixture(1.4),
+            [Slot::Material(sharp), Slot::Empty, Slot::Empty],
+            false,
+        );
         let inner = Bounds::new(
             panel.origin + gpui_kit::point(px(30.0), px(100.0)),
             size(panel.size.width - px(60.0), px(60.0)),
         );
-        let moved = differing_pixels(&crop(&glass_frame, inner, scale), &crop(&later, inner, scale));
-        ensure!(moved > 100, "the glass interior did not follow the moving grid ({moved})");
+        let moved = differing_pixels(
+            &crop(&glass_frame, inner, scale),
+            &crop(&later, inner, scale),
+        );
+        ensure!(
+            moved > 100,
+            "the glass interior did not follow the moving grid ({moved})"
+        );
 
         // 4. No self-feedback: the same frame twice is identical.
-        let repeat = open_grid(driver, &fixture, [Slot::Material(sharp), Slot::Empty, Slot::Empty], false);
-        ensure!(differing_pixels(&glass_frame, &repeat) == 0, "the glass fed back on itself");
+        let repeat = open_grid(
+            driver,
+            &fixture,
+            [Slot::Material(sharp), Slot::Empty, Slot::Empty],
+            false,
+        );
+        ensure!(
+            differing_pixels(&glass_frame, &repeat) == 0,
+            "the glass fed back on itself"
+        );
 
         // 5. The overlay painted after the glass is never sampled: with the
         //    overlay, everything outside the overlay is unchanged.
@@ -2701,7 +3048,10 @@ mod macos {
         let without = open_grid(driver, &fixture, story_slots, false);
         let with = open_grid(driver, &fixture, story_slots, true);
         let overlay = offset(GlassGrid::overlay_bounds(), specimen);
-        let (ox0, oy0) = ((f32::from(overlay.origin.x) * scale) as u32, (f32::from(overlay.origin.y) * scale) as u32);
+        let (ox0, oy0) = (
+            (f32::from(overlay.origin.x) * scale) as u32,
+            (f32::from(overlay.origin.y) * scale) as u32,
+        );
         let (ox1, oy1) = (
             ox0 + (f32::from(overlay.size.width) * scale) as u32,
             oy0 + (f32::from(overlay.size.height) * scale) as u32,
@@ -2713,7 +3063,10 @@ mod macos {
                 overlay_leak += 1;
             }
         }
-        ensure!(overlay_leak == 0, "{overlay_leak} pixels outside the overlay changed when it was added");
+        ensure!(
+            overlay_leak == 0,
+            "{overlay_leak} pixels outside the overlay changed when it was added"
+        );
 
         // 6. Text on glass is as sharp as text on an opaque fallback: compare
         //    the strongest horizontal edges in the title.
@@ -2732,7 +3085,9 @@ mod macos {
             let mut edges: Vec<f32> = Vec::new();
             for y in 0..t.height() {
                 for x in 1..t.width() {
-                    edges.push((luminance8(t.get_pixel(x, y)) - luminance8(t.get_pixel(x - 1, y))).abs());
+                    edges.push(
+                        (luminance8(t.get_pixel(x, y)) - luminance8(t.get_pixel(x - 1, y))).abs(),
+                    );
                 }
             }
             edges.sort_by(|a, b| b.total_cmp(a));
@@ -2749,7 +3104,11 @@ mod macos {
         let story_spec = crop(&with, specimen, scale);
         let story_record = save_collage(
             "gpu/glass-grid-story",
-            &collage(&crop(&without, specimen, scale), &story_spec, &diff(&crop(&without, specimen, scale), &story_spec, 0).heatmap),
+            &collage(
+                &crop(&without, specimen, scale),
+                &story_spec,
+                &diff(&crop(&without, specimen, scale), &story_spec, 0).heatmap,
+            ),
         );
         Ok(json!({
             "outside_material_differing_pixels": outside_diff,
@@ -2773,7 +3132,11 @@ mod macos {
 
     /// Worst-case contrast measured from the composed frame: the panel's text
     /// pixels against the panel's own composed background.
-    fn measured_contrast(frame: &RgbaImage, panel: Bounds<Pixels>, scale: f32) -> (f32, [u8; 3], [u8; 3]) {
+    fn measured_contrast(
+        frame: &RgbaImage,
+        panel: Bounds<Pixels>,
+        scale: f32,
+    ) -> (f32, [u8; 3], [u8; 3]) {
         // Background: the median of a text-free strip at the panel's bottom.
         let strip = Bounds::new(
             panel.origin + gpui_kit::point(px(28.0), panel.size.height - px(36.0)),
@@ -2786,18 +3149,25 @@ mod macos {
             .collect();
         lums.sort_by(|a, b| a.0.total_cmp(&b.0));
         // The worst background is its extreme toward the text; take both ends.
-        let (bg_low, bg_high) = (lums[lums.len() / 50].1, lums[lums.len() - 1 - lums.len() / 50].1);
+        let (bg_low, bg_high) = (
+            lums[lums.len() / 50].1,
+            lums[lums.len() - 1 - lums.len() / 50].1,
+        );
         // Text: the title's pixel farthest from the background.
         let title = crop(
             frame,
-            Bounds::new(panel.origin + gpui_kit::point(px(16.0), px(16.0)), size(px(140.0), px(20.0))),
+            Bounds::new(
+                panel.origin + gpui_kit::point(px(16.0), px(16.0)),
+                size(px(140.0), px(20.0)),
+            ),
             scale,
         );
         let bg_mid = lums[lums.len() / 2].1.map(|v| v as f32 / 255.0);
         let text = title
             .pixels()
             .max_by(|a, b| {
-                contrast::contrast_ratio(rgb_f(a), bg_mid).total_cmp(&contrast::contrast_ratio(rgb_f(b), bg_mid))
+                contrast::contrast_ratio(rgb_f(a), bg_mid)
+                    .total_cmp(&contrast::contrast_ratio(rgb_f(b), bg_mid))
             })
             .map(|p| [p[0], p[1], p[2]])
             .unwrap();
@@ -2805,7 +3175,15 @@ mod macos {
             contrast::contrast_ratio(text.map(|v| v as f32 / 255.0), bg.map(|v| v as f32 / 255.0))
         };
         let worst = ratio(bg_low).min(ratio(bg_high));
-        (worst, text, if ratio(bg_low) < ratio(bg_high) { bg_low } else { bg_high })
+        (
+            worst,
+            text,
+            if ratio(bg_low) < ratio(bg_high) {
+                bg_low
+            } else {
+                bg_high
+            },
+        )
     }
 
     fn at06_fallbacks(driver: &mut Driver) -> Outcome {
@@ -2813,7 +3191,8 @@ mod macos {
             .get("gpu/glass-fallback-reduced-transparency")
             .unwrap()
             .clone();
-        let panel = |fixture: &Fixture| offset(FallbackStory::panel_bounds(), specimen_bounds(fixture));
+        let panel =
+            |fixture: &Fixture| offset(FallbackStory::panel_bounds(), specimen_bounds(fixture));
         let mut contrasts = Vec::new();
 
         // Resolution of every named fallback.
@@ -2825,15 +3204,61 @@ mod macos {
         };
         let size_ok = size(px(300.0), px(200.0));
         let cases = [
-            ("reduced-transparency", GlassEnvironment { settings: accessibility::DisplaySettings { reduce_transparency: true, ..Default::default() }, ..env }, size_ok, Fallback::Opaque, FallbackReason::ReducedTransparency),
-            ("unsupported-renderer", GlassEnvironment { renderer: RendererState::Unsupported, ..env }, size_ok, Fallback::FrostedTint, FallbackReason::UnsupportedRenderer),
-            ("device-error", GlassEnvironment { renderer: RendererState::DeviceError, ..env }, size_ok, Fallback::FrostedTint, FallbackReason::DeviceError),
-            ("resource-limit", env, size(px(1100.0), px(200.0)), Fallback::FrostedTint, FallbackReason::ResourceLimit),
-            ("user-override", GlassEnvironment { user_override: GlassOverride::Opaque, ..env }, size_ok, Fallback::Opaque, FallbackReason::UserOverride),
+            (
+                "reduced-transparency",
+                GlassEnvironment {
+                    settings: accessibility::DisplaySettings {
+                        reduce_transparency: true,
+                        ..Default::default()
+                    },
+                    ..env
+                },
+                size_ok,
+                Fallback::Opaque,
+                FallbackReason::ReducedTransparency,
+            ),
+            (
+                "unsupported-renderer",
+                GlassEnvironment {
+                    renderer: RendererState::Unsupported,
+                    ..env
+                },
+                size_ok,
+                Fallback::FrostedTint,
+                FallbackReason::UnsupportedRenderer,
+            ),
+            (
+                "device-error",
+                GlassEnvironment {
+                    renderer: RendererState::DeviceError,
+                    ..env
+                },
+                size_ok,
+                Fallback::FrostedTint,
+                FallbackReason::DeviceError,
+            ),
+            (
+                "resource-limit",
+                env,
+                size(px(1100.0), px(200.0)),
+                Fallback::FrostedTint,
+                FallbackReason::ResourceLimit,
+            ),
+            (
+                "user-override",
+                GlassEnvironment {
+                    user_override: GlassOverride::Opaque,
+                    ..env
+                },
+                size_ok,
+                Fallback::Opaque,
+                FallbackReason::UserOverride,
+            ),
         ];
         let mut diagnostics = Vec::new();
         for (name, environment, panel_size, fallback, reason) in cases {
-            let resolved = glass::resolve(GlassMaterial::REFRACTIVE_GLASS, &environment, panel_size);
+            let resolved =
+                glass::resolve(GlassMaterial::REFRACTIVE_GLASS, &environment, panel_size);
             ensure!(
                 resolved == Resolved::Fallback { fallback, reason },
                 "{name}: resolved {resolved:?}"
@@ -2847,7 +3272,10 @@ mod macos {
             frame_index: 0,
             kind: gpui_apple::custom_pass::RenderDiagnosticKind::BackdropResourceError,
         }]);
-        ensure!(glass::renderer_state() == RendererState::DeviceError, "diagnostic did not latch");
+        ensure!(
+            glass::renderer_state() == RendererState::DeviceError,
+            "diagnostic did not latch"
+        );
         glass::clear_device_error();
 
         // The story itself: reduced transparency, real input and focus.
@@ -2858,9 +3286,13 @@ mod macos {
                     FallbackStory::view(fixture, backdrop, window, cx)
                 });
                 let frame = driver.shot(handle);
-                let (ratio, text, background) = measured_contrast(&frame, panel(&fixture), fixture.scale);
+                let (ratio, text, background) =
+                    measured_contrast(&frame, panel(&fixture), fixture.scale);
                 contrasts.push(json!({"panel": "opaque fallback", "appearance": format!("{appearance:?}"), "backdrop": format!("{backdrop:?}"), "ratio": ratio, "text": text, "background": background}));
-                ensure!(ratio >= contrast::TEXT_CONTRAST, "opaque fallback {appearance:?}/{backdrop:?}: {ratio}");
+                ensure!(
+                    ratio >= contrast::TEXT_CONTRAST,
+                    "opaque fallback {appearance:?}/{backdrop:?}: {ratio}"
+                );
                 if backdrop == Backdrop::Checker && appearance == stories::Appearance::Light {
                     // Status in words, the control focusable by keyboard and working.
                     let status = driver.with_window(handle, |window, _| {
@@ -2870,14 +3302,23 @@ mod macos {
                             .find(|t| t.starts_with("Fallback:"))
                     });
                     ensure!(
-                        status.as_deref() == Some("Fallback: opaque, because reduce transparency is on"),
+                        status.as_deref()
+                            == Some("Fallback: opaque, because reduce transparency is on"),
                         "status text {status:?}"
                     );
-                    let story_view = view.clone().downcast::<FallbackStory>().map_err(|_| "not a FallbackStory")?;
-                    let focus = driver.cx.update(|cx| story_view.read(cx).acknowledge_focus().clone());
+                    let story_view = view
+                        .clone()
+                        .downcast::<FallbackStory>()
+                        .map_err(|_| "not a FallbackStory")?;
+                    let focus = driver
+                        .cx
+                        .update(|cx| story_view.read(cx).acknowledge_focus().clone());
                     let (focused, button) = driver.with_window(handle, |window, cx| {
                         window.press("tab", cx);
-                        (focus.is_focused(window), window.find("gpu-fallback-acknowledge"))
+                        (
+                            focus.is_focused(window),
+                            window.find("gpu-fallback-acknowledge"),
+                        )
                     });
                     ensure!(focused, "Tab did not reach the button: {button:?}");
                     ensure!(
@@ -2910,8 +3351,14 @@ mod macos {
         // Glass and the frosted fallbacks over the same worst-case backdrops.
         for (label, renderer) in [
             ("refractive material", None),
-            ("frosted tint (unsupported renderer)", Some(RendererState::Unsupported)),
-            ("frosted tint (device error)", Some(RendererState::DeviceError)),
+            (
+                "frosted tint (unsupported renderer)",
+                Some(RendererState::Unsupported),
+            ),
+            (
+                "frosted tint (device error)",
+                Some(RendererState::DeviceError),
+            ),
         ] {
             glass::simulate_renderer(renderer);
             for appearance in [stories::Appearance::Light, stories::Appearance::Dark] {
@@ -2928,7 +3375,8 @@ mod macos {
                             .find(|t| t.starts_with("Fallback:") || t.starts_with("Material:"))
                     });
                     driver.close(handle);
-                    let (ratio, text, background) = measured_contrast(&frame, panel(&fixture), fixture.scale);
+                    let (ratio, text, background) =
+                        measured_contrast(&frame, panel(&fixture), fixture.scale);
                     contrasts.push(json!({"panel": label, "status": status, "appearance": format!("{appearance:?}"), "backdrop": format!("{backdrop:?}"), "ratio": ratio, "text": text, "background": background}));
                     ensure!(
                         ratio >= contrast::TEXT_CONTRAST,
@@ -2938,8 +3386,10 @@ mod macos {
             }
             glass::simulate_renderer(None);
         }
-        Ok(json!({"resolutions": diagnostics, "measured_contrast": contrasts, "target": contrast::TEXT_CONTRAST,
-            "limitation": "the AccessKit tree is not built in headless test windows (no assistive client activates it); semantics were read through gpui-kit's element and text snapshots"}))
+        Ok(
+            json!({"resolutions": diagnostics, "measured_contrast": contrasts, "target": contrast::TEXT_CONTRAST,
+            "limitation": "the AccessKit tree is not built in headless test windows (no assistive client activates it); semantics were read through gpui-kit's element and text snapshots"}),
+        )
     }
 
     // ------------------------------------------------------------ GPU-AT-07
@@ -2949,22 +3399,43 @@ mod macos {
         // Recipes: depth, size, code import, unauthorized sample.
         let deep = (0..BUDGET.max_recipe_depth + 1).fold(
             r#"{"kind":"circle","x":0,"y":0,"r":1}"#.to_string(),
-            |inner, _| format!(r#"{{"kind":"union","a":{inner},"b":{{"kind":"circle","x":0,"y":0,"r":1}}}}"#),
+            |inner, _| {
+                format!(
+                    r#"{{"kind":"union","a":{inner},"b":{{"kind":"circle","x":0,"y":0,"r":1}}}}"#
+                )
+            },
         );
-        let deep = format!(r#"{{"version":1,"layers":[{{"paint":"fill","shape":{deep},"color":[1,1,1,1]}}]}}"#);
-        let huge = format!(r#"{{"version":1,"layers":[],"pad":"{}"}}"#, "x".repeat(BUDGET.max_recipe_bytes + 1));
+        let deep = format!(
+            r#"{{"version":1,"layers":[{{"paint":"fill","shape":{deep},"color":[1,1,1,1]}}]}}"#
+        );
+        let huge = format!(
+            r#"{{"version":1,"layers":[],"pad":"{}"}}"#,
+            "x".repeat(BUDGET.max_recipe_bytes + 1)
+        );
         let cases = [
             ("depth", deep.as_str()),
             ("bytes", huge.as_str()),
-            ("code-import", r##"{"version":1,"layers":[],"shader":"#include <metal_stdlib>"}"##),
-            ("unauthorized-sample", r#"{"version":1,"layers":[{"paint":"pattern","source":"window","cell":4,"shape":{"kind":"circle","x":1,"y":1,"r":1},"color":[1,1,1,1]}]}"#),
-            ("binary", r#"{"version":1,"layers":[],"library":"default.metallib"}"#),
+            (
+                "code-import",
+                r##"{"version":1,"layers":[],"shader":"#include <metal_stdlib>"}"##,
+            ),
+            (
+                "unauthorized-sample",
+                r#"{"version":1,"layers":[{"paint":"pattern","source":"window","cell":4,"shape":{"kind":"circle","x":1,"y":1,"r":1},"color":[1,1,1,1]}]}"#,
+            ),
+            (
+                "binary",
+                r#"{"version":1,"layers":[],"library":"default.metallib"}"#,
+            ),
         ];
         let material = SdfMaterial::new(sdf::compile_json(SDF_PARAMETER_SETS[0].1).unwrap());
         let before = material.stats();
         for (name, document) in cases {
             let started = Instant::now();
-            let rejection = material.edit_json(document).err().ok_or(format!("{name} accepted"))?;
+            let rejection = material
+                .edit_json(document)
+                .err()
+                .ok_or(format!("{name} accepted"))?;
             let elapsed = started.elapsed();
             let ok = match name {
                 "depth" => matches!(rejection, Rejection::RecipeDepth { .. }),
@@ -2973,7 +3444,10 @@ mod macos {
                 _ => matches!(rejection, Rejection::UnauthorizedSample { .. }),
             };
             ensure!(ok, "{name}: {rejection}");
-            record.insert(name.into(), json!({"rejection": rejection.to_string(), "micros": elapsed.as_micros() as u64}));
+            record.insert(
+                name.into(),
+                json!({"rejection": rejection.to_string(), "micros": elapsed.as_micros() as u64}),
+            );
         }
         let after = material.stats();
         // Each refusal is counted; no work counter may move.
@@ -2982,22 +3456,36 @@ mod macos {
             "rejections not counted: {before:?} -> {after:?}"
         );
         ensure!(
-            PassStats { rejections: before.rejections, ..after } == before,
+            PassStats {
+                rejections: before.rejections,
+                ..after
+            } == before,
             "rejections touched GPU state: {before:?} -> {after:?}"
         );
 
         // Particles: an excessive count is refused before any allocation.
-        let refused = ParticleField::new(ParticleConfig { count: BUDGET.max_particles + 1, ..Default::default() });
-        ensure!(matches!(refused, Err(Rejection::ParticleCount { .. })), "oversized field accepted");
+        let refused = ParticleField::new(ParticleConfig {
+            count: BUDGET.max_particles + 1,
+            ..Default::default()
+        });
+        ensure!(
+            matches!(refused, Err(Rejection::ParticleCount { .. })),
+            "oversized field accepted"
+        );
 
         // Stale compilation results never replace a newer candidate.
         let older = material.begin_edit();
         let newer = material.begin_edit();
         let compiled = |set: usize| sdf::compile_json(SDF_PARAMETER_SETS[set].1).unwrap();
-        material.install(newer, compiled(1)).map_err(|e| format!("newest refused: {e:?}"))?;
+        material
+            .install(newer, compiled(1))
+            .map_err(|e| format!("newest refused: {e:?}"))?;
         let stale = material.install(older, compiled(2));
         ensure!(stale.is_err(), "a stale result installed");
-        ensure!(material.installed().map(|(t, _)| t) == Some(newer), "installed generation changed");
+        ensure!(
+            material.installed().map(|(t, _)| t) == Some(newer),
+            "installed generation changed"
+        );
 
         // Oversized surfaces are refused by the renderer before encode.
         let fixture = sdf_fixture(0).with_size(2400.0, 300.0);
@@ -3012,10 +3500,16 @@ mod macos {
         driver.close(handle);
         let renderer_after = gpui_apple::custom_pass::stats().since(&renderer_before);
         let diagnostics = gpui_apple::custom_pass::take_diagnostics();
-        ensure!(oversized.stats().encode_calls == 0, "an oversized surface reached encode");
+        ensure!(
+            oversized.stats().encode_calls == 0,
+            "an oversized surface reached encode"
+        );
         ensure!(renderer_after.custom_rejected >= 1, "no rejection counted");
         ensure!(
-            diagnostics.iter().any(|d| matches!(d.kind, gpui_apple::custom_pass::RenderDiagnosticKind::OversizedSurface { .. })),
+            diagnostics.iter().any(|d| matches!(
+                d.kind,
+                gpui_apple::custom_pass::RenderDiagnosticKind::OversizedSurface { .. }
+            )),
             "no oversize diagnostic: {diagnostics:?}"
         );
 
@@ -3026,7 +3520,11 @@ mod macos {
         let f1 = field.clone();
         let (handle, _) = driver.open(&story.fixture, move |fixture, window, cx| {
             platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
-            cx.new(|_| FieldView { field: f1, clock: ParticleClock::Fixed(1.0) }).into()
+            cx.new(|_| FieldView {
+                field: f1,
+                clock: ParticleClock::Fixed(1.0),
+            })
+            .into()
         });
         let _ = driver.shot(handle);
         let first = field.stats();
@@ -3035,7 +3533,11 @@ mod macos {
         let f3 = field.clone();
         let (handle, _) = driver.open(&story.fixture, move |fixture, window, cx| {
             platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
-            cx.new(|_| FieldView { field: f3, clock: ParticleClock::Fixed(101.0) }).into()
+            cx.new(|_| FieldView {
+                field: f3,
+                clock: ParticleClock::Fixed(101.0),
+            })
+            .into()
         });
         let _ = driver.shot(handle);
         let jumped = field.stats();
@@ -3044,27 +3546,51 @@ mod macos {
         let _ = driver.shot(handle);
         let idle = field.stats();
         driver.close(handle);
-        ensure!(jumped.rejections == first.rejections + 1, "step budget not enforced: {first:?} -> {jumped:?}");
-        ensure!(idle.encodes == jumped.encodes, "idle frames encoded: {jumped:?} -> {idle:?}");
+        ensure!(
+            jumped.rejections == first.rejections + 1,
+            "step budget not enforced: {first:?} -> {jumped:?}"
+        );
+        ensure!(
+            idle.encodes == jumped.encodes,
+            "idle frames encoded: {jumped:?} -> {idle:?}"
+        );
 
         // Suspension and inactivity pause the live clock.
         let live = ParticleField::new(ParticleConfig::default()).unwrap();
-        ensure!(live.update_activity(true, false), "an active window should run");
+        ensure!(
+            live.update_activity(true, false),
+            "an active window should run"
+        );
         std::thread::sleep(Duration::from_millis(30));
         let t0 = live.live_time();
-        ensure!(!live.update_activity(false, false), "an inactive window kept running");
+        ensure!(
+            !live.update_activity(false, false),
+            "an inactive window kept running"
+        );
         std::thread::sleep(Duration::from_millis(30));
         let t1 = live.live_time();
         live.set_suspended(true);
-        ensure!(!live.update_activity(true, false), "a suspended field kept running");
-        ensure!(!live.update_activity(true, true), "reduced motion kept running");
+        ensure!(
+            !live.update_activity(true, false),
+            "a suspended field kept running"
+        );
+        ensure!(
+            !live.update_activity(true, true),
+            "reduced motion kept running"
+        );
         std::thread::sleep(Duration::from_millis(30));
         let t2 = live.live_time();
-        ensure!(t0 > 0.0 && (t1 - t0).abs() < 0.005 && (t2 - t1).abs() < 0.005, "paused clock moved: {t0} {t1} {t2}");
+        ensure!(
+            t0 > 0.0 && (t1 - t0).abs() < 0.005 && (t2 - t1).abs() < 0.005,
+            "paused clock moved: {t0} {t1} {t2}"
+        );
 
         record.insert("stats_unchanged_by_rejections".into(), json!(after));
         record.insert("oversized_surface".into(), json!({"renderer": format!("{renderer_after:?}"), "diagnostics": format!("{diagnostics:?}")}));
-        record.insert("step_budget".into(), json!({"first": first, "after_jump": jumped, "idle": idle}));
+        record.insert(
+            "step_budget".into(),
+            json!({"first": first, "after_jump": jumped, "idle": idle}),
+        );
         record.insert("paused_clock".into(), json!([t0, t1, t2]));
         Ok(Value::Object(record))
     }
@@ -3075,7 +3601,9 @@ mod macos {
 
     impl Render for WideView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(gpu::sdf_specimen(self.material.clone()))
+            div()
+                .size_full()
+                .child(gpu::sdf_specimen(self.material.clone()))
         }
     }
 
@@ -3186,12 +3714,21 @@ mod macos {
                 at08_sample(driver, handle, &workload, AT08_SETTLE)?;
                 let steady = at08_sample(driver, handle, &workload, AT08_STEADY)?;
                 let name = state.name();
-                for (phase, sample, frames) in
-                    [("mount", &mount, AT08_MOUNT), ("steady", &steady, AT08_STEADY)]
-                {
+                for (phase, sample, frames) in [
+                    ("mount", &mount, AT08_MOUNT),
+                    ("steady", &steady, AT08_STEADY),
+                ] {
                     let r = &sample.renderer;
-                    ensure!(r.frames == frames as u64, "{name} {phase}: renderer drew {} of {frames} frames", r.frames);
-                    ensure!(r.readbacks == 0, "{name} {phase}: {} CPU readbacks", r.readbacks);
+                    ensure!(
+                        r.frames == frames as u64,
+                        "{name} {phase}: renderer drew {} of {frames} frames",
+                        r.frames
+                    );
+                    ensure!(
+                        r.readbacks == 0,
+                        "{name} {phase}: {} CPU readbacks",
+                        r.readbacks
+                    );
                     if !state.uses_custom_work() {
                         // GPU-008: no custom-pass encoding when unused.
                         let encoded = (
@@ -3201,28 +3738,55 @@ mod macos {
                             r.custom_surfaces_composited,
                             r.backdrop_captures,
                         );
-                        ensure!(encoded == (0, 0, 0, 0, 0), "{name} {phase}: custom work (frames, passes, buffers, composited, backdrops) {encoded:?}");
+                        ensure!(
+                            encoded == (0, 0, 0, 0, 0),
+                            "{name} {phase}: custom work (frames, passes, buffers, composited, backdrops) {encoded:?}"
+                        );
                         let per_frame = sample.timings.iter().any(|t| {
-                            t.custom_surfaces != 0 || t.backdrop_captures != 0 || t.custom_gpu_start != 0.0
+                            t.custom_surfaces != 0
+                                || t.backdrop_captures != 0
+                                || t.custom_gpu_start != 0.0
                         });
-                        ensure!(!per_frame, "{name} {phase}: a frame timing shows custom work");
+                        ensure!(
+                            !per_frame,
+                            "{name} {phase}: a frame timing shows custom work"
+                        );
                     }
                 }
                 // Positive controls: the states that should do custom work did.
                 let s = &steady.renderer;
                 match state {
                     ProfileState::CustomMaterial => {
-                        ensure!(mount.renderer.custom_command_buffers > 0, "custom-material mount encoded no GPU work");
-                        ensure!(s.custom_surfaces_composited == 2 * AT08_STEADY as u64, "custom-material composited {}", s.custom_surfaces_composited);
+                        ensure!(
+                            mount.renderer.custom_command_buffers > 0,
+                            "custom-material mount encoded no GPU work"
+                        );
+                        ensure!(
+                            s.custom_surfaces_composited == 2 * AT08_STEADY as u64,
+                            "custom-material composited {}",
+                            s.custom_surfaces_composited
+                        );
                         // Static specimens reuse their textures once drawn.
-                        ensure!(s.custom_command_buffers == 0, "static specimens encoded {} command buffers", s.custom_command_buffers);
+                        ensure!(
+                            s.custom_command_buffers == 0,
+                            "static specimens encoded {} command buffers",
+                            s.custom_command_buffers
+                        );
                     }
                     ProfileState::Glass => {
-                        ensure!(s.backdrop_captures == 2 * AT08_STEADY as u64, "glass captured {} backdrops", s.backdrop_captures);
+                        ensure!(
+                            s.backdrop_captures == 2 * AT08_STEADY as u64,
+                            "glass captured {} backdrops",
+                            s.backdrop_captures
+                        );
                     }
                     ProfileState::Particles => {
                         // One simulation step and draw per display frame.
-                        ensure!(s.custom_command_buffers == AT08_STEADY as u64, "particles encoded GPU work in {} of {AT08_STEADY} frames", s.custom_command_buffers);
+                        ensure!(
+                            s.custom_command_buffers == AT08_STEADY as u64,
+                            "particles encoded GPU work in {} of {AT08_STEADY} frames",
+                            s.custom_command_buffers
+                        );
                     }
                     _ => {}
                 }
@@ -3280,14 +3844,21 @@ mod macos {
             write_file(&path, rendered.as_bytes());
         }
         let committed = std::fs::read_to_string(&path).unwrap_or_default();
-        ensure!(committed == rendered, "evidence/stories.json is stale (rerun with PLATINUM_GPU_EVIDENCE=1)");
+        ensure!(
+            committed == rendered,
+            "evidence/stories.json is stale (rerun with PLATINUM_GPU_EVIDENCE=1)"
+        );
         // Every story renders at its fixture; static ones twice identically.
         let mut sizes = Vec::new();
         for record in &manifest {
             let first = screenshot_story(driver, &record.id, None, record.fixture.scale);
             if record.oracle == stories::OracleClass::Static {
                 let second = screenshot_story(driver, &record.id, None, record.fixture.scale);
-                ensure!(differing_pixels(&first, &second) == 0, "{} is not static", record.id);
+                ensure!(
+                    differing_pixels(&first, &second) == 0,
+                    "{} is not static",
+                    record.id
+                );
             }
             sizes.push(json!({"id": record.id, "size": first.dimensions()}));
         }

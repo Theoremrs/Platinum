@@ -78,11 +78,17 @@ fn dl_at_01_legacy_v2_config_migrates_without_loss() {
     assert_eq!(cfg.font_family, "Inter");
     assert_eq!(cfg.density, DensityTier::Compact);
     assert!(cfg.reduced_motion);
-    assert_eq!(cfg.semantic_overrides.action_accent.as_deref(), Some("#7B3A2C"));
+    assert_eq!(
+        cfg.semantic_overrides.action_accent.as_deref(),
+        Some("#7B3A2C")
+    );
     assert_eq!(cfg.semantic_overrides.focus.as_deref(), Some("#224488"));
     assert_eq!(cfg.preserved_web_payload["colors.sidebar-glow"], "#123456");
     assert!(cfg.design.is_empty());
-    assert!(store.effective_design().is_none(), "no design until one is activated");
+    assert!(
+        store.effective_design().is_none(),
+        "no design until one is activated"
+    );
 
     // Save and reopen: everything retained, schema now current.
     let mut store = store;
@@ -125,10 +131,16 @@ fn dl_at_13_staging_is_scoped_and_never_activates() {
     store
         .stage_design("Draft", accent("#2c5d7b"), PreviewScope::Workbench)
         .unwrap();
-    let shown = store.effective_design().expect("workbench preview shows the candidate");
+    let shown = store
+        .effective_design()
+        .expect("workbench preview shows the candidate");
     assert_eq!(shown.source, DesignSource::Candidate);
     assert_ne!(store.resolved_palette(true), palette_before);
-    assert_eq!(fs::read(&path).unwrap(), disk_before, "preview writes nothing");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        disk_before,
+        "preview writes nothing"
+    );
     assert!(store.design_receipts().is_empty());
 
     // Cancel returns the exact committed palette.
@@ -157,7 +169,10 @@ fn pl_008_activation_needs_authority_and_a_fresh_base() {
     let mut store = AppearanceStore::open(&path);
 
     let a = store.publish_design("Calm", Recipe::calm(), None).unwrap();
-    assert!(store.design_selection().active.is_none(), "publish never activates");
+    assert!(
+        store.design_selection().active.is_none(),
+        "publish never activates"
+    );
     assert!(
         dir.path().join(DESIGN_LIBRARY_FILE).exists(),
         "the revision is durable"
@@ -203,7 +218,10 @@ fn pl_008_activation_needs_authority_and_a_fresh_base() {
         .unwrap();
     assert_eq!(granted.sequence, 2);
     assert_eq!(granted.base.as_deref(), Some(a.id.as_str()));
-    assert_eq!(store.design_selection().last_good.as_deref(), Some(a.id.as_str()));
+    assert_eq!(
+        store.design_selection().last_good.as_deref(),
+        Some(a.id.as_str())
+    );
 
     // The receipts are independently readable from the durable file.
     let on_disk = read_json(&path);
@@ -217,11 +235,17 @@ fn pl_008_activation_needs_authority_and_a_fresh_base() {
     forged.design.active = Some(a.id.clone());
     forged.design.receipts.clear();
     store.commit(forged).unwrap();
-    assert_eq!(store.design_selection().active.as_deref(), Some(b.id.as_str()));
+    assert_eq!(
+        store.design_selection().active.as_deref(),
+        Some(b.id.as_str())
+    );
     assert_eq!(store.design_receipts().len(), 2);
 
     let reopened = AppearanceStore::open(&path);
-    assert_eq!(reopened.design_selection().active.as_deref(), Some(b.id.as_str()));
+    assert_eq!(
+        reopened.design_selection().active.as_deref(),
+        Some(b.id.as_str())
+    );
     assert_eq!(
         reopened.effective_design().map(|d| d.source.clone()),
         Some(DesignSource::Active)
@@ -264,7 +288,10 @@ fn dl_at_14_failures_keep_last_good_and_write_no_receipt() {
     fs::write(path.join("occupied"), b"x").unwrap();
     let failed = store.activate_design(&b.id, Some(&a.id), user());
     assert!(matches!(failed, Err(DesignRefusal::Io(_))), "{failed:?}");
-    assert_eq!(store.design_selection().active.as_deref(), Some(a.id.as_str()));
+    assert_eq!(
+        store.design_selection().active.as_deref(),
+        Some(a.id.as_str())
+    );
     assert_eq!(store.design_receipts().len(), 1);
     assert_eq!(store.resolved_palette(false), palette_a);
     fs::remove_dir_all(&path).unwrap();
@@ -273,9 +300,10 @@ fn dl_at_14_failures_keep_last_good_and_write_no_receipt() {
     // Invalid imported graph: refused, library unchanged.
     let library_before = store.design_library().clone();
     let bundle = store.export_design(&a.id).unwrap();
-    let tampered = String::from_utf8(bundle)
-        .unwrap()
-        .replacen("continuous_rect", "continuous_recx", 1);
+    let tampered =
+        String::from_utf8(bundle)
+            .unwrap()
+            .replacen("continuous_rect", "continuous_recx", 1);
     assert!(matches!(
         store.import_design(tampered.as_bytes(), None),
         Err(DesignRefusal::Import(_))
@@ -363,7 +391,10 @@ fn dl_at_16_bundle_round_trip_keeps_pins_patterns_and_opaque_data() {
     other.set_design_environment(BTreeSet::new(), false);
     let (imported, report) = other.import_design(&signed, Some("Corners")).unwrap();
     assert_eq!(report.unsupported.len(), 1, "{:?}", report.unsupported);
-    assert!(other.design_selection().active.is_none(), "import never activates");
+    assert!(
+        other.design_selection().active.is_none(),
+        "import never activates"
+    );
     assert!(other.design_library().patterns.contains_key(&pattern_id));
     assert_eq!(imported.recipe.pins, rev.recipe.pins);
 

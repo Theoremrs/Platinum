@@ -233,11 +233,7 @@ pub(crate) struct ParticleSurface {
 }
 
 impl ParticleSurface {
-    fn pipelines(
-        &self,
-        gpu: &mut FieldGpu,
-        frame: &MetalFrame<'_>,
-    ) -> Option<FieldPipelines> {
+    fn pipelines(&self, gpu: &mut FieldGpu, frame: &MetalFrame<'_>) -> Option<FieldPipelines> {
         let counters = &self.field.counters;
         let device = metal::address(frame.device);
         if let Some(pipelines) = gpu.kits.get(&device) {
@@ -394,7 +390,9 @@ impl MetalPass for ParticleSurface {
         let state = simulation.state.clone()?;
         if steps > 0 {
             // Skipping ahead resumes the flow at the target time.
-            let first = target_steps.saturating_sub(steps).max(simulation.steps_done);
+            let first = target_steps
+                .saturating_sub(steps)
+                .max(simulation.steps_done);
             dispatch(
                 command_buffer,
                 &pipelines.step,

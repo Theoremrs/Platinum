@@ -73,7 +73,10 @@ pub fn holds(text: Rgb, tint: Rgb, alpha: f32, backdrops: &[Rgb], target: f32) -
     let darker = composites
         .iter()
         .all(|c| relative_luminance(*c) <= text_luminance);
-    (lighter || darker) && composites.iter().all(|c| stored_contrast_ratio(text, *c) >= target)
+    (lighter || darker)
+        && composites
+            .iter()
+            .all(|c| stored_contrast_ratio(text, *c) >= target)
 }
 
 /// The smallest tint alpha at which [`holds`], or `None` if even an opaque
@@ -128,7 +131,13 @@ mod tests {
         let white = over([1.0; 3], 0.0, [1.0; 3]);
         assert!(contrast_ratio(text, black) >= TEXT_CONTRAST);
         assert!(contrast_ratio(text, white) >= TEXT_CONTRAST);
-        assert!(!holds(text, [1.0; 3], 0.0, &WORST_CASE_BACKDROPS, TEXT_CONTRAST));
+        assert!(!holds(
+            text,
+            [1.0; 3],
+            0.0,
+            &WORST_CASE_BACKDROPS,
+            TEXT_CONTRAST
+        ));
         assert!(contrast_ratio(text, over([1.0; 3], 0.0, text)) < 1.01);
     }
 

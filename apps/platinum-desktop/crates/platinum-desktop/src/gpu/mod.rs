@@ -138,7 +138,11 @@ mod elements {
             |_, _, _| (),
             move |bounds, (), window, cx| {
                 let theme = cx.theme();
-                let palette = [rgba(theme.chart_1), rgba(theme.chart_2), rgba(theme.chart_3)];
+                let palette = [
+                    rgba(theme.chart_1),
+                    rgba(theme.chart_2),
+                    rgba(theme.chart_3),
+                ];
                 let reduce_motion = accessibility::effective().reduce_motion;
                 let running = field.update_activity(window.is_window_active(), reduce_motion);
                 let surface = field.surface(clock, window.scale_factor(), palette);

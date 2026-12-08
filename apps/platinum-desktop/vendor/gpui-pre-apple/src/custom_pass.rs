@@ -67,8 +67,7 @@ pub struct MetalFrame<'a> {
     /// The renderer's frame counter.
     pub frame_index: u64,
     pub(crate) queue: &'a ProtocolObject<dyn MTLCommandQueue>,
-    pub(crate) command_buffer:
-        &'a OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    pub(crate) command_buffer: &'a OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
 }
 
 impl MetalFrame<'_> {
@@ -152,8 +151,7 @@ impl CustomPassLimits {
             return Err(RenderDiagnosticKind::EmptySurface);
         }
         let (width, height) = (width as u64, height as u64);
-        if width > self.max_texture_dimension as u64 || height > self.max_texture_dimension as u64
-        {
+        if width > self.max_texture_dimension as u64 || height > self.max_texture_dimension as u64 {
             return Err(RenderDiagnosticKind::OversizedSurface { width, height });
         }
         if width * height * 4 > self.max_texture_bytes {

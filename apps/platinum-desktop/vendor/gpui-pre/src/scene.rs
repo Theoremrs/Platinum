@@ -1188,8 +1188,7 @@ pub struct PaintSurface {
     /// [`CustomSurface`] or a [`BackdropMaterial`]; `Window::paint_surface`
     /// always sets it, so existing producers keep their contract.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer:
-        Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
+    pub image_buffer: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
     /// THEOREM PATCH (GPU-001): a host pass the platform renderer may admit.
     pub custom: Option<CustomSurface>,
     /// THEOREM PATCH (GPU-005): a renderer-owned backdrop material.

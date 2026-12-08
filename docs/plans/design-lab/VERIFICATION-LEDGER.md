@@ -212,7 +212,7 @@ Native GPU rows come from one run of
 | GPU-AT-01 | GPU-001, GPU-002 | P | `GPU-AT-01` | native GPU | The custom surface is drawn on GPUI's own device and queue, oriented correctly, with no CPU readback beyond the counted capture. | pass | Offscreen. The on-screen present path is GPU-AT-08 live. |
 | GPU-AT-02 | GPU-002, GPU-003 | P | `GPU-AT-02a`, `02b`, `02c`, `02-lab` | native GPU, mounted native | Story: particles animate beside working controls; bounds, clipping, edges and z-order hold; resize and scale changes work.<br>Native Lab (`02-lab`, 1280 x 800 window, stage at 248, 291.5, 480 x 240 pt at P-GLASS): frames 400 ms apart differ in 406,765 and 378,536 pixels; 3 command buffers in 3 frames; 0 differing pixels and 0 command buffers while paused, still composited; the static skin re-encodes 0 in 4 frames with 220 distinct colors, and its button works; 0 custom work before the mode opens and after it is left.<br>Mounted (`gpu_003_...`): every control is driven, and at the 880 x 560 minimum window the stage and controls stay inside the window. The controls wrap below the stage, scroll into view, and still pause the field.<br>Collages `evidence/collages/lab/gpu-particles.png`, `lab/gpu-skin.png` (hashes in `FIDELITY-SEAL.md`). | pass | Sequence frames, not video. The on-screen window is not exercised (see GPU-AT-08). |
 | GPU-AT-03 (two windows) | GPU-002, GPU-007 | P | `GPU-AT-03` | native GPU | Two windows, then close and reopen: no wrong-context textures, no stale frames, no premature release. | pass | Offscreen windows. |
-| GPU-AT-03 (Ladybird frame lease) | GPU-007 | P | `GPU-AT-03-ladybird` | native GPU | Not run. | blocked | The external Ladybird frame-lease regression needs the Pass 5 Ladybird branch, absent on this head. Integration (closeout step 4) brings LB-01's committed surface path; the LB-01 lane's uncommitted work and a Ladybird build remain prerequisites. |
+| GPU-AT-03 (Ladybird frame lease) | GPU-007 | P | `GPU-AT-03-ladybird` | native GPU | Not run. | blocked | The external Ladybird frame-lease regression needs a Ladybird crate, and this head has none ("blocked: no Ladybird crate on this head to run its frame lease tests"). Integration (closeout step 4) brings LB-01's committed surface path, which is only the renderer's sample clamp; the LB-01 lane's uncommitted work and a Ladybird build remain prerequisites. |
 | GPU-AT-04 | GPU-004 | P | `GPU-AT-04a`, `04b`, `04c` | unit/property, native GPU | The CPU Sdf2d translation matches independent analytic distances. The GPU material matches the committed CPU references within 3 per 8-bit channel. A live recipe edit replaces only the program buffer, with no rebuild. | pass | Translated from Makepad `15cf31c` (MIT). Arbitrary Makepad DSL is unsupported. |
 | GPU-AT-05 | GPU-005 | P | `GPU-AT-05` | native GPU | A moving grid behind glass bends only inside the material. Only the earlier scene prefix is sampled, with no self-feedback or overlay sampling, and text stays as sharp as on the opaque fallback. | pass | Offscreen compositor capture. |
 | GPU-AT-06 | GPU-006 | P | `GPU-AT-06`, `GPU-HOST`; ui `design_host_backdrop_capability_reaches_the_lab` | native GPU, mounted native | Reduced transparency, an unsupported renderer and a device error each activate a named fallback that keeps focus, input, status and contrast.<br>`gpu::design_host()` reports `backdrop` only while glass can sample. The appearance owner and the Lab re-resolve when it changes (mutation-checked). | pass | Contrast is tested on the committed worst-case backdrops. |
@@ -325,9 +325,19 @@ the HTTP route, and a person running the sequence with captures of each step.
   "Translucent tint (no backdrop sampling)", with a role and an opacity, so frost paints that tint.
   `CLOSEOUT-PLAN.md` step 1 first said "glass and frost" and now follows the IR. A blurred frost
   would need a new operator parameter in `theorem-design-language` (T-IR).
-- `tests/gpu.rs`, `src/gpu/*.rs` and `stories.rs` carry formatting drift from their first commits.
-  P-GLASS formats `design_lab.rs` and `design_paint.rs` in full (both were clean before it) and
-  only its own lines in `tests/gpu.rs` (nightly rustfmt `--file-lines`).
+- The vendored `theorem-design-language` is not rustfmt-clean (edition 2021): its operator and
+  role tables are packed by hand. The copy is byte-identical to the source crate on Theorem's
+  `feat/pattern-language-1.0`, so it is formatted there and vendored again, not here.
+- Formatting elsewhere is closed. Every Rust file this branch adds or changes in Platinum
+  (`tests/gpu.rs`, `src/gpu/*.rs`, `stories.rs`, `appearance.rs`, `tests/design_store.rs`, the
+  profile example, and the vendored `gpui-pre`/`gpui-pre-apple` files, which were clean at their
+  import `6be0b81`) is formatted with rustfmt, edition 2024. None of that drift came from the
+  desktop head `2f4188f` or LB-01's `7e3bb0e`. After the format pass: `gpui-pre-apple --lib` 37
+  passed, 1 ignored; `platinum-core` 64 + 5 passed; `platinum-desktop --lib` 20; `--test ui` 63
+  passed, 1 ignored; `--test gpu` 18 passed, 1 blocked; the profile example checks; clippy on the
+  three packages' libraries, tests and examples reports no warnings. The evidence run that followed
+  changed only `acceptance.json`'s measurements, the blocked case's message, and the particle
+  collage, which is not reproducible (below).
 
 ## Integration (closeout step 4)
 
@@ -500,5 +510,6 @@ They block these tests:
 - **Glass can report "glass" while drawing tint.** A panel resolved to glass reports glass in its
   status while the renderer draws its tint over an imported frame. The renderer's diagnostic says
   so; the panel's status does not. `BackdropOverNativeView` already behaves this way.
-- **Formatting drift.** `metal_renderer.rs` and `custom_pass.rs` carry rustfmt drift from P's
-  patches (34 and 6 lines). The lines added here add none, and the files were not reformatted.
+- **Formatting drift.** `metal_renderer.rs` and `custom_pass.rs` carried rustfmt drift from P's
+  patches (34 and 6 lines). The lines added here added none. Fixed after integration: both are
+  formatted in full (see the known gaps).

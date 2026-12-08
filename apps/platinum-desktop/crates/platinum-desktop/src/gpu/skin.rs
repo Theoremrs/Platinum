@@ -15,7 +15,9 @@ use objc2_metal::{
     MTLTexture,
 };
 
-use super::metal::{self, Ensured, PassCounters, PassStats, Shared, TargetBinding, Targets, device_kit, lock};
+use super::metal::{
+    self, Ensured, PassCounters, PassStats, Shared, TargetBinding, Targets, device_kit, lock,
+};
 use super::sdf::Rgba;
 
 /// The skin's look. Colors come from the active theme's semantic roles.

@@ -94,11 +94,9 @@ impl fmt::Display for Rejection {
                 "texture of {bytes} bytes exceeds {} bytes",
                 b.max_texture_bytes
             ),
-            Self::ParticleCount { requested } => write!(
-                f,
-                "{requested} particles exceeds {}",
-                b.max_particles
-            ),
+            Self::ParticleCount { requested } => {
+                write!(f, "{requested} particles exceeds {}", b.max_particles)
+            }
             Self::SimulationSteps { requested } => write!(
                 f,
                 "{requested} simulation steps exceeds {} per frame",
@@ -136,7 +134,9 @@ impl fmt::Display for Rejection {
                 f,
                 "field {field:?} would import code; recipes are data for the trusted kernel"
             ),
-            Self::Parameter { name, value } => write!(f, "parameter {name} = {value} is out of range"),
+            Self::Parameter { name, value } => {
+                write!(f, "parameter {name} = {value} is out of range")
+            }
             Self::Malformed { message } => write!(f, "not a valid recipe: {message}"),
         }
     }
@@ -290,7 +290,10 @@ mod tests {
         let third = slot.begin();
         let fourth = slot.begin();
         assert!(slot.offer(third, "third").is_err());
-        assert_eq!(slot.installed().map(|(t, v)| (t, *v)), Some((second, "second")));
+        assert_eq!(
+            slot.installed().map(|(t, v)| (t, *v)),
+            Some((second, "second"))
+        );
         assert_eq!(slot.offer(fourth, "fourth").map(|v| *v), Ok("fourth"));
         assert!(slot.offer(fourth, "again").is_err());
     }

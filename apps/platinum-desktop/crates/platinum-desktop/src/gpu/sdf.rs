@@ -50,9 +50,17 @@ pub enum Layer {
         blur: f32,
     },
     /// `Sdf2d::stroke`: a band `width` points either side of the edge.
-    Stroke { shape: Shape, color: Rgba, width: f32 },
+    Stroke {
+        shape: Shape,
+        color: Rgba,
+        width: f32,
+    },
     /// `Sdf2d::glow`: additive light `width` points either side of the edge.
-    Glow { shape: Shape, color: Rgba, width: f32 },
+    Glow {
+        shape: Shape,
+        color: Rgba,
+        width: f32,
+    },
     /// A fill whose coverage is modulated by a trusted procedural source.
     Pattern {
         shape: Shape,
@@ -76,9 +84,18 @@ pub enum Layer {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
     /// `Sdf2d::circle`.
-    Circle { x: f32, y: f32, r: f32 },
+    Circle {
+        x: f32,
+        y: f32,
+        r: f32,
+    },
     /// `Sdf2d::rect`.
-    Rect { x: f32, y: f32, w: f32, h: f32 },
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
     /// `Sdf2d::box`: the visual corner radius is `2 r`, clamped to the half size.
     #[serde(rename = "box")]
     RoundedBox {
@@ -96,14 +113,31 @@ pub enum Shape {
         h: f32,
         radii: [f32; 4],
     },
-    Union { a: Box<Shape>, b: Box<Shape> },
-    Intersect { a: Box<Shape>, b: Box<Shape> },
+    Union {
+        a: Box<Shape>,
+        b: Box<Shape>,
+    },
+    Intersect {
+        a: Box<Shape>,
+        b: Box<Shape>,
+    },
     /// `b` cut out of `a`.
-    Subtract { a: Box<Shape>, b: Box<Shape> },
+    Subtract {
+        a: Box<Shape>,
+        b: Box<Shape>,
+    },
     /// `Sdf2d::gloop`: smooth union with blend distance `k`.
-    Gloop { a: Box<Shape>, b: Box<Shape>, k: f32 },
+    Gloop {
+        a: Box<Shape>,
+        b: Box<Shape>,
+        k: f32,
+    },
     /// `Sdf2d::blend`: linear blend of the two fields.
-    Blend { a: Box<Shape>, b: Box<Shape>, k: f32 },
+    Blend {
+        a: Box<Shape>,
+        b: Box<Shape>,
+        k: f32,
+    },
 }
 
 /// Procedural sample sources a recipe may name. Nothing else can be sampled:
@@ -113,8 +147,22 @@ pub const SAMPLE_SOURCES: &[&str] = &["checker", "grain"];
 
 /// Keys that would carry code into the pipeline. Recipes are data only.
 const CODE_KEYS: &[&str] = &[
-    "shader", "code", "source_code", "import", "include", "module", "script", "url", "msl",
-    "wgsl", "glsl", "metal", "function", "kernel", "library", "pipeline",
+    "shader",
+    "code",
+    "source_code",
+    "import",
+    "include",
+    "module",
+    "script",
+    "url",
+    "msl",
+    "wgsl",
+    "glsl",
+    "metal",
+    "function",
+    "kernel",
+    "library",
+    "pipeline",
 ];
 
 /// Interpreter operation codes, shared with `shaders/sdf.metal`.
@@ -344,14 +392,24 @@ impl Layer {
                     .iter()
                     .position(|known| known == source)
                     .unwrap_or_default() as f32;
-                ops.push(program(op::PATTERN, *color, [source, *cell, 0., 0.], [0.; 4]));
+                ops.push(program(
+                    op::PATTERN,
+                    *color,
+                    [source, *cell, 0., 0.],
+                    [0.; 4],
+                ));
             }
             Self::Shadow {
                 rect,
                 corner,
                 sigma,
                 color,
-            } => ops.push(program(op::SHADOW, *rect, [*corner, *sigma, 0., 0.], *color)),
+            } => ops.push(program(
+                op::SHADOW,
+                *rect,
+                [*corner, *sigma, 0., 0.],
+                *color,
+            )),
             Self::Clear { color } => ops.push(program(op::CLEAR, *color, [0.; 4], [0.; 4])),
         }
     }
@@ -378,9 +436,7 @@ impl Shape {
 
     /// Height of this tree; a primitive is 1.
     pub fn depth(&self) -> usize {
-        1 + self
-            .children()
-            .map_or(0, |(a, b)| a.depth().max(b.depth()))
+        1 + self.children().map_or(0, |(a, b)| a.depth().max(b.depth()))
     }
 
     fn validate(&self) -> Result<(), Rejection> {
@@ -616,7 +672,10 @@ impl Sdf2d {
     fn box_all(&self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> f32 {
         let size = [0.5 * w, 0.5 * h];
         let p_r = [self.pos[0] - x, self.pos[1] - y];
-        let p = [(p_r[0] - size[0]).abs() - size[0], (p_r[1] - size[1]).abs() - size[1]];
+        let p = [
+            (p_r[0] - size[0]).abs() - size[0],
+            (p_r[1] - size[1]).abs() - size[1],
+        ];
         let corner = |radius: f32| {
             let k = (2.0 * radius).min(size[0].min(size[1]));
             let q = [p[0] + k, p[1] + k];
@@ -696,7 +755,11 @@ fn pattern(source: u32, cell: f32, pos: [f32; 2], px: f32) -> f32 {
         0 => {
             let ix = (pos[0] / cell).floor();
             let iy = (pos[1] / cell).floor();
-            if (ix + iy).rem_euclid(2.0) < 0.5 { 1.0 } else { 0.0 }
+            if (ix + iy).rem_euclid(2.0) < 0.5 {
+                1.0
+            } else {
+                0.0
+            }
         }
         // grain: a hash per `cell` device pixels, 24-bit exact in f32
         _ => {
@@ -813,9 +876,8 @@ pub fn quantize(value: f32) -> u8 {
 /// premultiplied surface pipeline does (`One, OneMinusSourceAlpha`).
 pub fn composite_over(source: [u8; 4], background: [u8; 3]) -> [u8; 3] {
     let alpha = source[3] as f32 / 255.0;
-    [0, 1, 2].map(|i| {
-        quantize(source[i] as f32 / 255.0 + background[i] as f32 / 255.0 * (1.0 - alpha))
-    })
+    [0, 1, 2]
+        .map(|i| quantize(source[i] as f32 / 255.0 + background[i] as f32 / 255.0 * (1.0 - alpha)))
 }
 
 #[cfg(test)]
@@ -851,13 +913,17 @@ mod tests {
             compile_json(with_shader),
             Err(Rejection::CodeImport { field }) if field == "shader"
         ));
-        let nested_import = r#"{"version":1,"layers":[{"paint":"clear","color":[0,0,0,1],"import":"x.metal"}]}"#;
+        let nested_import =
+            r#"{"version":1,"layers":[{"paint":"clear","color":[0,0,0,1],"import":"x.metal"}]}"#;
         assert!(matches!(
             compile_json(nested_import),
             Err(Rejection::CodeImport { .. })
         ));
         let unknown = r#"{"version":1,"layers":[{"paint":"clear","color":[0,0,0,1],"extra":1}]}"#;
-        assert!(matches!(compile_json(unknown), Err(Rejection::Malformed { .. })));
+        assert!(matches!(
+            compile_json(unknown),
+            Err(Rejection::Malformed { .. })
+        ));
         let sample = r#"{"version":1,"layers":[{"paint":"pattern","shape":{"kind":"circle","x":1,"y":1,"r":1},"color":[1,1,1,1],"source":"window:2/surface","cell":4}]}"#;
         assert!(matches!(
             compile_json(sample),
@@ -867,11 +933,19 @@ mod tests {
 
     #[test]
     fn rejects_deep_and_large_graphs_before_lowering() {
-        let mut shape = Shape::Circle { x: 0., y: 0., r: 1. };
+        let mut shape = Shape::Circle {
+            x: 0.,
+            y: 0.,
+            r: 1.,
+        };
         for _ in 0..BUDGET.max_recipe_depth {
             shape = Shape::Union {
                 a: Box::new(shape),
-                b: Box::new(Shape::Circle { x: 0., y: 0., r: 1. }),
+                b: Box::new(Shape::Circle {
+                    x: 0.,
+                    y: 0.,
+                    r: 1.,
+                }),
             };
         }
         let deep = Recipe {
@@ -890,8 +964,14 @@ mod tests {
                 .collect(),
         };
         assert!(matches!(compile(wide), Err(Rejection::RecipeLayers { .. })));
-        let huge = format!("{{\"version\":1,\"layers\":[],\"pad\":\"{}\"}}", "x".repeat(BUDGET.max_recipe_bytes));
-        assert!(matches!(compile_json(&huge), Err(Rejection::RecipeBytes { .. })));
+        let huge = format!(
+            "{{\"version\":1,\"layers\":[],\"pad\":\"{}\"}}",
+            "x".repeat(BUDGET.max_recipe_bytes)
+        );
+        assert!(matches!(
+            compile_json(&huge),
+            Err(Rejection::RecipeBytes { .. })
+        ));
     }
 
     #[test]
