@@ -85,10 +85,17 @@ impl Fixture {
     }
 }
 
-/// Where a story's specimen sits in the window, in logical pixels.
+/// Where a story's specimen sits in a window opened at the fixture's size,
+/// in logical pixels.
 pub fn specimen_bounds(fixture: &Fixture) -> Bounds<Pixels> {
-    let width = (fixture.width - 3.0 * GUTTER - CONTROLS_WIDTH).max(1.0);
-    let height = (fixture.height - 2.0 * GUTTER).max(1.0);
+    specimen_bounds_in(fixture.window_size())
+}
+
+/// Where the specimen sits in a window of `window_size`: it fills what the
+/// gutters and the control column leave, so it follows every resize.
+pub fn specimen_bounds_in(window_size: Size<Pixels>) -> Bounds<Pixels> {
+    let width = (f32::from(window_size.width) - 3.0 * GUTTER - CONTROLS_WIDTH).max(1.0);
+    let height = (f32::from(window_size.height) - 2.0 * GUTTER).max(1.0);
     Bounds::new(point(px(GUTTER), px(GUTTER)), size(px(width), px(height)))
 }
 
@@ -195,7 +202,7 @@ pub mod gpu {
         point, px, size,
     };
 
-    use super::{Appearance, Fixture, OracleClass, Registry, Story, specimen_bounds};
+    use super::{Appearance, Fixture, OracleClass, Registry, Story, specimen_bounds_in};
     use crate::gpu::glass::{GlassEnvironment, GlassMaterial, GlassPanel};
     use crate::gpu::material::SdfMaterial;
     use crate::gpu::particles::{ParticleClock, ParticleConfig, ParticleField};
@@ -262,15 +269,16 @@ pub mod gpu {
         Theme::change(mode, Some(window), cx);
     }
 
-    /// The shared layout: specimen at [`specimen_bounds`], controls beside it.
+    /// The shared layout: specimen at [`specimen_bounds_in`] the window's
+    /// current size, controls beside it.
     fn layout(
-        fixture: &Fixture,
+        window: &Window,
         specimen: impl IntoElement,
         controls: impl IntoElement,
         cx: &App,
     ) -> Div {
         let theme = cx.theme();
-        let bounds = specimen_bounds(fixture);
+        let bounds = specimen_bounds_in(window.viewport_size());
         div()
             .size_full()
             .relative()
@@ -326,7 +334,6 @@ pub mod gpu {
     pub struct ParticlesStory {
         field: ParticleField,
         clock: ParticleClock,
-        fixture: Fixture,
         counters: Option<String>,
     }
 
@@ -340,11 +347,9 @@ pub mod gpu {
             })
             .expect("the default particle count is within the budget");
             let clock = fixture.time.map_or(ParticleClock::Live, ParticleClock::Fixed);
-            let fixture = *fixture;
             cx.new(|_| Self {
                 field,
                 clock,
-                fixture,
                 counters: None,
             })
             .into()
@@ -356,7 +361,7 @@ pub mod gpu {
     }
 
     impl Render for ParticlesStory {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let suspended = self.field.is_suspended();
             let config = self.field.config();
             let controls = div()
@@ -399,7 +404,7 @@ pub mod gpu {
                     cx,
                 ));
             layout(
-                &self.fixture,
+                window,
                 gpu::particle_specimen(self.field.clone(), self.clock),
                 controls,
                 cx,
@@ -410,7 +415,6 @@ pub mod gpu {
     /// GPU-003: a static shader skin with a control laid over it.
     pub struct SkinStory {
         skin: ShaderSkin,
-        fixture: Fixture,
         presses: u32,
         counters: Option<String>,
     }
@@ -419,10 +423,8 @@ pub mod gpu {
         pub fn view(fixture: &Fixture, window: &mut Window, cx: &mut App) -> AnyView {
             apply_appearance(fixture, window, cx);
             gpu::install();
-            let fixture = *fixture;
             cx.new(|_| Self {
                 skin: ShaderSkin::new(),
-                fixture,
                 presses: 0,
                 counters: None,
             })
@@ -439,7 +441,7 @@ pub mod gpu {
     }
 
     impl Render for SkinStory {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let specimen = div()
                 .size_full()
                 .relative()
@@ -474,14 +476,13 @@ pub mod gpu {
                         .unwrap_or_else(|| "Counters not sampled".into()),
                     cx,
                 ));
-            layout(&self.fixture, specimen, controls, cx)
+            layout(window, specimen, controls, cx)
         }
     }
 
     /// GPU-004: the Makepad-derived SDF material, live-editable.
     pub struct SdfStory {
         material: SdfMaterial,
-        fixture: Fixture,
         set: usize,
         status: String,
         counters: Option<String>,
@@ -494,10 +495,8 @@ pub mod gpu {
             let set = fixture.seed as usize % SDF_PARAMETER_SETS.len();
             let (name, recipe) = SDF_PARAMETER_SETS[set];
             let compiled = sdf::compile_json(recipe).expect("parameter sets compile");
-            let fixture = *fixture;
             cx.new(|_| Self {
                 material: SdfMaterial::new(compiled),
-                fixture,
                 set,
                 status: format!("Parameter set {name}"),
                 counters: None,
@@ -524,7 +523,7 @@ pub mod gpu {
     }
 
     impl Render for SdfStory {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let controls = div()
                 .flex()
                 .flex_col()
@@ -554,7 +553,7 @@ pub mod gpu {
                     column.child(caption(counters, cx))
                 });
             layout(
-                &self.fixture,
+                window,
                 gpu::sdf_specimen(self.material.clone()),
                 controls,
                 cx,
@@ -756,7 +755,7 @@ pub mod gpu {
                     "Glass samples only what was painted before it; the overlay is painted after.",
                     cx,
                 ));
-            layout(&self.fixture, specimen, controls, cx)
+            layout(window, specimen, controls, cx)
         }
     }
 
@@ -773,7 +772,6 @@ pub mod gpu {
     /// GPU-006: glass resolved under reduce transparency, with a working
     /// focusable control and its status in words.
     pub struct FallbackStory {
-        fixture: Fixture,
         backdrop: Backdrop,
         material: GlassMaterial,
         force_reduce_transparency: bool,
@@ -811,9 +809,7 @@ pub mod gpu {
             cx: &mut App,
         ) -> AnyView {
             apply_appearance(fixture, window, cx);
-            let fixture = *fixture;
             cx.new(|cx| Self {
-                fixture,
                 backdrop,
                 material: GlassMaterial::REFRACTIVE_GLASS,
                 force_reduce_transparency,
@@ -943,7 +939,7 @@ pub mod gpu {
                 ),
                 cx,
             ));
-            layout(&self.fixture, specimen, controls, cx)
+            layout(window, specimen, controls, cx)
         }
     }
 }

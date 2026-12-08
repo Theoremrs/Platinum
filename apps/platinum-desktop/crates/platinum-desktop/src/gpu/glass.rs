@@ -18,7 +18,9 @@
 
 use std::sync::Mutex;
 
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, BackdropMaterial, Bounds, Corners, ElementId, Hsla, InteractiveElement as _,
@@ -394,7 +396,7 @@ impl GlassPaint {
         let worst_contrast = WORST_CASE_BACKDROPS
             .iter()
             .map(|backdrop| {
-                contrast::contrast_ratio(text_rgb, contrast::over(tint_rgb, tint_alpha, *backdrop))
+                contrast::stored_contrast_ratio(text_rgb, contrast::over(tint_rgb, tint_alpha, *backdrop))
             })
             .fold(f32::INFINITY, f32::min);
         Self {
@@ -521,7 +523,13 @@ impl RenderOnce for GlassPanel {
                     .border_color(border)
                     .text_color(paint.text)
                     .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(self.title))
-                    .child(div().text_sm().child(status))
+                    // Status in words, announced by assistive technology when
+                    // it changes; the material never carries it alone.
+                    .child(
+                        LiveRegion::new("glass-status", status.clone())
+                            .text_sm()
+                            .test_text(status),
+                    )
                     .when(!self.children.is_empty(), |panel| {
                         panel.child(div().flex().flex_col().gap_2().children(self.children))
                     }),

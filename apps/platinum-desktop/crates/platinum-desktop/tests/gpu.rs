@@ -34,7 +34,7 @@ mod macos {
     use gpui_kit::{
         AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, HeadlessAppContext, Hsla,
         IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window, WindowBounds,
-        WindowOptions, div, px, size,
+        WindowOptions, div, point, px, size,
     };
     use image::{Rgba, RgbaImage};
     use platinum_desktop::gpu::glass::{
@@ -45,9 +45,9 @@ mod macos {
     use platinum_desktop::gpu::material::SdfMaterial;
     use platinum_desktop::gpu::particles::{ParticleClock, ParticleConfig, ParticleField};
     use platinum_desktop::gpu::specimens::{SDF_PARAMETER_SETS, SPECIMEN_SIZE};
-    use platinum_desktop::gpu::{self, accessibility, contrast, sdf};
+    use platinum_desktop::gpu::{self, PassStats, accessibility, contrast, sdf};
     use platinum_desktop::stories::gpu::{
-        Backdrop, FallbackStory, GlassGrid, ParticlesStory, SdfStory, SkinStory, Slot,
+        Backdrop, FallbackStory, GRID_SPACING, GlassGrid, ParticlesStory, SdfStory, SkinStory, Slot,
     };
     use platinum_desktop::stories::{self, Fixture, StoryRecord, specimen_bounds};
     use serde_json::{Value, json};
@@ -521,6 +521,39 @@ mod macos {
             .count()
     }
 
+    /// Differing pixels of two whole frames inside `within` and outside
+    /// `except`, both in logical pixels.
+    fn differing_pixels_except(
+        a: &RgbaImage,
+        b: &RgbaImage,
+        within: Bounds<Pixels>,
+        except: Bounds<Pixels>,
+        scale: f32,
+    ) -> usize {
+        let device = |bounds: Bounds<Pixels>| {
+            (
+                (f32::from(bounds.origin.x) * scale).floor() as u32,
+                (f32::from(bounds.origin.y) * scale).floor() as u32,
+                (f32::from(bounds.origin.x + bounds.size.width) * scale).ceil() as u32,
+                (f32::from(bounds.origin.y + bounds.size.height) * scale).ceil() as u32,
+            )
+        };
+        let (x0, y0, x1, y1) = device(within);
+        let (ex0, ey0, ex1, ey1) = device(except);
+        let mut count = 0;
+        for y in y0..y1.min(a.height()) {
+            for x in x0..x1.min(a.width()) {
+                if (ex0..ex1).contains(&x) && (ey0..ey1).contains(&y) {
+                    continue;
+                }
+                if a.get_pixel(x, y).0[..3] != b.get_pixel(x, y).0[..3] {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     // ------------------------------------------------------ CPU references
 
     fn reference_path(name: &str) -> PathBuf {
@@ -957,6 +990,7 @@ mod macos {
         let presses = driver.cx.update(|cx| skin_story.read(cx).presses());
         let primary = driver.theme_color(|theme| theme.primary);
         let frame_again = driver.shot(handle);
+        let frame_idle = driver.shot(handle);
         let skin = driver.cx.update(|cx| skin_story.read(cx).skin().clone());
         let skin_stats = skin.stats();
         driver.close(handle);
@@ -971,13 +1005,21 @@ mod macos {
         );
         // A static skin encodes once and is reused afterwards.
         ensure!(skin_stats.encodes == 1, "static skin encoded {} times", skin_stats.encodes);
-        // The press changed only the caption beside the specimen; the skin
-        // itself is identical frame to frame.
-        let static_diff = differing_pixels(
-            &crop(&frame, specimen_bounds(&skin_fixture), 2.0),
-            &crop(&frame_again, specimen_bounds(&skin_fixture), 2.0),
+        // The press changes the control itself (hover, focus ring) and the
+        // caption beside the specimen; every skin pixel outside the control
+        // and its 4 pt focus ring is identical across the press, and the
+        // whole specimen is identical between two idle frames.
+        let control = Bounds::new(
+            button.origin - point(px(4.0), px(4.0)),
+            button.size + size(px(8.0), px(8.0)),
         );
-        ensure!(static_diff == 0, "the static skin changed between frames ({static_diff} pixels)");
+        let skin_diff = differing_pixels_except(&frame, &frame_again, specimen_bounds(&skin_fixture), control, 2.0);
+        ensure!(skin_diff == 0, "the static skin changed outside the control across the press ({skin_diff} pixels)");
+        let idle_diff = differing_pixels(
+            &crop(&frame_again, specimen_bounds(&skin_fixture), 2.0),
+            &crop(&frame_idle, specimen_bounds(&skin_fixture), 2.0),
+        );
+        ensure!(idle_diff == 0, "the static skin changed between idle frames ({idle_diff} pixels)");
         Ok(json!({
             "pixels_checked_around_specimen": ring,
             "darkest_specimen_luminance": darkest,
@@ -985,6 +1027,7 @@ mod macos {
             "particle_pixels": painted,
             "skin_stats": skin_stats,
             "button_center_rgb": center.0,
+            "control_pixels_changed_by_press": differing_pixels(&crop(&frame, control, 2.0), &crop(&frame_again, control, 2.0)),
         }))
     }
 
@@ -1155,8 +1198,20 @@ mod macos {
 
     /// Positions (in device pixels) of the dark grid-line centers along row
     /// `y` between `x0` and `x1`.
+    /// Centers of the dark grid lines crossing row `y` between `x0` and `x1`.
     fn line_centers(frame: &RgbaImage, y: u32, x0: u32, x1: u32) -> Vec<f32> {
         let lum: Vec<f32> = (x0..x1).map(|x| luminance8(frame.get_pixel(x, y))).collect();
+        centers_of(&lum, x0)
+    }
+
+    /// Centers of the dark grid lines crossing column `x` between `y0` and `y1`.
+    fn line_centers_column(frame: &RgbaImage, x: u32, y0: u32, y1: u32) -> Vec<f32> {
+        let lum: Vec<f32> = (y0..y1).map(|y| luminance8(frame.get_pixel(x, y))).collect();
+        centers_of(&lum, y0)
+    }
+
+    fn centers_of(lum: &[f32], origin: u32) -> Vec<f32> {
+        let x0 = origin;
         let (lo, hi) = lum.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         let threshold = (lo + hi) / 2.0;
         let mut centers = Vec::new();
@@ -1212,36 +1267,77 @@ mod macos {
         }
         ensure!(outside_diff == 0, "{outside_diff} pixels outside the material differ from the control");
 
-        // 2. Along a row below the panel text: lines inside the bezel move,
-        //    lines in the center stay.
-        let row = py0 + (140.0 * scale) as u32;
-        let bezel = (22.0 * scale) as u32;
-        // Start inside the panel's 1-point border.
-        let glass_lines = line_centers(&glass_frame, row, px0 + 4, px1 - 4);
-        let control_lines = line_centers(&control_frame, row, px0 + 4, px1 - 4);
-        let displacement = |x: f32| {
-            glass_lines
-                .iter()
-                .map(|g| g - x)
-                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-                .unwrap_or(f32::NAN)
-        };
-        let mut rim = Vec::new();
-        let mut center = Vec::new();
-        for &x in &control_lines {
-            let from_edge = (x - px0 as f32).min(px1 as f32 - x);
-            let d = displacement(x);
-            if from_edge < bezel as f32 {
-                rim.push((x, d));
-            } else if from_edge > bezel as f32 + 8.0 {
-                center.push((x, d));
+        // 2. Grid intersections in both axes: vertical lines along a row below
+        //    the panel text, horizontal lines down a column below it. Lines
+        //    inside the bezel move, lines in the center stay. A glass line
+        //    farther than half a grid period from its control line is
+        //    unmatched (it left the scan or merged with the border), never a
+        //    displacement.
+        let bezel = 22.0 * scale;
+        let half_period = GRID_SPACING * scale / 2.0;
+        // Entries are (depth from the nearest edge, control position, displacement).
+        type Pairs = Vec<(f32, f32, Option<f32>)>;
+        let pair = |control: &[f32], glass: &[f32], lo: u32, hi: u32, rim: &mut Pairs, center: &mut Pairs| {
+            for &c in control {
+                let d = glass
+                    .iter()
+                    .map(|g| g - c)
+                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                    .filter(|d| d.abs() < half_period);
+                let from_edge = (c - lo as f32).min(hi as f32 - c);
+                if from_edge < bezel {
+                    rim.push((from_edge, c, d));
+                } else if from_edge > bezel + 8.0 {
+                    center.push((from_edge, c, d));
+                }
             }
+        };
+        // The grid moves 30 pt/s in both axes: eight phases 0.1 s apart put
+        // lines at every depth of the bezel across one grid period.
+        let (mut rim, mut center, mut rim_y, mut center_y) = (Pairs::new(), Pairs::new(), Pairs::new(), Pairs::new());
+        let row = py0 + (140.0 * scale) as u32;
+        let column = px0 + (120.0 * scale) as u32;
+        let below_text = py0 + (100.0 * scale) as u32;
+        for phase in 0..8 {
+            let phased = grid_fixture(1.0 + phase as f64 * 0.1);
+            let (glass, control) = if phase == 0 {
+                (glass_frame.clone(), control_frame.clone())
+            } else {
+                (
+                    open_grid(driver, &phased, [Slot::Material(sharp), Slot::Empty, Slot::Empty], false),
+                    open_grid(driver, &phased, [Slot::TintOnly(sharp), Slot::Empty, Slot::Empty], false),
+                )
+            };
+            // Start inside the panel's 1-point border.
+            pair(
+                &line_centers(&control, row, px0 + 4, px1 - 4),
+                &line_centers(&glass, row, px0 + 4, px1 - 4),
+                px0,
+                px1,
+                &mut rim,
+                &mut center,
+            );
+            pair(
+                &line_centers_column(&control, column, below_text, py1 - 4),
+                &line_centers_column(&glass, column, below_text, py1 - 4),
+                py0,
+                py1,
+                &mut rim_y,
+                &mut center_y,
+            );
         }
-        let rim_max = rim.iter().map(|(_, d)| d.abs()).fold(0.0f32, f32::max);
-        let center_max = center.iter().map(|(_, d)| d.abs()).fold(0.0f32, f32::max);
-        ensure!(!center.is_empty() && !rim.is_empty(), "lines found: rim {rim:?} center {center:?}");
-        ensure!(rim_max >= 1.0, "no refraction at the rim: {rim:?}");
-        ensure!(center_max <= 0.75, "center lines displaced: {center:?}");
+        let matched_max = |pairs: &[(f32, f32, Option<f32>)]| {
+            pairs.iter().filter_map(|(_, _, d)| d.map(f32::abs)).fold(0.0f32, f32::max)
+        };
+        for (axis, rim, center) in [("x", &rim, &center), ("y", &rim_y, &center_y)] {
+            ensure!(!center.is_empty() && !rim.is_empty(), "{axis}: lines found: rim {rim:?} center {center:?}");
+            ensure!(matched_max(rim) >= 1.0, "{axis}: no matched refraction at the rim: {rim:?}");
+            ensure!(
+                center.iter().all(|(_, _, d)| d.is_some_and(|d| d.abs() <= 0.75)),
+                "{axis}: center lines displaced or lost: {center:?}"
+            );
+        }
+        let (rim_max, center_max) = (matched_max(&rim).max(matched_max(&rim_y)), matched_max(&center).max(matched_max(&center_y)));
 
         // 3. The material samples the current prefix: the grid moving moves
         //    what shows through.
@@ -1315,8 +1411,10 @@ mod macos {
         );
         Ok(json!({
             "outside_material_differing_pixels": outside_diff,
-            "rim_displacement_device_px": rim,
-            "center_displacement_device_px": center,
+            "rim_displacement_device_px": {"x": rim, "y": rim_y},
+            "center_displacement_device_px": {"x": center, "y": center_y},
+            "displacement_entries": "(depth from nearest panel edge, control line position, glass minus control), device px, over 8 grid phases",
+            "unmatched_means": "no glass line within half a grid period of the control line",
             "rim_max": rim_max,
             "center_max": center_max,
             "interior_pixels_changed_by_grid_motion": moved,
@@ -1490,7 +1588,10 @@ mod macos {
                     driver.close(handle);
                     let (ratio, text, background) = measured_contrast(&frame, panel(&fixture), fixture.scale);
                     contrasts.push(json!({"panel": label, "status": status, "appearance": format!("{appearance:?}"), "backdrop": format!("{backdrop:?}"), "ratio": ratio, "text": text, "background": background}));
-                    ensure!(ratio >= contrast::TEXT_CONTRAST, "{label} {appearance:?}/{backdrop:?}: {ratio} ({status:?})");
+                    ensure!(
+                        ratio >= contrast::TEXT_CONTRAST,
+                        "{label} {appearance:?}/{backdrop:?}: {ratio} ({status:?}), text {text:?} on {background:?}"
+                    );
                 }
             }
             glass::simulate_renderer(None);
@@ -1533,7 +1634,15 @@ mod macos {
             record.insert(name.into(), json!({"rejection": rejection.to_string(), "micros": elapsed.as_micros() as u64}));
         }
         let after = material.stats();
-        ensure!(after == before, "rejections touched GPU state: {before:?} -> {after:?}");
+        // Each refusal is counted; no work counter may move.
+        ensure!(
+            after.rejections == before.rejections + cases.len() as u64,
+            "rejections not counted: {before:?} -> {after:?}"
+        );
+        ensure!(
+            PassStats { rejections: before.rejections, ..after } == before,
+            "rejections touched GPU state: {before:?} -> {after:?}"
+        );
 
         // Particles: an excessive count is refused before any allocation.
         let refused = ParticleField::new(ParticleConfig { count: BUDGET.max_particles + 1, ..Default::default() });
