@@ -31,6 +31,8 @@ theorem-design-language = { path = "vendor/theorem-design-language" }
 anyhow = "1"
 base64 = "0.22"
 axum = "0.8"
+# The digest Theorem stamps on a spilled tool result (`spill_digest`).
+blake3 = "1.8"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures = "0.3"

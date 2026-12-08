@@ -17,6 +17,7 @@ local-server = ["dep:axum"]
 anyhow.workspace = true
 base64.workspace = true
 axum = { workspace = true, optional = true }
+blake3.workspace = true
 futures.workspace = true
 notify.workspace = true
 platinum-core.workspace = true

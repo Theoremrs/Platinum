@@ -17,6 +17,18 @@ use crate::chat_client::{TheoremChatClient, TheoremChatError};
 /// The registered dispatch name.
 pub const PATTERN_LANGUAGE_TOOL: &str = "pattern_language";
 
+/// The registered dispatch name that reads back a result the door stored instead of
+/// returning (a `fetch_handle`).
+pub const TOOL_RESULT_FETCH_TOOL: &str = "tool_result_fetch";
+
+/// Bytes asked for per `tool_result_fetch` page. The server may return fewer; the client
+/// follows `next_offset` until it is absent.
+const SPILL_PAGE_BYTES: usize = 1024 * 1024;
+
+/// The largest stored answer the client reads back. Pattern Language returns up to 4 MiB
+/// inline, so this is room for the largest `infer` with every alternative, not a target.
+pub const MAX_SPILLED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Why a Pattern Language call produced no result.
 #[derive(Debug, thiserror::Error)]
 pub enum PatternLanguageError {
@@ -31,8 +43,9 @@ pub enum PatternLanguageError {
         message: String,
         remedy: Option<String>,
     },
-    /// The result was too large to return inline. `uri` is the artifact URI or the
-    /// `tool_result_fetch` handle that holds it.
+    /// The result was too large to return inline and was not read back: `uri` is an
+    /// artifact URI (which this client has no route to read) or a `tool_result_fetch`
+    /// handle whose answer is larger than [`MAX_SPILLED_BYTES`].
     #[error("the {operation} result ({bytes} bytes) was stored as {uri} instead of returned")]
     Spilled {
         operation: String,
@@ -301,7 +314,100 @@ impl PatternLanguageClient {
             .client
             .call_native_tool(PATTERN_LANGUAGE_TOOL, request)
             .await?;
+        // Over the tool's inline budget the door stores the answer and returns a handle;
+        // read it back so a large answer is still the service's answer.
+        if envelope.ok
+            && let Some(notice) = envelope.result.as_ref().and_then(spill_notice)
+        {
+            let body = self.read_spilled(&requested, notice).await?;
+            return decode_body(&requested, body);
+        }
         decode_outcome(&requested, envelope)
+    }
+
+    /// Read a stored answer back through `tool_result_fetch`, page by page, and check it is
+    /// the answer the notice described: the same length and, when the server stamped one,
+    /// the same BLAKE3 digest.
+    async fn read_spilled(
+        &self,
+        operation: &str,
+        notice: SpillNotice,
+    ) -> Result<Value, PatternLanguageError> {
+        if notice.bytes > MAX_SPILLED_BYTES {
+            return Err(PatternLanguageError::Spilled {
+                operation: operation.to_string(),
+                uri: notice.handle,
+                bytes: notice.bytes,
+            });
+        }
+        let corrupt = |why: String| {
+            PatternLanguageError::Decode(format!(
+                "the stored {operation} result {} {why}",
+                notice.handle
+            ))
+        };
+        let mut text = String::with_capacity(notice.bytes);
+        loop {
+            let offset = text.len();
+            let envelope = self
+                .client
+                .call_native_tool(
+                    TOOL_RESULT_FETCH_TOOL,
+                    &json!({
+                        "fetch_handle": notice.handle,
+                        "offset": offset,
+                        "max_bytes": SPILL_PAGE_BYTES,
+                    }),
+                )
+                .await?;
+            let page = decode_page(envelope)?;
+            if page.fetch_handle != notice.handle || page.offset != offset {
+                return Err(corrupt(format!(
+                    "came back as {} at offset {} when offset {offset} was asked for",
+                    page.fetch_handle, page.offset
+                )));
+            }
+            if page.total_bytes != notice.bytes {
+                return Err(corrupt(format!(
+                    "holds {} bytes, but the notice said {}",
+                    page.total_bytes, notice.bytes
+                )));
+            }
+            text.push_str(&page.text);
+            match page.next_offset {
+                None => break,
+                // A page smaller than the character at `offset` comes back empty; asking
+                // again would ask for the same page forever.
+                Some(next) if page.text.is_empty() => {
+                    return Err(corrupt(format!(
+                        "returned no bytes at offset {offset} (next offset {next})"
+                    )));
+                }
+                Some(next) if next == text.len() && next < notice.bytes => {}
+                Some(next) => {
+                    return Err(corrupt(format!(
+                        "named offset {next} after {} bytes were read",
+                        text.len()
+                    )));
+                }
+            }
+        }
+        if text.len() != notice.bytes {
+            return Err(corrupt(format!(
+                "read back {} of {} bytes",
+                text.len(),
+                notice.bytes
+            )));
+        }
+        if let Some(digest) = &notice.digest {
+            let actual = blake3::hash(text.as_bytes()).to_hex();
+            if actual.as_str() != digest {
+                return Err(corrupt(format!(
+                    "has digest {actual}, but the notice said {digest}"
+                )));
+            }
+        }
+        serde_json::from_str(&text).map_err(|e| corrupt(format!("is not JSON: {e}")))
     }
 
     /// Import an authorized capture as evidence (`import_evidence`). Only the selection's
@@ -508,7 +614,70 @@ pub fn import_request(capture: &Capture<'_>) -> Value {
     request
 }
 
+/// Where the door put an answer too large to return inline.
+#[derive(Debug, Clone, PartialEq)]
+struct SpillNotice {
+    handle: String,
+    /// The stored answer's length (`original_bytes`).
+    bytes: usize,
+    /// The stored answer's BLAKE3 digest, hex (`spill_digest`), when the server stamped one.
+    digest: Option<String>,
+}
+
+/// The truncation notice the api's result budget returns in place of an answer, if
+/// `body` is one.
+fn spill_notice(body: &Value) -> Option<SpillNotice> {
+    if body.get("truncated").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let handle = body.get("fetch_handle").and_then(Value::as_str)?;
+    let bytes = body
+        .get("original_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(SpillNotice {
+        handle: handle.to_string(),
+        bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+        digest: body
+            .get("spill_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// One page of a stored answer, as `tool_result_fetch` returns it.
+#[derive(Debug, Deserialize)]
+struct FetchedPage {
+    fetch_handle: String,
+    offset: usize,
+    #[serde(default)]
+    next_offset: Option<usize>,
+    total_bytes: usize,
+    text: String,
+}
+
+fn decode_page(
+    envelope: crate::chat_client::WireNativeInvocation,
+) -> Result<FetchedPage, PatternLanguageError> {
+    if !envelope.ok {
+        let (code, message) = envelope
+            .refusal
+            .map(|r| (r.code, r.message))
+            .unwrap_or_else(|| ("refused".into(), "no reason given".into()));
+        return Err(PatternLanguageError::Refused {
+            operation: TOOL_RESULT_FETCH_TOOL.to_string(),
+            code,
+            message,
+            remedy: None,
+        });
+    }
+    serde_json::from_value(envelope.result.unwrap_or(Value::Null))
+        .map_err(|e| PatternLanguageError::Decode(format!("{TOOL_RESULT_FETCH_TOOL} page: {e}")))
+}
+
 /// Decode the invocation envelope into the service's `{operation, result, receipt}`.
+/// An answer stored behind a `fetch_handle` is [`PatternLanguageError::Spilled`] here;
+/// [`PatternLanguageClient::call`] reads it back instead.
 pub fn decode_outcome<T: DeserializeOwned>(
     requested: &str,
     envelope: crate::chat_client::WireNativeInvocation,
@@ -544,19 +713,21 @@ pub fn decode_outcome<T: DeserializeOwned>(
         .ok_or_else(|| PatternLanguageError::Decode("no result".into()))?;
     // Over the tool's inline budget, the door returns a truncation notice with a
     // `tool_result_fetch` handle in place of the service's answer.
-    if body.get("truncated").and_then(Value::as_bool) == Some(true)
-        && let Some(handle) = body.get("fetch_handle").and_then(Value::as_str)
-    {
-        let bytes = body
-            .get("original_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+    if let Some(notice) = spill_notice(&body) {
         return Err(PatternLanguageError::Spilled {
             operation: requested.to_string(),
-            uri: handle.to_string(),
-            bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+            uri: notice.handle,
+            bytes: notice.bytes,
         });
     }
+    decode_body(requested, body)
+}
+
+/// Decode the service's own `{operation, result, receipt}` body.
+fn decode_body<T: DeserializeOwned>(
+    requested: &str,
+    body: Value,
+) -> Result<Outcome<T>, PatternLanguageError> {
     let operation = body.get("operation").and_then(Value::as_str);
     if operation != Some(requested) {
         return Err(PatternLanguageError::Decode(format!(

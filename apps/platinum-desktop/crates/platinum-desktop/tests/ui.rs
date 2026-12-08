@@ -9643,6 +9643,114 @@ mod design_lab_acceptance {
         server.shutdown();
     }
 
+    /// Closeout step 6, through the mounted Lab and the native tool route: a shared design
+    /// too large for the tool's inline budget comes back as a fetch handle, and the Lab reads
+    /// it back with `tool_result_fetch` in pages instead of failing. A stored answer whose
+    /// bytes do not match the digest Theorem stamped on it is refused, not used.
+    #[gpui_kit::test]
+    fn step_6_the_lab_reads_back_a_shared_design_too_large_to_return_inline(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::local_server::{PatternLanguageSpill, SpillDigest};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        // Multi-byte characters, so a page boundary can fall inside one.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Grüne Stille \u{2014} geteilt".into();
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        server.spill_pattern_language(PatternLanguageSpill {
+            budget: 256,
+            page_bytes: 97,
+            digest: SpillDigest::Correct,
+        });
+        let read = |cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("design-lab-shared-read", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+        };
+
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        read(cx);
+        cx.update(|cx| match lab.read(cx).shared_design() {
+            Some(Job::Done(Ok(read))) => {
+                assert_eq!(read.desired.program_id, program);
+                assert_eq!(read.desired.recipe, shared, "the whole recipe came back");
+                assert_eq!(read.desired.receipt_id, "service-receipt-1");
+            }
+            other => panic!("expected the shared design read back, got {other:?}"),
+        });
+        // Both answers (the scope and the revision's program) were stored and read in
+        // pages, each from offset 0 onward, in order.
+        let fetches = server.tool_result_fetches();
+        let handles: std::collections::BTreeSet<_> = fetches.iter().map(|(h, _)| h).collect();
+        assert_eq!(handles.len(), 2, "{fetches:?}");
+        for handle in handles {
+            let offsets: Vec<usize> = fetches
+                .iter()
+                .filter(|(h, _)| h == handle)
+                .map(|(_, offset)| *offset)
+                .collect();
+            assert!(
+                offsets.len() > 1,
+                "{handle} was read in one page: {offsets:?}"
+            );
+            assert_eq!(offsets[0], 0);
+            assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+        }
+
+        // A stored answer that is not the one Theorem described is refused.
+        server.spill_pattern_language(PatternLanguageSpill {
+            budget: 256,
+            page_bytes: 97,
+            digest: SpillDigest::Wrong,
+        });
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).shared_design() {
+                Some(Job::Done(Err(err))) => {
+                    assert!(err.contains("has digest"), "{err}");
+                    assert!(painted_contains(window, err), "the refusal is shown");
+                }
+                other => panic!("expected the corrupt answer refused, got {other:?}"),
+            }
+        })
+        .unwrap();
+        server.shutdown();
+    }
+
     /// Choosing a mode shows that mode's own controls without scrolling: a tab keeps its
     /// promise. In a 1440 x 900 window, with the library and inspector open, Make, Graph
     /// and Understand draw their panel beside the specimen stage, starting near the top.
