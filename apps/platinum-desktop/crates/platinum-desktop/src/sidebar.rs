@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, transparent_black,
 };
 use platinum_core::stream::{RunPhase, ThreadLifecycleState, ThreadRecord, fold_search_text};
 
@@ -58,6 +58,7 @@ impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let surface = navigation_surface(ctrl, theme.is_dark());
         let active_thread = ctrl.active_thread.clone();
         let active_surface = ctrl.active_surface;
         let query = ctrl.sidebar_search.trim().to_string();
@@ -135,9 +136,19 @@ impl Render for SidebarView {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(theme.sidebar)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .map(|el| match &surface {
+                // An accepted or previewed design draws the navigation role's outline,
+                // material and elevation; the edge comes from its outline, so the border
+                // keeps its width but not its color.
+                Some(s) => el
+                    .relative()
+                    .rounded(px(s.radius))
+                    .border_color(transparent_black())
+                    .shadow(s.shadows.clone())
+                    .child(s.layer()),
+                None => el.bg(theme.sidebar).border_color(theme.sidebar_border),
+            })
             .text_color(theme.sidebar_foreground)
             .child(
                 // Compact top filter + icon-only New Thread / Archive controls (no duplicate brand bar)
@@ -438,6 +449,7 @@ impl Render for SidebarView {
                             }),
                     ),
             )
+            .test_support()
     }
 }
 
@@ -576,5 +588,20 @@ fn render_thread_row(
                         .bg(dot_color),
                 )
             }),
+    )
+}
+
+/// The navigation role's surface in the effective design, or `None` when the built-in theme
+/// is showing.
+#[must_use]
+pub fn navigation_surface(
+    ctrl: &DesktopController,
+    dark: bool,
+) -> Option<crate::design_paint::RoleSurface> {
+    let design = ctrl.appearance.effective_design()?;
+    crate::design_paint::RoleSurface::resolve(
+        &design.resolved,
+        platinum_core::design::dl::Role::Navigation,
+        dark,
     )
 }

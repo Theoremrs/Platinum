@@ -12,13 +12,14 @@
 
 use dl::geometry::{Point as DlPoint, Shape, Size as DlSize};
 use dl::material::{Material, ResolvedElevation, Shadow};
-use dl::palette::{ColorRole, ResolvedScheme};
+use dl::palette::{ColorRole, ResolvedScheme, Scheme};
+use dl::{ResolvedDesign, Role};
 use gpui_kit::component::theme::try_parse_color;
 use gpui_kit::{
-    Background, Bounds, BoxShadow, Hsla, PathBuilder, Pixels, Window, hsla, linear_color_stop,
-    linear_gradient, point, px,
+    Background, Bounds, BoxShadow, Hsla, IntoElement, PathBuilder, Pixels, Styled as _, Window,
+    canvas, hsla, linear_color_stop, linear_gradient, point, px,
 };
-use platinum_core::design::dl;
+use platinum_core::design::{corner_radius, dl};
 
 /// Shadow opacity is defined against a light ground. Dark grounds need more black to show
 /// the same separation; this is Platinum's projection rule, not part of the recipe.
@@ -169,4 +170,72 @@ pub fn shape_contains(
             )
         })
         .unwrap_or(false)
+}
+
+/// One role's resolved surface: its outline, fill, edge and shadows. The Design Lab's
+/// specimens and the workbench's own surfaces (composer, navigation) paint a role through
+/// this one projection, so an accepted revision looks the same in both.
+#[derive(Clone)]
+pub struct RoleSurface {
+    pub shape: Shape,
+    /// The outline's corner radius in logical pixels, for the element's own rounding and
+    /// shadow. Zero for shapes without one.
+    pub radius: f32,
+    pub fill: Background,
+    pub edge: Hsla,
+    pub text: Hsla,
+    pub shadows: Vec<BoxShadow>,
+    scheme: ResolvedScheme,
+}
+
+impl RoleSurface {
+    /// `role` as `design` resolves it in the light or dark scheme, or `None` when the design
+    /// does not style that role.
+    #[must_use]
+    pub fn resolve(design: &ResolvedDesign, role: Role, dark: bool) -> Option<Self> {
+        let resolved = design.roles.get(&role)?;
+        let scheme =
+            design
+                .palette_for(role)
+                .scheme(if dark { Scheme::Dark } else { Scheme::Light });
+        Some(Self {
+            shape: resolved.shape.clone(),
+            radius: corner_radius(&resolved.shape).unwrap_or(0.0) as f32,
+            fill: material_fill(&resolved.effective_material, scheme),
+            edge: role_color(scheme, ColorRole::Separator),
+            text: role_color(scheme, ColorRole::TextPrimary),
+            shadows: shadows(&resolved.elevation, dark),
+            scheme: scheme.clone(),
+        })
+    }
+
+    /// The same surface with its edge in `role`'s color: a control such as the composer
+    /// draws its edge in `ControlBorder`, a region in `Separator` (the default).
+    #[must_use]
+    pub fn edge_role(mut self, role: ColorRole) -> Self {
+        self.edge = role_color(&self.scheme, role);
+        self
+    }
+
+    /// A layer that fills and strokes the exact outline at the element's bounds. Make it the
+    /// first child of a `relative()` element so the element's content paints above it. A
+    /// shape with no outline at that size falls back to a rounded box.
+    pub fn layer(&self) -> impl IntoElement {
+        let shape = self.shape.clone();
+        let (fill, edge, radius) = (self.fill, self.edge, self.radius);
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if !paint_shape(&shape, bounds, fill, window) {
+                    let short_side = f32::from(bounds.size.width.min(bounds.size.height));
+                    window.paint_quad(
+                        gpui_kit::fill(bounds, fill).corner_radii(px(radius.min(short_side / 2.0))),
+                    );
+                }
+                stroke_shape(&shape, bounds, px(1.0), edge, window);
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
 }

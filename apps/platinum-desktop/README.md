@@ -78,7 +78,8 @@ The Design Lab (`crates/platinum-desktop/src/design_lab.rs`) is mounted in the w
   - `evidence/LEDGER.md`: sources, licenses and reference hashes.
   - `docs/plans/design-lab/VERIFICATION-LEDGER.md`: one row per acceptance test, with its status and limits.
 - **Limits.**
-  - The workbench composer takes the design's palette only. Its material, geometry and elevation are drawn on the Lab's specimens.
+  - An accepted or workbench-previewed design draws two mounted surfaces: the composer and the navigation sidebar take their role's shape, material, outline and elevation (`design_paint::RoleSurface`). The other roles (workspace ground, toolbar, row, status, input, content, popover, artifact, presence and the terminal and browser hosts) take the design's palette through the kit theme but not their own material, geometry or elevation; the Lab draws those on its specimens.
+  - The Lab's own chrome follows the revision's palette through the kit theme; it has no composer-like surface of its own.
   - The kit's `Button::selected` state is not exposed to accessibility, so the Lab's segmented choices announce their label but not their selection.
 
 ## Explicit Scope, Operational Contracts & Deferred Boundaries

@@ -1792,39 +1792,15 @@ impl DesignLabView {
                     this.pointer_pick(role, cx);
                 }),
             );
-        let Some(resolved) = design.roles.get(&role) else {
+        let Some(surface) = design_paint::RoleSurface::resolve(design, role, self.conditions.dark)
+        else {
             return base;
         };
-        let palette = design.palette_for(role).scheme(self.scheme());
-        let shape = resolved.shape.clone();
-        let fill = design_paint::material_fill(&resolved.effective_material, palette);
-        let stroke = design_paint::role_color(palette, ColorRole::Separator);
         let short_side = width.unwrap_or(f32::MAX).min(height);
-        let radius = corner_radius(&shape)
-            .map(|r| (r as f32).min(short_side / 2.0))
-            .unwrap_or(0.0);
-        base.rounded(px(radius))
-            .shadow(design_paint::shadows(
-                &resolved.elevation,
-                self.conditions.dark,
-            ))
-            .text_color(design_paint::role_color(palette, ColorRole::TextPrimary))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let fallback = fill;
-                        if !design_paint::paint_shape(&shape, bounds, fill, window) {
-                            window.paint_quad(
-                                gpui_kit::fill(bounds, fallback).corner_radii(px(radius)),
-                            );
-                        }
-                        design_paint::stroke_shape(&shape, bounds, px(1.0), stroke, window);
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
+        base.rounded(px(surface.radius.min(short_side / 2.0)))
+            .shadow(surface.shadows.clone())
+            .text_color(surface.text)
+            .child(surface.layer())
     }
 
     fn render_stage(

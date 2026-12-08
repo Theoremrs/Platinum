@@ -5984,6 +5984,9 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
 mod design_lab_acceptance {
     use super::*;
 
+    use platinum_desktop::composer::composer_surface;
+    use platinum_desktop::sidebar::navigation_surface;
+
     use gpui_kit::{
         App, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
         PlatformInput, Point, ScrollDelta, Window, point,
@@ -6390,12 +6393,32 @@ mod design_lab_acceptance {
             );
             assert!(!controller.read(cx).workbench_preview_active());
             assert_eq!(Theme::global(cx).primary, committed_primary);
+            let dark = Theme::global(cx).is_dark();
+            assert!(composer_surface(controller.read(cx), dark).is_none());
+            assert!(navigation_surface(controller.read(cx), dark).is_none());
 
             // An explicit workbench preview changes appearance only.
             window.click("design-lab-scope-workbench", cx);
             window.render_frame(cx);
             assert!(controller.read(cx).workbench_preview_active());
             assert_ne!(Theme::global(cx).primary, committed_primary);
+            // The real composer and navigation take the candidate's surfaces, not only its
+            // colors: the composer's corner is the candidate's composer corner.
+            let candidate = controller
+                .read(cx)
+                .appearance
+                .design_candidate()
+                .expect("a staged candidate")
+                .design
+                .resolved
+                .clone();
+            let composer = composer_surface(controller.read(cx), dark).expect("composer surface");
+            let candidate_corner = platinum_core::design::corner_radius(
+                &candidate.roles[&platinum_core::design::dl::Role::Composer].shape,
+            )
+            .unwrap_or(0.0);
+            assert_eq!(composer.radius, candidate_corner as f32);
+            assert!(navigation_surface(controller.read(cx), dark).is_some());
             assert!(
                 controller
                     .read(cx)
@@ -6420,6 +6443,8 @@ mod design_lab_acceptance {
             assert!(controller.read(cx).appearance.design_candidate().is_none());
             assert_eq!(Theme::global(cx).primary, committed_primary);
             assert_eq!(value_of(window, "design-lab-icon-send"), send_before);
+            assert!(composer_surface(controller.read(cx), dark).is_none());
+            assert!(navigation_surface(controller.read(cx), dark).is_none());
         })
         .unwrap();
 

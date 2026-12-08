@@ -78,6 +78,7 @@ mod macos {
         run.case("GPU-AT-02c", "resize and backing-scale changes", at02_resize_and_scale);
         run.case("GPU-AT-02-lab", "the native Lab's GPU mode draws with host passes beside working controls", at02_lab_gpu_mode);
         run.case("GPU-HOST", "the host reports backdrop and reduce transparency to the appearance owner", design_host_reports_renderer);
+        run.case("DL-AT-13-workbench", "a workbench preview draws the candidate's composer and navigation; Cancel restores the exact pixels", dl_at13_workbench_preview);
         run.case("GPU-AT-03", "two windows, close and reopen", at03_two_windows);
         run.case("GPU-AT-03-ladybird", "external Ladybird frame lease regression", at03_ladybird);
         run.case("GPU-AT-05", "glass refracts only the earlier prefix, inside the material", at05_glass_grid);
@@ -1089,6 +1090,223 @@ mod macos {
             "before_mode_opened": format!("{unopened:?}"),
             "after_mode_left": format!("{left:?}"),
             "collages": [particles, skin_record],
+        }))
+    }
+
+    /// DL-AT-13 and the self-customization phase on the Metal renderer: a
+    /// workbench preview draws the candidate's own composer and navigation
+    /// surfaces (shape, material, elevation) in the real workbench, and
+    /// Cancel returns the committed pixels exactly.
+    fn dl_at13_workbench_preview(driver: &mut Driver) -> Outcome {
+        // Previewing writes the controller's appearance into the kit's global theme, which the
+        // cases after this one share; it is put back before this case returns.
+        let kit_theme = driver
+            .cx
+            .update(|cx| gpui_kit::component::Theme::global(cx).clone());
+        let outcome = workbench_preview_frames(driver);
+        driver.cx.update(|cx| cx.set_global(kit_theme));
+        outcome
+    }
+
+    fn workbench_preview_frames(driver: &mut Driver) -> Outcome {
+        use dl::graph::ParamValue;
+        use dl::recipe::{Edit, Slot};
+        use platinum_core::design::{PreviewScope, dl};
+        use platinum_core::design_editor::{DesignEditor, set_number};
+        use platinum_core::ids::EnvironmentId;
+        use platinum_desktop::{DesktopController, DesktopLaunchConfig, WorkbenchView};
+        use platinum_theorem::auth::MemoryCredentialStore;
+        use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
+
+        let profile = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+        let launch = DesktopLaunchConfig {
+            profile_dir: profile.path().to_path_buf(),
+            legacy_profile_dir: None,
+            workspace_roots: Vec::new(),
+        };
+        let controller = driver.cx.update(|cx| {
+            cx.new(|_| {
+                DesktopController::load_with_credentials(
+                    launch,
+                    Arc::new(MemoryCredentialStore::new()),
+                )
+                .expect("load platinum controller")
+            })
+        });
+        let fixture = Fixture::new(1280.0, 800.0);
+        let ctrl = controller.clone();
+        let (handle, _view) = driver.open(&fixture, move |_, window, cx| {
+            cx.new(|cx| WorkbenchView::new(ctrl, window, cx)).into()
+        });
+        // A real thread on a real loopback Theorem, so the composer is the one a person uses.
+        let rt = driver.cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = rt
+            .block_on(LocalTheoremServer::start(
+                "tenant-gpu-test",
+                "principal-gpu-test",
+                "gpu-token",
+                None,
+                LocalProviderMode::FixedReply("ok".to_string()),
+            ))
+            .map_err(|e| e.to_string())?;
+        driver
+            .cx
+            .update(|cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.connect_environment(
+                        EnvironmentId::new("local"),
+                        "Local Theorem",
+                        server.base_url(),
+                        Some("gpu-token".to_string()),
+                        cx,
+                    )?;
+                    ctrl.create_thread(Some("Design preview".to_string()), cx)
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        driver.cx.run_until_parked();
+        driver.frame(handle);
+        // Nothing focused draws a caret, so frames differ only by appearance.
+        driver.with_window(handle, |window, cx| window.blur(cx));
+        let scale = fixture.scale;
+        let composer = driver.with_window(handle, |window, _| {
+            window.find("platinum-composer").bounds()
+        });
+        let nav_column =
+            driver.with_window(handle, |window, _| window.find("platinum-sidebar").bounds());
+        let committed = driver.shot(handle);
+
+        // Candidates from one recipe that differ in a single slot, so their colors are
+        // identical and every pixel that differs belongs to that slot's surface.
+        let base = dl::Recipe::calm();
+        let edited = |edit: &Edit| -> Result<dl::Recipe, String> {
+            let mut editor = DesignEditor::new("Calm", base.clone(), None);
+            editor.apply(edit).cloned().map_err(|e| format!("{e:?}"))
+        };
+        let (shape_node, _) = base
+            .binding(dl::Role::Composer, Slot::Shape)
+            .ok_or("Calm binds the composer's shape")?;
+        let rounder = edited(
+            &set_number(&base, &shape_node, "radius", 28.0).ok_or("the radius is a number")?,
+        )?;
+        let (material_node, _) = base
+            .binding(dl::Role::Navigation, Slot::Material)
+            .ok_or("Calm binds the navigation's material")?;
+        let tinted = edited(&Edit::SetParam {
+            node: material_node,
+            param: "role".to_string(),
+            value: ParamValue::text("selection"),
+        })?;
+
+        let preview = |driver: &mut Driver, recipe: dl::Recipe| -> Result<RgbaImage, String> {
+            driver
+                .with_window(handle, |window, cx| {
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.stage_design("Calm", recipe, PreviewScope::Workbench, Some(window), cx)
+                    })
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(driver.shot(handle))
+        };
+        let base_frame = preview(driver, base.clone())?;
+        let composer_after = driver.with_window(handle, |window, _| {
+            window.find("platinum-composer").bounds()
+        });
+        let rounder_frame = preview(driver, rounder)?;
+        let tinted_frame = preview(driver, tinted)?;
+        driver.with_window(handle, |window, cx| {
+            controller.update(cx, |ctrl, cx| ctrl.cancel_design_preview(Some(window), cx))
+        });
+        let restored = driver.shot(handle);
+        driver.close(handle);
+        server.shutdown();
+
+        // The composer with room for its shadow; the sidebar as laid out.
+        let halo = px(24.0);
+        let composer_area = Bounds::new(
+            point(composer.origin.x - halo, composer.origin.y - halo),
+            size(
+                composer.size.width + halo * 2.0,
+                composer.size.height + halo * 2.0,
+            ),
+        );
+        let region = |a: &RgbaImage, b: &RgbaImage, area: Bounds<Pixels>| {
+            diff(&crop(a, area, scale), &crop(b, area, scale), 0)
+        };
+        let corner_inside = region(&base_frame, &rounder_frame, composer_area);
+        let corner_all = diff(&base_frame, &rounder_frame, 0);
+        let material_inside = region(&base_frame, &tinted_frame, nav_column);
+        let material_all = diff(&base_frame, &tinted_frame, 0);
+        let restored_diff = diff(&committed, &restored, 0);
+
+        ensure!(
+            composer == composer_after,
+            "the preview moved the composer: {composer:?} -> {composer_after:?}"
+        );
+        ensure!(
+            corner_inside.over_tolerance > 200,
+            "the composer did not take the candidate's corner ({} pixels)",
+            corner_inside.over_tolerance
+        );
+        ensure!(
+            corner_all.over_tolerance == corner_inside.over_tolerance,
+            "the corner edit changed {} pixels outside the composer",
+            corner_all.over_tolerance - corner_inside.over_tolerance
+        );
+        ensure!(
+            material_inside.over_tolerance > 1000,
+            "the navigation did not take the candidate's material ({} pixels)",
+            material_inside.over_tolerance
+        );
+        ensure!(
+            material_all.over_tolerance == material_inside.over_tolerance,
+            "the navigation material changed {} pixels outside the sidebar",
+            material_all.over_tolerance - material_inside.over_tolerance
+        );
+        ensure!(
+            restored_diff.max == 0,
+            "Cancel left {} pixels different from the committed frame (max {})",
+            restored_diff.over_tolerance,
+            restored_diff.max
+        );
+
+        let corner = save_collage(
+            "workbench/composer-corner",
+            &collage(
+                &crop(&base_frame, composer_area, scale),
+                &crop(&rounder_frame, composer_area, scale),
+                &corner_inside.heatmap,
+            ),
+        );
+        let material = save_collage(
+            "workbench/navigation-material",
+            &collage(
+                &crop(&base_frame, nav_column, scale),
+                &crop(&tinted_frame, nav_column, scale),
+                &material_inside.heatmap,
+            ),
+        );
+        let preview = save_collage(
+            "workbench/committed-and-preview",
+            &collage(
+                &committed,
+                &base_frame,
+                &diff(&committed, &base_frame, 0).heatmap,
+            ),
+        );
+        let cancel = save_collage(
+            "workbench/cancel-restores",
+            &collage(&committed, &restored, &restored_diff.heatmap),
+        );
+        Ok(json!({
+            "composer_bounds_pt": format!("{composer:?}"),
+            "composer_pixels_changed_by_corner_14_to_28": corner_inside.over_tolerance,
+            "pixels_changed_outside_composer": corner_all.over_tolerance - corner_inside.over_tolerance,
+            "sidebar_pixels_changed_by_material_canvas_to_selection": material_inside.over_tolerance,
+            "pixels_changed_outside_sidebar": material_all.over_tolerance - material_inside.over_tolerance,
+            "pixels_different_after_cancel": restored_diff.over_tolerance,
+            "max_channel_difference_after_cancel": restored_diff.max,
+            "collages": [corner, material, preview, cancel],
         }))
     }
 
