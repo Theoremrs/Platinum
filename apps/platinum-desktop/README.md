@@ -71,16 +71,25 @@ The Design Lab (`crates/platinum-desktop/src/design_lab.rs`) is mounted in the w
   - It then reports `gpu::design_host()` to the appearance owner every 2 s. That is `backdrop` while glass can sample the scene, plus the system's Reduce transparency setting.
   - `DesktopController::set_design_environment` re-resolves only when either changes.
   - The Lab re-resolves its specimens whenever the store's resolve options change.
+- **Role materials.** `design_paint::RoleSurface` is the one projection from a resolved role to paint, used by the Lab's composer specimen, the workbench composer and the navigation sidebar.
+  - Glass samples the scene through the renderer's backdrop pass with the design's own blur, refraction and edge light, clipped, refracted and edge-lit on the role's exact outline (`backdrop_outline`; the vendored patch is DL-004 in `vendor/PATCHES.md`). A boolean shape has no single outline and draws the frosted fallback with the reason "the shape has no single outline".
+  - The tint alpha is the design's tint opacity, raised only as far as keeps text at 4.5:1 over a black or white backdrop.
+  - Reduce transparency (the Lab's condition or the system's), a renderer that cannot sample, the user's override and a surface over the renderer's size limit each draw a named fallback that samples nothing.
+  - Paper draws its base color only; its grain is not drawn natively, and the status says so.
+  - The Material section shows what this window draws for the selected role, in words (`design-lab-material-status`), including any fallback and its reason.
+  - The Lab can paint plain, striped or gradient ground behind the composer specimen, still or moving ("Behind the composer"); it holds still while the Lab's reduce motion condition is on.
+  - A shadow under a translucent material shows through it, as the ground it is cast on.
 - **Theorem UI.** "Export for Theorem UI" writes the projection described in `docs/plans/design-lab/projections.md`.
 - **Tests.**
   - `cargo test --locked -p platinum-desktop --test ui design_lab_acceptance`: mounted workbench on GPUI's test platform. It proves routes, element state, controls and painted text, not pixels.
-  - `cargo test --locked -p platinum-desktop --test gpu`: real Metal renderer in offscreen windows. It checks pixels, GPU counters and readbacks. `PLATINUM_GPU_EVIDENCE=1` writes `evidence/gpu/acceptance.json` and `evidence/collages/`.
+  - `cargo test --locked -p platinum-desktop --test gpu`: real Metal renderer in offscreen windows. It checks pixels, GPU counters and readbacks. `PLATINUM_GPU_EVIDENCE=1` writes `evidence/gpu/acceptance.json` and `evidence/collages/`. `PLATINUM_GPU_CASES=DL-GLASS,GPU-AT-05` runs only the cases whose id starts with a listed prefix, and a filtered run never writes the report.
   - `cargo test --locked -p platinum-core --test design_store`: the owner's migration, staging, failure and bundle contracts.
 - **Evidence.**
   - `evidence/LEDGER.md`: sources, licenses and reference hashes.
   - `docs/plans/design-lab/VERIFICATION-LEDGER.md`: one row per acceptance test, with its status and limits.
 - **Limits.**
-  - An accepted or workbench-previewed design draws two mounted surfaces through `design_paint::RoleSurface`. The composer takes its role's shape, material, outline and elevation. The navigation sidebar takes its role's material, edge color and elevation; it meets the window frame on three sides, so its shape cannot show. The other roles (workspace ground, toolbar, row, status, input, content, popover, artifact, presence and the terminal and browser hosts) take the design's palette through the kit theme but not their own material, geometry or elevation; the Lab draws those on its specimens.
+  - An accepted or workbench-previewed design draws two mounted surfaces through `design_paint::RoleSurface`. The composer takes its role's shape, material (glass included), outline and elevation. The navigation sidebar takes its role's material, edge color and elevation; it meets the window frame on three sides, so its shape cannot show and glass there is sampled on a rectangle.
+  - The workbench composer sits below the transcript rather than over it, so in the workbench its glass samples the plain thread ground. Blur and refraction over moving content are verified in the Lab (`DL-GLASS-lab`); the workbench case (`DL-GLASS-workbench`) verifies capture, edge light, containment and Cancel. The other roles (workspace ground, toolbar, row, status, input, content, popover, artifact, presence and the terminal and browser hosts) take the design's palette through the kit theme but not their own material, geometry or elevation; the Lab draws those on its specimens.
   - The Lab's own chrome follows the revision's palette through the kit theme; it has no composer-like surface of its own.
   - The kit's `Button::selected` state is not exposed to accessibility, so the Lab's segmented choices announce their label but not their selection.
   - The Pattern Language call has been tested against the route's response shapes, not against a running Theorem server. Activation through that route is refused until the host has an approval verifier.

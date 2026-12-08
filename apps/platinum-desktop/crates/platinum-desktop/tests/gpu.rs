@@ -79,6 +79,8 @@ mod macos {
         run.case("GPU-AT-02-lab", "the native Lab's GPU mode draws with host passes beside working controls", at02_lab_gpu_mode);
         run.case("GPU-HOST", "the host reports backdrop and reduce transparency to the appearance owner", design_host_reports_renderer);
         run.case("DL-AT-13-workbench", "a workbench preview draws the candidate's composer and navigation; Cancel restores the exact pixels", dl_at13_workbench_preview);
+        run.case("DL-GLASS-workbench", "a workbench preview paints the candidate's glass composer; edge light isolated; Cancel restores", dl_workbench_role_glass);
+        run.case("DL-GLASS-lab", "the Lab's composer paints the design's glass: blur and refraction isolated, a moving backdrop, fallbacks, two windows, two scales", dl_lab_role_glass);
         run.case("GPU-AT-03", "two windows, close and reopen", at03_two_windows);
         run.case("GPU-AT-03-ladybird", "external Ladybird frame lease regression", at03_ladybird);
         run.case("GPU-AT-05", "glass refracts only the earlier prefix, inside the material", at05_glass_grid);
@@ -128,6 +130,15 @@ mod macos {
             title: &'static str,
             body: fn(&mut Driver) -> Outcome,
         ) {
+            // `PLATINUM_GPU_CASES=DL-GLASS,GPU-AT-05` runs only cases whose id starts with
+            // one of the prefixes; the summary counts only what ran.
+            if let Ok(filter) = std::env::var("PLATINUM_GPU_CASES")
+                && !filter
+                    .split(',')
+                    .any(|prefix| id.starts_with(prefix.trim()))
+            {
+                return;
+            }
             let driver = self.driver.get_or_insert_with(Driver::new);
             reset_controls();
             let started = Instant::now();
@@ -173,7 +184,8 @@ mod macos {
 
         fn finish(self) {
             let failed = self.results.iter().filter(|r| r.status == "fail").count();
-            if write_evidence() {
+            // A filtered run is partial: it never replaces the suite's report.
+            if write_evidence() && std::env::var_os("PLATINUM_GPU_CASES").is_none() {
                 let results: Vec<Value> = self
                     .results
                     .iter()
@@ -1329,6 +1341,887 @@ mod macos {
             "pixels_different_after_cancel": restored_diff.over_tolerance,
             "max_channel_difference_after_cancel": restored_diff.max,
             "collages": [corner, material, preview, cancel],
+        }))
+    }
+
+    // ------------------------------------------------------ role glass (DL-004, GPU-005)
+
+    /// `bounds` grown by `by` logical pixels on every side.
+    fn dilate(bounds: Bounds<Pixels>, by: f32) -> Bounds<Pixels> {
+        Bounds::new(
+            point(bounds.origin.x - px(by), bounds.origin.y - px(by)),
+            size(
+                bounds.size.width + px(by * 2.0),
+                bounds.size.height + px(by * 2.0),
+            ),
+        )
+    }
+
+    /// Mean absolute luminance step between horizontal neighbors in `area`: high over
+    /// sharp stripes, near zero over a flat or blurred fill.
+    fn row_energy(frame: &RgbaImage, area: Bounds<Pixels>, scale: f32) -> f32 {
+        let image = crop(frame, area, scale);
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for y in 0..image.height() {
+            for x in 1..image.width() {
+                sum += (luminance8(image.get_pixel(x, y)) - luminance8(image.get_pixel(x - 1, y)))
+                    .abs();
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f32
+    }
+
+    /// Pixels of `b` inside `within` and outside `except` that are brighter and darker
+    /// than in `a`, by luminance.
+    fn brighter_darker(
+        a: &RgbaImage,
+        b: &RgbaImage,
+        within: Bounds<Pixels>,
+        except: Bounds<Pixels>,
+        scale: f32,
+    ) -> (usize, usize) {
+        let device = |v: Pixels, round: fn(f32) -> f32| round(f32::from(v) * scale) as u32;
+        let (x0, y0) = (
+            device(within.origin.x, f32::floor),
+            device(within.origin.y, f32::floor),
+        );
+        let (x1, y1) = (
+            device(within.origin.x + within.size.width, f32::ceil),
+            device(within.origin.y + within.size.height, f32::ceil),
+        );
+        let (ex0, ey0) = (
+            device(except.origin.x, f32::floor),
+            device(except.origin.y, f32::floor),
+        );
+        let (ex1, ey1) = (
+            device(except.origin.x + except.size.width, f32::ceil),
+            device(except.origin.y + except.size.height, f32::ceil),
+        );
+        let (mut brighter, mut darker) = (0, 0);
+        for y in y0..y1.min(a.height()) {
+            for x in x0..x1.min(a.width()) {
+                if (ex0..ex1).contains(&x) && (ey0..ey1).contains(&y) {
+                    continue;
+                }
+                let (la, lb) = (luminance8(a.get_pixel(x, y)), luminance8(b.get_pixel(x, y)));
+                if lb > la {
+                    brighter += 1;
+                } else if lb < la {
+                    darker += 1;
+                }
+            }
+        }
+        (brighter, darker)
+    }
+
+    /// Pixels of `a` and `b` that differ inside `bounds`, split into those more than a
+    /// logical pixel outside `shape`'s exact outline and the rest.
+    fn split_by_outline(
+        a: &RgbaImage,
+        b: &RgbaImage,
+        bounds: Bounds<Pixels>,
+        shape: &platinum_core::design::dl::geometry::Shape,
+        scale: f32,
+    ) -> (usize, usize) {
+        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+        let (x0, y0) = ((ox * scale).floor() as u32, (oy * scale).floor() as u32);
+        let (x1, y1) = (
+            ((ox + w) * scale).ceil() as u32,
+            ((oy + h) * scale).ceil() as u32,
+        );
+        let (mut outside, mut inside) = (0, 0);
+        for y in y0..y1.min(a.height()) {
+            for x in x0..x1.min(a.width()) {
+                if a.get_pixel(x, y).0[..3] == b.get_pixel(x, y).0[..3] {
+                    continue;
+                }
+                let local = ((x as f32 + 0.5) / scale - ox, (y as f32 + 0.5) / scale - oy);
+                if platinum_desktop::design_paint::shape_contains(shape, w, h, local, 1.0) {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+        (outside, inside)
+    }
+
+    fn painted_text_containing(window: &mut Window, needle: &str) -> Option<String> {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|snapshot| snapshot.text().to_string())
+            .find(|text| text.contains(needle))
+    }
+
+    /// Bundles for Calm with the composer's material replaced: glass with the given blur
+    /// and refraction (no edge light, the default tint), or Calm's own pigment.
+    struct GlassVariants {
+        base: platinum_core::design::dl::Recipe,
+        node: String,
+    }
+
+    impl GlassVariants {
+        fn new() -> Result<Self, String> {
+            use platinum_core::design::dl;
+            let base = dl::Recipe::calm();
+            let (node, _) = base
+                .binding(dl::Role::Composer, dl::recipe::Slot::Material)
+                .ok_or("Calm binds the composer's material")?;
+            Ok(Self { base, node })
+        }
+
+        fn pigment(&self) -> Result<Vec<u8>, String> {
+            use platinum_core::design::dl;
+            dl::bundle::export_bundle(&self.base, &[], &dl::Limits::default())
+                .map_err(|e| e.to_string())
+        }
+
+        /// Calm with a superellipse composer (an outline no rounded box approximates), in
+        /// its own pigment or in clear glass.
+        fn superellipse(&self, glass: bool) -> Result<Vec<u8>, String> {
+            use dl::graph::{Node, ParamValue};
+            use platinum_core::design::dl;
+            let (shape_node, _) = self
+                .base
+                .binding(dl::Role::Composer, dl::recipe::Slot::Shape)
+                .ok_or("Calm binds the composer's shape")?;
+            let limits = dl::Limits::default();
+            let mut recipe = self
+                .base
+                .apply(
+                    &dl::recipe::Edit::AddNode {
+                        node: shape_node,
+                        value: Node::new("shape.superellipse")
+                            .with("exponent", ParamValue::number(4.0)),
+                    },
+                    &limits,
+                )
+                .map_err(|e| e.to_string())?;
+            if glass {
+                let value = Node::new("material.glass")
+                    .with("tint", ParamValue::text("elevated"))
+                    .with("tint_opacity", ParamValue::number(0.35))
+                    .with("blur", ParamValue::px(0.0))
+                    .with("refraction", ParamValue::px(0.0))
+                    .with("edge_light", ParamValue::number(0.0));
+                recipe = recipe
+                    .apply(
+                        &dl::recipe::Edit::AddNode {
+                            node: self.node.clone(),
+                            value,
+                        },
+                        &limits,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            dl::bundle::export_bundle(&recipe, &[], &limits).map_err(|e| e.to_string())
+        }
+
+        /// The recipe a bundle carries, for staging a workbench preview.
+        fn recipe(bytes: &[u8]) -> Result<platinum_core::design::dl::Recipe, String> {
+            use platinum_core::design::dl;
+            dl::bundle::import_bundle(bytes, &dl::Limits::default(), &Default::default())
+                .map(|report| report.recipe)
+                .map_err(|e| e.to_string())
+        }
+
+        fn glass(&self, blur: f64, refraction: f64) -> Result<Vec<u8>, String> {
+            self.glass_lit(blur, refraction, 0.0)
+        }
+
+        fn glass_lit(
+            &self,
+            blur: f64,
+            refraction: f64,
+            edge_light: f64,
+        ) -> Result<Vec<u8>, String> {
+            use dl::graph::{Node, ParamValue};
+            use platinum_core::design::dl;
+            let value = Node::new("material.glass")
+                .with("tint", ParamValue::text("elevated"))
+                .with("tint_opacity", ParamValue::number(0.35))
+                .with("blur", ParamValue::px(blur))
+                .with("refraction", ParamValue::px(refraction))
+                .with("edge_light", ParamValue::number(edge_light));
+            let recipe = self
+                .base
+                .apply(
+                    &dl::recipe::Edit::AddNode {
+                        node: self.node.clone(),
+                        value,
+                    },
+                    &dl::Limits::default(),
+                )
+                .map_err(|e| e.to_string())?;
+            dl::bundle::export_bundle(&recipe, &[], &dl::Limits::default())
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// One Lab window on a fresh controller that knows what the renderer provides, as the
+    /// launcher tells it.
+    fn open_lab(
+        driver: &mut Driver,
+        fixture: &Fixture,
+    ) -> Result<
+        (
+            AnyWindowHandle,
+            gpui_kit::Entity<platinum_desktop::design_lab::DesignLabView>,
+            tempfile::TempDir,
+        ),
+        String,
+    > {
+        use platinum_desktop::design_lab::DesignLabView;
+        use platinum_desktop::{DesktopController, DesktopLaunchConfig};
+        use platinum_theorem::auth::MemoryCredentialStore;
+        let profile = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+        let launch = DesktopLaunchConfig {
+            profile_dir: profile.path().to_path_buf(),
+            legacy_profile_dir: None,
+            workspace_roots: Vec::new(),
+        };
+        let controller = driver.cx.update(|cx| {
+            cx.new(|_| {
+                DesktopController::load_with_credentials(
+                    launch,
+                    Arc::new(MemoryCredentialStore::new()),
+                )
+                .expect("load platinum controller")
+            })
+        });
+        let host = gpu::design_host();
+        driver.cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.set_design_environment(host.capabilities, host.reduced_transparency, None, cx)
+            })
+        });
+        let (handle, view) = driver.open(fixture, move |_, window, cx| {
+            cx.new(|cx| DesignLabView::new(controller, window, cx))
+                .into()
+        });
+        let lab = view
+            .downcast::<DesignLabView>()
+            .map_err(|_| "not a DesignLabView")?;
+        Ok((handle, lab, profile))
+    }
+
+    /// DL-004, DL-006 and GPU-005 in the real Lab: the composer specimen paints the
+    /// design's glass through the renderer's backdrop pass, clipped to its exact outline,
+    /// over a moving high-contrast backdrop. Blur and refraction each change only what
+    /// they should; the named fallbacks sample nothing and say so; two windows and two
+    /// backing scales behave the same.
+    fn dl_lab_role_glass(driver: &mut Driver) -> Outcome {
+        // Importing a design applies its type scale to the kit theme, a
+        // global; without the restore every later case draws larger text.
+        let kit_theme = driver
+            .cx
+            .update(|cx| gpui_kit::component::Theme::global(cx).clone());
+        reset_controls();
+        let outcome = lab_role_glass_frames(driver);
+        reset_controls();
+        driver.cx.update(|cx| cx.set_global(kit_theme));
+        outcome
+    }
+
+    fn lab_role_glass_frames(driver: &mut Driver) -> Outcome {
+        use gpui_apple::custom_pass;
+        use platinum_desktop::design_lab::StageBackdrop;
+
+        let variants = GlassVariants::new()?;
+        let fixture = Fixture::new(1280.0, 800.0);
+        let (handle, lab, _profile) = open_lab(driver, &fixture)?;
+        let mut scale = fixture.scale;
+        driver.with_window(handle, |window, cx| window.blur(cx));
+
+        let load = |driver: &mut Driver, bytes: &[u8]| {
+            driver.with_window(handle, |window, cx| {
+                lab.update(cx, |lab, cx| lab.import_bundle(bytes, window, cx));
+            });
+            driver.cx.run_until_parked();
+            driver.with_window(handle, |window, cx| window.blur(cx));
+        };
+        let backdrop = |driver: &mut Driver, kind: StageBackdrop, phase: f32| {
+            driver.cx.update(|cx| {
+                lab.update(cx, |lab, cx| {
+                    lab.set_stage_backdrop(kind, cx);
+                    lab.set_backdrop_phase(phase, cx);
+                })
+            });
+        };
+        // A frame and what the renderer did for it.
+        let shot = |driver: &mut Driver| {
+            let before = custom_pass::stats();
+            let frame = driver.shot(handle);
+            (frame, custom_pass::stats().since(&before))
+        };
+        let status = |driver: &mut Driver| {
+            driver.with_window(handle, |window, _| {
+                painted_text_containing(window, "samples the scene behind it")
+                    .or_else(|| painted_text_containing(window, "requested; drawn as"))
+                    .unwrap_or_default()
+            })
+        };
+        let composer = |driver: &mut Driver| {
+            driver.with_window(handle, |window, _| {
+                window.find("design-lab-specimen-composer").bounds()
+            })
+        };
+
+        backdrop(driver, StageBackdrop::Stripes, 0.0);
+        load(driver, &variants.glass(0.0, 0.0)?);
+        let (clear, clear_stats) = shot(driver);
+        let clear_status = status(driver);
+        let bounds = composer(driver);
+        // A band through the composer's middle, clear of its text, icons and rim.
+        let band = |b: Bounds<Pixels>| {
+            Bounds::new(
+                point(b.origin.x + px(40.0), b.origin.y + b.size.height * 0.42),
+                size(b.size.width - px(80.0), b.size.height * 0.16),
+            )
+        };
+        // Deeper than the widest rim here (twice a 12 px refraction) plus the edge.
+        let deep = |b: Bounds<Pixels>| dilate(b, -28.0);
+        let ring = |b: Bounds<Pixels>| dilate(b, 12.0);
+        let edge = |b: Bounds<Pixels>| dilate(b, 1.0);
+
+        ensure!(
+            clear_status.starts_with("Glass: samples the scene behind it"),
+            "the composer's status does not report glass: {clear_status:?}"
+        );
+
+        // Blur, alone: the stripes under the composer soften; nothing outside its outline moves.
+        load(driver, &variants.glass(16.0, 0.0)?);
+        let (blurred, _) = shot(driver);
+        let e_clear = row_energy(&clear, band(bounds), scale);
+        let e_blurred = row_energy(&blurred, band(bounds), scale);
+        let blur_outside =
+            differing_pixels_except(&clear, &blurred, ring(bounds), edge(bounds), scale);
+        // No self-feedback: the same state paints the same pixels again.
+        let (blurred_again, _) = shot(driver);
+        let repeat = diff(&blurred, &blurred_again, 0);
+
+        // Refraction, alone: only the rim moves; the deep interior is the same sample.
+        load(driver, &variants.glass(0.0, 12.0)?);
+        let (refracted, _) = shot(driver);
+        let refraction_deep =
+            differing_pixels_except(&clear, &refracted, deep(bounds), Bounds::default(), scale);
+        let refraction_rim =
+            differing_pixels_except(&clear, &refracted, bounds, deep(bounds), scale);
+        let refraction_outside =
+            differing_pixels_except(&clear, &refracted, ring(bounds), edge(bounds), scale);
+
+        // The backdrop moves: glass shows it; Calm's pigment does not.
+        load(driver, &variants.glass(0.0, 0.0)?);
+        backdrop(driver, StageBackdrop::Stripes, 6.0);
+        let (clear_moved, _) = shot(driver);
+        let glass_follows =
+            differing_pixels_except(&clear, &clear_moved, band(bounds), Bounds::default(), scale);
+        load(driver, &variants.pigment()?);
+        backdrop(driver, StageBackdrop::Stripes, 0.0);
+        let (pigment, pigment_stats) = shot(driver);
+        backdrop(driver, StageBackdrop::Stripes, 6.0);
+        let (pigment_moved, _) = shot(driver);
+        let pigment_follows = differing_pixels_except(
+            &pigment,
+            &pigment_moved,
+            band(bounds),
+            Bounds::default(),
+            scale,
+        );
+        let pigment_ring =
+            differing_pixels_except(&pigment, &pigment_moved, ring(bounds), edge(bounds), scale);
+        let e_pigment = row_energy(&pigment, band(bounds), scale);
+
+        // The glass takes the composer's exact outline: over a superellipse, which no
+        // rounded box approximates, it changes nothing outside the outline.
+        load(driver, &variants.superellipse(false)?);
+        let (shaped_pigment, _) = shot(driver);
+        load(driver, &variants.superellipse(true)?);
+        let (shaped_glass, _) = shot(driver);
+        let shaped_bounds = composer(driver);
+        let superellipse =
+            platinum_core::design::dl::geometry::Shape::Superellipse { exponent: 4.0 };
+        let (outline_outside, outline_inside) = split_by_outline(
+            &shaped_pigment,
+            &shaped_glass,
+            shaped_bounds,
+            &superellipse,
+            scale,
+        );
+        load(driver, &variants.glass(0.0, 0.0)?);
+
+        // Text stays readable over the glass on the darkest and lightest stripe.
+        let text = driver.cx.update(|cx| {
+            let lab = lab.read(cx);
+            let dark = lab.conditions().dark;
+            lab.resolved().ok().and_then(|design| {
+                platinum_desktop::design_paint::RoleSurface::resolve(
+                    design,
+                    platinum_core::design::dl::Role::Composer,
+                    dark,
+                )
+                .map(|s| rgb8(s.text))
+            })
+        });
+        let text = text.ok_or("the composer resolves a text color")?;
+        let glass_band = crop(&clear, band(bounds), scale);
+        let (mut darkest, mut lightest) = ([255u8; 3], [0u8; 3]);
+        for p in glass_band.pixels() {
+            let rgb = [p[0], p[1], p[2]];
+            if luminance8(p) < contrast::relative_luminance(darkest.map(|c| c as f32 / 255.0)) {
+                darkest = rgb;
+            }
+            if luminance8(p) > contrast::relative_luminance(lightest.map(|c| c as f32 / 255.0)) {
+                lightest = rgb;
+            }
+        }
+        let ratio = |bg: [u8; 3]| {
+            contrast::contrast_ratio(text.map(|v| v as f32 / 255.0), bg.map(|v| v as f32 / 255.0))
+        };
+        let worst_text_contrast = ratio(darkest).min(ratio(lightest));
+
+        // Fallbacks: each samples nothing and says why.
+        load(driver, &variants.glass(16.0, 0.0)?);
+        driver.with_window(handle, |window, cx| {
+            window.click("design-lab-reduced-transparency", cx)
+        });
+        driver.cx.run_until_parked();
+        let (reduced, reduced_stats) = shot(driver);
+        let reduced_status = status(driver);
+        driver.with_window(handle, |window, cx| {
+            window.click("design-lab-reduced-transparency", cx)
+        });
+        driver.cx.run_until_parked();
+        let _ = reduced;
+        glass::simulate_renderer(Some(RendererState::Unsupported));
+        let (_, unsupported_stats) = shot(driver);
+        let unsupported_status = status(driver);
+        glass::simulate_renderer(None);
+        glass::set_user_override(GlassOverride::Opaque);
+        let (_, override_stats) = shot(driver);
+        let override_status = status(driver);
+        glass::set_user_override(GlassOverride::Auto);
+        let (_, restored_stats) = shot(driver);
+
+        // Backing scale 1: the same material, the same behavior.
+        driver.cx.simulate_window_scale_factor_change(handle, 1.0);
+        scale = 1.0;
+        load(driver, &variants.glass(0.0, 0.0)?);
+        backdrop(driver, StageBackdrop::Stripes, 0.0);
+        let (clear_1x, _) = shot(driver);
+        let bounds_1x = composer(driver);
+        load(driver, &variants.glass(16.0, 0.0)?);
+        let (blurred_1x, _) = shot(driver);
+        let e_clear_1x = row_energy(&clear_1x, band(bounds_1x), scale);
+        let e_blurred_1x = row_energy(&blurred_1x, band(bounds_1x), scale);
+        let outside_1x = differing_pixels_except(
+            &clear_1x,
+            &blurred_1x,
+            ring(bounds_1x),
+            edge(bounds_1x),
+            scale,
+        );
+        driver.cx.simulate_window_scale_factor_change(handle, 2.0);
+        scale = 2.0;
+
+        // A second window with a plain ground: each window's glass samples its own scene.
+        let (second, second_lab, _second_profile) = open_lab(driver, &fixture)?;
+        driver.with_window(second, |window, cx| {
+            second_lab.update(cx, |lab, cx| {
+                lab.import_bundle(&variants.glass(0.0, 0.0).unwrap_or_default(), window, cx)
+            });
+            window.blur(cx);
+        });
+        driver.cx.run_until_parked();
+        load(driver, &variants.glass(0.0, 0.0)?);
+        let (first_frame, _) = shot(driver);
+        let second_frame = driver.shot(second);
+        let second_bounds = driver.with_window(second, |window, _| {
+            window.find("design-lab-specimen-composer").bounds()
+        });
+        let e_first = row_energy(&first_frame, band(bounds), scale);
+        let e_second = row_energy(&second_frame, band(second_bounds), scale);
+        driver.close(second);
+        driver.close(handle);
+
+        let collage_blur = save_collage(
+            "lab/glass-blur-0-vs-16",
+            &collage(
+                &crop(&clear, ring(bounds), 2.0),
+                &crop(&blurred, ring(bounds), 2.0),
+                &diff(
+                    &crop(&clear, ring(bounds), 2.0),
+                    &crop(&blurred, ring(bounds), 2.0),
+                    0,
+                )
+                .heatmap,
+            ),
+        );
+        let collage_refraction = save_collage(
+            "lab/glass-refraction-0-vs-12",
+            &collage(
+                &crop(&clear, ring(bounds), 2.0),
+                &crop(&refracted, ring(bounds), 2.0),
+                &diff(
+                    &crop(&clear, ring(bounds), 2.0),
+                    &crop(&refracted, ring(bounds), 2.0),
+                    0,
+                )
+                .heatmap,
+            ),
+        );
+        let collage_moving = save_collage(
+            "lab/glass-follows-moving-backdrop",
+            &collage(
+                &crop(&clear, ring(bounds), 2.0),
+                &crop(&clear_moved, ring(bounds), 2.0),
+                &diff(
+                    &crop(&clear, ring(bounds), 2.0),
+                    &crop(&clear_moved, ring(bounds), 2.0),
+                    0,
+                )
+                .heatmap,
+            ),
+        );
+        ensure!(
+            e_clear > 4.0 * e_pigment.max(0.001),
+            "clear glass does not show the stripes behind it: energy {e_clear} vs pigment {e_pigment}"
+        );
+        ensure!(
+            e_blurred < 0.35 * e_clear,
+            "blur 16 did not soften the backdrop: energy {e_blurred} vs {e_clear} at blur 0"
+        );
+        ensure!(
+            blur_outside == 0,
+            "the blur edit changed {blur_outside} pixels outside the composer's outline"
+        );
+        ensure!(
+            repeat.max == 0,
+            "the same glass frame repainted differently ({} pixels): self-feedback",
+            repeat.over_tolerance
+        );
+        ensure!(
+            refraction_deep == 0,
+            "refraction changed {refraction_deep} pixels deep inside the composer"
+        );
+        ensure!(
+            refraction_rim > 500,
+            "refraction 12 moved only {refraction_rim} rim pixels"
+        );
+        ensure!(
+            refraction_outside == 0,
+            "the refraction edit changed {refraction_outside} pixels outside the outline"
+        );
+        ensure!(
+            outline_outside == 0,
+            "the superellipse composer's glass changed {outline_outside} pixels outside its outline"
+        );
+        ensure!(
+            outline_inside > 1000,
+            "the superellipse composer's glass changed only {outline_inside} pixels inside"
+        );
+        ensure!(
+            glass_follows > 500,
+            "the glass did not follow the moving backdrop ({glass_follows} pixels)"
+        );
+        ensure!(
+            pigment_follows == 0,
+            "the opaque pigment showed the moving backdrop ({pigment_follows} pixels)"
+        );
+        ensure!(
+            pigment_ring > 0,
+            "positive control: the backdrop around the composer did not move"
+        );
+        ensure!(
+            clear_stats.backdrop_captures >= 1,
+            "the glass composer captured no backdrop: {clear_stats:?}"
+        );
+        ensure!(
+            pigment_stats.backdrop_captures == 0,
+            "Calm's pigment composer captured a backdrop: {pigment_stats:?}"
+        );
+        ensure!(
+            worst_text_contrast >= 4.5,
+            "text over the glass falls to {worst_text_contrast:.2}:1 ({darkest:?} / {lightest:?})"
+        );
+        ensure!(
+            reduced_status.starts_with("Glass requested; drawn as pigment"),
+            "reduce transparency status: {reduced_status:?}"
+        );
+        ensure!(
+            reduced_stats.backdrop_captures == 0,
+            "reduce transparency still sampled: {reduced_stats:?}"
+        );
+        ensure!(
+            unsupported_status.contains("Fallback: frosted tint, because"),
+            "unsupported renderer status: {unsupported_status:?}"
+        );
+        ensure!(
+            unsupported_stats.backdrop_captures == 0,
+            "an unsupported renderer still sampled: {unsupported_stats:?}"
+        );
+        ensure!(
+            override_status.contains("Fallback: opaque, because"),
+            "user override status: {override_status:?}"
+        );
+        ensure!(
+            override_stats.backdrop_captures == 0,
+            "the opaque override still sampled: {override_stats:?}"
+        );
+        ensure!(
+            restored_stats.backdrop_captures >= 1,
+            "glass did not return after the fallbacks: {restored_stats:?}"
+        );
+        ensure!(
+            e_blurred_1x < 0.35 * e_clear_1x,
+            "at backing scale 1 blur 16 did not soften the backdrop: {e_blurred_1x} vs {e_clear_1x}"
+        );
+        ensure!(
+            outside_1x == 0,
+            "at backing scale 1 the blur edit changed {outside_1x} pixels outside the outline"
+        );
+        ensure!(
+            e_first > 4.0 * e_second.max(0.001),
+            "the plain window's glass shows stripes from the other window: {e_second} vs {e_first}"
+        );
+
+        Ok(json!({
+            "composer_bounds_pt": format!("{bounds:?}"),
+            "status_glass": clear_status,
+            "backdrop_captures_per_glass_frame": clear_stats.backdrop_captures,
+            "band_energy": {"pigment": e_pigment, "glass_blur_0": e_clear, "glass_blur_16": e_blurred, "scale_1_blur_0": e_clear_1x, "scale_1_blur_16": e_blurred_1x},
+            "pixels_outside_outline_changed": {"blur": blur_outside, "refraction": refraction_outside, "blur_scale_1": outside_1x},
+            "refraction_pixels": {"deep_interior": refraction_deep, "rim": refraction_rim},
+            "moving_backdrop_band_pixels": {"glass": glass_follows, "pigment": pigment_follows, "ring_around_pigment": pigment_ring},
+            "repaint_max_difference": repeat.max,
+            "superellipse_glass_vs_pigment_pixels": {"outside_outline": outline_outside, "inside_outline": outline_inside},
+            "worst_text_contrast_over_glass": worst_text_contrast,
+            "fallbacks": [
+                {"case": "lab reduce transparency", "status": reduced_status, "captures": reduced_stats.backdrop_captures},
+                {"case": "unsupported renderer", "status": unsupported_status, "captures": unsupported_stats.backdrop_captures},
+                {"case": "opaque override", "status": override_status, "captures": override_stats.backdrop_captures},
+            ],
+            "two_windows_band_energy": {"stripes": e_first, "plain": e_second},
+            "collages": [collage_blur, collage_refraction, collage_moving],
+        }))
+    }
+
+    /// DL-004 in the workbench: previewing a design whose composer is glass paints the
+    /// workbench's real composer through the backdrop pass (Calm's pigment captures
+    /// nothing), edge light alone changes only the rim, nothing outside the composer
+    /// moves, and Cancel restores the exact pixels. The workbench composer sits below the
+    /// transcript rather than over it, so its backdrop is the plain thread ground; blur
+    /// and refraction over moving content are measured in the Lab case.
+    fn dl_workbench_role_glass(driver: &mut Driver) -> Outcome {
+        let kit_theme = driver
+            .cx
+            .update(|cx| gpui_kit::component::Theme::global(cx).clone());
+        reset_controls();
+        let outcome = workbench_role_glass_frames(driver);
+        reset_controls();
+        driver.cx.update(|cx| cx.set_global(kit_theme));
+        outcome
+    }
+
+    fn workbench_role_glass_frames(driver: &mut Driver) -> Outcome {
+        use gpui_apple::custom_pass;
+        use platinum_core::design::PreviewScope;
+        use platinum_core::ids::EnvironmentId;
+        use platinum_desktop::{DesktopController, DesktopLaunchConfig, WorkbenchView};
+        use platinum_theorem::auth::MemoryCredentialStore;
+        use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
+
+        let variants = GlassVariants::new()?;
+        let profile = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+        let launch = DesktopLaunchConfig {
+            profile_dir: profile.path().to_path_buf(),
+            legacy_profile_dir: None,
+            workspace_roots: Vec::new(),
+        };
+        let controller = driver.cx.update(|cx| {
+            cx.new(|_| {
+                DesktopController::load_with_credentials(
+                    launch,
+                    Arc::new(MemoryCredentialStore::new()),
+                )
+                .expect("load platinum controller")
+            })
+        });
+        let host = gpu::design_host();
+        driver.cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.set_design_environment(host.capabilities, host.reduced_transparency, None, cx)
+            })
+        });
+        let fixture = Fixture::new(1280.0, 800.0);
+        let ctrl = controller.clone();
+        let (handle, _view) = driver.open(&fixture, move |_, window, cx| {
+            cx.new(|cx| WorkbenchView::new(ctrl, window, cx)).into()
+        });
+        let rt = driver.cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = rt
+            .block_on(LocalTheoremServer::start(
+                "tenant-gpu-test",
+                "principal-gpu-test",
+                "gpu-token",
+                None,
+                LocalProviderMode::FixedReply("ok".to_string()),
+            ))
+            .map_err(|e| e.to_string())?;
+        driver
+            .cx
+            .update(|cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.connect_environment(
+                        EnvironmentId::new("local"),
+                        "Local Theorem",
+                        server.base_url(),
+                        Some("gpu-token".to_string()),
+                        cx,
+                    )?;
+                    ctrl.create_thread(Some("Glass preview".to_string()), cx)
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        driver.cx.run_until_parked();
+        driver.frame(handle);
+        driver.with_window(handle, |window, cx| window.blur(cx));
+        let scale = fixture.scale;
+        let composer = driver.with_window(handle, |window, _| {
+            window.find("platinum-composer-surface").bounds()
+        });
+        let shot = |driver: &mut Driver| {
+            let before = custom_pass::stats();
+            let frame = driver.shot(handle);
+            (frame, custom_pass::stats().since(&before))
+        };
+        let (committed, committed_stats) = shot(driver);
+        let preview =
+            |driver: &mut Driver,
+             bytes: Vec<u8>|
+             -> Result<(RgbaImage, gpui_apple::custom_pass::RendererStats), String> {
+                let recipe = GlassVariants::recipe(&bytes)?;
+                driver
+                    .with_window(handle, |window, cx| {
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.stage_design(
+                                "Calm",
+                                recipe,
+                                PreviewScope::Workbench,
+                                Some(window),
+                                cx,
+                            )
+                        })
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(shot(driver))
+            };
+        let (pigment, pigment_stats) = preview(driver, variants.pigment()?)?;
+        let (unlit, unlit_stats) = preview(driver, variants.glass_lit(16.0, 8.0, 0.0)?)?;
+        let (lit, _) = preview(driver, variants.glass_lit(16.0, 8.0, 0.8)?)?;
+        // The display's reduce transparency: the workbench draws the opaque fallback.
+        accessibility::set_override(Some(accessibility::DisplaySettings {
+            reduce_transparency: true,
+            ..Default::default()
+        }));
+        let (_, reduced_stats) = shot(driver);
+        accessibility::set_override(None);
+        driver.with_window(handle, |window, cx| {
+            controller.update(cx, |ctrl, cx| ctrl.cancel_design_preview(Some(window), cx))
+        });
+        let (restored, _) = shot(driver);
+        driver.close(handle);
+        server.shutdown();
+
+        let halo = 24.0;
+        let area = dilate(composer, halo);
+        let deep = dilate(composer, -20.0);
+        let glass_inside =
+            differing_pixels_except(&pigment, &unlit, composer, Bounds::default(), scale);
+        let glass_outside =
+            differing_pixels_except(&pigment, &unlit, dilate(composer, 400.0), area, scale);
+        let light_rim = differing_pixels_except(&unlit, &lit, composer, deep, scale);
+        let (lit_brighter, lit_darker) = brighter_darker(&unlit, &lit, composer, deep, scale);
+        let light_deep = differing_pixels_except(&unlit, &lit, deep, Bounds::default(), scale);
+        let light_outside =
+            differing_pixels_except(&unlit, &lit, area, dilate(composer, 1.0), scale);
+        let restored_diff = diff(&committed, &restored, 0);
+
+        let glass_collage = save_collage(
+            "workbench/composer-glass",
+            &collage(
+                &crop(&pigment, area, scale),
+                &crop(&unlit, area, scale),
+                &diff(&crop(&pigment, area, scale), &crop(&unlit, area, scale), 0).heatmap,
+            ),
+        );
+        let light_collage = save_collage(
+            "workbench/composer-edge-light",
+            &collage(
+                &crop(&unlit, area, scale),
+                &crop(&lit, area, scale),
+                &diff(&crop(&unlit, area, scale), &crop(&lit, area, scale), 0).heatmap,
+            ),
+        );
+        ensure!(
+            committed_stats.backdrop_captures == 0,
+            "the committed workbench captured a backdrop: {committed_stats:?}"
+        );
+        ensure!(
+            pigment_stats.backdrop_captures == 0,
+            "Calm's pigment composer captured a backdrop: {pigment_stats:?}"
+        );
+        ensure!(
+            glass_inside > 1000,
+            "the composer did not take the candidate's glass ({glass_inside} pixels)"
+        );
+        ensure!(
+            glass_outside == 0,
+            "the glass candidate changed {glass_outside} pixels away from the composer"
+        );
+        // The renderer's rim light is a band 1.5 device pixels wide that adds light and
+        // clamps at white, so on a light composer only part of the band can show: what is
+        // asserted is that it is there, only on the rim, and only ever brightens.
+        ensure!(
+            light_rim > 50,
+            "edge light 0.8 lit only {light_rim} rim pixels"
+        );
+        ensure!(
+            lit_darker == 0 && lit_brighter == light_rim,
+            "edge light darkened {lit_darker} rim pixels ({lit_brighter} brighter of {light_rim})"
+        );
+        ensure!(
+            light_deep == 0,
+            "edge light changed {light_deep} pixels deep inside the composer"
+        );
+        ensure!(
+            light_outside == 0,
+            "edge light changed {light_outside} pixels outside the composer's outline"
+        );
+        ensure!(
+            unlit_stats.backdrop_captures >= 1,
+            "the glass composer captured no backdrop: {unlit_stats:?}"
+        );
+        ensure!(
+            reduced_stats.backdrop_captures == 0,
+            "reduce transparency still sampled: {reduced_stats:?}"
+        );
+        ensure!(
+            restored_diff.max == 0,
+            "Cancel left {} pixels different from the committed frame (max {})",
+            restored_diff.over_tolerance,
+            restored_diff.max
+        );
+        Ok(json!({
+            "composer_bounds_pt": format!("{composer:?}"),
+            "backdrop_captures": {"committed": committed_stats.backdrop_captures, "pigment": pigment_stats.backdrop_captures, "glass": unlit_stats.backdrop_captures, "reduce_transparency": reduced_stats.backdrop_captures},
+            "glass_vs_pigment_pixels": {"inside_composer": glass_inside, "away_from_composer": glass_outside},
+            "edge_light_pixels": {"rim": light_rim, "rim_brighter": lit_brighter, "rim_darker": lit_darker, "deep_interior": light_deep, "outside_outline": light_outside},
+            "pixels_different_after_cancel": restored_diff.over_tolerance,
+            "collages": [glass_collage, light_collage],
         }))
     }
 
