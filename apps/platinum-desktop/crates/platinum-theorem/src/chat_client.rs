@@ -950,6 +950,56 @@ pub struct WireRunSnapshot {
     pub has_more: bool,
 }
 
+/// One native capability invocation, as `POST /api/environment/v1/tools/:name/call`
+/// returns it (`NativeInvokeEnvelope` in Theorem's `api::native_invoke`). The status
+/// comes from the envelope's own outcome: a refusal is a non-2xx response that still
+/// carries this body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireNativeInvocation {
+    pub schema: String,
+    /// The canonical descriptor id, when the tool has one.
+    #[serde(default)]
+    pub capability_id: Option<String>,
+    /// The owner dispatch name that ran.
+    pub operation: String,
+    /// True when the owner produced a non-error result.
+    pub ok: bool,
+    /// The owner's structured result (for a refusal, its in-band error body).
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub content_text: Option<String>,
+    /// Owner metadata and receipts, verbatim.
+    #[serde(rename = "_meta", default)]
+    pub receipt: Option<Value>,
+    #[serde(default)]
+    pub refusal: Option<WireInvokeRefusal>,
+    /// Set instead of `result` when the result was too large to return inline.
+    #[serde(default)]
+    pub artifact: Option<WireInvokeArtifact>,
+    pub duration_ms: u64,
+}
+
+/// Why a native invocation did not succeed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireInvokeRefusal {
+    /// The owner's own error code (`unauthorized_scope`, `invalid_arguments`, ...).
+    pub code: String,
+    pub message: String,
+    /// Outcome class: `usage`, `authorization`, `not_found`, `conflict`, `domain`, `backend`.
+    pub class: String,
+    #[serde(default)]
+    pub data: Option<Value>,
+}
+
+/// A native result too large to return inline, materialized by content hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireInvokeArtifact {
+    pub uri: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
 /// Production HTTP/SSE client for Theorem's `theorem-chat/1` contract.
 #[derive(Clone)]
 pub struct TheoremChatClient {
@@ -1417,6 +1467,63 @@ impl TheoremChatClient {
             .await?;
         let body: Value = Self::decode_or_problem(resp).await?;
         Ok(DecisionReceipt::from_owner_response(body)?)
+    }
+
+    /// Invoke one registered native capability via
+    /// `POST /api/environment/v1/tools/:name/call` (product mutation admission: CSRF and
+    /// an idempotency key, plus the token's `graph:read`). Bootstraps first when no CSRF
+    /// token is held. An owner refusal is returned as an envelope with `ok == false`, not
+    /// as an error; transport, admission and route problems are errors.
+    pub async fn call_native_tool(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<WireNativeInvocation, TheoremChatError> {
+        if self
+            .csrf_token
+            .lock()
+            .expect("csrf lock poisoned")
+            .is_none()
+        {
+            self.bootstrap().await?;
+        }
+        let path = format!("/api/environment/v1/tools/{name}/call");
+        self.record_path("/api/environment/v1/tools/:name/call");
+        let key = IdempotencyKey::new(uuid::Uuid::new_v4().to_string());
+        let headers = self.common_headers(Some(&key), None, true)?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(arguments)
+            .send()
+            .await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        // The envelope is the body for success and for owner refusals alike; anything
+        // else (admission, scope, unknown route) is the server's problem shape.
+        if let Ok(envelope) = serde_json::from_slice::<WireNativeInvocation>(&bytes)
+            && (status.is_success() || envelope.refusal.is_some())
+        {
+            return Ok(envelope);
+        }
+        let problem = serde_json::from_slice::<TheoremProblem>(&bytes);
+        let (code, detail) = match problem {
+            Ok(problem) => (problem.code, problem.detail.unwrap_or(problem.title)),
+            Err(_) => (
+                "http_error".to_string(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ),
+        };
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(TheoremChatError::Unauthorized { code, detail });
+        }
+        Err(TheoremChatError::Problem {
+            status: status.as_u16(),
+            code,
+            detail,
+        })
     }
 }
 

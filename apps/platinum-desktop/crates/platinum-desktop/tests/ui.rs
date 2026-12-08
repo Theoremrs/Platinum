@@ -7683,6 +7683,174 @@ mod design_lab_acceptance {
         .unwrap();
     }
 
+    /// A composer on a uniform ground with a flat fill, as one screenshot would show it.
+    fn flat_composer_capture() -> Vec<u8> {
+        use dl::palette::{ColorRole, Pin, Scheme};
+        use dl::recipe::{Edit, Role, Scope};
+        use platinum_core::design::dl;
+        let limits = dl::Limits::default();
+        let mut recipe = dl::Recipe::calm();
+        for edit in [
+            Edit::SetParam {
+                node: "palette".into(),
+                param: "canvas".into(),
+                value: dl::graph::ParamValue::text("#e9e4d8"),
+            },
+            Edit::Pin {
+                scope: Scope::Role(Role::Composer),
+                role: ColorRole::Elevated,
+                pin: Some(Pin::both("#f4f7fb")),
+            },
+        ] {
+            recipe = recipe.apply(&edit, &limits).unwrap();
+        }
+        let design = recipe
+            .resolve(&dl::ResolveOptions::default(), &limits)
+            .unwrap();
+        let scene = dl::raster::Scene::single(
+            Role::Composer,
+            dl::geometry::Size::new(160.0, 56.0),
+            48.0,
+            1.0,
+            Scheme::Light,
+        );
+        dl::raster::render(&design, &scene)
+            .unwrap()
+            .to_png()
+            .unwrap()
+    }
+
+    /// `PL-004`, `DL-011`: one screenshot of a flat fill does not show whether the surface is
+    /// opaque or a translucent tint over its ground. Understand keeps every material the
+    /// capture allows as a recipe to use, says what is not identifiable and what would tell
+    /// them apart, and never reports the fill as observed pigment. Using one stages it as
+    /// the candidate and nothing else.
+    #[gpui_kit::test]
+    fn design_lab_understand_keeps_the_materials_one_capture_allows(cx: &mut TestAppContext) {
+        use platinum_core::design::dl::infer::Origin;
+        use platinum_core::design::dl::recipe::Role;
+        use platinum_desktop::design_lab::Job;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(3200.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("design-lab-inferring").visible(),
+                "the fit runs off the UI thread"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("design-lab-inferring").is_none());
+            assert!(window.find("design-lab-inference-method").visible());
+            assert!(painted_contains(window, "Fitted by"));
+            // The section title is painted text (positive control), and it names the
+            // candidates in words rather than as a debug dump of the fitter's method.
+            assert!(painted_contains(window, "shape candidate"));
+            assert!(
+                !painted_contains(window, "Method {"),
+                "the method is described in words, not as a debug dump"
+            );
+            let local = match lab.read(cx).inference() {
+                Some(Job::Done(Ok(local))) => local.clone(),
+                other => panic!("inference did not finish: {other:?}"),
+            };
+            for candidate in &local.inference.candidates {
+                let material = candidate
+                    .estimates
+                    .iter()
+                    .filter(|e| e.name == "material")
+                    .collect::<Vec<_>>();
+                assert_eq!(material.len(), 1, "{}: {material:?}", candidate.label);
+                assert_eq!(material[0].origin, Origin::Unidentifiable, "{material:?}");
+            }
+            assert!(
+                local
+                    .inference
+                    .next_evidence
+                    .iter()
+                    .any(|n| n.contains("high-frequency backdrop")),
+                "{:?}",
+                local.inference.next_evidence
+            );
+            for kind in ["pigment", "frost"] {
+                assert!(
+                    window.find(format!("design-lab-material-{kind}")).visible(),
+                    "{kind} is offered"
+                );
+            }
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+            window.click("design-lab-material-frost-use", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            let candidate = store
+                .design_candidate()
+                .expect("using a material stages it");
+            assert_eq!(candidate.scope, PreviewScope::Specimen);
+            assert_eq!(
+                candidate.design.resolved.roles[&Role::Composer]
+                    .material
+                    .kind_name(),
+                "frost"
+            );
+        })
+        .unwrap();
+    }
+
+    /// `PL-001`: Pattern Language runs in Theorem. With no Theorem environment connected,
+    /// asking it about a capture is refused with that reason; nothing is staged.
+    #[gpui_kit::test]
+    fn design_lab_says_why_pattern_language_cannot_answer(cx: &mut TestAppContext) {
+        use platinum_desktop::design_lab::Job;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("design-lab-ask-pattern-language").is_none(),
+                "no capture yet"
+            );
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("design-lab-ask-pattern-language", cx);
+            window.render_frame(cx);
+            match lab.read(cx).service_run() {
+                Some(Job::Done(Err(reason))) => {
+                    assert!(
+                        reason.contains("no Theorem environment is connected"),
+                        "{reason}"
+                    )
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            assert!(painted_contains(
+                window,
+                "no Theorem environment is connected"
+            ));
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+        })
+        .unwrap();
+    }
+
     /// Choosing a mode shows that mode's own controls without scrolling: a tab keeps its
     /// promise. In a 1440 x 900 window, with the library and inspector open, Make, Graph
     /// and Understand draw their panel beside the specimen stage, starting near the top.

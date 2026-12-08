@@ -9,6 +9,7 @@ pub mod appearance;
 pub mod connections;
 pub mod design;
 pub mod design_editor;
+pub mod design_infer;
 pub mod drafts;
 pub mod file_context;
 pub mod ids;

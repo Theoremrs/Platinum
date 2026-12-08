@@ -61,6 +61,8 @@ The Design Lab (`crates/platinum-desktop/src/design_lab.rs`) is mounted in the w
 - **Design IR.** `vendor/theorem-design-language` is a byte-exact copy of Theorem's `rustyredcore_THG/crates/theorem-design-language` at the commit in `vendor/theorem-design-language.pin`. Change it in Theorem, re-vendor, and check with `scripts/check-design-language-vendor.sh <theorem checkout>`.
 - **Modes.**
   - Make, Graph and Understand edit the candidate shown on the component stage.
+  - Understand fits a PNG capture locally, off the UI thread, with `platinum-core`'s `design_infer::infer_capture`. That runs the design language's shape inference and its material inference. When one frame fits more than one material, it shows each material as its own proposal rather than claiming one.
+  - "Ask Pattern Language" sends the same capture to Theorem's Pattern Language service through `platinum-theorem`'s `pattern_language` client: `import_evidence`, then `infer`. The client uses the native route `POST /api/environment/v1/tools/pattern_language/call` on the connected Theorem environment; MCP is not involved. The Lab shows the service's program, alternatives, unidentifiable variables, the next evidence to collect and its receipt. A proposal is staged only when a person chooses "Use", and nothing is activated. Without a connected environment the Lab says why.
   - GPU (`src/design_lab/gpu_bench.rs`) shows the host-pass specimens: particles, shader skin, the SDF material with a live recipe editor, and glass with named fallbacks.
   - The GPU bench is built the first time its mode opens, and a specimen encodes only while it is shown.
   - The GPU specimens draw in the app's current appearance, so that mode does not show the component stage.
@@ -81,6 +83,7 @@ The Design Lab (`crates/platinum-desktop/src/design_lab.rs`) is mounted in the w
   - An accepted or workbench-previewed design draws two mounted surfaces through `design_paint::RoleSurface`. The composer takes its role's shape, material, outline and elevation. The navigation sidebar takes its role's material, edge color and elevation; it meets the window frame on three sides, so its shape cannot show. The other roles (workspace ground, toolbar, row, status, input, content, popover, artifact, presence and the terminal and browser hosts) take the design's palette through the kit theme but not their own material, geometry or elevation; the Lab draws those on its specimens.
   - The Lab's own chrome follows the revision's palette through the kit theme; it has no composer-like surface of its own.
   - The kit's `Button::selected` state is not exposed to accessibility, so the Lab's segmented choices announce their label but not their selection.
+  - The Pattern Language call has been tested against the route's response shapes, not against a running Theorem server. Activation through that route is refused until the host has an approval verifier.
 
 ## Explicit Scope, Operational Contracts & Deferred Boundaries
 

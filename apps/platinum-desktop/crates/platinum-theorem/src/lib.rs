@@ -10,6 +10,7 @@ pub mod connection;
 pub mod files;
 #[cfg(feature = "local-server")]
 pub mod local_server;
+pub mod pattern_language;
 pub mod resources;
 pub mod scm;
 pub mod terminal;

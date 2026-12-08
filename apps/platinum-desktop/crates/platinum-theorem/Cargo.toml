@@ -15,6 +15,7 @@ local-server = ["dep:axum"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 axum = { workspace = true, optional = true }
 futures.workspace = true
 notify.workspace = true

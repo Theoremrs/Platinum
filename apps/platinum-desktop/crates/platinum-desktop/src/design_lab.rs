@@ -17,6 +17,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::TestSupportExt as _;
@@ -44,9 +45,13 @@ use platinum_core::design::{
 use platinum_core::design_editor::{
     DesignEditor, number_param, param_range, pattern_from_role, set_number, text_param,
 };
+use platinum_core::design_infer::{LocalInference, infer_capture};
+use platinum_theorem::pattern_language::{
+    CallReceipt, Capture, DesignRun, ImportedEvidence, PatternLanguageClient, PatternLanguageError,
+};
 
 use dl::graph::{Node, ParamKind, ParamValue, Unit, operator};
-use dl::infer::{InferOptions, Inference, Origin};
+use dl::infer::{InferOptions, Origin};
 use dl::motion::{Drag, MotionPreference, Spring, SpringSpec};
 use dl::palette::{ColorOrigin, ColorRole, PaletteDiagnostic, Pin, ResolvedScheme, Scheme};
 use dl::pattern::{CompositionDiagnostic, Pattern};
@@ -162,6 +167,85 @@ struct Puck {
     epoch: Instant,
 }
 
+/// Work that runs off the UI thread: still running, or its outcome.
+#[derive(Debug, Clone)]
+pub enum Job<T> {
+    Running,
+    Done(Result<T, String>),
+}
+
+/// A capture chosen in Understand.
+#[derive(Clone)]
+struct LabCapture {
+    png: Arc<Vec<u8>>,
+    name: String,
+    scale: f64,
+    scheme: Scheme,
+    role: Role,
+}
+
+/// What Pattern Language returned for a capture: the evidence it stored, the design run it
+/// recorded, and the receipt of each call.
+#[derive(Debug, Clone)]
+pub struct ServiceRun {
+    pub evidence: ImportedEvidence,
+    pub import_receipt: CallReceipt,
+    pub run: DesignRun,
+    pub infer_receipt: CallReceipt,
+}
+
+/// The extractor named on evidence the Lab imports.
+const EXTRACTOR: &str = concat!("platinum-design-lab/", env!("CARGO_PKG_VERSION"));
+
+async fn ask_service(
+    client: &PatternLanguageClient,
+    capture: &LabCapture,
+) -> Result<ServiceRun, String> {
+    let role = role_label(capture.role).to_lowercase();
+    let imported = client
+        .import_capture(&Capture {
+            png: &capture.png,
+            selection: None,
+            view: role.clone(),
+            scale: capture.scale,
+            scheme: capture.scheme,
+            role: Some(capture.role),
+            extractor_version: EXTRACTOR.into(),
+            title: Some(capture.name.clone()),
+        })
+        .await
+        .map_err(describe_service_error)?;
+    let run = client
+        .infer(
+            std::slice::from_ref(&imported.result.evidence_id),
+            &format!("Design Lab {role}"),
+            Some(capture.role),
+        )
+        .await
+        .map_err(describe_service_error)?;
+    Ok(ServiceRun {
+        evidence: imported.result,
+        import_receipt: imported.receipt,
+        run: run.result,
+        infer_receipt: run.receipt,
+    })
+}
+
+fn describe_service_error(err: PatternLanguageError) -> String {
+    match err {
+        PatternLanguageError::Refused {
+            operation,
+            code,
+            message,
+            remedy,
+        } => match remedy {
+            Some(remedy) => format!("{operation} was refused ({code}): {message} {remedy}"),
+            None => format!("{operation} was refused ({code}): {message}"),
+        },
+        other => other.to_string(),
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Notice {
     Info(String),
@@ -214,7 +298,14 @@ pub struct DesignLabView {
     specimen_row: usize,
     pointer_roles: Vec<Role>,
     infer_scale: f64,
-    inference: Option<Result<Inference, String>>,
+    /// The capture last chosen in Understand, kept so Pattern Language can be asked about it.
+    capture: Option<LabCapture>,
+    /// The Lab's own inference for that capture.
+    inference: Option<Job<LocalInference>>,
+    /// Pattern Language's run for that capture (`PL-001`).
+    service: Option<Job<ServiceRun>>,
+    /// Bumped per capture, so a result for an earlier capture is dropped.
+    capture_serial: u64,
     name_input: Entity<InputState>,
     canvas_input: Entity<InputState>,
     accent_input: Entity<InputState>,
@@ -326,7 +417,10 @@ impl DesignLabView {
             specimen_row: 0,
             pointer_roles: Vec::new(),
             infer_scale: 1.0,
+            capture: None,
             inference: None,
+            service: None,
+            capture_serial: 0,
             name_input,
             canvas_input,
             accent_input,
@@ -423,9 +517,14 @@ impl DesignLabView {
         self.value_input.clone()
     }
 
-    /// The last inference result.
-    pub fn inference(&self) -> Option<&Result<Inference, String>> {
+    /// The Lab's own inference for the last capture.
+    pub fn inference(&self) -> Option<&Job<LocalInference>> {
         self.inference.as_ref()
+    }
+
+    /// Pattern Language's run for the last capture.
+    pub fn service_run(&self) -> Option<&Job<ServiceRun>> {
+        self.service.as_ref()
     }
 
     // ---- Store following ----
@@ -1010,10 +1109,16 @@ impl DesignLabView {
                 && let Some(path) = paths.into_iter().next()
             {
                 let bytes = std::fs::read(&path);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "capture".into());
                 let _ = this.update_in(cx, |this, _, cx| match bytes {
-                    Ok(bytes) => this.infer_png(&bytes, cx),
+                    Ok(bytes) => this.infer_png(bytes, &name, cx),
                     Err(err) => {
-                        this.inference = Some(Err(err.to_string()));
+                        this.capture = None;
+                        this.service = None;
+                        this.inference = Some(Job::Done(Err(err.to_string())));
                         cx.notify();
                     }
                 });
@@ -1023,19 +1128,89 @@ impl DesignLabView {
     }
 
     /// Infer recipe candidates for the selected role from a PNG screenshot.
-    pub fn infer_png(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        let options = InferOptions {
+    ///
+    /// The fit runs off the UI thread; material inference over the frame keeps every
+    /// material the capture does not rule out. A new capture drops any earlier result and
+    /// any earlier Pattern Language run.
+    pub fn infer_png(&mut self, bytes: Vec<u8>, name: &str, cx: &mut Context<Self>) {
+        let capture = LabCapture {
+            png: Arc::new(bytes),
+            name: name.to_string(),
             scale: self.infer_scale,
             scheme: self.scheme(),
             role: self.selected_role,
+        };
+        let options = InferOptions {
+            scale: capture.scale,
+            scheme: capture.scheme,
+            role: capture.role,
             ..InferOptions::default()
         };
-        self.inference = Some(
-            dl::raster::Image::from_png(bytes)
-                .and_then(|image| dl::infer::infer(&image, &options, &Limits::default()))
-                .map_err(|err| err.to_string()),
-        );
+        self.capture_serial += 1;
+        let serial = self.capture_serial;
+        let png = capture.png.clone();
+        self.capture = Some(capture);
+        self.service = None;
+        self.inference = Some(Job::Running);
         cx.notify();
+        let task = cx.background_spawn(async move {
+            infer_capture(&png, &options, &Limits::default()).map_err(|err| err.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.capture_serial == serial {
+                    this.inference = Some(Job::Done(result));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask Theorem's Pattern Language service about the current capture (`PL-001`): import
+    /// it as evidence, then infer. The service records the run; nothing here is staged until
+    /// one of its programs is used. With no Theorem environment the refusal says so.
+    pub fn ask_pattern_language(&mut self, cx: &mut Context<Self>) {
+        let Some(capture) = self.capture.clone() else {
+            return;
+        };
+        if matches!(self.service, Some(Job::Running)) {
+            return;
+        }
+        let serial = self.capture_serial;
+        let (client, runtime) = {
+            let controller = self.controller.read(cx);
+            (
+                controller.pattern_language_client(),
+                controller.runtime_handle(),
+            )
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(err) => {
+                self.service = Some(Job::Done(Err(format!(
+                    "Pattern Language is unavailable: {err}."
+                ))));
+                cx.notify();
+                return;
+            }
+        };
+        self.service = Some(Job::Running);
+        cx.notify();
+        let call = runtime.spawn(async move { ask_service(&client, &capture).await });
+        cx.spawn(async move |this, cx| {
+            let result = call
+                .await
+                .unwrap_or_else(|err| Err(format!("The Pattern Language call stopped: {err}")));
+            let _ = this.update(cx, |this, cx| {
+                if this.capture_serial == serial {
+                    this.service = Some(Job::Done(result));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_palette_text(
@@ -2600,7 +2775,13 @@ impl DesignLabView {
             .pt_3()
             .border_t_1()
             .border_color(chrome.border)
-            .child(div().text_sm().font_semibold().child(title.to_string()))
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(title.to_string())
+                    .test_text(title.to_string()),
+            )
     }
 
     fn shared_note(
@@ -3295,97 +3476,20 @@ impl DesignLabView {
                 ),
         );
         match &self.inference {
-            Some(Ok(inference)) => {
-                let mut list = v_flex().gap_2();
-                for (i, candidate) in inference.candidates.iter().enumerate() {
-                    let recipe = candidate.recipe.clone();
-                    let mut estimates = v_flex().gap_0p5();
-                    for estimate in &candidate.estimates {
-                        estimates = estimates.child(
-                            h_flex()
-                                .gap_2()
-                                .text_xs()
-                                .child(div().w(px(110.0)).child(estimate.name.clone()))
-                                .child(div().flex_1().min_w_0().child(estimate.value.clone()))
-                                .child(
-                                    Tag::secondary()
-                                        .xsmall()
-                                        .child(origin_label(&estimate.origin)),
-                                )
-                                .when_some(estimate.interval, |el, (lo, hi)| {
-                                    el.child(
-                                        div()
-                                            .text_color(chrome.muted)
-                                            .child(format!("{lo:.1} to {hi:.1}")),
-                                    )
-                                }),
-                        );
-                    }
-                    list = list.child(
-                        v_flex()
-                            .id(SharedString::from(format!("design-lab-candidate-{i}")))
-                            .gap_1()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(chrome.border)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_sm()
-                                            .font_medium()
-                                            .child(candidate.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(chrome.muted)
-                                            .child(format!("residual {:.2}", candidate.residual)),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "design-lab-candidate-use-{i}"
-                                        )))
-                                        .xsmall()
-                                        .outline()
-                                        .label("Use")
-                                        .on_click(
-                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                this.replace_recipe(recipe.clone(), window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(estimates),
-                    );
-                }
-                let mut section = Self::section(
-                    &format!(
-                        "{} candidate(s), {:?}",
-                        inference.candidates.len(),
-                        inference.method
-                    ),
-                    chrome,
-                )
-                .child(list);
-                if !inference.unidentifiable.is_empty() {
-                    section =
-                        section.child(div().text_xs().text_color(chrome.muted).child(format!(
-                            "Not identifiable from this image: {}.",
-                            inference.unidentifiable.join(", ")
-                        )));
-                }
-                if !inference.next_evidence.is_empty() {
-                    section = section.child(div().text_xs().text_color(chrome.muted).child(
-                        format!("To narrow it down: {}.", inference.next_evidence.join("; ")),
-                    ));
-                }
-                panel = panel.child(section);
+            Some(Job::Running) => {
+                panel = panel.child(
+                    div()
+                        .id("design-lab-inferring")
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child("Fitting shapes and materials…")
+                        .test_support(),
+                );
             }
-            Some(Err(err)) => {
+            Some(Job::Done(Ok(local))) => {
+                panel = panel.child(self.render_local_inference(local, chrome, cx));
+            }
+            Some(Job::Done(Err(err))) => {
                 panel = panel.child(
                     Alert::warning("design-lab-infer-error", err.clone())
                         .title("Could not infer")
@@ -3393,6 +3497,9 @@ impl DesignLabView {
                 );
             }
             None => {}
+        }
+        if self.capture.is_some() {
+            panel = panel.child(self.render_pattern_language(chrome, cx));
         }
         panel = panel.child(
             Self::section("Reuse", chrome).child(
@@ -3411,6 +3518,291 @@ impl DesignLabView {
             ),
         );
         panel.into_any_element()
+    }
+
+    fn estimate_row(
+        name: &str,
+        value: &str,
+        origin: &Origin,
+        interval: Option<(f64, f64)>,
+        chrome: Chrome,
+    ) -> gpui_kit::Div {
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .child(div().w(px(110.0)).child(name.to_string()))
+            .child(div().flex_1().min_w_0().child(value.to_string()))
+            .child(Tag::secondary().xsmall().child(origin_label(origin)))
+            .when_some(interval, |el, (lo, hi)| {
+                el.child(
+                    div()
+                        .text_color(chrome.muted)
+                        .child(format!("{lo:.2} to {hi:.2}")),
+                )
+            })
+    }
+
+    /// A proposal card: its label, an optional note and a Use command.
+    fn proposal(
+        id: SharedString,
+        label: String,
+        note: Option<String>,
+        recipe: Recipe,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let use_id = SharedString::from(format!("{id}-use"));
+        v_flex()
+            .id(id)
+            .gap_1()
+            .p_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(chrome.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_medium()
+                            .child(label),
+                    )
+                    .when_some(note, |el, note| {
+                        el.child(div().text_xs().text_color(chrome.muted).child(note))
+                    })
+                    .child(
+                        Button::new(use_id)
+                            .xsmall()
+                            .outline()
+                            .label("Use")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.replace_recipe(recipe.clone(), window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_local_inference(
+        &self,
+        local: &LocalInference,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let inference = &local.inference;
+        let mut list = v_flex().gap_2();
+        for (i, candidate) in inference.candidates.iter().enumerate() {
+            let mut estimates = v_flex().gap_0p5();
+            for e in &candidate.estimates {
+                estimates = estimates.child(Self::estimate_row(
+                    &e.name, &e.value, &e.origin, e.interval, chrome,
+                ));
+            }
+            list = list.child(
+                Self::proposal(
+                    SharedString::from(format!("design-lab-candidate-{i}")),
+                    candidate.label.clone(),
+                    Some(format!("residual {:.2}", candidate.residual)),
+                    candidate.recipe.clone(),
+                    chrome,
+                    cx,
+                )
+                .child(estimates)
+                .test_support(),
+            );
+        }
+        let count = inference.candidates.len();
+        let method = format!(
+            "Fitted by {}. Residual: {}.",
+            inference.method.version, inference.method.objective
+        );
+        let mut section = Self::section(
+            &format!(
+                "{count} shape {}",
+                if count == 1 {
+                    "candidate"
+                } else {
+                    "candidates"
+                }
+            ),
+            chrome,
+        )
+        .child(
+            div()
+                .id("design-lab-inference-method")
+                .text_xs()
+                .text_color(chrome.muted)
+                .child(method.clone())
+                .test_text(method)
+                .test_support(),
+        )
+        .child(list);
+        if !local.material_alternatives.is_empty() {
+            let mut materials = v_flex().gap_2();
+            for (kind, recipe) in &local.material_alternatives {
+                let note = local.material.hypothesis(kind).map(|h| {
+                    format!(
+                        "opacity {:.2} to {:.2}",
+                        h.opacity_interval.0, h.opacity_interval.1
+                    )
+                });
+                materials = materials.child(
+                    Self::proposal(
+                        SharedString::from(format!("design-lab-material-{kind}")),
+                        capitalize(kind),
+                        note,
+                        recipe.clone(),
+                        chrome,
+                        cx,
+                    )
+                    .test_support(),
+                );
+            }
+            section = section
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(chrome.muted)
+                        .child("This image fits more than one material. Each one below is the best shape with that material."),
+                )
+                .child(materials);
+        }
+        if !inference.unidentifiable.is_empty() {
+            section = section.child(div().text_xs().text_color(chrome.muted).child(format!(
+                "Not identifiable from this image: {}.",
+                inference.unidentifiable.join(", ")
+            )));
+        }
+        if !inference.next_evidence.is_empty() {
+            section = section.child(div().text_xs().text_color(chrome.muted).child(format!(
+                "To narrow it down: {}.",
+                inference.next_evidence.join("; ")
+            )));
+        }
+        section.into_any_element()
+    }
+
+    fn render_pattern_language(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let running = matches!(self.service, Some(Job::Running));
+        let mut section = Self::section("Pattern Language", chrome)
+            .id("design-lab-pattern-language")
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome.muted)
+                    .child("Theorem's Pattern Language stores this image as evidence and records a design run you and Theo can both read. Nothing changes here until you use a result."),
+            )
+            .child(
+                h_flex().child(
+                    Button::new("design-lab-ask-pattern-language")
+                        .small()
+                        .outline()
+                        .label(if running {
+                            "Asking Pattern Language…"
+                        } else {
+                            "Ask Pattern Language"
+                        })
+                        .loading(running)
+                        .disabled(running)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.ask_pattern_language(cx)),
+                        ),
+                ),
+            );
+        match &self.service {
+            Some(Job::Done(Err(err))) => {
+                section = section.child(
+                    div()
+                        .w_full()
+                        .child(
+                            Alert::warning("design-lab-pattern-language-error", err.clone())
+                                .title("Pattern Language did not answer")
+                                .small(),
+                        )
+                        .test_text(err.clone()),
+                );
+            }
+            Some(Job::Done(Ok(service))) => {
+                let run = &service.run;
+                let mut estimates = v_flex().gap_0p5();
+                for e in &run.estimates {
+                    estimates = estimates.child(Self::estimate_row(
+                        &e.name, &e.value, &e.origin, e.interval, chrome,
+                    ));
+                }
+                section = section
+                    .child(
+                        div()
+                            .id("design-lab-pattern-language-run")
+                            .text_xs()
+                            .text_color(chrome.muted)
+                            .child(format!(
+                                "Run {} over evidence {}. The evidence determined {:.0}% of the estimates (coverage, not a probability).",
+                                short_id(&run.run_node_id),
+                                short_id(&service.evidence.evidence_id),
+                                run.determined_fraction * 100.0
+                            ))
+                            .test_support(),
+                    )
+                    .child(
+                        Self::proposal(
+                            SharedString::from("design-lab-pattern-language-program"),
+                            "Inferred program".into(),
+                            Some(short_id(&run.program_id).to_string()),
+                            run.recipe.clone(),
+                            chrome,
+                            cx,
+                        )
+                        .child(estimates)
+                        .test_support(),
+                    );
+                for (i, alt) in run.alternatives.iter().enumerate() {
+                    section = section.child(
+                        Self::proposal(
+                            SharedString::from(format!("design-lab-pattern-language-alt-{i}")),
+                            capitalize(&alt.label),
+                            Some(short_id(&alt.program_id).to_string()),
+                            alt.recipe.clone(),
+                            chrome,
+                            cx,
+                        )
+                        .test_support(),
+                    );
+                }
+                if !run.unidentifiable.is_empty() {
+                    section =
+                        section.child(div().text_xs().text_color(chrome.muted).child(format!(
+                            "Not identifiable from this evidence: {}.",
+                            run.unidentifiable.join(", ")
+                        )));
+                }
+                if !run.next_evidence.is_empty() {
+                    section = section.child(div().text_xs().text_color(chrome.muted).child(
+                        format!("To narrow it down: {}.", run.next_evidence.join("; ")),
+                    ));
+                }
+                for note in run.failures.iter().chain(&run.limitations) {
+                    section =
+                        section.child(div().text_xs().text_color(chrome.muted).child(note.clone()));
+                }
+                let written =
+                    service.import_receipt.writes.len() + service.infer_receipt.writes.len();
+                section = section.child(div().text_xs().text_color(chrome.muted).child(
+                    if service.infer_receipt.active_changed || service.import_receipt.active_changed
+                    {
+                        format!("Theorem recorded {written} records and changed the active design.")
+                    } else {
+                        format!(
+                            "Theorem recorded {written} records. The active design is unchanged."
+                        )
+                    },
+                ));
+            }
+            Some(Job::Running) | None => {}
+        }
+        section.test_support().into_any_element()
     }
 
     fn render_library(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {

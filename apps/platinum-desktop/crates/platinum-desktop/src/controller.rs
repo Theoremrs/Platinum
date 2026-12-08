@@ -60,6 +60,7 @@ use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
+use platinum_theorem::pattern_language::PatternLanguageClient;
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
     AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
@@ -3035,6 +3036,18 @@ impl DesktopController {
     }
 
     // ---- Design recipes (SPEC-THEOREM-DESIGN-LAB-1.0 `DL-008`, `DL-010`) ----
+
+    /// Theorem's Pattern Language service for the active environment (`PL-001`). The Lab
+    /// calls the same registered operations an agent does, over the native tool route; with
+    /// no connected environment there is no service to call, and the refusal says so.
+    pub fn pattern_language_client(&self) -> Result<PatternLanguageClient> {
+        let environment_id = self.active_environment.as_ref().ok_or_else(|| {
+            anyhow!("no Theorem environment is connected; Pattern Language runs in Theorem")
+        })?;
+        Ok(PatternLanguageClient::new(
+            self.connected_client(environment_id)?,
+        ))
+    }
 
     /// Show the Design Lab. Every route (menu, keybinding, command palette, Settings) comes
     /// here. Panels, terminal processes and drafts stay as they are.
