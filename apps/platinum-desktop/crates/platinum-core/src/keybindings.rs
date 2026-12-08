@@ -468,6 +468,13 @@ pub fn builtin_keybinding_definitions() -> Vec<KeybindingDefinition> {
             BindingContext::Global,
         ),
         (
+            "app.design_lab",
+            "Open Design Lab",
+            "Appearance",
+            "alt-cmd-,",
+            BindingContext::Global,
+        ),
+        (
             "app.quit",
             "Quit Platinum",
             "General",
