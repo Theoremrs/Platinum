@@ -907,6 +907,50 @@ impl DesignLabView {
         .detach();
     }
 
+    /// Write the design as shown, projected onto Theorem UI's appearance overrides
+    /// (`DL-012`). The file lists every effect the web cannot draw, so the web never
+    /// claims parity it does not have.
+    fn prompt_export_web(&mut self, cx: &mut Context<Self>) {
+        let projection = match &self.resolved {
+            Ok(design) => dl::project::web(design, self.editor.name()),
+            Err(refusal) => return self.refuse(refusal.clone(), cx),
+        };
+        let unsupported = projection.unsupported.len();
+        let bytes = match serde_json::to_vec_pretty(&projection) {
+            Ok(bytes) => bytes,
+            Err(err) => return self.refuse(DesignRefusal::Invalid(err.to_string()), cx),
+        };
+        let directory = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let suggested = format!("{}.theorem-ui.json", slug(self.editor.name()));
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let written = std::fs::write(&path, &bytes);
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(match written {
+                        Ok(()) => Notice::Info(format!(
+                            "Exported for Theorem UI to {}. {}",
+                            path.display(),
+                            match unsupported {
+                                0 => "Every effect is supported on the web.".to_string(),
+                                1 => "1 effect is not supported on the web; the file lists it."
+                                    .to_string(),
+                                n => format!(
+                                    "{n} effects are not supported on the web; the file lists them."
+                                ),
+                            }
+                        )),
+                        Err(err) => Notice::Refused(format!("Could not export: {err}")),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn prompt_infer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -3461,6 +3505,7 @@ impl DesignLabView {
             .child(patterns)
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_1()
                     .child(
                         Button::new("design-lab-import")
@@ -3481,6 +3526,17 @@ impl DesignLabView {
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.prompt_export(cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("design-lab-export-web")
+                            .small()
+                            .outline()
+                            .icon(IconName::Upload)
+                            .label("Export for Theorem UI…")
+                            .tooltip("Write this design as Theorem UI appearance overrides")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.prompt_export_web(cx)
+                            })),
                     ),
             )
             .into_any_element()

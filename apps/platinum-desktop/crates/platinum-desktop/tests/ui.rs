@@ -7290,6 +7290,138 @@ mod design_lab_acceptance {
         );
     }
 
+    /// DL-AT-16 (web half): the Lab's "Export for Theorem UI" control writes the
+    /// projector's output for the design on screen, with every effect the web cannot
+    /// draw listed. `PLATINUM_DESIGN_EVIDENCE=1` also keeps the file as the fixture the
+    /// Theorem UI consumer is tested against (`evidence/web/`).
+    #[gpui_kit::test]
+    fn dl_at_16_web_export_writes_the_theorem_ui_projection(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#3366aa");
+        // A representative material through the inspector: refractive glass on the
+        // composer, which the web can only approximate with its `liquid` material.
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-role-composer", cx);
+            window.render_frame(cx);
+            window.click("design-lab-material-glass", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let path = tmp.path().join("calm.theorem-ui.json");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-export-web", cx)
+        })
+        .unwrap();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Export for Theorem UI opens the save panel"
+        );
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        let bytes = std::fs::read(&path).expect("exported projection");
+        let written: serde_json::Value = serde_json::from_slice(&bytes).expect("projection json");
+
+        // The file is exactly what the projector makes of the design on screen.
+        let name = lab_name(&lab, cx);
+        let expected = cx.update(|cx| {
+            let lab = lab.read(cx);
+            let design = lab.resolved().expect("the design resolves");
+            serde_json::to_value(dl::project::web(design, &name)).expect("projection value")
+        });
+        assert_eq!(written, expected);
+        assert_eq!(written["schema"], json!(dl::project::WEB_PROJECTION_SCHEMA));
+        let program_id = cx.update(|cx| {
+            lab.read(cx)
+                .resolved()
+                .expect("resolves")
+                .program_id
+                .clone()
+        });
+        assert_eq!(written["program_id"], json!(program_id));
+
+        let overrides = &written["overrides"];
+        assert_eq!(overrides["palette"], json!("custom"));
+        assert_eq!(overrides["customPalette"]["name"], json!(name));
+        for scheme in ["light", "dark"] {
+            let tokens = overrides["customPalette"][scheme]
+                .as_object()
+                .unwrap_or_else(|| panic!("{scheme} tokens"));
+            assert!(
+                tokens.len() >= 10,
+                "{scheme} carries the palette: {tokens:?}"
+            );
+            assert!(
+                tokens.values().all(|v| v
+                    .as_str()
+                    .is_some_and(|h| h.len() == 7 && h.starts_with('#'))),
+                "{scheme} values are hex colors"
+            );
+        }
+        let materials = overrides["materials"].as_object().expect("materials");
+        assert_eq!(
+            materials.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "artifact",
+                "canvas",
+                "composer",
+                "navigation",
+                "popover",
+                "status"
+            ]
+        );
+        assert_eq!(materials["composer"], json!("liquid"), "{materials:?}");
+        assert!(
+            materials
+                .values()
+                .all(|m| ["flat", "paper", "glass", "liquid"]
+                    .contains(&m.as_str().unwrap_or_default())),
+            "{materials:?}"
+        );
+
+        // Nothing the web cannot draw is claimed: each gap is named with what the web does instead.
+        let unsupported = written["unsupported"].as_array().expect("unsupported");
+        assert!(
+            unsupported
+                .iter()
+                .any(|u| u["effect"] == json!("spring motion parameters")),
+            "{unsupported:?}"
+        );
+        assert!(
+            unsupported
+                .iter()
+                .any(|u| u["role"] == json!("composer")
+                    && u["consumer"] == json!("material `liquid`")),
+            "refraction parity is never claimed: {unsupported:?}"
+        );
+        assert!(
+            unsupported
+                .iter()
+                .all(|u| ["role", "effect", "consumer", "reason"]
+                    .iter()
+                    .all(|k| u[*k].as_str().is_some_and(|s| !s.is_empty()))),
+            "{unsupported:?}"
+        );
+        let text = cx.update(|cx| notice(&lab, cx));
+        assert!(text.starts_with("Exported for Theorem UI to"), "{text}");
+        assert!(
+            text.contains(&format!("{} effects are not supported", unsupported.len())),
+            "{text}"
+        );
+
+        if std::env::var_os("PLATINUM_DESIGN_EVIDENCE").is_some() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evidence/web");
+            std::fs::create_dir_all(&dir).expect("evidence dir");
+            std::fs::write(dir.join("calm-glass.theorem-ui.json"), &bytes).expect("write evidence");
+        }
+    }
+
     fn lab_name(lab: &Entity<DesignLabView>, cx: &mut TestAppContext) -> String {
         cx.update(|cx| lab.read(cx).editor().name().to_string())
     }
