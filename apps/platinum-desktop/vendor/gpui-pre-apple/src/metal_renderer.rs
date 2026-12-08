@@ -1110,23 +1110,27 @@ impl MetalRenderer {
             .commandBuffer()
             .context("creating custom pass command buffer")?;
         command_buffer.setLabel(Some(&NSString::from_str("custom passes")));
-        let mut encoded: Vec<Arc<dyn MetalPass>> = Vec::new();
-        for (_, pass, surface_size) in &accepted {
-            if encoded.iter().any(|done| Arc::ptr_eq(done, pass)) {
-                continue;
-            }
-            pass.encode(&MetalFrame {
-                device: &self.device,
-                command_buffer: &command_buffer,
-                size: *surface_size,
-                renderer_id: self.renderer_id,
-                frame_index: self.frame_index,
-            });
-            bump(&COUNTERS.custom_passes_encoded, 1);
-            encoded.push(pass.clone());
-        }
-        for (index, pass, _) in &accepted {
-            match pass.texture() {
+        // A pass carried by several surfaces encodes once; each surface
+        // composites the texture that encode returned.
+        let mut encoded: Vec<(Arc<dyn MetalPass>, Option<Retained<ProtocolObject<dyn MTLTexture>>>)> =
+            Vec::new();
+        for (index, pass, surface_size) in &accepted {
+            let texture = match encoded.iter().find(|(done, _)| Arc::ptr_eq(done, pass)) {
+                Some((_, texture)) => texture.clone(),
+                None => {
+                    let texture = pass.encode(&MetalFrame {
+                        device: &self.device,
+                        command_buffer: &command_buffer,
+                        size: *surface_size,
+                        renderer_id: self.renderer_id,
+                        frame_index: self.frame_index,
+                    });
+                    bump(&COUNTERS.custom_passes_encoded, 1);
+                    encoded.push((pass.clone(), texture.clone()));
+                    texture
+                }
+            };
+            match texture {
                 None => reject(RenderDiagnosticKind::MissingTexture {
                     label: pass.label(),
                 }),

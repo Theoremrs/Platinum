@@ -39,12 +39,13 @@ use parking_lot::Mutex;
 /// queue ahead of the frame's command buffer, so the frame reads the finished
 /// texture without any CPU synchronization or readback.
 pub trait MetalPass: Any + Send + Sync {
-    /// Encodes this frame's work for a surface of `frame.size` device pixels.
-    fn encode(&self, frame: &MetalFrame<'_>);
-
-    /// The texture to composite: premultiplied alpha, `BGRA8Unorm` (or
-    /// `RGBA8Unorm`/`RGBA16Float`), first row at the top of the surface.
-    fn texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>>;
+    /// Encodes this frame's work for a surface of `frame.size` device pixels
+    /// and returns the texture to composite: premultiplied alpha,
+    /// `BGRA8Unorm` (or `RGBA8Unorm`/`RGBA16Float`), first row at the top of
+    /// the surface, created on `frame.device`. A pass whose content has not
+    /// changed may encode nothing and return its previous texture. `None`
+    /// draws nothing and records a diagnostic.
+    fn encode(&self, frame: &MetalFrame<'_>) -> Option<Retained<ProtocolObject<dyn MTLTexture>>>;
 
     /// A short name for diagnostics.
     fn label(&self) -> &'static str {
@@ -156,7 +157,7 @@ pub enum RenderDiagnosticKind {
     OversizedSurface { width: u64, height: u64 },
     /// More custom surfaces than [`CustomPassLimits::max_passes_per_frame`].
     TooManyPasses,
-    /// The pass returned no texture after encoding.
+    /// The pass returned no texture from `encode`.
     MissingTexture { label: &'static str },
     /// The pass texture had a pixel format the compositor does not read.
     UnsupportedTextureFormat { label: &'static str },
