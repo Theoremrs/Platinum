@@ -707,14 +707,7 @@ impl WireProjectedEvent {
     pub fn into_stream_chunk(self) -> StreamChunkEvent {
         let kind = match self.source_event_type.as_str() {
             "CHAT.MESSAGE.PART" => live_part_kind(&self.payload),
-            // The event that records a decision is that decision's receipt.
-            "CHAT.APPROVAL.DECIDED" => match self.payload.get("part").and_then(part_upsert) {
-                Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
-                    part.record_receipt(self.seq);
-                    StreamEventKind::PartUpserted { part_id, part }
-                }
-                _ => StreamEventKind::Sequenced,
-            },
+            "CHAT.APPROVAL.DECIDED" => decided_part_kind(&self.payload, self.seq),
             "RUN.CREATED" => StreamEventKind::PhaseChanged {
                 phase: RunPhase::Accepted,
             },
@@ -760,6 +753,18 @@ fn live_part_kind(payload: &Value) -> StreamEventKind {
             text: text.to_string(),
         },
         None => StreamEventKind::Sequenced,
+    }
+}
+
+/// Project a `CHAT.APPROVAL.DECIDED` payload `{part, ...}`: the decided part replaces the
+/// request, and the event that records a decision is that decision's receipt.
+fn decided_part_kind(payload: &Value, seq: u64) -> StreamEventKind {
+    match payload.get("part").and_then(part_upsert) {
+        Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
+            part.record_receipt(seq);
+            StreamEventKind::PartUpserted { part_id, part }
+        }
+        _ => StreamEventKind::Sequenced,
     }
 }
 
@@ -1055,6 +1060,21 @@ impl TheoremChatClient {
         }
     }
 
+    /// A `GET` of `path` with the common headers, recorded in the audit under `route` (the
+    /// path's template, such as `/api/chat/v1/threads/:thread_id`).
+    fn get_request(
+        &self,
+        path: &str,
+        route: &str,
+    ) -> Result<reqwest::RequestBuilder, TheoremChatError> {
+        self.record_path(route);
+        let headers = self.common_headers(None, None, false)?;
+        Ok(self
+            .http
+            .get(format!("{}{path}", self.config.base_url))
+            .headers(headers))
+    }
+
     fn common_headers(
         &self,
         idempotency_key: Option<&IdempotencyKey>,
@@ -1163,14 +1183,7 @@ impl TheoremChatClient {
     /// Call `GET /api/chat/v1/bootstrap` to establish tenant/principal and CSRF token.
     pub async fn bootstrap(&self) -> Result<WireBootstrapResponse, TheoremChatError> {
         let path = "/api/chat/v1/bootstrap";
-        self.record_path(path);
-        let headers = self.common_headers(None, None, false)?;
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
-            .send()
-            .await?;
+        let resp = self.get_request(path, path)?.send().await?;
         let data: WireBootstrapResponse = Self::decode_or_problem(resp).await?;
         *self.csrf_token.lock().expect("csrf lock poisoned") = Some(data.csrf_token.clone());
         Ok(data)
@@ -1203,12 +1216,7 @@ impl TheoremChatClient {
         search: Option<&str>,
     ) -> Result<WireChatPage<WireChatThread>, TheoremChatError> {
         let path = format!("/api/chat/v1/projects/{project_id}/threads");
-        self.record_path("/api/chat/v1/projects/:project_id/threads");
-        let headers = self.common_headers(None, None, false)?;
-        let mut req = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers);
+        let mut req = self.get_request(&path, "/api/chat/v1/projects/:project_id/threads")?;
         if let Some(q) = search {
             req = req.query(&[("search", q)]);
         }
@@ -1243,12 +1251,8 @@ impl TheoremChatClient {
         thread_id: &ThreadId,
     ) -> Result<WireThreadView, TheoremChatError> {
         let path = format!("/api/chat/v1/threads/{thread_id}");
-        self.record_path("/api/chat/v1/threads/:thread_id");
-        let headers = self.common_headers(None, None, false)?;
         let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
+            .get_request(&path, "/api/chat/v1/threads/:thread_id")?
             .send()
             .await?;
         Self::decode_or_problem(resp).await
@@ -1332,14 +1336,7 @@ impl TheoremChatClient {
     /// Read the owner's model catalog via `GET /api/chat/v1/models`.
     pub async fn list_models(&self) -> Result<WireModelCatalog, TheoremChatError> {
         let path = "/api/chat/v1/models";
-        self.record_path(path);
-        let headers = self.common_headers(None, None, false)?;
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
-            .send()
-            .await?;
+        let resp = self.get_request(path, path)?.send().await?;
         Self::decode_or_problem(resp).await
     }
 
@@ -1351,12 +1348,8 @@ impl TheoremChatClient {
         limit: usize,
     ) -> Result<WireRunSnapshot, TheoremChatError> {
         let path = format!("/api/chat/v1/runs/{run_id}");
-        self.record_path("/api/chat/v1/runs/:run_id");
-        let headers = self.common_headers(None, None, false)?;
         let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
+            .get_request(&path, "/api/chat/v1/runs/:run_id")?
             .query(&[
                 ("after_seq", after_seq.to_string()),
                 ("limit", limit.clamp(1, 200).to_string()),
@@ -1373,17 +1366,13 @@ impl TheoremChatClient {
         after_seq: u64,
     ) -> Result<mpsc::Receiver<StreamChunkEvent>, TheoremChatError> {
         let path = format!("/api/chat/v1/runs/{run_id}/events");
-        self.record_path("/api/chat/v1/runs/:run_id/events");
-        let mut headers = self.common_headers(None, None, false)?;
+        let mut req = self.get_request(&path, "/api/chat/v1/runs/:run_id/events")?;
         if after_seq > 0
             && let Ok(hv) = HeaderValue::from_str(&after_seq.to_string())
         {
-            headers.insert("Last-Event-ID", hv);
+            req = req.header("Last-Event-ID", hv);
         }
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
+        let resp = req
             .query(&[("after_seq", after_seq.to_string())])
             .send()
             .await?;

@@ -1737,44 +1737,8 @@ impl DesktopController {
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<TurnAdmission> {
-        if let Some(draft) = self.drafts.draft(target)
-            && draft.ime_preedit.is_some()
-        {
-            return Err(anyhow!(
-                "cannot send while IME composition preedit is active"
-            ));
-        }
-        let text = match explicit_text {
-            Some(t) => t,
-            None => self
-                .drafts
-                .draft(target)
-                .map(|d| d.text.clone())
-                .unwrap_or_default(),
-        };
-        if text.trim().is_empty() {
-            return Err(anyhow!("message cannot be empty"));
-        }
-        let thread = self
-            .catalog
-            .thread(target)
-            .cloned()
-            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
-        if !thread.accepts_new_sends() {
-            return Err(self.refuse_send(
-                anyhow!("Thread is archived. Restore it before sending new messages."),
-                cx,
-            ));
-        }
-        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
-            return Err(self.refuse_send(anyhow!(reason), cx));
-        }
-        let Some(branch_id) = thread.selected_branch_id.clone() else {
-            return Err(self.refuse_send(
-                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
-                cx,
-            ));
-        };
+        let text = self.prompt_text(target, explicit_text)?;
+        let (thread, branch_id) = self.sendable_thread(target, cx)?;
         let env = self
             .environments
             .get(&target.environment_id)
@@ -1810,6 +1774,58 @@ impl DesktopController {
             .record_pending_send(admission.clone())
             .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
         Ok(admission)
+    }
+
+    /// The text a send carries: the explicit text, or else the thread's draft. A draft still
+    /// composing (IME preedit) cannot be sent, and neither can blank text.
+    fn prompt_text(
+        &self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+    ) -> Result<String> {
+        let draft = self.drafts.draft(target);
+        if draft.is_some_and(|draft| draft.ime_preedit.is_some()) {
+            return Err(anyhow!(
+                "cannot send while IME composition preedit is active"
+            ));
+        }
+        let text = explicit_text
+            .unwrap_or_else(|| draft.map(|draft| draft.text.clone()).unwrap_or_default());
+        if text.trim().is_empty() {
+            return Err(anyhow!("message cannot be empty"));
+        }
+        Ok(text)
+    }
+
+    /// The thread a send goes to and the branch it extends. A missing thread refuses the
+    /// send; an archived or unauthorized thread, or one with no branch from its owner yet,
+    /// refuses it and says why.
+    fn sendable_thread(
+        &mut self,
+        target: &ScopedThreadKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(ThreadRecord, String)> {
+        let thread = self
+            .catalog
+            .thread(target)
+            .cloned()
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread.accepts_new_sends() {
+            return Err(self.refuse_send(
+                anyhow!("Thread is archived. Restore it before sending new messages."),
+                cx,
+            ));
+        }
+        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
+            return Err(self.refuse_send(anyhow!(reason), cx));
+        }
+        let Some(branch_id) = thread.selected_branch_id.clone() else {
+            return Err(self.refuse_send(
+                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
+                cx,
+            ));
+        };
+        Ok((thread, branch_id))
     }
 
     /// The thread's admitted turn was refused: drop its record (see [`Self::pending_send_resolved`]).
@@ -2277,17 +2293,12 @@ impl DesktopController {
             .retry_idempotency_key_for(&attempted_value)
             .map_or(fresh_key, IdempotencyKey::new);
         let attempt_count = delivery.failure_count() + 1;
-        let sendable = match (part_run.or(thread_run), connected) {
-            (Some(run_id), Some((client, _))) => Ok((run_id, client)),
-            (None, _) => {
-                Err("No active Theorem run is bound to this decision request.".to_string())
-            }
-            (_, None) => Err(format!(
-                "Environment `{}` is not connected; the decision was not sent.",
-                target.environment_id
-            )),
-        };
-        let (run_id, client) = match sendable {
+        let route = decision_route(
+            part_run.or(thread_run),
+            connected.map(|(client, _)| client),
+            &target.environment_id,
+        );
+        let (run_id, client) = match route {
             Ok(sendable) => sendable,
             Err(error) => {
                 *delivery = RequestDeliveryState::RetryableFailure {
@@ -2324,21 +2335,10 @@ impl DesktopController {
             let _ = tx.send(reply);
         });
         cx.spawn(async move |this, cx| {
-            let reply = loop {
-                match rx.try_recv() {
-                    Ok(reply) => break reply.map_err(|err| err.to_string()),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        break Err(
-                            "The decision was cancelled before its owner confirmed it.".into()
-                        );
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
-                    }
-                }
-            };
+            let reply = receive_polled(rx, cx).await.map_or_else(
+                || Err("The decision was cancelled before its owner confirmed it.".to_string()),
+                |reply| reply.map_err(|err| err.to_string()),
+            );
             let _ = this.update(cx, |ctrl, cx| ctrl.apply_decision_reply(attempt, reply, cx));
         })
         .detach();
@@ -2376,26 +2376,9 @@ impl DesktopController {
         reply: Result<DecisionReceipt, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(thread) = self.catalog.thread_mut(&attempt.target) else {
+        let Some(part) = attempted_decision_part(&mut self.catalog, &attempt) else {
             return;
         };
-        // A reply sent from another account's view of this thread does not cross over.
-        if let (Some(bound), Some(origin)) = (&thread.selected_account_id, &attempt.origin_account)
-            && bound != origin
-        {
-            return;
-        }
-        let Some((part, _)) = decision_part_mut(&mut thread.messages, &attempt.request_id) else {
-            return;
-        };
-        let sent_by_this_attempt = matches!(
-            part.effective_delivery(),
-            Some(RequestDeliveryState::Submitting { idempotency_key, .. })
-                if idempotency_key == attempt.idempotency_key
-        );
-        if !sent_by_this_attempt {
-            return;
-        }
         match reply {
             Ok(DecisionReceipt::Recorded {
                 seq,
@@ -2405,11 +2388,7 @@ impl DesktopController {
                 part.record_receipt(seq);
             }
             Ok(DecisionReceipt::Recorded { seq, part: None }) => {
-                let (approved, option_id) = match &attempt.choice {
-                    DecisionChoice::Allow => (true, None),
-                    DecisionChoice::Reject => (false, None),
-                    DecisionChoice::Option(option_id) => (true, Some(option_id.as_str())),
-                };
+                let (approved, option_id) = chosen_outcome(&attempt.choice);
                 part.acknowledge(approved, option_id, Some(seq));
             }
             Ok(DecisionReceipt::AlreadyDecided {
@@ -5348,6 +5327,73 @@ struct DecisionAttempt {
     attempted_value: String,
     idempotency_key: String,
     attempt_count: u32,
+}
+
+/// Where a decision is sent: the request's run over its environment's connection, or
+/// why it cannot be sent without one of them.
+fn decision_route(
+    run: Option<RunId>,
+    connected: Option<TheoremChatClient>,
+    environment_id: &EnvironmentId,
+) -> Result<(RunId, TheoremChatClient), String> {
+    match (run, connected) {
+        (Some(run_id), Some(client)) => Ok((run_id, client)),
+        (None, _) => Err("No active Theorem run is bound to this decision request.".to_string()),
+        (_, None) => Err(format!(
+            "Environment `{environment_id}` is not connected; the decision was not sent."
+        )),
+    }
+}
+
+/// Wait off the UI thread for the one value `rx` will carry, checking it every frame.
+/// `None` means its sender went away without sending.
+async fn receive_polled<T>(
+    rx: std::sync::mpsc::Receiver<T>,
+    cx: &mut gpui_kit::AsyncApp,
+) -> Option<T> {
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Some(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        }
+    }
+}
+
+/// The part a decision attempt's reply applies to: its request on its thread, while the
+/// thread is still viewed from the attempt's account and the request is still being
+/// submitted under the attempt's idempotency key. A reply finding anything else is stale.
+fn attempted_decision_part<'a>(
+    catalog: &'a mut ThreadCatalog,
+    attempt: &DecisionAttempt,
+) -> Option<&'a mut MessagePart> {
+    let thread = catalog.thread_mut(&attempt.target)?;
+    // A reply sent from another account's view of this thread does not cross over.
+    if let (Some(bound), Some(origin)) = (&thread.selected_account_id, &attempt.origin_account)
+        && bound != origin
+    {
+        return None;
+    }
+    let (part, _) = decision_part_mut(&mut thread.messages, &attempt.request_id)?;
+    let sent_by_this_attempt = matches!(
+        part.effective_delivery(),
+        Some(RequestDeliveryState::Submitting { idempotency_key, .. })
+            if idempotency_key == attempt.idempotency_key
+    );
+    sent_by_this_attempt.then_some(part)
+}
+
+/// What a choice answers: whether it approves, and the option it selects.
+fn chosen_outcome(choice: &DecisionChoice) -> (bool, Option<&str>) {
+    match choice {
+        DecisionChoice::Allow => (true, None),
+        DecisionChoice::Reject => (false, None),
+        DecisionChoice::Option(option_id) => (true, Some(option_id.as_str())),
+    }
 }
 
 /// The decision request `request_id` among `messages`, with the run it belongs to: the

@@ -21,7 +21,7 @@ use platinum_core::file_context::{
     AdmittedContextReceipt, FileContextMode, FileLineRange, FileRootDomain, RootId,
 };
 use platinum_core::ids::{AccountId, EnvironmentId, ModelId, ScopedThreadKey, ThreadId};
-use platinum_core::stream::{MessagePart, RequestDeliveryState, StreamEventKind};
+use platinum_core::stream::{MessagePart, RequestDeliveryState, RunPhase, StreamEventKind};
 use platinum_theorem::chat_client::{
     DecisionChoice, DecisionReceipt, WireModelCatalog, WireProjectedEvent, WireStoredPart,
     approval_command_body, turn_request_body,
@@ -236,6 +236,11 @@ fn sequenced_events_without_a_visible_element_still_occupy_their_sequence() {
         ),
         ("CHAT.GRAPH.RECEIPTED", json!({"receipt": "r"})),
         ("CHAT.CLIENT_OPERATION.ANSWERED", json!({})),
+        // A decision event without the decided part has nothing to replace.
+        (
+            "CHAT.APPROVAL.DECIDED",
+            json!({"approvalId": "ap-1", "decision": "allow"}),
+        ),
         // The owner persists the assistant message before it decides the terminal
         // event: an empty answer persists and then fails, so persistence is not completion.
         (
@@ -246,6 +251,47 @@ fn sequenced_events_without_a_visible_element_still_occupy_their_sequence() {
         let chunk = projected(7, source, payload).into_stream_chunk();
         assert_eq!(chunk.sequence, 7);
         assert_eq!(chunk.kind, StreamEventKind::Sequenced, "{source}");
+    }
+}
+
+#[test]
+fn run_lifecycle_events_project_to_the_run_phase_they_report() {
+    for (source, payload, expected) in [
+        (
+            "RUN.CREATED",
+            json!({}),
+            StreamEventKind::PhaseChanged {
+                phase: RunPhase::Accepted,
+            },
+        ),
+        ("RUN.CLOSED", json!({}), StreamEventKind::Completed),
+        (
+            "RUN.FAILED",
+            json!({"message": "provider timed out"}),
+            StreamEventKind::Failed {
+                message: "provider timed out".into(),
+            },
+        ),
+        (
+            "RUN.FAILED",
+            json!({}),
+            StreamEventKind::Failed {
+                message: "run failed".into(),
+            },
+        ),
+        (
+            "RUN.CANCELLED",
+            json!({"stop": "cooperative"}),
+            StreamEventKind::Cancelled,
+        ),
+    ] {
+        let chunk = projected(9, source, payload).into_stream_chunk();
+        assert_eq!(
+            (chunk.sequence, chunk.run_id.as_str()),
+            (9, "run-1"),
+            "{source}"
+        );
+        assert_eq!(chunk.kind, expected, "{source}");
     }
 }
 
@@ -538,6 +584,25 @@ mod local_server_fidelity {
             let status = response.status().as_u16();
             (status, response.json().await.unwrap_or(Value::Null))
         }
+
+        /// Post a run command under `key` (no `Idempotency-Key` header when `None`).
+        async fn command(&self, run: &str, key: Option<&str>, body: Value) -> (u16, Value) {
+            let mut request = self
+                .http
+                .post(format!(
+                    "{}/v1/theorem/agent/stream/{run}/commands",
+                    self.server.base_url()
+                ))
+                .bearer_auth(TOKEN)
+                .header("X-CSRF-Token", &self.csrf)
+                .json(&body);
+            if let Some(key) = key {
+                request = request.header("Idempotency-Key", key);
+            }
+            let response = request.send().await.expect("http");
+            let status = response.status().as_u16();
+            (status, response.json().await.unwrap_or(Value::Null))
+        }
     }
 
     fn problem_code(error: TheoremChatError) -> (u16, String) {
@@ -823,6 +888,469 @@ mod local_server_fidelity {
         )));
     }
 
+    /// Seed one run holding a plain approval per id, then answer each through the
+    /// command route; ids that are not answered stay pending.
+    async fn plain_requests(fx: &Fixture, run: &str, ids: &[&str]) {
+        let (thread, _, _) = fx.thread().await;
+        fx.server
+            .seed_pending_approval(thread.as_str(), run, ids[0], "shell");
+        for id in &ids[1..] {
+            fx.server.emit_pending_decision(run, id, "shell", &[]);
+        }
+    }
+
+    fn admitted(fx: &Fixture, request: &str) -> Option<(String, String)> {
+        fx.server
+            .read_owner_state(None)
+            .admitted_approvals
+            .into_iter()
+            .find(|record| record.request_id == request)
+            .map(|record| (record.kind, record.value))
+    }
+
+    #[tokio::test]
+    async fn a_plain_approval_takes_the_owners_allow_and_deny_words() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let words = [
+            ("allow", true),
+            ("approved", true),
+            (" approve ", true),
+            ("reject", false),
+            ("rejected", false),
+            ("deny", false),
+        ];
+        let ids: Vec<String> = (0..words.len()).map(|i| format!("ap-w{i}")).collect();
+        let mut all: Vec<&str> = ids.iter().map(String::as_str).collect();
+        all.push("ap-unanswered");
+        plain_requests(&fx, "run-w", &all).await;
+        let path = "/v1/theorem/agent/stream/run-w/commands";
+
+        for bad in [json!("maybe"), json!(""), Value::Null] {
+            let (status, problem) = fx
+                .post(
+                    path,
+                    None,
+                    json!({"command": "approval", "approvalId": "ap-unanswered", "decision": bad}),
+                )
+                .await;
+            assert_eq!(
+                (status, problem["code"].as_str()),
+                (422, Some("approval_decision_invalid")),
+                "{bad}"
+            );
+        }
+        assert_eq!(admitted(&fx, "ap-unanswered"), None);
+
+        for ((word, approved), id) in words.iter().zip(&ids) {
+            let (status, event) = fx
+                .post(
+                    path,
+                    None,
+                    json!({"command": "approval", "approvalId": id, "decision": word}),
+                )
+                .await;
+            assert_eq!(status, 200, "{word}");
+            let recorded = if *approved { "allow" } else { "reject" };
+            let payload = &event["payload"];
+            assert_eq!(event["sourceEventType"], "CHAT.APPROVAL.DECIDED");
+            assert_eq!(
+                (
+                    &payload["approvalId"],
+                    &payload["toolCallId"],
+                    &payload["decision"]
+                ),
+                (&json!(id), &json!(format!("call-{id}")), &json!(recorded)),
+                "{word}"
+            );
+            assert_eq!(
+                payload["part"],
+                json!({
+                    "type": "tool_approval",
+                    "partId": id,
+                    "approvalId": id,
+                    "toolCallId": format!("call-{id}"),
+                    "toolName": "shell",
+                    "summary": "Allow shell to continue?",
+                    "risk": "provider_declared",
+                    "status": "complete",
+                    "approved": approved,
+                    "selectedOptionId": null,
+                    "reason": null,
+                }),
+                "{word}"
+            );
+            assert_eq!(
+                payload["streamPart"],
+                json!({
+                    "type": "tool-approval-response",
+                    "approvalId": id,
+                    "approved": approved,
+                    "selectedOptionId": null,
+                    "reason": null,
+                }),
+                "{word}"
+            );
+            assert_eq!(
+                admitted(&fx, id),
+                Some(("decision".into(), recorded.into())),
+                "{word}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offered_option_is_trimmed_and_its_kind_decides_the_answer() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, _, _) = fx.thread().await;
+        let options = [
+            ("allow-once", "Allow once", "allow_once"),
+            ("allow-always", "Always allow", "allow_always"),
+            ("reject-always", "Never", "reject_always"),
+            ("ask", "Ask later", "ask_later"),
+        ];
+        fx.server
+            .seed_pending_decision(thread.as_str(), "run-o", "ap-o0", "deploy", &options);
+        for id in ["ap-o1", "ap-o2", "ap-o3"] {
+            fx.server
+                .emit_pending_decision("run-o", id, "deploy", &options);
+        }
+        let path = "/v1/theorem/agent/stream/run-o/commands";
+
+        let (status, problem) = fx
+            .post(
+                path,
+                None,
+                json!({"command": "approval", "approvalId": "ap-o0", "optionId": "   "}),
+            )
+            .await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (422, Some("approval_option_id_required"))
+        );
+
+        for (id, option, approved) in [
+            ("ap-o0", " allow-always ", true),
+            ("ap-o1", "allow-once", true),
+            ("ap-o2", "reject-always", false),
+            ("ap-o3", "ask", false),
+        ] {
+            let (status, event) = fx
+                .post(
+                    path,
+                    None,
+                    json!({"command": "approval", "approvalId": id, "optionId": option, "decision": "allow"}),
+                )
+                .await;
+            assert_eq!(status, 200, "{option}");
+            let chosen = option.trim();
+            let payload = &event["payload"];
+            assert_eq!(
+                payload["decision"],
+                if approved { "allow" } else { "reject" },
+                "{option}"
+            );
+            for part in [&payload["part"], &payload["streamPart"]] {
+                assert_eq!(
+                    (&part["approved"], &part["selectedOptionId"]),
+                    (&json!(approved), &json!(chosen)),
+                    "{option}"
+                );
+            }
+            assert_eq!(
+                admitted(&fx, id),
+                Some(("option".into(), chosen.into())),
+                "{option}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_known_only_by_its_part_id_is_decided_under_that_id() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, _, _) = fx.thread().await;
+        fx.server.seed_active_run(thread.as_str(), "run-p");
+        fx.server.append_sequenced_event(
+            "run-p",
+            "CHAT.MESSAGE.PART",
+            json!({"part": {"type": "tool_approval", "partId": "perm-1", "status": "requires_action"}}),
+        );
+        let (status, event) = fx
+            .post(
+                "/v1/theorem/agent/stream/run-p/commands",
+                None,
+                json!({"command": "approval", "approvalId": "perm-1", "decision": "allow"}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let payload = &event["payload"];
+        assert_eq!(
+            (
+                &payload["approvalId"],
+                &payload["toolCallId"],
+                &payload["part"]["partId"]
+            ),
+            (&json!("perm-1"), &json!(""), &json!("perm-1"))
+        );
+        assert_eq!(payload["part"]["summary"], "Allow  to continue?");
+        assert_eq!(
+            admitted(&fx, "perm-1"),
+            Some(("decision".into(), "allow".into()))
+        );
+
+        // A completed request that records no approval reads as denied.
+        fx.server.append_sequenced_event(
+            "run-p",
+            "CHAT.MESSAGE.PART",
+            json!({"part": {"type": "tool_approval", "partId": "done-1", "status": "complete"}}),
+        );
+        let answer = |decision: &str| json!({"command": "approval", "approvalId": "done-1", "decision": decision});
+        let path = "/v1/theorem/agent/stream/run-p/commands";
+        let (status, repeated) = fx.post(path, None, answer("reject")).await;
+        assert_eq!(
+            (status, &repeated["status"], &repeated["approved"]),
+            (200, &json!("already_decided"), &json!(false))
+        );
+        let (status, problem) = fx.post(path, None, answer("allow")).await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (409, Some("approval_already_decided"))
+        );
+    }
+
+    fn decision(id: &str, word: &str) -> Value {
+        json!({"command": "approval", "approvalId": id, "decision": word})
+    }
+
+    fn code(answer: &(u16, Value)) -> (u16, Option<&str>) {
+        (answer.0, answer.1["code"].as_str())
+    }
+
+    #[tokio::test]
+    async fn a_command_key_replays_its_answer_and_refuses_a_different_command() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-k", &["ap-k"]).await;
+
+        for key in [None, Some("   ")] {
+            let refused = fx.command("run-k", key, decision("ap-k", "allow")).await;
+            assert_eq!(
+                code(&refused),
+                (400, Some("idempotency_key_required")),
+                "{key:?}"
+            );
+        }
+        assert_eq!(admitted(&fx, "ap-k"), None);
+
+        let (status, first) = fx
+            .command("run-k", Some("key-1"), decision("ap-k", "allow"))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(first["sourceEventType"], "CHAT.APPROVAL.DECIDED");
+        let replayed = fx
+            .command("run-k", Some("key-1"), decision("ap-k", "allow"))
+            .await;
+        assert_eq!(
+            replayed,
+            (200, first),
+            "the same command replays its answer"
+        );
+
+        let changed = fx
+            .command("run-k", Some("key-1"), decision("ap-k", "reject"))
+            .await;
+        assert_eq!(code(&changed), (409, Some("chat_idempotency_conflict")));
+        // The run is part of the command, so the same body on another run conflicts too.
+        let elsewhere = fx
+            .command("run-elsewhere", Some("key-1"), decision("ap-k", "allow"))
+            .await;
+        assert_eq!(code(&elsewhere), (409, Some("chat_idempotency_conflict")));
+        assert_eq!(
+            fx.server.read_owner_state(None).admitted_approvals.len(),
+            1,
+            "replays and conflicts record nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_is_refused_by_run_kind_and_request_before_it_is_decided() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-n", &["ap-t", "ap-t2"]).await;
+
+        let csrf_refused = fx
+            .http
+            .post(format!(
+                "{}/v1/theorem/agent/stream/run-n/commands",
+                fx.server.base_url()
+            ))
+            .bearer_auth(TOKEN)
+            .header("Idempotency-Key", "k-auth")
+            .json(&decision("ap-t", "allow"))
+            .send()
+            .await
+            .expect("http");
+        assert_eq!(csrf_refused.status().as_u16(), 403);
+
+        let missing_run = fx
+            .command("run-missing", Some("k-run"), decision("ap-t", "allow"))
+            .await;
+        assert_eq!(code(&missing_run), (404, Some("chat_resource_not_found")));
+        for name in [
+            "message",
+            "cancel",
+            "workspace-receipt",
+            "client-operation-receipt",
+        ] {
+            let unmodelled = fx
+                .command(
+                    "run-n",
+                    Some(&format!("k-{name}")),
+                    json!({"command": name, "approvalId": "ap-t"}),
+                )
+                .await;
+            assert_eq!(
+                code(&unmodelled),
+                (501, Some("local_command_unmodelled")),
+                "{name}"
+            );
+        }
+        let no_request = fx
+            .command(
+                "run-n",
+                Some("k-none"),
+                json!({"command": "approval", "approvalId": " ", "decision": "allow"}),
+            )
+            .await;
+        assert_eq!(code(&no_request), (404, Some("chat_resource_not_found")));
+        assert!(
+            fx.server
+                .read_owner_state(None)
+                .admitted_approvals
+                .is_empty()
+        );
+
+        // A blank approval id falls through to the tool call id, under either name.
+        for (key, body, id) in [
+            (
+                "k-tool",
+                json!({"command": "permission-response", "approvalId": "  ",
+                       "toolCallId": "call-ap-t", "decision": "allow"}),
+                "ap-t",
+            ),
+            (
+                "k-call",
+                json!({"command": "approval", "callId": "call-ap-t2", "decision": "deny"}),
+                "ap-t2",
+            ),
+        ] {
+            let (status, event) = fx.command("run-n", Some(key), body).await;
+            assert_eq!(
+                (status, &event["payload"]["approvalId"]),
+                (200, &json!(id)),
+                "{key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_command_faults_refuse_or_drop_the_answer_after_recording_it() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-f", &["ap-f", "ap-f2"]).await;
+
+        for (status, expected) in [(503, 503), (42, 500)] {
+            fx.server.update_faults(|faults| {
+                faults.reject_commands_with =
+                    Some((status, "owner_busy".into(), "Try later".into()));
+            });
+            let (got, problem) = fx
+                .command(
+                    "run-f",
+                    Some(&format!("k-busy-{status}")),
+                    decision("ap-f", "allow"),
+                )
+                .await;
+            assert_eq!(
+                (got, &problem["code"], &problem["detail"]),
+                (expected, &json!("owner_busy"), &json!("Try later")),
+                "{status}"
+            );
+        }
+        assert_eq!(admitted(&fx, "ap-f"), None);
+
+        fx.server.update_faults(|faults| {
+            faults.reject_commands_with = None;
+            faults.drop_command_response_after_admit = true;
+        });
+        let dropped = fx
+            .command("run-f", Some("k-drop"), decision("ap-f", "allow"))
+            .await;
+        assert_eq!(code(&dropped), (503, Some("response_dropped_after_admit")));
+        assert_eq!(
+            admitted(&fx, "ap-f"),
+            Some(("decision".into(), "allow".into())),
+            "the owner recorded the decision before the response was lost"
+        );
+        let (status, retried) = fx
+            .command("run-f", Some("k-drop"), decision("ap-f", "allow"))
+            .await;
+        assert_eq!(
+            (status, &retried["payload"]["approvalId"]),
+            (200, &json!("ap-f"))
+        );
+        // The fault drops one response only.
+        let (status, _) = fx
+            .command("run-f", Some("k-next"), decision("ap-f2", "allow"))
+            .await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_decision_matches_only_with_the_same_answer_and_reason() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        plain_requests(&fx, "run-r", &["ap-r"]).await;
+        let path = "/v1/theorem/agent/stream/run-r/commands";
+        let answer = |decision: &str, reason: Option<&str>| json!({"command": "approval", "approvalId": "ap-r", "decision": decision, "reason": reason});
+
+        let (status, event) = fx
+            .post(path, None, answer("reject", Some("too risky")))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(event["payload"]["part"]["reason"], "too risky");
+        assert_eq!(event["payload"]["streamPart"]["reason"], "too risky");
+
+        let (status, repeated) = fx.post(path, None, answer("deny", Some("too risky"))).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            repeated,
+            json!({
+                "approvalId": "ap-r",
+                "status": "already_decided",
+                "approved": false,
+                "selectedOptionId": null,
+            })
+        );
+        for (decision, reason) in [
+            ("reject", Some("changed my mind")),
+            ("reject", None),
+            ("allow", Some("too risky")),
+        ] {
+            let (status, problem) = fx.post(path, None, answer(decision, reason)).await;
+            assert_eq!(
+                (status, problem["code"].as_str()),
+                (409, Some("approval_already_decided")),
+                "{decision} {reason:?}"
+            );
+        }
+        assert_eq!(
+            fx.server
+                .read_owner_state(None)
+                .admitted_approvals
+                .iter()
+                .filter(|record| record.request_id == "ap-r")
+                .count(),
+            1,
+            "only the first decision is recorded"
+        );
+    }
+
     #[tokio::test]
     async fn an_expired_request_refuses_a_late_answer() {
         let fx = Fixture::start(LocalProviderMode::default()).await;
@@ -841,6 +1369,182 @@ mod local_server_fidelity {
             .await
             .expect_err("expired");
         assert_eq!(problem_code(late), (409, "approval_expired".into()));
+        // The answer is validated before the request's state is consulted.
+        let (status, problem) = fx
+            .post(
+                "/v1/theorem/agent/stream/run-x/commands",
+                None,
+                json!({"command": "approval", "approvalId": "ap-x", "decision": "maybe"}),
+            )
+            .await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (422, Some("approval_decision_invalid"))
+        );
+        assert!(
+            fx.server
+                .read_owner_state(None)
+                .admitted_approvals
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_a_live_run_once_and_its_snapshot_reports_the_stop() {
+        let fx = Fixture::start(LocalProviderMode::HeldActiveRun {
+            partial_text: "Working".into(),
+        })
+        .await;
+        let (thread, branch, revision) = fx.thread().await;
+        let turn = fx
+            .client
+            .send_turn(&admission(
+                &thread,
+                &branch,
+                revision,
+                LOCAL_DEFAULT_MODEL_REF,
+            ))
+            .await
+            .expect("send");
+        let run = RunId::new(turn.run.run_id.clone());
+
+        let cancelled = fx
+            .client
+            .cancel_run(&run, Some("user_requested"), &IdempotencyKey::new("k-c1"))
+            .await
+            .expect("the owner stops a live run");
+        assert_eq!(
+            cancelled["cancellation"],
+            json!({
+                "scope": "run_and_delegated_children",
+                "affectedRunIds": [run.as_str()],
+                "stop": "cooperative"
+            })
+        );
+        assert_eq!(cancelled["event"]["sourceEventType"], "RUN.CANCELLED");
+        let cancel_seq = cancelled["event"]["seq"].as_u64().expect("sequenced");
+
+        let stopped = fx
+            .client
+            .get_run_snapshot(&run, 0, 200)
+            .await
+            .expect("snapshot");
+        assert_eq!(
+            (stopped.status.as_str(), stopped.terminal),
+            ("cancelled", true)
+        );
+        assert_eq!(
+            stopped
+                .events
+                .last()
+                .map(|event| (event.seq, event.source_event_type.as_str())),
+            Some((cancel_seq, "RUN.CANCELLED"))
+        );
+
+        // The run is already stopped: a second cancel reports that and records nothing.
+        let again = fx
+            .client
+            .cancel_run(&run, None, &IdempotencyKey::new("k-c2"))
+            .await
+            .expect("a stopped run answers too");
+        assert_eq!(again["cancellation"]["stop"], "already_terminal");
+        assert_eq!(
+            again["cancellation"]["affectedRunIds"],
+            json!([run.as_str()])
+        );
+        assert!(again.get("event").is_none());
+        let after = fx
+            .client
+            .get_run_snapshot(&run, 0, 200)
+            .await
+            .expect("snapshot");
+        assert_eq!(after.events, stopped.events);
+
+        let missing = fx
+            .client
+            .cancel_run(
+                &RunId::new("run-missing"),
+                None,
+                &IdempotencyKey::new("k-c3"),
+            )
+            .await
+            .expect_err("no such run");
+        assert_eq!(
+            problem_code(missing),
+            (404, "chat_resource_not_found".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_snapshot_pages_the_events_after_its_cursor() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, _, _) = fx.thread().await;
+        fx.server.seed_active_run(thread.as_str(), "run-s");
+        for source in ["CHAT.GRAPH.RECEIPTED", "CHAT.GRAPH.RECEIPTED", "RUN.CLOSED"] {
+            fx.server.append_sequenced_event("run-s", source, json!({}));
+        }
+        let run = RunId::new("run-s");
+        let seqs = |snapshot: &platinum_theorem::chat_client::WireRunSnapshot| {
+            snapshot
+                .events
+                .iter()
+                .map(|event| (event.seq, event.source_event_type.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let first = fx.client.get_run_snapshot(&run, 0, 2).await.expect("page");
+        assert_eq!(
+            (first.run_id.as_str(), first.thread_id.as_str()),
+            ("run-s", thread.as_str())
+        );
+        assert_eq!(
+            seqs(&first),
+            [
+                (1, "RUN.CREATED".to_string()),
+                (2, "CHAT.GRAPH.RECEIPTED".to_string())
+            ]
+        );
+        assert_eq!((first.next_after_seq, first.has_more), (2, true));
+
+        let rest = fx
+            .client
+            .get_run_snapshot(&run, first.next_after_seq, 200)
+            .await
+            .expect("page");
+        assert_eq!(
+            seqs(&rest),
+            [
+                (3, "CHAT.GRAPH.RECEIPTED".to_string()),
+                (4, "RUN.CLOSED".to_string())
+            ]
+        );
+        assert_eq!((rest.next_after_seq, rest.has_more), (4, false));
+
+        let caught_up = fx
+            .client
+            .get_run_snapshot(&run, 4, 200)
+            .await
+            .expect("page");
+        assert!(caught_up.events.is_empty());
+        assert_eq!(
+            (caught_up.next_after_seq, caught_up.has_more),
+            (4, false),
+            "an empty page keeps the cursor"
+        );
+
+        // A page holds at least one event.
+        let smallest = fx.client.get_run_snapshot(&run, 0, 0).await.expect("page");
+        assert_eq!(seqs(&smallest), [(1, "RUN.CREATED".to_string())]);
+
+        let missing = fx
+            .client
+            .get_run_snapshot(&RunId::new("run-missing"), 0, 200)
+            .await
+            .expect_err("no such run");
+        assert_eq!(
+            problem_code(missing),
+            (404, "chat_resource_not_found".into())
+        );
     }
 
     #[tokio::test]

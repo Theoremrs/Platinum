@@ -132,6 +132,10 @@ pub struct LocalServerFaults {
     pub drop_send_response_after_admit: bool,
     /// Fail `GET /api/chat/v1/models` with 503, as when the owner's model directory is down.
     pub models_unavailable: bool,
+    /// Record each decision with a `CHAT.APPROVAL.DECIDED` event that carries no `part`, as
+    /// an owner that does not project the decided part, so the client acknowledges the
+    /// request from its own choice.
+    pub decided_event_omits_part: bool,
 }
 
 /// Authoritative owner record of an admitted decision (`P4-AT-01..04`).
@@ -1937,93 +1941,134 @@ enum ApprovalOutcome {
 }
 
 /// The owner's `approval` / `permission-response` arm over a request's folded state.
+///
+/// The answer is validated before the request's state is consulted, so a malformed
+/// answer to a settled request is refused as malformed.
 fn decide_owner_approval(
     asked: &WireStoredPart,
     command: OwnerRunCommand,
 ) -> Result<ApprovalOutcome, CommandRefusal> {
     let request = &asked.payload;
-    let text = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_string);
-    let approval_id = text("approvalId").unwrap_or_else(|| asked.part_id.clone());
-    let offered: Vec<&Value> = request
+    let approval_id = payload_text(request, "approvalId").unwrap_or_else(|| asked.part_id.clone());
+    let decision = requested_decision(request, command)?;
+    if let Some(body) = already_settled(request, &approval_id, &decision)? {
+        return Ok(ApprovalOutcome::AlreadyDecided(body));
+    }
+    Ok(decided_outcome(request, approval_id, decision))
+}
+
+fn payload_text(payload: &Value, key: &str) -> Option<String> {
+    payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The decision a command asks for: one of the request's offered options, whose kind
+/// decides it, or, when the request offered none, an allow or deny word.
+fn requested_decision(
+    request: &Value,
+    command: OwnerRunCommand,
+) -> Result<OwnerDecision, CommandRefusal> {
+    let offered = request
         .get("options")
         .and_then(Value::as_array)
-        .map(|options| options.iter().collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let trimmed = |value: Option<String>| {
-        value
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let selected_option_id = if offered.is_empty() {
-        None
+    let (approved, selected_option_id) = if offered.is_empty() {
+        (approval_word(command.decision.as_deref())?, None)
     } else {
-        let option_id = trimmed(command.option_id)
-            .ok_or(CommandRefusal::Invalid("approval_option_id_required"))?;
-        if !offered.iter().any(|option| {
-            option.get("optionId").and_then(Value::as_str) == Some(option_id.as_str())
-        }) {
-            return Err(CommandRefusal::Invalid("approval_option_id_not_offered"));
-        }
-        Some(option_id)
+        let (option_id, kind) = offered_option(offered, command.option_id)?;
+        (
+            matches!(kind, Some("allow_once" | "allow_always")),
+            Some(option_id),
+        )
     };
-    let approved = match &selected_option_id {
-        Some(option_id) => offered
-            .iter()
-            .find(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id))
-            .and_then(|option| option.get("kind").and_then(Value::as_str))
-            .is_some_and(|kind| matches!(kind, "allow_once" | "allow_always")),
-        None => match command.decision.as_deref().map(str::trim) {
-            Some("allow" | "approved" | "approve") => true,
-            Some("reject" | "rejected" | "deny") => false,
-            _ => return Err(CommandRefusal::Invalid("approval_decision_invalid")),
-        },
-    };
-    let decision = OwnerDecision {
+    Ok(OwnerDecision {
         approved,
         reason: command.reason,
         selected_option_id,
-    };
+    })
+}
+
+/// The offered option a command names, trimmed, with its `kind`.
+fn offered_option(
+    offered: &[Value],
+    option_id: Option<String>,
+) -> Result<(String, Option<&str>), CommandRefusal> {
+    let option_id = option_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or(CommandRefusal::Invalid("approval_option_id_required"))?;
+    let option = offered
+        .iter()
+        .find(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id.as_str()))
+        .ok_or(CommandRefusal::Invalid("approval_option_id_not_offered"))?;
+    Ok((option_id, option.get("kind").and_then(Value::as_str)))
+}
+
+/// The owner's allow and deny words, for a request that offered no options.
+fn approval_word(decision: Option<&str>) -> Result<bool, CommandRefusal> {
+    match decision.map(str::trim) {
+        Some("allow" | "approved" | "approve") => Ok(true),
+        Some("reject" | "rejected" | "deny") => Ok(false),
+        _ => Err(CommandRefusal::Invalid("approval_decision_invalid")),
+    }
+}
+
+/// A request its owner already settled: an expired one refuses every answer, and a
+/// decided one accepts only the decision on record, reason included, and reports it
+/// instead of recording it again. `None` means the request is still open.
+fn already_settled(
+    request: &Value,
+    approval_id: &str,
+    decision: &OwnerDecision,
+) -> Result<Option<Value>, CommandRefusal> {
     match request.get("status").and_then(Value::as_str) {
-        Some("incomplete") => return Err(CommandRefusal::Conflict("approval_expired")),
+        Some("incomplete") => Err(CommandRefusal::Conflict("approval_expired")),
         Some("complete") => {
             let recorded = OwnerDecision {
                 approved: request
                     .get("approved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                reason: text("reason"),
-                selected_option_id: text("selectedOptionId"),
+                reason: payload_text(request, "reason"),
+                selected_option_id: payload_text(request, "selectedOptionId"),
             };
-            if recorded != decision {
+            if &recorded != decision {
                 return Err(CommandRefusal::Conflict("approval_already_decided"));
             }
-            return Ok(ApprovalOutcome::AlreadyDecided(json!({
+            Ok(Some(json!({
                 "approvalId": approval_id,
                 "status": "already_decided",
                 "approved": recorded.approved,
                 "selectedOptionId": recorded.selected_option_id,
-            })));
+            })))
         }
-        _ => {}
+        _ => Ok(None),
     }
-    let tool_call_id = text("toolCallId").unwrap_or_default();
-    let tool_name = text("toolName").unwrap_or_default();
+}
+
+/// A first decision on an open request: the `CHAT.APPROVAL.DECIDED` payload, with the
+/// decided part the owner folds over the request, and what the decision records.
+fn decided_outcome(
+    request: &Value,
+    approval_id: String,
+    decision: OwnerDecision,
+) -> ApprovalOutcome {
+    let tool_call_id = payload_text(request, "toolCallId").unwrap_or_default();
+    let tool_name = payload_text(request, "toolName").unwrap_or_default();
     let OwnerDecision {
         approved,
         reason,
         selected_option_id,
     } = decision;
+    let word = if approved { "allow" } else { "reject" };
     let (record_kind, value) = match &selected_option_id {
         Some(option_id) => ("option", option_id.clone()),
-        None => (
-            "decision",
-            if approved { "allow" } else { "reject" }.to_string(),
-        ),
+        None => ("decision", word.to_string()),
     };
     let payload = json!({
         "approvalId": approval_id,
         "toolCallId": tool_call_id,
-        "decision": if approved { "allow" } else { "reject" },
+        "decision": word,
         "part": {
             "type": "tool_approval",
             "partId": approval_id,
@@ -2045,11 +2090,11 @@ fn decide_owner_approval(
             "reason": reason,
         },
     });
-    Ok(ApprovalOutcome::Decided {
+    ApprovalOutcome::Decided {
         payload,
         record_kind,
         value,
-    })
+    }
 }
 
 /// Commands the owner implements that this server does not model.
@@ -2068,127 +2113,28 @@ async fn handle_run_command(
 ) -> Response {
     maybe_sleep_delay(&state, true).await;
     let mut guard = state.lock().expect("server lock poisoned");
-    if let Err(resp) = check_auth(&headers, &guard, true) {
-        return resp;
-    }
-    if let Some((status, ref code, ref detail)) = guard.faults.reject_commands_with {
-        let code_str = code.clone();
-        let detail_str = detail.clone();
-        let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        return problem(status_code, &code_str, &detail_str);
-    }
-    let Some(idem) = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
-    else {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "idempotency_key_required",
-            "Idempotency-Key header is required.",
-        );
+    let (idem, command) = match admit_command_request(&headers, &guard, &body) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refusal,
     };
-    let command: OwnerRunCommand = match serde_json::from_value(body.clone()) {
-        Ok(command) => command,
-        Err(error) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_chat_command",
-                &error.to_string(),
-            );
-        }
-    };
-
     let request_sig = format!(
         "cmd:{run_id}:{}",
         serde_json::to_string(&body).unwrap_or_default()
     );
-    if let Some((prev_sig, cached_resp)) = guard.state.idempotency_receipts.get(&idem) {
-        if prev_sig == &request_sig {
-            return (StatusCode::OK, Json(cached_resp.clone())).into_response();
-        }
-        return problem(
-            StatusCode::CONFLICT,
-            "chat_idempotency_conflict",
-            "Idempotency-Key reused with different command payload.",
-        );
+    if let Some(replayed) = replayed_command(&guard.state.idempotency_receipts, &idem, &request_sig)
+    {
+        return replayed;
     }
-
-    let Some(run) = guard.state.runs.get(&run_id) else {
-        return CommandRefusal::NotFound.into_response();
+    let response = match answer_on_run(&mut guard, &run_id, &idem, command) {
+        Ok(response) => response,
+        Err(refusal) => return refusal,
     };
-    match command.command.as_str() {
-        "approval" | "permission-response" => {}
-        known if UNMODELLED_OWNER_COMMANDS.contains(&known) => {
-            return problem(
-                StatusCode::NOT_IMPLEMENTED,
-                "local_command_unmodelled",
-                "The owner implements this command; the local server does not model it.",
-            );
-        }
-        _ => return CommandRefusal::Invalid("chat_command_unknown").into_response(),
-    }
-    let request = [&command.approval_id, &command.tool_call_id]
-        .into_iter()
-        .flatten()
-        .map(|id| id.trim())
-        .find(|id| !id.is_empty())
-        .and_then(|id| decision_on_run(&run.events, &run_id, id));
-    let Some(asked) = request else {
-        return CommandRefusal::NotFound.into_response();
-    };
-    let response = match decide_owner_approval(&asked, command) {
-        Err(refusal) => return refusal.into_response(),
-        Ok(ApprovalOutcome::AlreadyDecided(body)) => body,
-        Ok(ApprovalOutcome::Decided {
-            payload,
-            record_kind,
-            value,
-        }) => {
-            let request_id = payload["approvalId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            let seq = guard
-                .append_event(
-                    &run_id,
-                    "tool-call",
-                    "CHAT.APPROVAL.DECIDED",
-                    payload,
-                    Some(&idem),
-                )
-                .expect("verified run exists");
-            guard.state.admitted_approvals.push(AdmittedDecisionRecord {
-                run_id: run_id.clone(),
-                request_id,
-                kind: record_kind.into(),
-                value,
-                idempotency_key: idem.clone(),
-                seq,
-            });
-            let event = guard.state.runs[&run_id]
-                .events
-                .iter()
-                .find(|event| event.seq == seq)
-                .cloned()
-                .expect("the decision event was just appended");
-            serde_json::to_value(&event).unwrap_or(Value::Null)
-        }
-    };
-
     guard
         .state
         .idempotency_receipts
         .insert(idem, (request_sig, response.clone()));
-    let drop_response = if guard.faults.drop_command_response_after_admit {
-        guard.faults.drop_command_response_after_admit = false;
-        true
-    } else {
-        false
-    };
+    let drop_response = std::mem::take(&mut guard.faults.drop_command_response_after_admit);
     guard.flush();
-
     if drop_response {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2196,8 +2142,154 @@ async fn handle_run_command(
             "Transport dropped response after owner admitted the decision; retry with the same Idempotency-Key.",
         );
     }
-
     Json(response).into_response()
+}
+
+/// What the owner checks before it reads a command: authentication, an injected
+/// refusal, the `Idempotency-Key` and the command body.
+fn admit_command_request(
+    headers: &HeaderMap,
+    inner: &ServerInner,
+    body: &Value,
+) -> Result<(String, OwnerRunCommand), Response> {
+    check_auth(headers, inner, true)?;
+    if let Some((status, code, detail)) = &inner.faults.reject_commands_with {
+        let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(problem(status, code, detail));
+    }
+    let Some(idem) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+    else {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "Idempotency-Key header is required.",
+        ));
+    };
+    let command = serde_json::from_value(body.clone()).map_err(|error| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_chat_command",
+            &error.to_string(),
+        )
+    })?;
+    Ok((idem, command))
+}
+
+/// A key already used for a command: the same command on the same run replays its
+/// recorded answer, and anything else conflicts. `None` means the key is new.
+fn replayed_command(
+    receipts: &BTreeMap<String, (String, Value)>,
+    idem: &str,
+    request_sig: &str,
+) -> Option<Response> {
+    let (prev_sig, cached_resp) = receipts.get(idem)?;
+    if prev_sig == request_sig {
+        return Some((StatusCode::OK, Json(cached_resp.clone())).into_response());
+    }
+    Some(problem(
+        StatusCode::CONFLICT,
+        "chat_idempotency_conflict",
+        "Idempotency-Key reused with different command payload.",
+    ))
+}
+
+/// The owner's approval arms on one run: find the request the command answers, by its
+/// approval id or else its tool call id, decide it, and record a first decision.
+fn answer_on_run(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    command: OwnerRunCommand,
+) -> Result<Value, Response> {
+    let Some(run) = inner.state.runs.get(run_id) else {
+        return Err(CommandRefusal::NotFound.into_response());
+    };
+    admit_command_name(&command.command)?;
+    let asked = [&command.approval_id, &command.tool_call_id]
+        .into_iter()
+        .flatten()
+        .map(|id| id.trim())
+        .find(|id| !id.is_empty())
+        .and_then(|id| decision_on_run(&run.events, run_id, id))
+        .ok_or_else(|| CommandRefusal::NotFound.into_response())?;
+    match decide_owner_approval(&asked, command).map_err(CommandRefusal::into_response)? {
+        ApprovalOutcome::AlreadyDecided(body) => Ok(body),
+        ApprovalOutcome::Decided {
+            payload,
+            record_kind,
+            value,
+        } => Ok(record_decision(
+            inner,
+            run_id,
+            idem,
+            payload,
+            record_kind,
+            value,
+        )),
+    }
+}
+
+/// Only the approval arms are modelled: the owner's other commands are not implemented
+/// here, and any other name is unknown.
+fn admit_command_name(name: &str) -> Result<(), Response> {
+    match name {
+        "approval" | "permission-response" => Ok(()),
+        known if UNMODELLED_OWNER_COMMANDS.contains(&known) => Err(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "local_command_unmodelled",
+            "The owner implements this command; the local server does not model it.",
+        )),
+        _ => Err(CommandRefusal::Invalid("chat_command_unknown").into_response()),
+    }
+}
+
+/// Append a first decision as the run's `CHAT.APPROVAL.DECIDED` event, keep the owner's
+/// record of it, and answer with that event.
+fn record_decision(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    mut payload: Value,
+    record_kind: &'static str,
+    value: String,
+) -> Value {
+    let request_id = payload["approvalId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if inner.faults.decided_event_omits_part
+        && let Some(fields) = payload.as_object_mut()
+    {
+        fields.remove("part");
+    }
+    let seq = inner
+        .append_event(
+            run_id,
+            "tool-call",
+            "CHAT.APPROVAL.DECIDED",
+            payload,
+            Some(idem),
+        )
+        .expect("verified run exists");
+    inner.state.admitted_approvals.push(AdmittedDecisionRecord {
+        run_id: run_id.to_string(),
+        request_id,
+        kind: record_kind.into(),
+        value,
+        idempotency_key: idem.to_string(),
+        seq,
+    });
+    let event = inner.state.runs[run_id]
+        .events
+        .iter()
+        .find(|event| event.seq == seq)
+        .cloned()
+        .expect("the decision event was just appended");
+    serde_json::to_value(&event).unwrap_or(Value::Null)
 }
 
 #[derive(Deserialize)]
@@ -2423,7 +2515,16 @@ mod tests {
         assert_eq!(audit.classification, "current-typed-theorem");
         assert_eq!(audit.mcp_chat_calls, 0);
         assert_eq!(audit.retired_runtime_calls, 0);
-        assert!(!audit.source_paths.is_empty());
+        // Each route is recorded once, by its template, never with a concrete id.
+        assert_eq!(
+            audit.source_paths,
+            vec![
+                "/api/chat/v1/bootstrap",
+                "/api/chat/v1/projects/:project_id/threads",
+                "/api/chat/v1/threads/:thread_id/messages",
+                "/api/chat/v1/runs/:run_id/events",
+            ]
+        );
     }
 
     #[tokio::test]
