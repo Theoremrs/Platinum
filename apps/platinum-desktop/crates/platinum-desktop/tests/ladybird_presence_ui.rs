@@ -622,3 +622,132 @@ module.exports = { render, saveHotState, loadHotState, snapshotState };
     })
     .expect("final GPUI render");
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn ptl_at_03_mounted_presence_view_zero_copy_hub_lease_guard_lifetime(cx: &mut TestAppContext) {
+    use std::any::Any;
+    use std::time::Duration;
+
+    use platinum_ladybird::LadybirdHubClient;
+
+    let hub_path = LadybirdHubClient::default_hub_path();
+    assert!(hub_path.exists(), "Ladybird hub binary must exist");
+
+    let profile_dir = TempDir::new().expect("profile dir");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_keys_and_menus(cx);
+    });
+    let controller = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopController::load_with_credentials(
+                DesktopLaunchConfig {
+                    profile_dir: profile_dir.path().to_path_buf(),
+                    legacy_profile_dir: None,
+                    workspace_roots: vec![],
+                },
+                Arc::new(MemoryCredentialStore::new()),
+            )
+            .expect("load controller")
+        })
+    });
+    let (_handle, workbench) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1200.0), px(800.0)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| WorkbenchView::new(controller.clone(), window, cx)),
+        )
+        .expect("open window")
+    });
+    let presence = workbench.read_with(cx, |wb, _| wb.presence_browser());
+
+    let mut hub =
+        LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10)).expect("spawn hub");
+    let view_id = hub
+        .create_view(320, 200, 2.0, Duration::from_secs(10))
+        .expect("create view");
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#129944\"></body></html>",
+    )
+    .expect("load emerald");
+    let frame1 = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive frame 1");
+    let f1_w = frame1.width;
+    let f1_h = frame1.height;
+
+    let mut simulated_gpu_release: Option<Arc<dyn Any + Send + Sync>> = None;
+    presence.update(cx, |view, cx| {
+        view.set_open(true, cx);
+        assert!(
+            view.present_zero_copy_hub_frame(frame1, cx)
+                .expect("mount zero-copy hub frame")
+        );
+        let e2e = view
+            .end_to_end_telemetry
+            .as_ref()
+            .expect("zero-copy telemetry");
+        assert_eq!(e2e.mode, BrowserPresentationMode::DirectGpuiSurface);
+        assert!(e2e.zero_copy);
+        assert_eq!(e2e.total_cpu_copies, 0);
+        assert_eq!(e2e.total_gpu_copies, 0);
+
+        let leased = view
+            .direct_pane_surface()
+            .expect("direct pane surface lease active");
+        assert_eq!(leased.presented_size_px, (f1_w, f1_h));
+        assert!(leased.backing_size_px.0 >= f1_w && leased.backing_size_px.1 >= f1_h);
+        // Simulate GPUI's vendored Metal renderer retaining `Surface::release(lease_guard.clone())`.
+        simulated_gpu_release = Some(leased.lease_guard.clone());
+    });
+
+    let releases_before_frame2 = hub.release_stats().releases_sent;
+
+    // Load a second page -> publishing frame 2 supersedes slot 0 while simulated GPU STILL holds frame 1!
+    hub.load_html(
+        view_id,
+        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:#cc2233\"></body></html>",
+    )
+    .expect("load crimson");
+    let frame2 = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive frame 2");
+    let releases_after_recv2 = hub.release_stats().releases_sent;
+
+    presence.update(cx, |view, cx| {
+        assert!(
+            view.present_zero_copy_hub_frame(frame2, cx)
+                .expect("mount frame 2 while GPU still holds frame 1")
+        );
+    });
+
+    // Even after UI swapped to frame 2, frame 1's backing store MUST NOT have released yet!
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        releases_after_recv2,
+        "frame 1 backing store must remain held while simulated GPU still owns Surface::release"
+    );
+    assert!(releases_after_recv2 >= releases_before_frame2);
+
+    // Dropping the simulated GPU command buffer's `Surface::release` from a background thread
+    // MUST release frame 1's backing store back to `ladybird-hub` strictly once!
+    let guard = simulated_gpu_release.take().expect("gpu guard");
+    thread::spawn(move || drop(guard))
+        .join()
+        .expect("background GPU release thread");
+    assert_eq!(
+        hub.release_stats().releases_sent,
+        releases_after_recv2 + 1,
+        "final Surface::release drop MUST fire ladybird-hub release_backing_store strictly once"
+    );
+
+    hub.close_view(view_id);
+}

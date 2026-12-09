@@ -31,4 +31,7 @@ pub use surface_linux::{
     LinuxDmaBufHandle, LinuxMemfdBacking, LinuxNativeBacking, LinuxSharedSurfaceBridge,
 };
 #[cfg(target_os = "macos")]
-pub use surface_macos::{CvPixelBufferHandle, IosurfaceBacking, MetalIosurfaceBridge};
+pub use surface_macos::{
+    CvPixelBufferHandle, IosurfaceBacking, LeasedCvPixelBuffer, MetalIosurfaceBridge,
+    SurfaceLeaseGuard,
+};

@@ -960,3 +960,134 @@ fn ptl_at_03_direct_hub_changing_page_multi_reader_once_only_release_and_id_reus
 
     hub.close_view(view_id);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_03_surface_lease_guard_cross_thread_drop_and_presented_rect() {
+    use std::any::Any;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut bridge = MetalIosurfaceBridge::new(3).expect("metal bridge");
+    let producer_releases = Arc::new(AtomicUsize::new(0));
+    let rel_clone = producer_releases.clone();
+
+    // Simulate a Ladybird backing store padded with +256px resize slack (320x200 -> 576x456).
+    let padded_w = 576u32;
+    let padded_h = 456u32;
+    let presented_w = 320u32;
+    let presented_h = 200u32;
+    let mut pixels = vec![0u8; (padded_w * padded_h * 4) as usize];
+    for y in 0..presented_h {
+        for x in 0..presented_w {
+            let idx = ((y * padded_w + x) * 4) as usize;
+            pixels[idx] = 0x44;
+            pixels[idx + 1] = 0x99;
+            pixels[idx + 2] = 0x12;
+            pixels[idx + 3] = 0xff;
+        }
+    }
+    let backing =
+        platinum_ladybird::IosurfaceBacking::from_bgra_pixels(padded_w, padded_h, &pixels)
+            .expect("allocate padded IOSurface backing");
+    let desc = FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new("guard-test-page"),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: presented_w,
+        physical_height: presented_h,
+        device_scale: 2.0,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 1,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 0,
+            gpu_copies: 0,
+            bytes_transferred: 0,
+            decode_us: 0,
+        },
+    };
+    let slot0 = bridge
+        .publish_zero_copy_iosurface_with_release(
+            desc,
+            backing,
+            Some(Box::new(move || {
+                rel_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .expect("publish padded slot 0");
+
+    // Acquire LeasedCvPixelBuffer (simulating GPUI pane) and clone its Send + Sync guard
+    // as `Arc<dyn Any + Send + Sync>` (exact GPUI `Surface::release` type!).
+    let leased = bridge
+        .acquire_leased_cv_pixel_buffer(PresentationId::new("gpui-pane"))
+        .expect("acquire leased CVPixelBuffer");
+    assert_eq!(leased.presented_size_px, (presented_w, presented_h));
+    assert_eq!(leased.backing_size_px, (padded_w, padded_h));
+    let renderer_release: Arc<dyn Any + Send + Sync> = leased.lease_guard.clone();
+
+    // Publish frame 2 -> supersedes slot 0 while UI + simulated GPU still hold slot 0!
+    let next_pixels = vec![0xffu8; (64 * 64 * 4) as usize];
+    let next_desc = FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new("guard-test-page"),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: 64,
+        physical_height: 64,
+        device_scale: 2.0,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 2,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry {
+            cpu_copies: 0,
+            gpu_copies: 0,
+            bytes_transferred: 0,
+            decode_us: 0,
+        },
+    };
+    let slot1 = bridge
+        .publish_bgra_frame(next_desc, &next_pixels)
+        .expect("publish slot 1 while slot 0 still leased");
+    assert_ne!(slot1, slot0);
+
+    // Drop the UI-side `LeasedCvPixelBuffer` first — simulated Metal GPU STILL holds `renderer_release`!
+    drop(leased);
+    assert_eq!(
+        bridge.lease_pool().lock().unwrap().slot_reader_count(slot0),
+        1,
+        "slot 0 reader lease MUST remain active until GPU command buffer drops Surface::release"
+    );
+    assert_eq!(
+        producer_releases.load(Ordering::SeqCst),
+        0,
+        "producer backing-store release MUST NOT fire while GPU still holds Surface::release"
+    );
+
+    // Drop `renderer_release` from a background thread (simulating Metal's completion thread).
+    let handle = thread::spawn(move || {
+        drop(renderer_release);
+    });
+    handle.join().expect("background GPU release thread");
+
+    assert_eq!(
+        bridge.lease_pool().lock().unwrap().slot_reader_count(slot0),
+        0,
+        "slot 0 reader lease MUST return to 0 once GPU drops Surface::release"
+    );
+    assert_eq!(
+        producer_releases.load(Ordering::SeqCst),
+        1,
+        "retired slot 0 producer release MUST fire strictly once on final Surface::release drop"
+    );
+}

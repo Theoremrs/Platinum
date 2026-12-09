@@ -950,6 +950,10 @@ impl LadybirdHubClient {
     ///
     /// - Superseded pre-load frames and unowned other-view frames are immediately
     ///   released once back to `ladybird-hub` so backing stores never leak or stall.
+    /// - When `wait_for_load_finish` is `true`, waits for `VIEW_LOAD_FINISH` AND
+    ///   coalesces any immediately following post-load frame so an in-flight pre-load
+    ///   compositor frame (e.g. initial `about:blank` crossing the Mach port 1ms after
+    ///   `VIEW_LOAD_FINISH`) is superseded cleanly instead of returned prematurely.
     /// - The installed backing-store map retains each `IOSurface` until Ladybird
     ///   retires it, supporting safe `bitmap_id` reuse across changing live frames.
     pub fn recv_next_presented_frame(
@@ -958,12 +962,58 @@ impl LadybirdHubClient {
         wait_for_load_finish: bool,
         timeout: Duration,
     ) -> Result<PresentedHubFrame, SurfaceBridgeError> {
+        /// Grace period after `VIEW_LOAD_FINISH` before falling back to a pre-load frame
+        /// (handles static pages whose paint genuinely landed before `VIEW_LOAD_FINISH`
+        /// without prematurely returning blank pre-load frames under CPU load).
+        const POST_LOAD_PENDING_GRACE: Duration = Duration::from_millis(750);
+        /// Brief post-load settle window after the first post-load frame so an in-flight
+        /// pre-load compositor frame (e.g. `about:blank`) that finishes rasterizing right
+        /// after `VIEW_LOAD_FINISH` is superseded by the newly loaded document's paint.
+        const POST_LOAD_COALESCE_WINDOW: Duration = Duration::from_millis(300);
+
         let deadline = Instant::now() + timeout;
         let mut saw_load_finish = !wait_for_load_finish;
+        let mut load_finish_at: Option<Instant> = None;
         let mut latest_pending: Option<PresentedHubFrame> = None;
+        let mut latest_post_load: Option<(PresentedHubFrame, Instant)> = None;
 
         while Instant::now() < deadline {
-            if let Some(frame) = recv_ipc_frame(&self.local_recv, 100)? {
+            let now = Instant::now();
+            let poll_ms = if let Some((_, received_at)) = &latest_post_load {
+                let settle_deadline = (*received_at + POST_LOAD_COALESCE_WINDOW).min(deadline);
+                if now >= settle_deadline {
+                    if let Some((presented, _)) = latest_post_load.take() {
+                        return Ok(presented);
+                    }
+                    break;
+                }
+                settle_deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 50) as u32
+            } else if saw_load_finish
+                && let Some(finished_at) = load_finish_at
+                && latest_pending.is_some()
+            {
+                let grace_deadline = (finished_at + POST_LOAD_PENDING_GRACE).min(deadline);
+                if now >= grace_deadline {
+                    if let Some(presented) = latest_pending.take() {
+                        return Ok(presented);
+                    }
+                    break;
+                }
+                grace_deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 100) as u32
+            } else {
+                deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 100) as u32
+            };
+
+            if let Some(frame) = recv_ipc_frame(&self.local_recv, poll_ms)? {
                 let mut r = IpcReader::new(&frame.payload);
                 let Some(magic) = r.u32() else {
                     continue;
@@ -976,6 +1026,7 @@ impl LadybirdHubClient {
                         && vid == target_view_id
                     {
                         saw_load_finish = true;
+                        load_finish_at = Some(Instant::now());
                     }
                     continue;
                 }
@@ -1001,14 +1052,18 @@ impl LadybirdHubClient {
                         if let Some(presented) = self
                             .build_presented_frame(vid, page_id, bitmap_id, w as u32, h as u32, dpr)
                         {
-                            if saw_load_finish {
-                                // Drop any superseded pending frame (its RAII lease releases once cleanly).
-                                drop(latest_pending.take());
+                            if !wait_for_load_finish {
                                 return Ok(presented);
                             }
-                            // Replacing `latest_pending` automatically drops the older pre-load frame's
-                            // RAII lease, releasing it cleanly once back to `ladybird-hub`!
-                            latest_pending = Some(presented);
+                            if saw_load_finish {
+                                // Drop any superseded pre-load or earlier post-load frame (RAII lease releases once cleanly).
+                                drop(latest_pending.take());
+                                latest_post_load = Some((presented, Instant::now()));
+                            } else {
+                                // Replacing `latest_pending` automatically drops the older pre-load frame's
+                                // RAII lease, releasing it cleanly once back to `ladybird-hub`!
+                                latest_pending = Some(presented);
+                            }
                         } else {
                             // Unknown/retired bitmap_id: release back so producer never hangs.
                             let _ = self
@@ -1019,11 +1074,23 @@ impl LadybirdHubClient {
                     continue;
                 }
                 self.handle_client_message(magic, msg_id, &frame.payload, frame.ports)?;
-            } else if saw_load_finish && let Some(presented) = latest_pending.take() {
+            } else if let Some((presented, received_at)) = latest_post_load.take() {
+                if Instant::now() >= received_at + POST_LOAD_COALESCE_WINDOW {
+                    return Ok(presented);
+                }
+                latest_post_load = Some((presented, received_at));
+            } else if saw_load_finish
+                && let Some(finished_at) = load_finish_at
+                && Instant::now() >= finished_at + POST_LOAD_PENDING_GRACE
+                && let Some(presented) = latest_pending.take()
+            {
                 return Ok(presented);
             }
         }
 
+        if let Some((presented, _)) = latest_post_load.take() {
+            return Ok(presented);
+        }
         // Fall back to latest presented backing store if load_finish arrived after paint.
         if let Some(presented) = latest_pending.take() {
             return Ok(presented);
