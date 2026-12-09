@@ -1784,3 +1784,364 @@ mod pattern_language_spill {
         }
     }
 }
+
+/// Closeout step 6, the rest of the service through the Lab: publish, propose an activation,
+/// stage and close a preview, read an activation receipt, and decode validate and compare.
+/// The stand-in makes the service's checks in its order with its refusal codes; validate and
+/// compare are computed only by the real service, so their answers here are supplied in the
+/// service's shape and the live test reads the real ones.
+mod pattern_language_lifecycle {
+    use platinum_core::design::dl;
+    use platinum_core::ids::EnvironmentId;
+    use platinum_theorem::chat_client::{TheoremChatClient, TheoremChatConfig};
+    use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
+    use platinum_theorem::pattern_language::{
+        ActivationTarget, ClaimKind, ClaimStatus, PatternLanguageClient, PatternLanguageError,
+        PreviewStatus, ProgramTarget,
+    };
+    use serde_json::json;
+
+    const TOKEN: &str = "lifecycle-token";
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    /// A stand-in whose workbench selects `rev-1` (Calm) under `receipt-1`, and a draft
+    /// with another accent.
+    async fn start() -> (LocalTheoremServer, PatternLanguageClient, dl::Recipe) {
+        let server = LocalTheoremServer::start(
+            "tenant-l",
+            "principal-l",
+            TOKEN,
+            None,
+            LocalProviderMode::default(),
+        )
+        .await
+        .expect("server");
+        let shared = dl::Recipe::calm();
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "rev-1",
+            &shared,
+            &program,
+            "receipt-1",
+            "user:l",
+        );
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-l"),
+            server.base_url(),
+            TOKEN,
+        ))
+        .expect("client");
+        let mut draft = dl::Recipe::calm();
+        draft.name = "Draft".into();
+        draft
+            .graph
+            .get_mut("palette")
+            .expect("calm has a palette node")
+            .params
+            .insert("accent".into(), dl::graph::ParamValue::text("#2e8b57"));
+        (server, PatternLanguageClient::new(client), draft)
+    }
+
+    fn refusal_code(err: PatternLanguageError) -> String {
+        match err {
+            PatternLanguageError::Refused { code, .. } => code,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_saves_the_design_languages_revision_and_activates_nothing() {
+        let (server, client, draft) = start().await;
+        let outcome = client
+            .publish("Sea glass", &draft, None)
+            .await
+            .expect("publish");
+        let expected =
+            dl::bundle::Revision::new("Sea glass", draft.clone(), None, &dl::Limits::default())
+                .unwrap();
+        let published = outcome.result;
+        assert_eq!(published.revision_id, expected.id);
+        assert_eq!(published.program_id, expected.program_id);
+        assert!(!published.active && !published.already_present);
+        assert_eq!(outcome.receipt.writes, vec![published.node_id.clone()]);
+        let (held, _) = server
+            .pattern_language_revision(&published.revision_id)
+            .expect("the owner holds the revision");
+        assert_eq!(held.name, "Sea glass", "stored under the revision's name");
+        assert_eq!(
+            server
+                .pattern_language_selection("workbench")
+                .and_then(|s| s.revision_id),
+            Some("rev-1".into()),
+            "publishing selects nothing"
+        );
+
+        let again = client
+            .publish("Sea glass", &draft, None)
+            .await
+            .expect("again");
+        assert_eq!(again.result.revision_id, published.revision_id);
+        assert!(again.result.already_present);
+        assert!(
+            again.receipt.writes.is_empty(),
+            "a republish writes nothing"
+        );
+
+        let err = client
+            .publish("Sea glass", &draft, Some("rev-404"))
+            .await
+            .expect_err("an unknown parent");
+        assert_eq!(refusal_code(err), "missing_reference");
+        let err = client
+            .publish("  ", &draft, None)
+            .await
+            .expect_err("no name");
+        assert_eq!(refusal_code(err), "invalid_arguments");
+    }
+
+    #[tokio::test]
+    async fn a_proposal_binds_the_current_base_and_selects_nothing() {
+        let (server, client, draft) = start().await;
+        let published = client
+            .publish("Sea glass", &draft, None)
+            .await
+            .unwrap()
+            .result;
+        let target = ActivationTarget::Revision(published.revision_id.clone());
+        let expires = now_ms() + 60_000;
+
+        let err = client
+            .propose_activation("workbench", &target, None, "nonce-1", expires)
+            .await
+            .expect_err("the workbench is at rev-1, not empty");
+        assert_eq!(refusal_code(err), "stale_base");
+        let err = client
+            .propose_activation("workbench", &target, Some("rev-1"), "nonce-1", now_ms() - 1)
+            .await
+            .expect_err("already expired");
+        assert_eq!(refusal_code(err), "approval_expired");
+        let err = client
+            .propose_activation(
+                "workbench",
+                &target,
+                Some("rev-1"),
+                "seeded-receipt-1",
+                expires,
+            )
+            .await
+            .expect_err("the seeded activation used this nonce");
+        assert_eq!(refusal_code(err), "approval_replayed");
+
+        let proposed = client
+            .propose_activation("workbench", &target, Some("rev-1"), "nonce-1", expires)
+            .await
+            .expect("propose")
+            .result;
+        assert!(proposed.approval_request_id.starts_with("agency-proposal:"));
+        assert_eq!(proposed.approve_with["tool"], "agency_approve");
+        assert_eq!(
+            proposed.approve_with["arguments"]["proposal_id"],
+            json!(proposed.approval_request_id)
+        );
+        assert!(!proposed.already_present);
+        let sent = server.pattern_language_requests("propose_activation");
+        assert_eq!(
+            sent.last().unwrap(),
+            &json!({
+                "operation": "propose_activation", "scope": "workbench",
+                "revision_id": published.revision_id, "expected_base": "rev-1",
+                "nonce": "nonce-1", "expires_at_ms": expires,
+            }),
+            "the proposal names the exact activation"
+        );
+        assert_eq!(
+            server
+                .pattern_language_selection("workbench")
+                .and_then(|s| s.revision_id),
+            Some("rev-1".into()),
+            "proposing selects nothing"
+        );
+        let again = client
+            .propose_activation("workbench", &target, Some("rev-1"), "nonce-1", expires)
+            .await
+            .unwrap()
+            .result;
+        assert!(again.already_present);
+        assert_eq!(again.binding_id, proposed.binding_id);
+    }
+
+    #[tokio::test]
+    async fn a_preview_is_staged_against_the_base_and_closed_without_selecting() {
+        let (server, client, draft) = start().await;
+        let target = ProgramTarget::Inline {
+            recipe: Box::new(draft.clone()),
+        };
+        let err = client
+            .preview("workbench", &target, None, false)
+            .await
+            .expect_err("the workbench is at rev-1");
+        assert_eq!(refusal_code(err), "stale_base");
+
+        let staged = client
+            .preview("workbench", &target, Some("rev-1"), false)
+            .await
+            .expect("preview")
+            .result;
+        assert_eq!(staged.status, PreviewStatus::Open);
+        assert!(!staged.workbench);
+        assert_eq!(staged.presentation, "the specimen only");
+        assert_eq!(staged.base_revision_id.as_deref(), Some("rev-1"));
+        assert_eq!(staged.program_id, draft.program_id().unwrap());
+        // The first request is the refused one.
+        let sent = server.pattern_language_requests("preview");
+        assert!(
+            sent[1].get("workbench").is_none(),
+            "the whole workbench is never implied: {}",
+            sent[1]
+        );
+        let whole = client
+            .preview("workbench", &target, Some("rev-1"), true)
+            .await
+            .unwrap()
+            .result;
+        assert!(whole.workbench);
+        assert_eq!(
+            server.pattern_language_requests("preview")[2]["workbench"],
+            true
+        );
+        assert_eq!(server.open_pattern_language_previews().len(), 2);
+
+        let closed = client
+            .cancel_preview(&staged.preview_id)
+            .await
+            .expect("cancel");
+        assert_eq!(closed.result.status, PreviewStatus::Cancelled);
+        assert_eq!(closed.receipt.writes.len(), 1);
+        let twice = client.cancel_preview(&staged.preview_id).await.unwrap();
+        assert!(
+            twice.receipt.writes.is_empty(),
+            "closing again writes nothing"
+        );
+        assert_eq!(
+            server.open_pattern_language_previews(),
+            vec![whole.preview_id]
+        );
+        let err = client
+            .cancel_preview("preview-404")
+            .await
+            .expect_err("unknown");
+        assert_eq!(refusal_code(err), "missing_reference");
+        assert_eq!(
+            server
+                .pattern_language_selection("workbench")
+                .and_then(|s| s.revision_id),
+            Some("rev-1".into()),
+            "previews select nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_receipt_reads_back_with_whether_it_is_still_current() {
+        let (_server, client, _) = start().await;
+        let reading = client.read_receipt("receipt-1").await.expect("read").result;
+        assert_eq!(reading.receipt.revision_id.as_deref(), Some("rev-1"));
+        assert_eq!(reading.receipt.approved_by, "user:l");
+        assert!(reading.current_is_this_receipt);
+        assert_eq!(reading.receipt.rollback["clear"], true);
+        let err = client
+            .read_receipt("receipt-404")
+            .await
+            .expect_err("unknown");
+        assert_eq!(refusal_code(err), "missing_reference");
+    }
+
+    /// The service's `validate` and `compare` answers, field for field as its types serialize
+    /// them, decode into the client's types; a refusal stays a refusal.
+    #[tokio::test]
+    async fn validate_and_compare_answers_decode_and_refusals_stay_refusals() {
+        let (server, client, draft) = start().await;
+        let program = draft.program_id().unwrap();
+        server.supply_pattern_language_answer(
+            "validate",
+            json!({
+                "target": {"kind": "inline", "program_id": program},
+                "program_id": program,
+                "scene": {},
+                "claims": [
+                    {"kind": "structural", "check": "graph", "consumer": "lab", "status": "passed", "detail": "acyclic"},
+                    {"kind": "accessibility", "check": "contrast", "consumer": "lab", "status": "failed",
+                     "subject": "accent", "detail": "2.9:1 on ground", "measured": 2.9},
+                    {"kind": "interaction", "check": "focus", "consumer": "lab", "status": "pending", "detail": "not mounted"},
+                ],
+                "summary": {
+                    "structural": {"passed": 1, "failed": 0, "pending": 0, "unsupported": 0},
+                    "accessibility": {"passed": 0, "failed": 1, "pending": 0, "unsupported": 0},
+                    "interaction": {"passed": 0, "failed": 0, "pending": 1, "unsupported": 0},
+                },
+                "design_check": null,
+                "note": "no aggregate score",
+            }),
+        );
+        let target = ProgramTarget::Inline {
+            recipe: Box::new(draft.clone()),
+        };
+        let report = client.validate(&target).await.expect("validate").result;
+        assert_eq!(report.claims.len(), 3);
+        assert_eq!(report.claims[1].status, ClaimStatus::Failed);
+        assert_eq!(report.summary[&ClaimKind::Accessibility].failed, 1);
+        assert_eq!(
+            server.pattern_language_requests("validate")[0]["target"]["kind"],
+            "inline"
+        );
+
+        server.supply_pattern_language_answer(
+            "compare",
+            json!({
+                "a": {"kind": "revision", "node_id": "n", "revision_id": "rev-1", "program_id": "p-a"},
+                "b": {"kind": "inline", "program_id": program},
+                "same_program": false,
+                "nodes": [{"node": "glow", "b_op": "shadow"}],
+                "params": [{"node": "corner", "param": "radius",
+                            "a": {"kind": "number", "value": 8.0},
+                            "b": {"kind": "number", "value": 14.0},
+                            "affects": ["composer"]}],
+                "pins_only_in_a": [], "pins_only_in_b": [],
+                "roles": [{"role": "composer", "field": "radius", "a": 8.0, "b": 14.0}],
+                "colors": [{"palette": "calm", "scheme": "light", "role": "action_accent", "a": "#3d6fd9", "b": "#2e8b57"}],
+                "visual": {"renderer": "raster", "a_content_id": "a", "b_content_id": "b",
+                           "pixels": {"max_channel": 90, "mean_abs": 1.5, "over_threshold": 0.04, "threshold": 8},
+                           "features": {"ground_delta_e": 0.0, "fill_delta_e": 3.1, "size_error_px": 0.0}},
+                "note": "nothing here ranks one side above the other",
+            }),
+        );
+        let comparison = client
+            .compare(
+                &ProgramTarget::Revision {
+                    revision_id: "rev-1".into(),
+                },
+                &target,
+            )
+            .await
+            .expect("compare")
+            .result;
+        assert!(!comparison.same_program);
+        assert_eq!(comparison.params[0].affects.len(), 1);
+        assert_eq!(comparison.colors[0].b, "#2e8b57");
+        assert_eq!(comparison.visual.pixels.over_threshold, 0.04);
+
+        server.supply_pattern_language_refusal(
+            "validate",
+            "invalid_program",
+            "inline program: cycle",
+        );
+        let err = client.validate(&target).await.expect_err("refused");
+        assert_eq!(refusal_code(err), "invalid_program");
+    }
+}

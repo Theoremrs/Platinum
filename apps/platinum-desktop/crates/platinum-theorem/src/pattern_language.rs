@@ -304,6 +304,179 @@ pub struct ComposedPattern {
     pub applies_to: std::collections::BTreeSet<dl::Role>,
 }
 
+/// The program an operation reads: the Calm library program, a scope's active revision, a
+/// published revision, an open preview, or a program the Lab holds, sent whole.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProgramTarget {
+    Calm,
+    Active { scope: String },
+    Revision { revision_id: String },
+    Preview { preview_id: String },
+    Inline { recipe: Box<dl::Recipe> },
+}
+
+/// Which program the service read for a target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetRef {
+    pub kind: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub revision_id: Option<String>,
+    pub program_id: String,
+}
+
+/// What a validation claim is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimKind {
+    Structural,
+    Mathematical,
+    Accessibility,
+    Rendered,
+    Interaction,
+    Performance,
+}
+
+/// One claim's outcome. Pending and unsupported claims did not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimStatus {
+    Passed,
+    Failed,
+    Pending,
+    Unsupported,
+}
+
+/// One check the service ran (or could not run) on a program.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    pub kind: ClaimKind,
+    pub check: String,
+    pub consumer: String,
+    pub status: ClaimStatus,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub detail: String,
+    #[serde(default)]
+    pub measured: Option<Value>,
+}
+
+/// Claims of one kind, by status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCounts {
+    pub passed: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub unsupported: usize,
+}
+
+/// What `validate` found: every claim with its own status and the counts by kind. There is
+/// no aggregate score.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ValidationReport {
+    pub target: TargetRef,
+    pub program_id: String,
+    pub claims: Vec<Claim>,
+    pub summary: std::collections::BTreeMap<ClaimKind, ClaimCounts>,
+    pub note: String,
+}
+
+/// A node present in only one program, or with a different operator.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NodeChange {
+    pub node: String,
+    #[serde(default)]
+    pub a_op: Option<String>,
+    #[serde(default)]
+    pub b_op: Option<String>,
+}
+
+/// A parameter that differs, with the roles it affects.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ParamChange {
+    pub node: String,
+    pub param: String,
+    #[serde(default)]
+    pub a: Option<dl::graph::ParamValue>,
+    #[serde(default)]
+    pub b: Option<dl::graph::ParamValue>,
+    pub affects: std::collections::BTreeSet<dl::Role>,
+}
+
+/// A resolved role field that differs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RoleChange {
+    pub role: dl::Role,
+    pub field: String,
+    pub a: Value,
+    pub b: Value,
+}
+
+/// A palette color that differs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ColorChange {
+    pub palette: String,
+    pub scheme: dl::palette::Scheme,
+    pub role: dl::palette::ColorRole,
+    pub a: String,
+    pub b: String,
+}
+
+/// The two programs rendered by the same renderer and measured against each other.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct VisualDifference {
+    pub renderer: String,
+    pub a_content_id: String,
+    pub b_content_id: String,
+    pub pixels: dl::raster::Diff,
+    pub features: dl::infer::FeatureComparison,
+}
+
+/// What `compare` explained about two programs. Nothing in it ranks one side above the
+/// other.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Comparison {
+    pub a: TargetRef,
+    pub b: TargetRef,
+    pub same_program: bool,
+    pub nodes: Vec<NodeChange>,
+    pub params: Vec<ParamChange>,
+    pub pins_only_in_a: Vec<dl::recipe::PinRecord>,
+    pub pins_only_in_b: Vec<dl::recipe::PinRecord>,
+    pub roles: Vec<RoleChange>,
+    pub colors: Vec<ColorChange>,
+    pub visual: VisualDifference,
+    pub note: String,
+}
+
+/// Whether a preview is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewStatus {
+    Open,
+    Cancelled,
+}
+
+/// A preview the service staged (`preview`) or closed (`cancel_preview`). A preview selects
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagedPreview {
+    pub preview_id: String,
+    pub node_id: String,
+    pub scope: String,
+    /// The whole workbench, which is never implied; otherwise the specimen only.
+    pub workbench: bool,
+    pub presentation: String,
+    /// The scope's active revision the preview was made against.
+    #[serde(default)]
+    pub base_revision_id: Option<String>,
+    pub program_id: String,
+    pub status: PreviewStatus,
+    pub note: String,
+}
+
 /// `inspect` for a scope; only the scope's state is decoded.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct ScopeInspection {
@@ -546,6 +719,77 @@ impl PatternLanguageClient {
     ) -> Result<Outcome<ComposedPattern>, PatternLanguageError> {
         self.call(&compose_request(id, name, context, parts)).await
     }
+
+    /// Check `target` by claim kind (`validate`). Reads only.
+    pub async fn validate(
+        &self,
+        target: &ProgramTarget,
+    ) -> Result<Outcome<ValidationReport>, PatternLanguageError> {
+        self.call(&validate_request(target)).await
+    }
+
+    /// Explain how `b` differs from `a` (`compare`). Reads only.
+    pub async fn compare(
+        &self,
+        a: &ProgramTarget,
+        b: &ProgramTarget,
+    ) -> Result<Outcome<Comparison>, PatternLanguageError> {
+        self.call(&compare_request(a, b)).await
+    }
+
+    /// Stage `target` as a preview of `scope` against its current revision (`preview`).
+    /// It selects nothing; `workbench` asks for the whole workbench instead of the specimen.
+    pub async fn preview(
+        &self,
+        scope: &str,
+        target: &ProgramTarget,
+        expected_base: Option<&str>,
+        workbench: bool,
+    ) -> Result<Outcome<StagedPreview>, PatternLanguageError> {
+        self.call(&preview_request(scope, target, expected_base, workbench))
+            .await
+    }
+
+    /// Close a preview (`cancel_preview`). The scope's selection is not touched.
+    pub async fn cancel_preview(
+        &self,
+        preview_id: &str,
+    ) -> Result<Outcome<StagedPreview>, PatternLanguageError> {
+        self.call(&cancel_preview_request(preview_id)).await
+    }
+}
+
+/// The `validate` request.
+pub fn validate_request(target: &ProgramTarget) -> Value {
+    json!({"operation": "validate", "target": target})
+}
+
+/// The `compare` request.
+pub fn compare_request(a: &ProgramTarget, b: &ProgramTarget) -> Value {
+    json!({"operation": "compare", "a": a, "b": b})
+}
+
+/// The `preview` request. `workbench` is sent only when asked for, as the service never
+/// implies it.
+pub fn preview_request(
+    scope: &str,
+    target: &ProgramTarget,
+    expected_base: Option<&str>,
+    workbench: bool,
+) -> Value {
+    let mut request = json!({"operation": "preview", "scope": scope, "target": target});
+    if let Some(base) = expected_base {
+        request["expected_base"] = json!(base);
+    }
+    if workbench {
+        request["workbench"] = json!(true);
+    }
+    request
+}
+
+/// The `cancel_preview` request.
+pub fn cancel_preview_request(preview_id: &str) -> Value {
+    json!({"operation": "cancel_preview", "preview_id": preview_id})
 }
 
 /// The `inspect` request for a scope's selection.
