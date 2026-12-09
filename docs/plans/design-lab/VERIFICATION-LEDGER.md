@@ -37,6 +37,8 @@ Each row stands for what its test actually exercised, and nothing more.
 | P-SEND | Platinum, `feat/design-lab-1.0`: the Lab checks, compares, previews and publishes the draft in Theorem and reads the shared design's receipt (closeout step 6); `2349a13` adds the live client test | `f89a5d8` |
 | P-CMP | Platinum, `feat/design-lab-1.0`: the client and the Lab take a comparison whose features Theorem could not measure | `5bf0827` |
 | T-CMP | Theorem, `feat/pattern-language-1.0`: `compare` reports unmeasured features with the reason instead of refusing the call | `cca338f987` |
+| T-FMT | Theorem, `feat/pattern-language-1.0`: `theorem-design-language` formatted with rustfmt (closeout step 7) | `7d061825fe` |
+| P-FMT | Platinum, `feat/design-lab-1.0`: the vendored copy and its pin moved to T-FMT | `fe08ffd` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 
 Commands for P run from `apps/platinum-desktop`, on macOS 27 (Darwin 27.0.0), Apple silicon,
@@ -525,9 +527,17 @@ person running the sequence against a Theorem server with session keys, capturin
   "Translucent tint (no backdrop sampling)", with a role and an opacity, so frost paints that tint.
   `CLOSEOUT-PLAN.md` step 1 first said "glass and frost" and now follows the IR. A blurred frost
   would need a new operator parameter in `theorem-design-language` (T-IR).
-- The vendored `theorem-design-language` is not rustfmt-clean (edition 2021): its operator and
-  role tables are packed by hand. The copy is byte-identical to the source crate on Theorem's
-  `feat/pattern-language-1.0`, so it is formatted there and vendored again, not here.
+- `theorem-design-language` is now rustfmt-clean (edition 2021), at T-FMT, and the vendored copy
+  follows it (P-FMT). The crate is new on this branch, so all of it is the change's own (RUST-004).
+  Each of its 21 Rust files was formatted on its own through stdin, so no `mod` was followed; 18
+  changed, and every file then equals its own rustfmt output. The hand-packed
+  operator and role tables are now one field per line; the repository has one `rustfmt::skip` in
+  all of `rustyredcore_THG`, so they were not exempted. A token comparison of each file before and
+  after (whitespace and commas ignored) found only 9 brace pairs added or removed around a match
+  arm or closure body, in 7 files; changing one literal in a copy made it report the change.
+  `check-design-language-vendor.sh` failed at the old pin and passes at T-FMT (25 files). The crate
+  and its dependents were not compiled or tested after the format: the SSD that holds every
+  build target had 812 MiB free and its APFS container none unallocated.
 - Formatting elsewhere is closed. Every Rust file this branch adds or changes in Platinum
   (`tests/gpu.rs`, `src/gpu/*.rs`, `stories.rs`, `appearance.rs`, `tests/design_store.rs`, the
   profile example, and the vendored `gpui-pre`/`gpui-pre-apple` files, which were clean at their
