@@ -133,6 +133,11 @@ mod macos {
             at03_ladybird,
         );
         run.case(
+            "GPU-AT-03-presence",
+            "the presence pane draws Ladybird's frame through its direct surface: presented rect, default mode, the scene holds the lease as its release value",
+            at03_presence_view,
+        );
+        run.case(
             "GPU-AT-05",
             "glass refracts only the earlier prefix, inside the material",
             at05_glass_grid,
@@ -2935,7 +2940,16 @@ mod macos {
     }
 
     #[cfg(feature = "ladybird-presence")]
-    use ladybird_lease::at03_ladybird;
+    use ladybird_lease::{at03_ladybird, at03_presence_view};
+
+    /// Default packaging is browser-free (GPU-AT-09): the presence view exists only
+    /// with the `ladybird-presence` feature.
+    #[cfg(not(feature = "ladybird-presence"))]
+    fn at03_presence_view(_: &mut Driver) -> Outcome {
+        Ok(json!({
+            "blocked": "blocked: built without the ladybird-presence feature; run `cargo test -p platinum-desktop --features ladybird-presence --test gpu`"
+        }))
+    }
 
     /// GPU-AT-03 with Ladybird's own frames: the hub's zero-copy `IOSurface`
     /// backing stores, leased from the presence lane's `MetalIosurfaceBridge`
@@ -3463,6 +3477,249 @@ mod macos {
                 "duplicate_releases_suppressed": end.1 - base.1,
                 "reader_leases_returned": returned,
                 "release_rule": "each window's reader lease is its surface's release value; the renderer drops its clone when the GPU has finished the frame, and the backing store returns to Ladybird once its last reader is gone",
+            }))
+        }
+
+        /// The page's painted rectangle in a capture: the bounding box of the pixels
+        /// near `rgb`, in logical pixels, and the share of that box they fill.
+        fn painted_rect(
+            image: &RgbaImage,
+            scale: f32,
+            rgb: [u8; 3],
+        ) -> Option<(Bounds<Pixels>, f32)> {
+            let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+            let mut count = 0u64;
+            for (x, y, pixel) in image.enumerate_pixels() {
+                if near_rgb([pixel[0], pixel[1], pixel[2]], rgb) {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+            let fill = count as f32 / (w as f32 * h as f32);
+            Some((
+                Bounds::new(
+                    point(px(x0 as f32 / scale), px(y0 as f32 / scale)),
+                    size(px(w as f32 / scale), px(h as f32 / scale)),
+                ),
+                fill,
+            ))
+        }
+
+        /// The presence pane's viewport is 176 logical pixels tall with a 1-pixel
+        /// border, so a page fitted inside it is this tall.
+        const PANE_INNER_HEIGHT: f32 = 174.0;
+
+        /// Checks one painted page: solid, as tall as the pane, and with the
+        /// presented frame's aspect ratio, so neither the resize slack nor a fit on
+        /// the padded buffer's shape was drawn.
+        fn check_fitted(
+            image: &RgbaImage,
+            scale: f32,
+            (rgb, color): ([u8; 3], &str),
+            presented: (u32, u32),
+        ) -> Result<Value, String> {
+            let (rect, fill) = painted_rect(image, scale, rgb)
+                .ok_or_else(|| format!("the pane shows no {color} page"))?;
+            let (w, h) = (f32::from(rect.size.width), f32::from(rect.size.height));
+            let aspect = w / h;
+            let expected = presented.0 as f32 / presented.1 as f32;
+            ensure!(
+                fill >= 0.98,
+                "the {color} page is not one solid rectangle: {fill:.3} of {w}x{h} at {:?}",
+                rect.origin
+            );
+            ensure!(
+                (h - PANE_INNER_HEIGHT).abs() <= 2.0,
+                "the {color} page is {h} logical pixels tall in a pane {PANE_INNER_HEIGHT} tall: part of the padded buffer was drawn"
+            );
+            ensure!(
+                (aspect - expected).abs() <= expected * 0.03,
+                "the {color} page is drawn {w}x{h} (aspect {aspect:.3}), the presented frame is {}x{} (aspect {expected:.3})",
+                presented.0,
+                presented.1
+            );
+            Ok(json!({
+                "painted_logical": [f32::from(rect.origin.x), f32::from(rect.origin.y), w, h],
+                "fill": fill,
+                "presented_px": [presented.0, presented.1],
+            }))
+        }
+
+        /// GPU-AT-03 at the product path: `PresenceBrowserView` mounted in a Metal
+        /// window draws Ladybird's zero-copy frames through its own direct surface,
+        /// which is the default. The page fills the pane at the presented frame's
+        /// shape, the scene that draws a frame holds its lease guard as the surface's
+        /// release value, and a superseded frame's backing store returns to Ladybird
+        /// exactly once, when its last holder is gone.
+        pub(super) fn at03_presence_view(driver: &mut Driver) -> Outcome {
+            // The pane draws in the app's appearance, put on the kit theme, a global the
+            // later cases share; it is restored before this case returns.
+            let kit_theme = driver
+                .cx
+                .update(|cx| gpui_kit::component::Theme::global(cx).clone());
+            let outcome = presence_view_frames(driver);
+            driver.cx.update(|cx| cx.set_global(kit_theme));
+            outcome
+        }
+
+        fn presence_view_frames(driver: &mut Driver) -> Outcome {
+            use platinum_desktop::presence_browser::{
+                BrowserPresentationMode, PresenceBrowserView,
+            };
+            use platinum_desktop::{DesktopController, DesktopLaunchConfig};
+            use platinum_theorem::auth::MemoryCredentialStore;
+
+            let hub_path = LadybirdHubClient::default_hub_path();
+            if !hub_path.exists() {
+                return Ok(json!({
+                    "blocked": format!("blocked: no Ladybird hub at {}", hub_path.display())
+                }));
+            }
+            let mut hub = LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10))
+                .map_err(|e| format!("spawn the Ladybird hub: {e}"))?;
+            let view_id = hub
+                .create_view(VIEW.0, VIEW.1, 2.0, Duration::from_secs(10))
+                .map_err(|e| format!("create a hub view: {e}"))?;
+            let receive = |hub: &mut LadybirdHubClient, (_, color): ([u8; 3], &str)| {
+                hub.load_html(
+                    view_id,
+                    &format!(
+                        "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:{color}\"></body></html>"
+                    ),
+                )
+                .map_err(|e| format!("load {color}: {e}"))?;
+                hub.recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+                    .map_err(|e| format!("Ladybird frame for {color}: {e}"))
+            };
+
+            let profile = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+            let launch = DesktopLaunchConfig {
+                profile_dir: profile.path().to_path_buf(),
+                legacy_profile_dir: None,
+                workspace_roots: Vec::new(),
+            };
+            let controller = driver.cx.update(|cx| {
+                cx.new(|_| {
+                    DesktopController::load_with_credentials(
+                        launch,
+                        Arc::new(MemoryCredentialStore::new()),
+                    )
+                    .expect("load platinum controller")
+                })
+            });
+            apply_active_appearance(driver, &controller);
+            let fixture = Fixture::new(520.0, 900.0);
+            let scale = fixture.scale;
+            let (handle, view) = driver.open(&fixture, move |_, window, cx| {
+                cx.new(|cx| PresenceBrowserView::new(controller.clone(), window, cx))
+                    .into()
+            });
+            let view = view
+                .downcast::<PresenceBrowserView>()
+                .unwrap_or_else(|_| panic!("the window shows the presence view"));
+            let default_mode = driver.cx.update(|cx| view.read(cx).presentation_mode);
+            ensure!(
+                default_mode == BrowserPresentationMode::DirectGpuiSurface,
+                "a new presence view presents through {default_mode:?}, not the direct surface"
+            );
+
+            // Frame 1: emerald, drawn in the pane through the view's direct surface.
+            let frame1 = receive(&mut hub, EMERALD)?;
+            let presented1 = (frame1.width, frame1.height);
+            let mounted1 = driver
+                .cx
+                .update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.set_open(true, cx);
+                        view.present_zero_copy_hub_frame(frame1, cx)
+                    })
+                })
+                .map_err(|e| format!("present frame 1: {e}"))?;
+            ensure!(mounted1, "the view did not mount frame 1");
+            let (backing1, guard1) = driver
+                .cx
+                .update(|cx| {
+                    view.read(cx)
+                        .direct_pane_surface()
+                        .map(|leased| (leased.backing_size_px, Arc::downgrade(&leased.lease_guard)))
+                })
+                .ok_or("the view holds no direct pane lease for frame 1")?;
+            let renderer_before = gpui_apple::custom_pass::stats();
+            let shot1 = driver.shot(handle);
+            let renderer1 = gpui_apple::custom_pass::stats().since(&renderer_before);
+            ensure!(
+                renderer1.image_buffer_surfaces >= 1,
+                "the pane drew no CoreVideo surface: {renderer1:?}"
+            );
+            let fitted1 = check_fitted(&shot1, scale, EMERALD, presented1)?;
+            // The view keeps two clones of frame 1's guard (its pane lease and the
+            // detached window's snapshot). The surface's release value is a third,
+            // held by the window's scene, as the renderer holds one until the GPU
+            // finishes the frame that read the buffer (the vendored renderer's
+            // `surface_release_waits_for_the_gpu_to_finish_the_frame`).
+            let holders = guard1.strong_count();
+            ensure!(
+                holders >= 3,
+                "frame 1's lease guard has {holders} holders after the window drew it: no scene holds it as the surface's release value"
+            );
+
+            // Frame 2 supersedes frame 1. Receiving it may release frames the hub
+            // presented in between, so releases are counted only across steps that
+            // receive nothing. In test mode the flush after the update redraws the
+            // window, so once the view moves to frame 2 no scene draws frame 1.
+            let frame2 = receive(&mut hub, CRIMSON)?;
+            let presented2 = (frame2.width, frame2.height);
+            let base = hub.release_stats();
+            ensure!(
+                guard1.strong_count() == holders,
+                "frame 1's lease guard lost a holder while the window still drew it"
+            );
+            let mounted2 = driver
+                .cx
+                .update(|cx| {
+                    view.update(cx, |view, cx| view.present_zero_copy_hub_frame(frame2, cx))
+                })
+                .map_err(|e| format!("present frame 2: {e}"))?;
+            ensure!(mounted2, "the view did not mount frame 2");
+            let shot2 = driver.shot(handle);
+            settle(driver, handle);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while guard1.strong_count() > 0 {
+                ensure!(
+                    Instant::now() < deadline,
+                    "frame 1's lease guard kept {} holders after the window stopped drawing it",
+                    guard1.strong_count()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let after = hub.release_stats();
+            ensure!(
+                after.releases_sent == base.releases_sent + 1
+                    && after.duplicate_releases_suppressed == base.duplicate_releases_suppressed,
+                "frame 1's backing store: {base:?} -> {after:?}, expected exactly one release"
+            );
+            let fitted2 = check_fitted(&shot2, scale, CRIMSON, presented2)?;
+
+            drop(view);
+            driver.close(handle);
+            hub.close_view(view_id);
+            Ok(json!({
+                "ladybird_hub": hub_path.display().to_string(),
+                "default_mode": format!("{default_mode:?}"),
+                "frame_1": fitted1,
+                "frame_1_backing_px": [backing1.0, backing1.1],
+                "frame_1_guard_holders_while_drawn": holders,
+                "frame_2": fitted2,
+                "pane_image_buffer_surfaces": renderer1.image_buffer_surfaces,
+                "frame_1_releases": after.releases_sent - base.releases_sent,
+                "release_rule": "the view's lease guard is the surface's release value, so the scene that draws a frame holds a clone (and the renderer one until the GPU finishes, per the vendored renderer's test); moving the view to the next frame drops only the view's clones, and the backing store returns to Ladybird once the last holder is gone",
             }))
         }
     }

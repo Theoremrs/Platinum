@@ -159,8 +159,8 @@
         "bindings": [
           {
             "renderer_id": 6,
-            "device": 511355666432,
-            "texture": 511358058496,
+            "device": 526245249024,
+            "texture": 526257340416,
             "width": 640,
             "height": 400
           }
@@ -287,8 +287,8 @@
         "start": [
           {
             "renderer_id": 14,
-            "device": 511355666432,
-            "texture": 511358058496,
+            "device": 526245249024,
+            "texture": 526257340416,
             "width": 880,
             "height": 656
           }
@@ -296,8 +296,8 @@
         "after_resize": [
           {
             "renderer_id": 14,
-            "device": 511355666432,
-            "texture": 511358061696,
+            "device": 526245249024,
+            "texture": 526257343616,
             "width": 1240,
             "height": 776
           }
@@ -305,8 +305,8 @@
         "after_scale": [
           {
             "renderer_id": 14,
-            "device": 511355666432,
-            "texture": 511358059776,
+            "device": 526245249024,
+            "texture": 526257341696,
             "width": 620,
             "height": 388
           }
@@ -627,15 +627,15 @@
         "two_windows": [
           {
             "renderer_id": 22,
-            "device": 511355666432,
-            "texture": 511358061056,
+            "device": 526245249024,
+            "texture": 526257342976,
             "width": 640,
             "height": 400
           },
           {
             "renderer_id": 23,
-            "device": 511355666432,
-            "texture": 511358063616,
+            "device": 526245249024,
+            "texture": 526257345536,
             "width": 640,
             "height": 400
           }
@@ -643,15 +643,15 @@
         "after_resize": [
           {
             "renderer_id": 22,
-            "device": 511355666432,
-            "texture": 511358061056,
+            "device": 526245249024,
+            "texture": 526257342976,
             "width": 640,
             "height": 400
           },
           {
             "renderer_id": 23,
-            "device": 511355666432,
-            "texture": 511358063616,
+            "device": 526245249024,
+            "texture": 526257345536,
             "width": 640,
             "height": 400
           }
@@ -659,8 +659,8 @@
         "after_close": [
           {
             "renderer_id": 23,
-            "device": 511355666432,
-            "texture": 511358063616,
+            "device": 526245249024,
+            "texture": 526257345536,
             "width": 640,
             "height": 400
           }
@@ -672,15 +672,15 @@
         "reopened": [
           {
             "renderer_id": 23,
-            "device": 511355666432,
-            "texture": 511358063616,
+            "device": 526245249024,
+            "texture": 526257345536,
             "width": 640,
             "height": 400
           },
           {
             "renderer_id": 24,
-            "device": 511355666432,
-            "texture": 511358062976,
+            "device": 526245249024,
+            "texture": 526257344896,
             "width": 640,
             "height": 400
           }
@@ -771,6 +771,50 @@
         "duplicate_releases_suppressed": 0,
         "reader_leases_returned": 5,
         "release_rule": "each window's reader lease is its surface's release value; the renderer drops its clone when the GPU has finished the frame, and the backing store returns to Ladybird once its last reader is gone"
+      }
+    },
+    {
+      "id": "GPU-AT-03-presence",
+      "title": "the presence pane draws Ladybird's frame through its direct surface: presented rect, default mode, the scene holds the lease as its release value",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "ladybird_hub": "/Applications/Ladybird.app/Contents/MacOS/ladybird-hub",
+        "default_mode": "DirectGpuiSurface",
+        "frame_1": {
+          "painted_logical": [
+            57.5,
+            106.5,
+            278.0,
+            174.0
+          ],
+          "fill": 1.0,
+          "presented_px": [
+            320,
+            200
+          ]
+        },
+        "frame_1_backing_px": [
+          576,
+          456
+        ],
+        "frame_1_guard_holders_while_drawn": 4,
+        "frame_2": {
+          "painted_logical": [
+            57.5,
+            106.5,
+            278.0,
+            174.0
+          ],
+          "fill": 1.0,
+          "presented_px": [
+            320,
+            200
+          ]
+        },
+        "pane_image_buffer_surfaces": 1,
+        "frame_1_releases": 1,
+        "release_rule": "the view's lease guard is the surface's release value, so the scene that draws a frame holds a clone (and the renderer one until the GPU finishes, per the vendored renderer's test); moving the view to the next frame drops only the view's clones, and the backing store returns to Ladybird once the last holder is gone"
       }
     },
     {
@@ -1242,7 +1286,7 @@
           "glass": 0.8185607194900513,
           "opaque": 0.9839838743209839
         },
-        "renderer_counters_after_captures": "RendererStats { frames: 86, frames_with_custom: 37, custom_passes_encoded: 37, custom_command_buffers: 25, custom_surfaces_composited: 37, custom_rejected: 0, backdrop_captures: 39, backdrop_captured_bytes: 21947064, backdrop_fallbacks: 3, backdrop_encoder_splits: 39, readbacks: 74, image_buffer_surfaces: 7 }",
+        "renderer_counters_after_captures": "RendererStats { frames: 88, frames_with_custom: 37, custom_passes_encoded: 37, custom_command_buffers: 25, custom_surfaces_composited: 37, custom_rejected: 0, backdrop_captures: 39, backdrop_captured_bytes: 21947064, backdrop_fallbacks: 3, backdrop_encoder_splits: 39, readbacks: 76, image_buffer_surfaces: 9 }",
         "collage": {
           "path": "evidence/collages/gpu/glass-grid.png",
           "sha256": "57bebb66dc2942ecf63fe8e29028ce9ac437e1b11fbfeab8ac8de33d4ba49b9d"
@@ -1711,11 +1755,11 @@
         },
         "code-import": {
           "rejection": "field \"shader\" would import code; recipes are data for the trusted kernel",
-          "micros": 4
+          "micros": 5
         },
         "unauthorized-sample": {
           "rejection": "sample source \"window\" is not in the trusted registry",
-          "micros": 22
+          "micros": 23
         },
         "binary": {
           "rejection": "field \"library\" would import code; recipes are data for the trusted kernel",
@@ -1734,7 +1778,7 @@
         },
         "oversized_surface": {
           "renderer": "RendererStats { frames: 1, frames_with_custom: 1, custom_passes_encoded: 0, custom_command_buffers: 0, custom_surfaces_composited: 0, custom_rejected: 1, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 1, image_buffer_surfaces: 0 }",
-          "diagnostics": "[RenderDiagnostic { renderer_id: 74, frame_index: 1, kind: OversizedSurface { width: 4800, height: 600 } }]"
+          "diagnostics": "[RenderDiagnostic { renderer_id: 75, frame_index: 1, kind: OversizedSurface { width: 4800, height: 600 } }]"
         },
         "step_budget": {
           "first": {
@@ -1772,9 +1816,9 @@
           }
         },
         "paused_clock": [
-          0.03430425,
-          0.034305625,
-          0.034305625
+          0.040048125,
+          0.040049416,
+          0.040049416
         ]
       }
     },
@@ -1806,11 +1850,11 @@
         },
         "metal_library_compiles_before": {
           "count": 1,
-          "seconds": 0.00062275
+          "seconds": 0.000277875
         },
         "metal_library_compiles_after": {
           "count": 1,
-          "seconds": 0.00062275
+          "seconds": 0.000277875
         },
         "mount_note": "mount = the first frames after the state appears; earlier cases in this process may already have built the Metal library and pipelines",
         "checks": [
@@ -1869,29 +1913,29 @@
           {
             "state": "disabled",
             "mount": {
-              "seconds": 0.008831375,
+              "seconds": 0.00623375,
               "frames_encoded": 10,
               "frames_with_gpu_span": 10,
               "cpu_ui_ms": {
                 "n": 10,
-                "p50": 0.387375,
-                "p95": 1.116,
-                "p99": 1.116,
-                "max": 1.116
+                "p50": 0.340667,
+                "p95": 0.392875,
+                "p99": 0.392875,
+                "max": 0.392875
               },
               "cpu_encode_ms": {
                 "n": 10,
-                "p50": 0.254958,
-                "p95": 0.574125,
-                "p99": 0.574125,
-                "max": 0.574125
+                "p50": 0.155875,
+                "p95": 0.32533300000000004,
+                "p99": 0.32533300000000004,
+                "max": 0.32533300000000004
               },
               "gpu_ms": {
                 "n": 10,
-                "p50": 0.2897083177231252,
-                "p95": 0.5532916402444243,
-                "p99": 0.5532916402444243,
-                "max": 0.5532916402444243
+                "p50": 0.2723333309404552,
+                "p95": 0.3660000511445105,
+                "p99": 0.3660000511445105,
+                "max": 0.3660000511445105
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -1902,10 +1946,10 @@
               },
               "render_interval_ms": {
                 "n": 10,
-                "p50": 0.912875,
-                "p95": 1.5352919999999999,
-                "p99": 1.5352919999999999,
-                "max": 1.5352919999999999
+                "p50": 0.5676249999999999,
+                "p95": 1.1407909999999999,
+                "p99": 1.1407909999999999,
+                "max": 1.1407909999999999
               },
               "renderer": {
                 "frames": 10,
@@ -1924,41 +1968,41 @@
               "memory": {
                 "resident_pass_texture_bytes": 0,
                 "resident_backdrop_bytes": 0,
-                "device_allocated_bytes_max": 44859392
+                "device_allocated_bytes_max": 42762240
               },
               "specimens": [],
               "frame_cpu_ms": {
                 "n": 10,
-                "p50": 0.889458,
-                "p95": 1.521917,
-                "p99": 1.521917,
-                "max": 1.521917
+                "p50": 0.5722499999999999,
+                "p95": 1.1265830000000001,
+                "p99": 1.1265830000000001,
+                "max": 1.1265830000000001
               }
             },
             "steady": {
-              "seconds": 0.070815,
+              "seconds": 0.063894833,
               "frames_encoded": 120,
               "frames_with_gpu_span": 120,
               "cpu_ui_ms": {
                 "n": 120,
-                "p50": 0.35570799999999997,
-                "p95": 0.49474999999999997,
-                "p99": 0.6348750000000001,
-                "max": 0.648166
+                "p50": 0.33875,
+                "p95": 0.38804099999999997,
+                "p99": 0.5419999999999999,
+                "max": 0.5648749999999999
               },
               "cpu_encode_ms": {
                 "n": 120,
-                "p50": 0.135083,
-                "p95": 0.185583,
-                "p99": 0.302542,
-                "max": 0.361375
+                "p50": 0.12504200000000001,
+                "p95": 0.144666,
+                "p99": 0.20375,
+                "max": 0.229
               },
               "gpu_ms": {
                 "n": 120,
-                "p50": 0.2778333146125078,
-                "p95": 0.41149999015033245,
-                "p99": 0.9204583475366235,
-                "max": 0.9816250531002879
+                "p50": 0.2775000175461173,
+                "p95": 0.2874999772757292,
+                "p99": 0.2882499829865992,
+                "max": 0.2899999963119626
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -1969,10 +2013,10 @@
               },
               "render_interval_ms": {
                 "n": 120,
-                "p50": 0.552417,
-                "p95": 0.8105410000000001,
-                "p99": 1.1332090000000001,
-                "max": 6.455125
+                "p50": 0.5169159999999999,
+                "p95": 0.6123329999999999,
+                "p99": 0.9127080000000001,
+                "max": 7.739959
               },
               "renderer": {
                 "frames": 120,
@@ -1991,44 +2035,44 @@
               "memory": {
                 "resident_pass_texture_bytes": 0,
                 "resident_backdrop_bytes": 0,
-                "device_allocated_bytes_max": 46956544
+                "device_allocated_bytes_max": 42762240
               },
               "specimens": [],
               "frame_cpu_ms": {
                 "n": 120,
-                "p50": 0.555459,
-                "p95": 0.800583,
-                "p99": 0.9334159999999999,
-                "max": 1.104916
+                "p50": 0.5159579999999999,
+                "p95": 0.614708,
+                "p99": 0.8825000000000001,
+                "max": 0.88475
               }
             }
           },
           {
             "state": "native-only",
             "mount": {
-              "seconds": 0.006890708,
+              "seconds": 0.005433791,
               "frames_encoded": 10,
               "frames_with_gpu_span": 10,
               "cpu_ui_ms": {
                 "n": 10,
-                "p50": 0.445375,
-                "p95": 0.5329170000000001,
-                "p99": 0.5329170000000001,
-                "max": 0.5329170000000001
+                "p50": 0.352167,
+                "p95": 0.389,
+                "p99": 0.389,
+                "max": 0.389
               },
               "cpu_encode_ms": {
                 "n": 10,
-                "p50": 0.154166,
-                "p95": 0.210583,
-                "p99": 0.210583,
-                "max": 0.210583
+                "p50": 0.125,
+                "p95": 0.181084,
+                "p99": 0.181084,
+                "max": 0.181084
               },
               "gpu_ms": {
                 "n": 10,
-                "p50": 0.292458338662982,
-                "p95": 0.30187499942258,
-                "p99": 0.30187499942258,
-                "max": 0.30187499942258
+                "p50": 0.29058329528197646,
+                "p95": 0.3145416849292815,
+                "p99": 0.3145416849292815,
+                "max": 0.3145416849292815
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -2039,10 +2083,10 @@
               },
               "render_interval_ms": {
                 "n": 10,
-                "p50": 0.695041,
-                "p95": 1.960167,
-                "p99": 1.960167,
-                "max": 1.960167
+                "p50": 0.53225,
+                "p95": 1.2845,
+                "p99": 1.2845,
+                "max": 1.2845
               },
               "renderer": {
                 "frames": 10,
@@ -2061,41 +2105,41 @@
               "memory": {
                 "resident_pass_texture_bytes": 0,
                 "resident_backdrop_bytes": 0,
-                "device_allocated_bytes_max": 46956544
+                "device_allocated_bytes_max": 42762240
               },
               "specimens": [],
               "frame_cpu_ms": {
                 "n": 10,
-                "p50": 0.6955830000000001,
-                "p95": 0.8714999999999999,
-                "p99": 0.8714999999999999,
-                "max": 0.8714999999999999
+                "p50": 0.532208,
+                "p95": 0.650209,
+                "p99": 0.650209,
+                "max": 0.650209
               }
             },
             "steady": {
-              "seconds": 0.075633875,
+              "seconds": 0.063358833,
               "frames_encoded": 120,
               "frames_with_gpu_span": 120,
               "cpu_ui_ms": {
                 "n": 120,
-                "p50": 0.367958,
-                "p95": 0.502417,
-                "p99": 0.7346670000000001,
-                "max": 1.475208
+                "p50": 0.344041,
+                "p95": 0.37591600000000003,
+                "p99": 0.437666,
+                "max": 0.5361250000000001
               },
               "cpu_encode_ms": {
                 "n": 120,
-                "p50": 0.135958,
-                "p95": 0.19349999999999998,
-                "p99": 0.281333,
-                "max": 0.457083
+                "p50": 0.122834,
+                "p95": 0.140792,
+                "p99": 0.22079200000000002,
+                "max": 0.344583
               },
               "gpu_ms": {
                 "n": 120,
-                "p50": 0.2886250149458647,
-                "p95": 0.29833329608663917,
-                "p99": 0.7030416745692492,
-                "max": 0.8642083266749978
+                "p50": 0.2886666334234178,
+                "p95": 0.2960000419989228,
+                "p99": 0.29850000282749534,
+                "max": 0.29933330370113254
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -2106,10 +2150,10 @@
               },
               "render_interval_ms": {
                 "n": 120,
-                "p50": 0.560417,
-                "p95": 0.836833,
-                "p99": 2.15525,
-                "max": 6.889042
+                "p50": 0.515791,
+                "p95": 0.597375,
+                "p99": 0.890625,
+                "max": 8.135708000000001
               },
               "renderer": {
                 "frames": 120,
@@ -2128,58 +2172,58 @@
               "memory": {
                 "resident_pass_texture_bytes": 0,
                 "resident_backdrop_bytes": 0,
-                "device_allocated_bytes_max": 46956544
+                "device_allocated_bytes_max": 42762240
               },
               "specimens": [],
               "frame_cpu_ms": {
                 "n": 120,
-                "p50": 0.560083,
-                "p95": 0.829917,
-                "p99": 1.393083,
-                "max": 2.149291
+                "p50": 0.5155,
+                "p95": 0.605166,
+                "p99": 0.7338330000000001,
+                "max": 0.949167
               }
             }
           },
           {
             "state": "custom-material",
             "mount": {
-              "seconds": 0.006722667,
+              "seconds": 0.008294834,
               "frames_encoded": 10,
               "frames_with_gpu_span": 10,
               "cpu_ui_ms": {
                 "n": 10,
-                "p50": 0.364917,
-                "p95": 0.41550000000000004,
-                "p99": 0.41550000000000004,
-                "max": 0.41550000000000004
+                "p50": 0.354333,
+                "p95": 0.371292,
+                "p99": 0.371292,
+                "max": 0.371292
               },
               "cpu_encode_ms": {
                 "n": 10,
-                "p50": 0.17016599999999998,
-                "p95": 0.849417,
-                "p99": 0.849417,
-                "max": 0.849417
+                "p50": 0.394541,
+                "p95": 0.768958,
+                "p99": 0.768958,
+                "max": 0.768958
               },
               "gpu_ms": {
                 "n": 10,
-                "p50": 0.2900833496823907,
-                "p95": 0.5662083276547492,
-                "p99": 0.5662083276547492,
-                "max": 0.5662083276547492
+                "p50": 0.2923750435002148,
+                "p95": 0.48916670493781567,
+                "p99": 0.48916670493781567,
+                "max": 0.48916670493781567
               },
               "custom_pass_gpu_ms": {
                 "n": 1,
-                "p50": 0.9292500326409936,
-                "p95": 0.9292500326409936,
-                "p99": 0.9292500326409936,
-                "max": 0.9292500326409936
+                "p50": 0.461833318695426,
+                "p95": 0.461833318695426,
+                "p99": 0.461833318695426,
+                "max": 0.461833318695426
               },
               "render_interval_ms": {
                 "n": 10,
-                "p50": 0.59875,
-                "p95": 1.345833,
-                "p99": 1.345833,
-                "max": 1.345833
+                "p50": 0.820542,
+                "p95": 1.172792,
+                "p99": 1.172792,
+                "max": 1.172792
               },
               "renderer": {
                 "frames": 10,
@@ -2198,7 +2242,7 @@
               "memory": {
                 "resident_pass_texture_bytes": 1382400,
                 "resident_backdrop_bytes": 0,
-                "device_allocated_bytes_max": 48562176
+                "device_allocated_bytes_max": 56950784
               },
               "specimens": [
                 {
@@ -2232,36 +2276,36 @@
               ],
               "frame_cpu_ms": {
                 "n": 10,
-                "p50": 0.596125,
-                "p95": 1.331542,
-                "p99": 1.331542,
-                "max": 1.331542
+                "p50": 0.8185830000000001,
+                "p95": 1.17375,
+                "p99": 1.17375,
+                "max": 1.17375
               }
             },
             "steady": {
-              "seconds": 0.074225333,
+              "seconds": 0.067920167,
               "frames_encoded": 120,
               "frames_with_gpu_span": 120,
               "cpu_ui_ms": {
                 "n": 120,
-                "p50": 0.351625,
-                "p95": 0.470667,
-                "p99": 0.527334,
-                "max": 0.546708
+                "p50": 0.332375,
+                "p95": 0.459125,
+                "p99": 0.49775,
+                "max": 0.52625
               },
               "cpu_encode_ms": {
                 "n": 120,
-                "p50": 0.165,
-                "p95": 0.22666599999999998,
-                "p99": 0.240625,
-                "max": 1.283417
+                "p50": 0.155,
+                "p95": 0.20933400000000002,
+                "p99": 0.281583,
+                "max": 0.296958
               },
               "gpu_ms": {
                 "n": 120,
-                "p50": 0.28858333826065063,
-                "p95": 0.2995000104419887,
-                "p99": 0.818750006146729,
-                "max": 1.1613749666139483
+                "p50": 0.28991670114919543,
+                "p95": 0.29870832804590464,
+                "p99": 0.30016666278243065,
+                "max": 0.3013749956153333
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -2272,10 +2316,10 @@
               },
               "render_interval_ms": {
                 "n": 120,
-                "p50": 0.578541,
-                "p95": 0.842292,
-                "p99": 1.7741250000000002,
-                "max": 6.897333000000001
+                "p50": 0.536833,
+                "p95": 0.778125,
+                "p99": 0.8765,
+                "max": 8.113875
               },
               "renderer": {
                 "frames": 120,
@@ -2294,7 +2338,7 @@
               "memory": {
                 "resident_pass_texture_bytes": 1382400,
                 "resident_backdrop_bytes": 0,
-                "device_allocated_bytes_max": 48562176
+                "device_allocated_bytes_max": 56950784
               },
               "specimens": [
                 {
@@ -2328,39 +2372,39 @@
               ],
               "frame_cpu_ms": {
                 "n": 120,
-                "p50": 0.578125,
-                "p95": 0.852125,
-                "p99": 1.260958,
-                "max": 1.745917
+                "p50": 0.5365,
+                "p95": 0.782334,
+                "p99": 0.816,
+                "max": 0.834083
               }
             }
           },
           {
             "state": "glass",
             "mount": {
-              "seconds": 0.010818833,
+              "seconds": 0.012050667,
               "frames_encoded": 10,
               "frames_with_gpu_span": 10,
               "cpu_ui_ms": {
                 "n": 10,
-                "p50": 0.48029099999999997,
-                "p95": 0.594584,
-                "p99": 0.594584,
-                "max": 0.594584
+                "p50": 0.485625,
+                "p95": 0.604708,
+                "p99": 0.604708,
+                "max": 0.604708
               },
               "cpu_encode_ms": {
                 "n": 10,
-                "p50": 0.47733299999999995,
-                "p95": 0.732291,
-                "p99": 0.732291,
-                "max": 0.732291
+                "p50": 0.618167,
+                "p95": 1.014167,
+                "p99": 1.014167,
+                "max": 1.014167
               },
               "gpu_ms": {
                 "n": 10,
-                "p50": 0.8312499849125743,
-                "p95": 1.4612500090152025,
-                "p99": 1.4612500090152025,
-                "max": 1.4612500090152025
+                "p50": 4.307750030420721,
+                "p95": 5.156375002115965,
+                "p99": 5.156375002115965,
+                "max": 5.156375002115965
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -2371,10 +2415,10 @@
               },
               "render_interval_ms": {
                 "n": 10,
-                "p50": 1.0406669999999998,
-                "p95": 2.1011670000000002,
-                "p99": 2.1011670000000002,
-                "max": 2.1011670000000002
+                "p50": 1.2095,
+                "p95": 1.5915000000000001,
+                "p99": 1.5915000000000001,
+                "max": 1.5915000000000001
               },
               "renderer": {
                 "frames": 10,
@@ -2393,7 +2437,7 @@
               "memory": {
                 "resident_pass_texture_bytes": 1382400,
                 "resident_backdrop_bytes": 3145728,
-                "device_allocated_bytes_max": 51740672
+                "device_allocated_bytes_max": 60129280
               },
               "specimens": [
                 {
@@ -2427,36 +2471,36 @@
               ],
               "frame_cpu_ms": {
                 "n": 10,
-                "p50": 1.0195,
-                "p95": 1.401542,
-                "p99": 1.401542,
-                "max": 1.401542
+                "p50": 1.215958,
+                "p95": 1.564875,
+                "p99": 1.564875,
+                "max": 1.564875
               }
             },
             "steady": {
-              "seconds": 0.132884,
+              "seconds": 0.124008208,
               "frames_encoded": 120,
               "frames_with_gpu_span": 120,
               "cpu_ui_ms": {
                 "n": 120,
-                "p50": 0.49141699999999994,
-                "p95": 0.616292,
-                "p99": 0.6847500000000001,
-                "max": 0.71175
+                "p50": 0.47116600000000003,
+                "p95": 0.5738749999999999,
+                "p99": 0.663458,
+                "max": 0.669375
               },
               "cpu_encode_ms": {
                 "n": 120,
-                "p50": 0.4835,
-                "p95": 0.58175,
-                "p99": 0.636708,
-                "max": 3.201708
+                "p50": 0.467833,
+                "p95": 0.5561659999999999,
+                "p99": 0.591292,
+                "max": 0.603667
               },
               "gpu_ms": {
                 "n": 120,
-                "p50": 0.8275000145658851,
-                "p95": 0.9749999735504389,
-                "p99": 1.043083320837468,
-                "max": 1.3068749685771763
+                "p50": 0.8169999928213656,
+                "p95": 0.9791667107492685,
+                "p99": 1.0260000126436353,
+                "max": 1.419499982148409
               },
               "custom_pass_gpu_ms": {
                 "n": 0,
@@ -2467,10 +2511,10 @@
               },
               "render_interval_ms": {
                 "n": 120,
-                "p50": 1.046084,
-                "p95": 1.300625,
-                "p99": 3.862458,
-                "max": 6.2515
+                "p50": 1.0042499999999999,
+                "p95": 1.2211660000000002,
+                "p99": 1.348333,
+                "max": 8.445124999999999
               },
               "renderer": {
                 "frames": 120,
@@ -2489,7 +2533,7 @@
               "memory": {
                 "resident_pass_texture_bytes": 1382400,
                 "resident_backdrop_bytes": 3145728,
-                "device_allocated_bytes_max": 51740672
+                "device_allocated_bytes_max": 60129280
               },
               "specimens": [
                 {
@@ -2523,53 +2567,53 @@
               ],
               "frame_cpu_ms": {
                 "n": 120,
-                "p50": 1.047459,
-                "p95": 1.2875409999999998,
-                "p99": 1.382042,
-                "max": 3.801792
+                "p50": 1.0015,
+                "p95": 1.217333,
+                "p99": 1.350959,
+                "max": 1.385791
               }
             }
           },
           {
             "state": "particles",
             "mount": {
-              "seconds": 0.0064745,
+              "seconds": 0.007039541,
               "frames_encoded": 10,
               "frames_with_gpu_span": 10,
               "cpu_ui_ms": {
                 "n": 10,
-                "p50": 0.344792,
-                "p95": 0.360125,
-                "p99": 0.360125,
-                "max": 0.360125
+                "p50": 0.371,
+                "p95": 0.39762499999999995,
+                "p99": 0.39762499999999995,
+                "max": 0.39762499999999995
               },
               "cpu_encode_ms": {
                 "n": 10,
-                "p50": 0.216791,
-                "p95": 0.545333,
-                "p99": 0.545333,
-                "max": 0.545333
+                "p50": 0.225333,
+                "p95": 0.583208,
+                "p99": 0.583208,
+                "max": 0.583208
               },
               "gpu_ms": {
                 "n": 10,
-                "p50": 0.1677083200775087,
-                "p95": 0.18037500558421016,
-                "p99": 0.18037500558421016,
-                "max": 0.18037500558421016
+                "p50": 0.1667916658334434,
+                "p95": 0.18120836466550827,
+                "p99": 0.18120836466550827,
+                "max": 0.18120836466550827
               },
               "custom_pass_gpu_ms": {
                 "n": 10,
-                "p50": 0.1003750367090106,
-                "p95": 0.34537503961473703,
-                "p99": 0.34537503961473703,
-                "max": 0.34537503961473703
+                "p50": 0.10595837375149131,
+                "p95": 0.3531249822117388,
+                "p99": 0.3531249822117388,
+                "max": 0.3531249822117388
               },
               "render_interval_ms": {
                 "n": 10,
-                "p50": 0.602458,
-                "p95": 0.953708,
-                "p99": 0.953708,
-                "max": 0.953708
+                "p50": 0.655292,
+                "p95": 1.034458,
+                "p99": 1.034458,
+                "max": 1.034458
               },
               "renderer": {
                 "frames": 10,
@@ -2588,7 +2632,7 @@
               "memory": {
                 "resident_pass_texture_bytes": 4331520,
                 "resident_backdrop_bytes": 3145728,
-                "device_allocated_bytes_max": 55050240
+                "device_allocated_bytes_max": 63438848
               },
               "specimens": [
                 {
@@ -2636,50 +2680,50 @@
               ],
               "frame_cpu_ms": {
                 "n": 10,
-                "p50": 0.61425,
-                "p95": 0.9522079999999999,
-                "p99": 0.9522079999999999,
-                "max": 0.9522079999999999
+                "p50": 0.6620830000000001,
+                "p95": 1.0248329999999999,
+                "p99": 1.0248329999999999,
+                "max": 1.0248329999999999
               }
             },
             "steady": {
-              "seconds": 0.079785917,
+              "seconds": 0.07530475,
               "frames_encoded": 120,
               "frames_with_gpu_span": 120,
               "cpu_ui_ms": {
                 "n": 120,
-                "p50": 0.358667,
-                "p95": 0.464083,
-                "p99": 0.5215000000000001,
-                "max": 0.547958
+                "p50": 0.34383400000000003,
+                "p95": 0.397083,
+                "p99": 0.5035000000000001,
+                "max": 0.524375
               },
               "cpu_encode_ms": {
                 "n": 120,
-                "p50": 0.22824999999999998,
-                "p95": 0.291625,
-                "p99": 0.3285,
-                "max": 0.351583
+                "p50": 0.2155,
+                "p95": 0.252792,
+                "p99": 0.315084,
+                "max": 0.34970900000000005
               },
               "gpu_ms": {
                 "n": 120,
-                "p50": 0.2676667063497007,
-                "p95": 0.29625004390254617,
-                "p99": 0.4692500224336982,
-                "max": 0.5141249857842922
+                "p50": 0.2720000338740647,
+                "p95": 0.2930000191554427,
+                "p99": 0.298250000923872,
+                "max": 0.3001249860972166
               },
               "custom_pass_gpu_ms": {
                 "n": 120,
-                "p50": 0.13087503612041473,
-                "p95": 0.16479165060445666,
-                "p99": 0.5130000063218176,
-                "max": 1.114916696678847
+                "p50": 0.1309583312831819,
+                "p95": 0.1374583225697279,
+                "p99": 0.1507916604168713,
+                "max": 0.15529163647443056
               },
               "render_interval_ms": {
                 "n": 120,
-                "p50": 0.642541,
-                "p95": 0.847584,
-                "p99": 0.9909999999999999,
-                "max": 6.971916
+                "p50": 0.6099159999999999,
+                "p95": 0.7783329999999999,
+                "p99": 0.9420000000000001,
+                "max": 7.779833
               },
               "renderer": {
                 "frames": 120,
@@ -2698,7 +2742,7 @@
               "memory": {
                 "resident_pass_texture_bytes": 4331520,
                 "resident_backdrop_bytes": 3145728,
-                "device_allocated_bytes_max": 55050240
+                "device_allocated_bytes_max": 63438848
               },
               "specimens": [
                 {
@@ -2746,10 +2790,10 @@
               ],
               "frame_cpu_ms": {
                 "n": 120,
-                "p50": 0.6432910000000001,
-                "p95": 0.830709,
-                "p99": 0.9379580000000001,
-                "max": 0.9738330000000001
+                "p50": 0.609875,
+                "p95": 0.739583,
+                "p99": 0.9071250000000001,
+                "max": 0.922416
               }
             }
           }
