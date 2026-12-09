@@ -10610,6 +10610,420 @@ mod design_lab_acceptance {
             other => panic!("expected the workbench scope's design, got {other:?}"),
         });
     }
+
+    /// PL-AT-09 through the mounted Lab and the native tool route: the draft is checked
+    /// claim by claim, compared with the workbench's revision, staged as a preview against
+    /// it (the specimen unless the whole workbench is asked for) and closed, and published
+    /// as a named revision; the shared design's activation receipt is read back. None of it
+    /// changes Theorem's selection or this Mac's active design. A preview against a revision
+    /// the person no longer sees is refused as a stale base, and an answer from an
+    /// environment the Lab stopped sending to is not shown and names what it left there.
+    ///
+    /// The local stand-in does not compute `validate` or `compare`; this test supplies
+    /// those answers, so it proves the Lab's requests, decoding and display, not the
+    /// service's checks.
+    #[gpui_kit::test]
+    fn pl_at_09_the_lab_checks_compares_previews_and_publishes_without_activating(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::pattern_language::{ClaimStatus, PreviewStatus};
+        use serde_json::json;
+
+        /// The id as the Lab prints it.
+        fn short(id: &str) -> &str {
+            let id = id.split_once("sha256:").map_or(id, |(_, digest)| digest);
+            &id[..id.len().min(12)]
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        let (local, other) = (EnvironmentId::new("local"), EnvironmentId::new("other"));
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                for (id, label) in [(&local, "Local Theorem"), (&other, "Other Theorem")] {
+                    ctrl.connect_environment(
+                        id.clone(),
+                        label,
+                        server.base_url(),
+                        Some("tok".to_string()),
+                        cx,
+                    )
+                    .expect("bootstrap local theorem");
+                }
+            });
+        });
+        server.update_faults(|faults| faults.global_delay_ms = Some(150));
+        let select = |cx: &mut TestAppContext, id: &EnvironmentId| {
+            cx.update(|cx| {
+                controller
+                    .update(cx, |ctrl, cx| ctrl.select_environment(id.clone(), cx))
+                    .unwrap()
+            });
+        };
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        // Scroll the library so the control sits mid-panel, then click it as a person would.
+        let click = |cx: &mut TestAppContext, id: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let panel = window.find("design-lab-library").bounds();
+                let target = window.find(id.to_string()).bounds();
+                window.scroll(
+                    "design-lab-library",
+                    ScrollDelta::Pixels(point(px(0.0), panel.center().y - target.center().y)),
+                    cx,
+                );
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let settle = |cx: &mut TestAppContext, done: fn(&DesignLabView) -> bool| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| done(lab.read(cx)))
+            });
+        };
+        let staged = |cx: &mut TestAppContext| {
+            settle(cx, |lab| matches!(lab.staged(), Some(Job::Done(_))));
+            cx.update(|cx| match lab.read(cx).staged() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished preview call, got {other:?}"),
+            })
+        };
+        let read_shared = |cx: &mut TestAppContext| {
+            click(cx, "design-lab-shared-read");
+            settle(cx, |lab| matches!(lab.shared_design(), Some(Job::Done(_))));
+            cx.update(|cx| {
+                assert!(matches!(
+                    lab.read(cx).shared_design(),
+                    Some(Job::Done(Ok(_)))
+                ))
+            });
+        };
+
+        // Theorem's workbench selects rev-1.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Shared calm".into();
+        let shared_program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "rev-1",
+            &shared,
+            &shared_program,
+            "receipt-1",
+            "user:travis",
+        );
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // The draft differs from rev-1 by its accent.
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#2e8b57");
+        let draft = cx.update(|cx| lab.read(cx).editor().recipe().clone());
+        let draft_program = draft.program_id().unwrap();
+        assert_ne!(draft_program, shared_program);
+        let draft_json = serde_json::to_value(&draft).unwrap();
+        let active_before = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone()
+        });
+        assert!(painted(cx, "The draft goes to \"Local Theorem\"."));
+
+        // Check: every claim with its own status, no aggregate.
+        server.supply_pattern_language_answer(
+            "validate",
+            json!({
+                "target": {"kind": "inline", "program_id": draft_program},
+                "program_id": draft_program,
+                "claims": [
+                    {"kind": "structural", "check": "graph", "consumer": "lab", "status": "passed", "detail": "acyclic"},
+                    {"kind": "accessibility", "check": "contrast", "consumer": "lab", "status": "failed",
+                     "subject": "accent", "detail": "2.9:1 on ground", "measured": 2.9},
+                    {"kind": "interaction", "check": "focus", "consumer": "lab", "status": "pending", "detail": "not mounted"},
+                ],
+                "summary": {
+                    "structural": {"passed": 1, "failed": 0, "pending": 0, "unsupported": 0},
+                    "accessibility": {"passed": 0, "failed": 1, "pending": 0, "unsupported": 0},
+                    "interaction": {"passed": 0, "failed": 0, "pending": 1, "unsupported": 0},
+                },
+                "note": "no aggregate score",
+            }),
+        );
+        click(cx, "design-lab-send-validate");
+        settle(cx, |lab| matches!(lab.checked(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).checked() {
+            Some(Job::Done(Ok(sent))) => {
+                assert_eq!(sent.destination.label, "Local Theorem");
+                assert_eq!(sent.program_id.as_deref(), Some(draft_program.as_str()));
+                assert_eq!(sent.result.claims[1].status, ClaimStatus::Failed);
+            }
+            other => panic!("expected the draft checked, got {other:?}"),
+        });
+        let sent = server.pattern_language_requests("validate");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            json!({"operation": "validate", "target": {"kind": "inline", "recipe": draft_json}})
+        );
+        assert!(painted(cx, "Accessibility: 0 passed, 1 failed."));
+        assert!(painted(cx, "Interaction: 0 passed, 1 pending."));
+        assert!(painted(cx, "Failed: contrast (accent): 2.9:1 on ground"));
+
+        // Compare: nothing was read here yet, so against Theorem's selection now.
+        server.supply_pattern_language_answer(
+            "compare",
+            json!({
+                "a": {"kind": "revision", "node_id": "n", "revision_id": "rev-1", "program_id": shared_program},
+                "b": {"kind": "inline", "program_id": draft_program},
+                "same_program": false,
+                "nodes": [],
+                "params": [{"node": "palette", "param": "accent",
+                            "a": {"kind": "text", "value": "#3d6fd9"},
+                            "b": {"kind": "text", "value": "#2e8b57"},
+                            "affects": ["composer"]}],
+                "pins_only_in_a": [], "pins_only_in_b": [],
+                "roles": [],
+                "colors": [{"palette": "calm", "scheme": "light", "role": "action_accent", "a": "#3d6fd9", "b": "#2e8b57"}],
+                "visual": {"renderer": "raster", "a_content_id": "a", "b_content_id": "b",
+                           "pixels": {"max_channel": 90, "mean_abs": 1.5, "over_threshold": 0.04, "threshold": 8},
+                           "features": {"ground_delta_e": 0.0, "fill_delta_e": 3.1, "size_error_px": 0.0}},
+                "note": "nothing here ranks one side above the other",
+            }),
+        );
+        click(cx, "design-lab-send-compare");
+        settle(cx, |lab| matches!(lab.compared(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).compared() {
+            Some(Job::Done(Ok(sent))) => assert!(!sent.result.same_program),
+            other => panic!("expected the draft compared, got {other:?}"),
+        });
+        let sent = server.pattern_language_requests("compare");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            json!({
+                "operation": "compare",
+                "a": {"kind": "revision", "revision_id": "rev-1"},
+                "b": {"kind": "inline", "recipe": draft_json},
+            })
+        );
+        assert!(painted(
+            cx,
+            "Compared with revision rev-1 in \"Local Theorem\"."
+        ));
+        assert!(painted(cx, "palette.accent: #3d6fd9 → #2e8b57 (Composer)."));
+        assert!(painted(cx, "Action accent, light: #3d6fd9 → #2e8b57."));
+        assert!(painted(
+            cx,
+            "Rendered by raster: 4% of pixels differ by more than 8 (largest 90); ground ΔE 0, fill ΔE 3.1, size off by 0 px."
+        ));
+
+        // Preview: the specimen unless asked, against rev-1; one open at a time; closed.
+        click(cx, "design-lab-send-preview");
+        let preview = match staged(cx) {
+            Ok(sent) => sent,
+            Err(reason) => panic!("the preview was refused: {reason}"),
+        };
+        assert_eq!(preview.result.status, PreviewStatus::Open);
+        assert!(!preview.result.workbench);
+        assert_eq!(preview.result.base_revision_id.as_deref(), Some("rev-1"));
+        assert_eq!(preview.result.program_id, draft_program);
+        let sent = server.pattern_language_requests("preview");
+        assert_eq!(
+            sent.last().unwrap(),
+            &json!({
+                "operation": "preview",
+                "scope": "workbench",
+                "target": {"kind": "inline", "recipe": draft_json},
+                "expected_base": "rev-1",
+            })
+        );
+        assert_eq!(
+            server.open_pattern_language_previews(),
+            std::slice::from_ref(&preview.result.preview_id)
+        );
+        assert!(painted(cx, "It selects nothing."));
+        assert!(painted(cx, "on the specimen, against revision rev-1."));
+        // From the button, which is disabled, and from a direct call, as an agent would.
+        click(cx, "design-lab-send-preview");
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.stage_preview(cx)));
+        // Read synchronously: a second call would already have replaced the open preview.
+        cx.update(|cx| match lab.read(cx).staged() {
+            Some(Job::Done(Ok(open))) => {
+                assert_eq!(open.result.preview_id, preview.result.preview_id)
+            }
+            other => panic!("a second preview was staged while one is open: {other:?}"),
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            server.pattern_language_requests("preview").len(),
+            sent.len(),
+            "a second preview is not staged while one is open"
+        );
+        click(cx, "design-lab-send-close-preview");
+        match staged(cx) {
+            Ok(sent) => assert_eq!(sent.result.status, PreviewStatus::Cancelled),
+            Err(reason) => panic!("the preview was not closed: {reason}"),
+        }
+        assert!(server.open_pattern_language_previews().is_empty());
+        assert!(painted(
+            cx,
+            "is closed. Theorem's selection did not change."
+        ));
+
+        click(cx, "design-lab-send-workbench");
+        cx.update(|cx| assert!(lab.read(cx).stage_workbench()));
+        click(cx, "design-lab-send-preview");
+        match staged(cx) {
+            Ok(sent) => assert!(sent.result.workbench),
+            Err(reason) => panic!("the workbench preview was refused: {reason}"),
+        }
+        assert_eq!(
+            server.pattern_language_requests("preview").last().unwrap()["workbench"],
+            json!(true)
+        );
+        assert!(painted(cx, "on the whole workbench"));
+        click(cx, "design-lab-send-close-preview");
+        staged(cx).expect("closed");
+        click(cx, "design-lab-send-workbench");
+
+        // Stale base: the person read rev-1, then Theorem moved to rev-2.
+        read_shared(cx);
+        let mut moved = dl::Recipe::calm();
+        moved.name = "Moved calm".into();
+        let moved_program = moved.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "rev-2",
+            &moved,
+            &moved_program,
+            "receipt-2",
+            "user:travis",
+        );
+        let selection = server.pattern_language_selection("workbench");
+        click(cx, "design-lab-send-preview");
+        match staged(cx) {
+            Err(reason) => assert!(
+                reason.contains(
+                    "(stale_base): scope \"workbench\" is at rev-2 but the call expected rev-1"
+                ),
+                "{reason}"
+            ),
+            Ok(_) => panic!("a preview against a revision Theorem left was staged"),
+        }
+        assert!(server.open_pattern_language_previews().is_empty());
+        // Positive control: read again, and the same preview is staged against rev-2.
+        read_shared(cx);
+        click(cx, "design-lab-send-preview");
+        match staged(cx) {
+            Ok(sent) => assert_eq!(sent.result.base_revision_id.as_deref(), Some("rev-2")),
+            Err(reason) => panic!("the preview against the current base was refused: {reason}"),
+        }
+
+        // Closing from another environment is refused there; the preview stays open.
+        select(cx, &other);
+        click(cx, "design-lab-send-close-preview");
+        cx.update(|cx| {
+            assert_eq!(
+                lab.read(cx).notice_text().as_deref(),
+                Some(
+                    format!(
+                        "Preview {} is open in \"Local Theorem\", but the Lab now sends to \"Other Theorem\", so it is not closed from here.",
+                        match lab.read(cx).staged() {
+                            Some(Job::Done(Ok(sent))) => short(&sent.result.preview_id).to_string(),
+                            other => panic!("expected the open preview, got {other:?}"),
+                        }
+                    )
+                    .as_str()
+                )
+            )
+        });
+        assert_eq!(server.open_pattern_language_previews().len(), 1);
+        select(cx, &local);
+        click(cx, "design-lab-send-close-preview");
+        staged(cx).expect("closed from its own environment");
+        assert!(server.open_pattern_language_previews().is_empty());
+
+        // The receipt of the selection read here, which is still current.
+        click(cx, "design-lab-shared-receipt-read");
+        settle(cx, |lab| matches!(lab.shared_receipt(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).shared_receipt() {
+            Some(Job::Done(Ok(sent))) => {
+                assert_eq!(sent.result.receipt.receipt_id, "receipt-2");
+                assert!(sent.result.current_is_this_receipt);
+            }
+            other => panic!("expected the receipt read back, got {other:?}"),
+        });
+        assert!(painted(cx, "It is still Theorem's workbench selection."));
+
+        // Publish: a named revision holding the draft's program, not active.
+        click(cx, "design-lab-send-publish");
+        settle(cx, |lab| matches!(lab.published(), Some(Job::Done(_))));
+        let revision_id = cx.update(|cx| match lab.read(cx).published() {
+            Some(Job::Done(Ok(sent))) => {
+                assert!(!sent.result.active);
+                assert!(!sent.result.already_present);
+                assert_eq!(sent.result.program_id, draft_program);
+                sent.result.revision_id.clone()
+            }
+            other => panic!("expected the draft published, got {other:?}"),
+        });
+        let (stored, stored_program) = server
+            .pattern_language_revision(&revision_id)
+            .expect("the revision is stored");
+        assert_eq!(stored_program, draft_program);
+        assert_eq!(stored.program_id().unwrap(), draft_program);
+        assert!(painted(cx, "It is not active."));
+
+        // An answer from an environment the Lab stopped sending to is not shown.
+        click(cx, "design-lab-send-publish");
+        select(cx, &other);
+        settle(cx, |lab| matches!(lab.published(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).published() {
+            Some(Job::Done(Err(reason))) => assert_eq!(
+                reason,
+                &format!(
+                    "Theorem's answer to the publish came from \"Local Theorem\", but the Lab now sends to \"Other Theorem\", so it is not shown. It stays published there as revision {}. Send it again.",
+                    short(&revision_id)
+                )
+            ),
+            other => panic!("an answer from another environment was shown: {other:?}"),
+        });
+
+        // Nothing here selected or applied anything.
+        assert_eq!(server.pattern_language_selection("workbench"), selection);
+        cx.update(|cx| {
+            assert_eq!(
+                controller.read(cx).appearance.design_selection().active,
+                active_before
+            )
+        });
+        assert!(
+            server
+                .pattern_language_requests("propose_activation")
+                .is_empty()
+        );
+        assert!(server.pattern_language_requests("activate").is_empty());
+        server.shutdown();
+    }
+
     /// PL-AT-07 through the mounted Lab against a running Theorem server: the Lab composes
     /// related-corners and raised-functional-surface there, shows the saved pattern and its
     /// lineage, and applies the one program it resolves at each size. Set
@@ -10734,6 +11148,217 @@ mod design_lab_acceptance {
             result.composed.node_id,
             result.composed.depends_on,
             reuse.program_id
+        );
+    }
+
+    /// PL-AT-08 and PL-AT-09 through the mounted Lab against a running Theorem server: the
+    /// service itself checks the draft and compares it with the workbench revision the
+    /// person read, a preview is staged against that revision and closed, the draft is
+    /// published, and the shared design's receipt is read. Theorem's selection is the same
+    /// afterwards. Needs `PLATINUM_PL_LIVE_URL` and `PLATINUM_PL_LIVE_TOKEN_FILE` as for
+    /// `pl_at_01_live_the_lab_asks_a_running_theorem`, and a workbench scope that selects a
+    /// revision. The token is never printed.
+    #[gpui_kit::test]
+    #[ignore = "needs a running Theorem server; see the doc comment"]
+    fn pl_at_09_live_the_lab_checks_compares_previews_and_publishes_in_a_running_theorem(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::pattern_language::PreviewStatus;
+
+        let var = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} (see the doc comment)"))
+        };
+        let base_url = var("PLATINUM_PL_LIVE_URL");
+        let token = std::fs::read_to_string(var("PLATINUM_PL_LIVE_TOKEN_FILE"))
+            .expect("read the token file")
+            .trim()
+            .to_owned();
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("pl-live"),
+                    "Live Theorem",
+                    base_url.clone(),
+                    Some(token),
+                    cx,
+                )
+                .expect("bootstrap the running theorem");
+            });
+        });
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        let click = |cx: &mut TestAppContext, id: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let panel = window.find("design-lab-library").bounds();
+                let target = window.find(id.to_string()).bounds();
+                window.scroll(
+                    "design-lab-library",
+                    ScrollDelta::Pixels(point(px(0.0), panel.center().y - target.center().y)),
+                    cx,
+                );
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let settle = |cx: &mut TestAppContext, done: fn(&DesignLabView) -> bool| {
+            pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+                cx.update(|cx| done(lab.read(cx)))
+            });
+        };
+        let read_shared = |cx: &mut TestAppContext| {
+            click(cx, "design-lab-shared-read");
+            settle(cx, |lab| matches!(lab.shared_design(), Some(Job::Done(_))));
+            cx.update(|cx| match lab.read(cx).shared_design() {
+                Some(Job::Done(Ok(shared))) => shared.desired.clone(),
+                other => panic!("expected the workbench's selection, got {other:?}"),
+            })
+        };
+
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#2e8b57");
+        let draft_program = cx.update(|cx| lab.read(cx).editor().recipe().program_id().unwrap());
+        let active_before = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone()
+        });
+        let selected = read_shared(cx);
+        assert_ne!(selected.program_id, draft_program);
+
+        click(cx, "design-lab-send-validate");
+        settle(cx, |lab| matches!(lab.checked(), Some(Job::Done(_))));
+        let checked = cx.update(|cx| match lab.read(cx).checked() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected Theorem's check, got {other:?}"),
+        });
+        assert_eq!(checked.destination.label, "Live Theorem");
+        assert_eq!(checked.result.program_id, draft_program);
+        assert!(!checked.result.claims.is_empty());
+        let short = |id: &str| -> String {
+            let id = id.split_once("sha256:").map_or(id, |(_, digest)| digest);
+            id[..id.len().min(12)].to_owned()
+        };
+        assert!(painted(
+            cx,
+            &format!(
+                "Theorem checked program {} in \"Live Theorem\".",
+                short(&draft_program)
+            )
+        ));
+
+        click(cx, "design-lab-send-compare");
+        settle(cx, |lab| matches!(lab.compared(), Some(Job::Done(_))));
+        let compared = cx.update(|cx| match lab.read(cx).compared() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected Theorem's comparison, got {other:?}"),
+        });
+        assert!(!compared.result.same_program);
+        assert!(
+            compared
+                .result
+                .params
+                .iter()
+                .any(|change| change.param == "accent"),
+            "the comparison names the accent: {:?}",
+            compared.result.params
+        );
+        assert!(painted(
+            cx,
+            &format!("Compared with revision {}", short(&selected.revision_id))
+        ));
+        assert!(painted(cx, "Rendered by "));
+
+        click(cx, "design-lab-send-preview");
+        settle(cx, |lab| matches!(lab.staged(), Some(Job::Done(_))));
+        let preview = cx.update(|cx| match lab.read(cx).staged() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected Theorem's preview, got {other:?}"),
+        });
+        assert_eq!(preview.result.status, PreviewStatus::Open);
+        assert!(!preview.result.workbench);
+        assert_eq!(
+            preview.result.base_revision_id.as_deref(),
+            Some(selected.revision_id.as_str())
+        );
+        assert_eq!(preview.result.program_id, draft_program);
+        assert!(painted(cx, "It selects nothing."));
+        click(cx, "design-lab-send-close-preview");
+        settle(
+            cx,
+            |lab| matches!(lab.staged(), Some(Job::Done(Ok(sent))) if sent.result.status != PreviewStatus::Open),
+        );
+        cx.update(|cx| match lab.read(cx).staged() {
+            Some(Job::Done(Ok(sent))) => {
+                assert_eq!(sent.result.status, PreviewStatus::Cancelled);
+                assert_eq!(sent.result.preview_id, preview.result.preview_id);
+            }
+            other => panic!("expected the preview closed, got {other:?}"),
+        });
+
+        click(cx, "design-lab-send-publish");
+        settle(cx, |lab| matches!(lab.published(), Some(Job::Done(_))));
+        let published = cx.update(|cx| match lab.read(cx).published() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected the draft published, got {other:?}"),
+        });
+        assert_eq!(published.result.program_id, draft_program);
+        assert!(!published.result.active);
+        assert!(painted(
+            cx,
+            "It is not active. Activating it is not available from the Lab yet."
+        ));
+
+        click(cx, "design-lab-shared-receipt-read");
+        settle(cx, |lab| matches!(lab.shared_receipt(), Some(Job::Done(_))));
+        let receipt = cx.update(|cx| match lab.read(cx).shared_receipt() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected the shared receipt, got {other:?}"),
+        });
+
+        let after = read_shared(cx);
+        assert_eq!(after.revision_id, selected.revision_id);
+        assert_eq!(after.receipt_id, selected.receipt_id);
+        let active_after = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone()
+        });
+        assert_eq!(active_after, active_before);
+        println!(
+            "the Lab in \"Live Theorem\": checked {} ({} claims), compared with {} ({} params), \
+             preview {} against {} closed, published {} (already present: {}), read receipt {:?}",
+            checked.result.program_id,
+            checked.result.claims.len(),
+            selected.revision_id,
+            compared.result.params.len(),
+            preview.result.preview_id,
+            selected.revision_id,
+            published.result.revision_id,
+            published.result.already_present,
+            receipt.result
         );
     }
 
