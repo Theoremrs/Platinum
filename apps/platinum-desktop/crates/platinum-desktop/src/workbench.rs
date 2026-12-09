@@ -4,13 +4,14 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, h_flex, h_resizable, resizable_panel,
-    v_flex, v_resizable,
+    ActiveTheme as _, ResizableState, Sizable as _, StyledExt as _, TitleBar, h_flex, h_resizable,
+    resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::{
-    Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
+    Anchor, App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::appearance::AppearanceMode;
 use platinum_core::notifications::NotificationCategory;
@@ -18,13 +19,14 @@ use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 
 use crate::actions::{
     CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
-    OpenCommandPalette, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
+    OpenCommandPalette, OpenDesignLab, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
     SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel, ToggleSidebar,
     ToggleTerminalPanel, ToggleThemeMode,
 };
 use crate::command_palette::CommandPaletteView;
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::design_lab::DesignLabView;
 use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
@@ -51,11 +53,20 @@ pub struct WorkbenchView {
     thread_workspace: Entity<ThreadWorkspaceView>,
     devices_view: Entity<DevicesView>,
     settings_view: Entity<SettingsView>,
+    design_lab: Entity<DesignLabView>,
     terminal_view: Entity<TerminalView>,
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
     command_palette: Entity<CommandPaletteView>,
-    _subscriptions: [Subscription; 2],
+    /// Split sizes owned by the workbench, not by the elements: focused surfaces (Settings,
+    /// the Design Lab) unmount the sidebar split, and element-owned state would reset the
+    /// person's sidebar width and terminal height, moving the composer, on every return.
+    sidebar_split: Entity<ResizableState>,
+    terminal_split: Entity<ResizableState>,
+    /// The surface this window last saw, so leaving the Design Lab is noticed whichever
+    /// path changed the controller's surface.
+    shown_surface: ActiveSurface,
+    _subscriptions: [Subscription; 3],
 }
 
 impl WorkbenchView {
@@ -71,16 +82,42 @@ impl WorkbenchView {
             cx.new(|cx| ThreadWorkspaceView::new(controller.clone(), window, cx));
         let devices_view = cx.new(|cx| DevicesView::new(controller.clone(), window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
+        let design_lab = cx.new(|cx| DesignLabView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
+        let shown_surface = controller.read(cx).active_surface;
         let subscriptions = [
-            cx.observe(&controller, |_, _, cx| cx.notify()),
+            cx.observe_in(&controller, window, |this, controller, window, cx| {
+                // Leaving the Design Lab by any path (the menu, the palette, the sidebar)
+                // ends a workbench preview chosen there and returns focus to the surface
+                // that replaced it, as Back and Escape do; otherwise focus stays on the
+                // unmounted Lab and the workbench's keys stop working.
+                let surface = controller.read(cx).active_surface;
+                if this.shown_surface == ActiveSurface::DesignLab
+                    && surface != ActiveSurface::DesignLab
+                {
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.end_lab_workbench_preview(Some(window), cx)
+                    });
+                    this.focus_shown_surface(window, cx);
+                }
+                this.shown_surface = surface;
+                cx.notify();
+            }),
             // Match System follows macOS when its light/dark appearance changes.
             cx.observe_window_appearance(window, |this, window, cx| {
                 Self::apply_active_appearance(&this.controller, window, cx);
             }),
+            // Leaving the Design Lab returns focus to the surface that replaced it.
+            cx.subscribe_in(
+                &design_lab,
+                window,
+                |this, _, _: &DismissEvent, window, cx| {
+                    this.focus_shown_surface(window, cx);
+                },
+            ),
         ];
 
         Self {
@@ -90,10 +127,14 @@ impl WorkbenchView {
             thread_workspace,
             devices_view,
             settings_view,
+            design_lab,
             terminal_view,
             files_view,
             git_review_view,
             command_palette,
+            sidebar_split: cx.new(|_| ResizableState::default()),
+            terminal_split: cx.new(|_| ResizableState::default()),
+            shown_surface,
             _subscriptions: subscriptions,
         }
     }
@@ -117,6 +158,10 @@ impl WorkbenchView {
 
     pub fn settings_view(&self) -> Entity<SettingsView> {
         self.settings_view.clone()
+    }
+
+    pub fn design_lab(&self) -> Entity<DesignLabView> {
+        self.design_lab.clone()
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
@@ -156,7 +201,17 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let handle = self.composer(cx).read(cx).focus_handle(cx);
+        self.focus_shown_surface(window, cx);
+    }
+
+    fn focus_shown_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Only the conversation shows the composer; elsewhere keep focus on the workbench so
+        // its keys keep working instead of focusing a hidden field.
+        let handle = if self.controller.read(cx).active_surface == ActiveSurface::Thread {
+            self.composer(cx).read(cx).focus_handle(cx)
+        } else {
+            self.focus_handle.clone()
+        };
         window.focus(&handle, cx);
     }
 
@@ -257,6 +312,18 @@ impl WorkbenchView {
         });
     }
 
+    fn on_open_design_lab(
+        &mut self,
+        _: &OpenDesignLab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller
+            .update(cx, |ctrl, cx| ctrl.open_design_lab(cx));
+        let handle = self.design_lab.focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
     fn on_open_home(&mut self, _: &OpenHome, _: &mut Window, cx: &mut Context<Self>) {
         self.controller.update(cx, |ctrl, cx| {
             ctrl.notifications_open = false;
@@ -313,7 +380,7 @@ impl WorkbenchView {
     fn on_close_active_panel(
         &mut self,
         _: &CloseActivePanel,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.controller.update(cx, |ctrl, cx| {
@@ -336,14 +403,9 @@ impl WorkbenchView {
                 cx.notify();
             } else if matches!(
                 ctrl.active_surface,
-                ActiveSurface::Settings | ActiveSurface::Devices
+                ActiveSurface::Settings | ActiveSurface::Devices | ActiveSurface::DesignLab
             ) {
-                ctrl.active_surface = if ctrl.active_thread.is_some() {
-                    ActiveSurface::Thread
-                } else {
-                    ActiveSurface::Home
-                };
-                cx.notify();
+                ctrl.leave_focused_surface(Some(window), cx);
             }
         });
     }
@@ -368,10 +430,15 @@ impl Render for WorkbenchView {
         let ctrl = self.controller.read(cx);
         let active_surface = ctrl.active_surface;
         // Focused Settings hides the main work sidebar so only ONE navigation sidebar is visible.
-        let show_work_sidebar = ctrl.sidebar_visible && active_surface != ActiveSurface::Settings;
-        let terminal_open = ctrl.terminal_drawer_open && active_surface != ActiveSurface::Settings;
-        let diff_open = ctrl.diff_panel_open && active_surface != ActiveSurface::Settings;
-        let files_open = ctrl.files_panel_open && active_surface != ActiveSurface::Settings;
+        // The Design Lab is focused the same way; its panels and processes stay alive.
+        let focused_surface = matches!(
+            active_surface,
+            ActiveSurface::Settings | ActiveSurface::DesignLab
+        );
+        let show_work_sidebar = ctrl.sidebar_visible && !focused_surface;
+        let terminal_open = ctrl.terminal_drawer_open && !focused_surface;
+        let diff_open = ctrl.diff_panel_open && !focused_surface;
+        let files_open = ctrl.files_panel_open && !focused_surface;
         let palette_open = ctrl.command_palette_open;
         let notifications_open = ctrl.notifications_open;
         let profile_recovery = (!ctrl.profile_recoveries.is_empty()).then(|| {
@@ -416,12 +483,14 @@ impl Render for WorkbenchView {
 
         let primary_content = match active_surface {
             ActiveSurface::Settings => self.settings_view.clone().into_any_element(),
+            ActiveSurface::DesignLab => self.design_lab.clone().into_any_element(),
             ActiveSurface::Devices => self.devices_view.clone().into_any_element(),
             _ => self.thread_workspace.clone().into_any_element(),
         };
 
         let center_pane = if terminal_open {
             v_resizable("platinum-center-terminal-split")
+                .with_state(&self.terminal_split)
                 .child(
                     resizable_panel()
                         .child(div().size_full().min_w_0().min_h_0().child(primary_content)),
@@ -455,18 +524,33 @@ impl Render for WorkbenchView {
                         .icon(app_icon_name(AppIcon::Back))
                         .accessibility_label("Back to workspace")
                         .tooltip("Back to workspace (Esc)")
-                        .on_click(move |_, _, cx| {
-                            ctrl_back.update(cx, |ctrl, cx| {
-                                ctrl.active_surface = if ctrl.active_thread.is_some() {
-                                    ActiveSurface::Thread
-                                } else {
-                                    ActiveSurface::Home
-                                };
-                                cx.notify();
-                            });
+                        .on_click({
+                            move |_, window, cx| {
+                                ctrl_back.update(cx, |ctrl, cx| {
+                                    ctrl.leave_focused_surface(Some(window), cx);
+                                });
+                            }
                         }),
                 )
                 .child(div().text_sm().font_medium().child("Settings"))
+                .into_any_element(),
+            ActiveSurface::DesignLab => h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Button::new("platinum-tb-back")
+                        .small()
+                        .ghost()
+                        .icon(app_icon_name(AppIcon::Back))
+                        .accessibility_label("Back to workspace")
+                        .tooltip("Back to workspace (Esc)")
+                        .on_click(move |_, window, cx| {
+                            ctrl_back.update(cx, |ctrl, cx| {
+                                ctrl.leave_focused_surface(Some(window), cx);
+                            });
+                        }),
+                )
+                .child(div().text_sm().font_medium().child("Design Lab"))
                 .into_any_element(),
             ActiveSurface::Devices => h_flex()
                 .gap_2()
@@ -693,6 +777,7 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_toggle_terminal))
             .on_action(cx.listener(Self::on_toggle_diff))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_design_lab))
             .on_action(cx.listener(Self::on_open_home))
             .on_action(cx.listener(Self::on_open_devices))
             .on_action(cx.listener(Self::on_toggle_theme))
@@ -717,7 +802,7 @@ impl Render for WorkbenchView {
                                 .min_w_0()
                                 .gap_1p5()
                                 .items_center()
-                                .when(active_surface != ActiveSurface::Settings, |el| {
+                                .when(!focused_surface, |el| {
                                     el.child(
                                         Button::new("platinum-tb-sidebar")
                                             .small()
@@ -908,6 +993,7 @@ impl Render for WorkbenchView {
                     .items_stretch()
                     .child(if show_work_sidebar {
                         h_resizable("platinum-workbench-split")
+                            .with_state(&self.sidebar_split)
                             .child(
                                 resizable_panel()
                                     .size(px(248.0))

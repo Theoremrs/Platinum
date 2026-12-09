@@ -876,6 +876,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1351,6 +1364,15 @@ checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
  "getrandom 0.4.3",
  "tiny-keccak",
+]
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -3025,8 +3047,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "933811cd383807da1024c6804f7edc070075d2459c36b2f6981e159f11407086"
 dependencies = [
  "accesskit 0.25.2",
  "anyhow",
@@ -3097,8 +3117,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-apple"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37ade52bf2059ba94ee7f28717c7ebf08a826aca63c9a0590bd40564ed9fce09"
 dependencies = [
  "anyhow",
  "async-task",
@@ -5928,10 +5946,12 @@ dependencies = [
 name = "platinum-core"
 version = "1.0.0"
 dependencies = [
+ "png",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "theorem-design-language",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -5944,12 +5964,18 @@ dependencies = [
  "clap",
  "dirs 6.0.0",
  "gpui-kit",
+ "gpui-pre-apple",
+ "image",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "open",
  "platinum-core",
  "platinum-t3-bridge",
  "platinum-theorem",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -5974,6 +6000,8 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
+ "blake3",
  "futures",
  "notify",
  "platinum-core",
@@ -7733,6 +7761,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "theorem-design-language"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -7,12 +7,13 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    prelude::FluentBuilder as _, px, rems, transparent_black,
 };
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
 use platinum_core::ids::{AccountId, ScopedThreadKey};
 
 use crate::controller::{DesktopController, ReasoningEffort};
+use crate::design_paint::RoleSurface;
 use crate::icons::{AppIcon, app_icon_name};
 
 /// Generous native multiline composer backed by GPUI Kit `TextareaState` and
@@ -380,6 +381,7 @@ impl Render for ComposerView {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
         let d = ctrl.appearance.resolved_density();
+        let surface = composer_surface(ctrl, theme.is_dark());
         let active_thread = ctrl.active_thread.clone();
         let active_rec = ctrl.active_thread_record().cloned();
         let is_archived = active_rec.as_ref().is_some_and(|t| !t.accepts_new_sends());
@@ -511,16 +513,29 @@ impl Render for ComposerView {
             .bg(theme.background)
             .child(
                 v_flex()
+                    // The surface that paints the composer role (its outline, material and
+                    // elevation), inside the padded strip `platinum-composer` names.
+                    .id("platinum-composer-surface")
+                    .test_support()
                     .w_full()
                     .max_w(rems(48.0))
                     .mx_auto()
                     .px(px(d.composer_inset_x_px))
                     .py(px(d.composer_inset_y_px))
                     .gap(px(d.control_gap_px))
-                    .rounded(px(d.radius_lg_px))
+                    .rounded(px(surface.as_ref().map_or(d.radius_lg_px, |s| s.radius)))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
+                    .map(|el| match &surface {
+                        // An accepted or previewed design draws the composer role's outline,
+                        // material and elevation. The border keeps its width, transparent, so
+                        // the composer's content and send button do not move (DL-011).
+                        Some(s) => el
+                            .relative()
+                            .border_color(transparent_black())
+                            .shadow(s.shadows.clone())
+                            .child(s.layer()),
+                        None => el.border_color(theme.border).bg(theme.secondary),
+                    })
                     .when(is_archived, |el| {
                         el.child(
                             h_flex()
@@ -1198,5 +1213,19 @@ impl Render for ComposerView {
                         )
                     }),
             )
+            .test_support()
     }
+}
+
+/// The composer role's surface in the effective design (the active revision, or a staged
+/// candidate in a workbench preview), or `None` when the built-in theme is showing.
+#[must_use]
+pub fn composer_surface(ctrl: &DesktopController, dark: bool) -> Option<RoleSurface> {
+    let design = ctrl.appearance.effective_design()?;
+    RoleSurface::resolve(
+        &design.resolved,
+        platinum_core::design::dl::Role::Composer,
+        dark,
+    )
+    .map(|s| s.edge_role(platinum_core::design::dl::palette::ColorRole::ControlBorder))
 }

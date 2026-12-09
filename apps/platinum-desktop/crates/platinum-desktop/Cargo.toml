@@ -26,15 +26,52 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# Design Lab GPU specimens (GPU-001..GPU-008): the Metal side of the vendored
+# custom-pass contract and the objects the passes encode with. These are the
+# versions the vendored renderer already resolves; no new crates.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-pre-apple = "=0.3.15"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["syntect", "speech", "test-support"] }
 platinum-theorem = { path = "../platinum-theorem", features = ["local-server"] }
 platinum-t3-bridge.workspace = true
 tempfile.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+sha2.workspace = true
 
 [[test]]
 name = "screenshots"
 # Uses GPUI Kit's real Metal/WGPU offscreen renderer on the main thread.
 # Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
+test = false
+harness = false
+
+[[test]]
+name = "gpu"
+# Design Lab GPU acceptance (GPU-AT-01..07) on the real Metal renderer, in
+# headless offscreen windows on the main thread. Evidence is written only with
+# PLATINUM_GPU_EVIDENCE=1; PLATINUM_GPU_WRITE_REFS=1 writes the CPU references.
+# Like `screenshots`, it needs a GPU, so run it explicitly with
+# `cargo test --locked -p platinum-desktop --test gpu`.
 test = false
 harness = false

@@ -10,11 +10,12 @@
 
 use crate::auth::DeviceCodeChallenge;
 use crate::chat_client::{
-    THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch, WireChatMessage, WireChatMutation,
-    WireChatPage, WireChatProject, WireChatThread, WireLiveRun, WireMutationReceipt,
-    WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
-    WireTurnResponse,
+    NATIVE_INVOKE_SCHEMA, THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch,
+    WireChatMessage, WireChatMutation, WireChatPage, WireChatProject, WireChatThread, WireLiveRun,
+    WireMutationReceipt, WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart,
+    WireThreadView, WireTurnResponse,
 };
+use crate::pattern_language::{ActiveSelection, PATTERN_LANGUAGE_TOOL, TOOL_RESULT_FETCH_TOOL};
 use crate::resources::{ResolvedResource, ResourceState, TypedResourceRef};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -23,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{StreamExt, stream};
+use platinum_core::design::dl;
 use platinum_core::settings::atomic_write;
 use platinum_core::stream::UnknownRichPart;
 use serde::{Deserialize, Serialize};
@@ -122,7 +124,8 @@ pub struct LocalServerFaults {
     pub device_auth_mode: LocalDeviceAuthMode,
     /// Delay interactive approval/question command responses in ms (`P4-AT-02`, `P4-AT-03`).
     pub command_delay_ms: Option<u64>,
-    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`).
+    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`), and native tool
+    /// calls such as the Design Lab's Pattern Language calls.
     pub global_delay_ms: Option<u64>,
     /// Reject interactive approval/question commands with `(http_status, code, detail)` (`P4-AT-02`).
     pub reject_commands_with: Option<(u16, String, String)>,
@@ -132,6 +135,10 @@ pub struct LocalServerFaults {
     pub drop_send_response_after_admit: bool,
     /// Fail `GET /api/chat/v1/models` with 503, as when the owner's model directory is down.
     pub models_unavailable: bool,
+    /// Record each decision with a `CHAT.APPROVAL.DECIDED` event that carries no `part`, as
+    /// an owner that does not project the decided part, so the client acknowledges the
+    /// request from its own choice.
+    pub decided_event_omits_part: bool,
 }
 
 /// Authoritative owner record of an admitted decision (`P4-AT-01..04`).
@@ -213,6 +220,657 @@ struct ServerInner {
     device_code_polls: BTreeMap<String, usize>,
     /// Bumped after every run event append; open SSE streams wait on it.
     events_changed: watch::Sender<u64>,
+    pattern_language: ScriptedPatternLanguage,
+}
+
+/// What the local owner answers for Theorem's Pattern Language tool: the revisions it holds,
+/// each scope's selection, previews and activation receipts, and what it was sent. `inspect`
+/// of a scope, `generate` from a revision, `import_evidence`, `compose` of starter and inline
+/// parts, `publish`, `propose_activation`, `preview`, `cancel_preview` and `read_receipt`
+/// make the service's checks in its order with its refusal codes. `validate` and `compare`
+/// are computed only by the real service: here they answer what a test supplied, or are
+/// refused. `infer` and `activate` are refused.
+#[derive(Debug, Default)]
+struct ScriptedPatternLanguage {
+    /// Revision id to its recipe and the program id the service reports for it.
+    revisions: BTreeMap<String, (dl::Recipe, String)>,
+    selections: BTreeMap<String, ActiveSelection>,
+    imports: Vec<ReceivedCapture>,
+    /// Every `compose` request, as it arrived, oldest first.
+    composes: Vec<Value>,
+    /// Every Pattern Language request the native door received, as it arrived, oldest first.
+    requests: Vec<Value>,
+    /// Activation bindings proposed, by binding id.
+    proposals: BTreeMap<String, Value>,
+    /// Previews staged, by preview id, with their status.
+    previews: BTreeMap<String, Value>,
+    /// Activation receipts, by receipt id.
+    receipts: BTreeMap<String, Value>,
+    /// Answers a test supplied for `validate` and `compare`: the result, or the refusal's
+    /// code and message.
+    supplied: BTreeMap<String, Result<Value, (&'static str, String)>>,
+    /// Advanced by each preview, as the service's clock is, so two previews of one program
+    /// have different ids.
+    clock: i64,
+    /// When set, answers over the budget are stored and returned as a truncation notice.
+    spill: Option<PatternLanguageSpill>,
+    /// Handle to the stored answer's compact JSON.
+    stored: BTreeMap<String, String>,
+    /// Every `tool_result_fetch` page asked for, as (handle, offset), oldest first.
+    fetches: Vec<(String, usize)>,
+    /// When set, the native door labels its envelopes with this schema instead of the one
+    /// Theorem's api writes, so a test can see what the client does with an unknown contract.
+    envelope_schema: Option<String>,
+}
+
+impl ScriptedPatternLanguage {
+    fn envelope_schema(&self) -> String {
+        self.envelope_schema
+            .clone()
+            .unwrap_or_else(|| NATIVE_INVOKE_SCHEMA.to_owned())
+    }
+}
+
+/// How the local owner stores Pattern Language answers too large to return inline, as the
+/// api's result budget does (closeout step 6): the answer's compact JSON is kept behind a
+/// `tool-blob:` handle, and `tool_result_fetch` reads it in pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternLanguageSpill {
+    /// Answers whose compact JSON is longer than this many bytes are stored.
+    pub budget: usize,
+    /// The most bytes one `tool_result_fetch` page returns, whatever the client asks for.
+    pub page_bytes: usize,
+    pub digest: SpillDigest,
+}
+
+/// The `spill_digest` the local owner stamps on a stored answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpillDigest {
+    /// The stored bytes' BLAKE3 digest, as the api's blob store stamps it.
+    Correct,
+    /// A digest of other bytes.
+    Wrong,
+    /// None, as the api's in-process store (no backend) returns its notice.
+    Absent,
+}
+
+/// A capture the local owner received through `import_evidence`, as it arrived.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedCapture {
+    /// The PNG bytes decoded from the request's base64.
+    pub png: Vec<u8>,
+    /// The request's `source.selection`, if it asked the service to crop.
+    pub selection: Option<Value>,
+    pub title: Option<String>,
+    pub observation: Value,
+}
+
+impl ScriptedPatternLanguage {
+    /// The service's result for `request` with the records it wrote, or its error code and
+    /// message.
+    fn answer(
+        &mut self,
+        operation: &str,
+        request: &Value,
+        tenant: &str,
+        principal: &str,
+    ) -> Result<(Value, Vec<String>), (&'static str, String)> {
+        match operation {
+            "import_evidence" => {
+                use base64::Engine as _;
+                let source = request.get("source").cloned().unwrap_or(Value::Null);
+                let png = source
+                    .get("data_base64")
+                    .and_then(Value::as_str)
+                    .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+                    .ok_or((
+                        "invalid_arguments",
+                        "import_evidence needs base64 PNG data".to_string(),
+                    ))?;
+                let content_hash = dl::canonical::content_id_of_bytes(&png);
+                self.imports.push(ReceivedCapture {
+                    png,
+                    selection: source.get("selection").cloned(),
+                    title: request
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    observation: request.get("observation").cloned().unwrap_or(Value::Null),
+                });
+                let evidence_id = format!("evidence-{}", self.imports.len());
+                let node_id = format!("pattern-language:local:evidence:{evidence_id}");
+                Ok((
+                    json!({
+                        "evidence_id": evidence_id,
+                        "node_id": node_id,
+                        "claim": "sampled_appearance",
+                        "content_hash": content_hash,
+                        "retained": "whole capture pixels (no metadata chunks)",
+                        "already_present": false,
+                    }),
+                    vec![node_id],
+                ))
+            }
+            "inspect" => {
+                let scope = request
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or(("invalid_arguments", "inspect needs a scope".to_string()))?;
+                Ok((
+                    json!({
+                        "scope": {"scope": scope, "selection": self.selections.get(scope)},
+                    }),
+                    Vec::new(),
+                ))
+            }
+            "generate" => {
+                let base = request.get("base").cloned().unwrap_or(Value::Null);
+                let revision_id = base.get("revision_id").and_then(Value::as_str).ok_or((
+                    "invalid_arguments",
+                    "generate needs a revision base".to_string(),
+                ))?;
+                let (recipe, program_id) = self
+                    .revisions
+                    .get(revision_id)
+                    .ok_or(("missing_reference", format!("no revision {revision_id}")))?;
+                Ok((
+                    json!({"base": base, "recipe": recipe, "program_id": program_id}),
+                    Vec::new(),
+                ))
+            }
+            "compose" => {
+                self.composes.push(request.clone());
+                compose(request)
+            }
+            "publish" => self.publish(request),
+            "propose_activation" => self.propose_activation(request, tenant, principal),
+            "preview" => self.preview(request, principal),
+            "cancel_preview" => self.cancel_preview(request, principal),
+            "read_receipt" => self.read_receipt(request),
+            "validate" | "compare" => match self.supplied.get(operation) {
+                Some(Ok(result)) => Ok((result.clone(), Vec::new())),
+                Some(Err((code, message))) => Err((code, message.clone())),
+                None => Err((
+                    "unsupported_operation",
+                    format!(
+                        "the local owner does not compute {operation}; only the real service does, and no answer was supplied"
+                    ),
+                )),
+            },
+            other => Err((
+                "unsupported_operation",
+                format!(
+                    "the local owner scripts inspect, revision generate, evidence import, compose, publish, propose_activation, preview, cancel_preview and read_receipt, not {other}"
+                ),
+            )),
+        }
+    }
+
+    /// The program `target` names and the service's reference to it, as the service loads
+    /// it: an inline program is validated, a revision and an open preview are read back,
+    /// and a scope's active revision must exist.
+    fn load(&self, target: Option<&Value>) -> Result<(dl::Recipe, Value), (&'static str, String)> {
+        let target = target.ok_or((
+            "invalid_arguments",
+            "the operation needs a target".to_string(),
+        ))?;
+        let text = |field: &str| target.get(field).and_then(Value::as_str).unwrap_or("");
+        match target.get("kind").and_then(Value::as_str) {
+            Some("inline") => {
+                let recipe: dl::Recipe =
+                    serde_json::from_value(target.get("recipe").cloned().unwrap_or(Value::Null))
+                        .map_err(|err| ("invalid_arguments", format!("inline program: {err}")))?;
+                let invalid =
+                    |err: dl::DesignError| ("invalid_program", format!("inline program: {err}"));
+                recipe.validate(&dl::Limits::default()).map_err(invalid)?;
+                let program_id = recipe.program_id().map_err(invalid)?;
+                Ok((recipe, json!({"kind": "inline", "program_id": program_id})))
+            }
+            Some("revision") => self.load_revision(text("revision_id")),
+            Some("active") => {
+                let scope = text("scope");
+                let revision_id = self
+                    .selections
+                    .get(scope)
+                    .and_then(|s| s.revision_id.clone())
+                    .ok_or((
+                        "not_active",
+                        format!("no revision is active for scope {scope:?}"),
+                    ))?;
+                let (recipe, mut source) = self.load_revision(&revision_id)?;
+                source["kind"] = json!(format!("active:{scope}"));
+                Ok((recipe, source))
+            }
+            Some("preview") => {
+                let preview_id = text("preview_id");
+                let record = self.previews.get(preview_id).ok_or((
+                    "missing_reference",
+                    format!("no preview record {preview_id:?} exists in this scope"),
+                ))?;
+                if record["status"] != "open" {
+                    return Err((
+                        "preview_closed",
+                        format!("preview {preview_id} was cancelled"),
+                    ));
+                }
+                let recipe = serde_json::from_value(record["recipe"].clone())
+                    .map_err(|err| ("store_error", format!("preview {preview_id}: {err}")))?;
+                Ok((
+                    recipe,
+                    json!({"kind": "preview", "program_id": record["program_id"]}),
+                ))
+            }
+            other => Err((
+                "unsupported_operation",
+                format!(
+                    "the local owner loads inline, revision, active and preview targets, not {other:?}"
+                ),
+            )),
+        }
+    }
+
+    fn load_revision(
+        &self,
+        revision_id: &str,
+    ) -> Result<(dl::Recipe, Value), (&'static str, String)> {
+        let (recipe, program_id) = self.revisions.get(revision_id).ok_or((
+            "missing_reference",
+            format!("no revision record {revision_id:?} exists in this scope"),
+        ))?;
+        Ok((
+            recipe.clone(),
+            json!({
+                "kind": "revision",
+                "node_id": format!("pattern-language:local:revision:{revision_id}"),
+                "revision_id": revision_id,
+                "program_id": program_id,
+            }),
+        ))
+    }
+
+    /// The scope's active revision, checked against the base the call expected.
+    fn check_base(
+        &self,
+        scope: &str,
+        request: &Value,
+    ) -> Result<Option<String>, (&'static str, String)> {
+        let current = self
+            .selections
+            .get(scope)
+            .and_then(|s| s.revision_id.clone());
+        let expected = request.get("expected_base").and_then(Value::as_str);
+        if expected != current.as_deref() {
+            return Err((
+                "stale_base",
+                format!(
+                    "scope {scope:?} is at {} but the call expected {}",
+                    current.as_deref().unwrap_or("no active revision"),
+                    expected.unwrap_or("no active revision"),
+                ),
+            ));
+        }
+        Ok(current)
+    }
+
+    /// `publish` as the service makes it: the revision is the design language's own, its id
+    /// covers name, parent and program, and it is never active.
+    fn publish(&mut self, request: &Value) -> Result<(Value, Vec<String>), (&'static str, String)> {
+        let name = request.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.trim().is_empty() || name.len() > 128 {
+            return Err((
+                "invalid_arguments",
+                "a revision name must be 1 to 128 characters".to_string(),
+            ));
+        }
+        let (recipe, _) = self.load(request.get("target"))?;
+        let parent = match request.get("parent").and_then(Value::as_str) {
+            Some(parent) => Some(self.load_revision(parent).map(|_| parent.to_string())?),
+            None => None,
+        };
+        let revision =
+            dl::bundle::Revision::new(name, recipe, parent.clone(), &dl::Limits::default())
+                .map_err(|err| ("invalid_program", format!("publish: {err}")))?;
+        let node_id = format!("pattern-language:local:revision:{}", revision.id);
+        let already_present = self.revisions.contains_key(&revision.id);
+        if !already_present {
+            self.revisions.insert(
+                revision.id.clone(),
+                (revision.recipe.clone(), revision.program_id.clone()),
+            );
+        }
+        Ok((
+            json!({
+                "revision_id": revision.id,
+                "node_id": node_id,
+                "name": revision.name,
+                "program_id": revision.program_id,
+                "parent": parent,
+                "already_present": already_present,
+                "active": false,
+                "note": "a published revision is not active; activation is a separate, approved operation",
+            }),
+            if already_present {
+                Vec::new()
+            } else {
+                vec![node_id]
+            },
+        ))
+    }
+
+    /// `propose_activation` as the service binds it, with the agency request it returns.
+    /// Nothing is selected.
+    fn propose_activation(
+        &mut self,
+        request: &Value,
+        tenant: &str,
+        principal: &str,
+    ) -> Result<(Value, Vec<String>), (&'static str, String)> {
+        let text = |field: &str| request.get(field).and_then(Value::as_str);
+        let scope = text("scope").unwrap_or("");
+        let nonce = text("nonce").unwrap_or("");
+        segment("scope", scope)?;
+        segment("nonce", nonce)?;
+        let revision_id = text("revision_id");
+        let clear = request
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target_node_id = match (revision_id, clear) {
+            (Some(id), false) => format!("pattern-language:local:revision:{id}"),
+            (None, true) => format!("pattern-language:local:active:{scope}"),
+            _ => {
+                return Err((
+                    "invalid_arguments",
+                    "name exactly one of revision_id or clear: true".to_string(),
+                ));
+            }
+        };
+        let expires_at_ms = request
+            .get("expires_at_ms")
+            .and_then(Value::as_i64)
+            .ok_or((
+                "invalid_arguments",
+                "propose_activation needs expires_at_ms".to_string(),
+            ))?;
+        let now = wall_clock_ms();
+        if expires_at_ms <= now {
+            return Err((
+                "approval_expired",
+                format!("the activation expired at {expires_at_ms} and it is now {now}"),
+            ));
+        }
+        if self.receipts.values().any(|r| r["nonce"] == nonce) {
+            return Err((
+                "approval_replayed",
+                format!("nonce {nonce:?} was already used by an activation"),
+            ));
+        }
+        if let Some(id) = revision_id {
+            self.load_revision(id)?;
+        }
+        self.check_base(scope, request)?;
+        let binding = json!({
+            "operation": "activate",
+            "tenant": tenant,
+            "principal": principal,
+            "scope": scope,
+            "selection_node_id": format!("pattern-language:local:active:{scope}"),
+            "revision_id": revision_id,
+            "target_node_id": target_node_id,
+            "expected_base": text("expected_base"),
+            "expires_at_ms": expires_at_ms,
+            "nonce": nonce,
+        });
+        let binding_id = dl::canonical::content_id(&binding)
+            .map_err(|err| ("invalid_arguments", format!("binding id: {err}")))?;
+        let approval_request_id = format!("agency-proposal:{binding_id}");
+        let already_present = self
+            .proposals
+            .insert(binding_id.clone(), binding.clone())
+            .is_some();
+        let writes = if already_present {
+            Vec::new()
+        } else {
+            vec![
+                format!("pattern-language:local:request:{binding_id}"),
+                approval_request_id.clone(),
+            ]
+        };
+        Ok((
+            json!({
+                "binding": binding,
+                "binding_id": binding_id,
+                "approval_request_id": approval_request_id,
+                "already_present": already_present,
+                "approve_with": {
+                    "tool": "agency_approve",
+                    "arguments": {"proposal_id": approval_request_id, "expires_at_ms": expires_at_ms},
+                    "requires": "user_signature_ref: a user-signed session token carrying agency:approve for this tenant",
+                },
+                "note": "nothing is selected until the user approves this exact request and activate is called with its approval receipt, nonce and expiry",
+            }),
+            writes,
+        ))
+    }
+
+    /// `preview` as the service stages it: against the scope's current base, the specimen
+    /// unless the whole workbench is asked for, selecting nothing.
+    fn preview(
+        &mut self,
+        request: &Value,
+        principal: &str,
+    ) -> Result<(Value, Vec<String>), (&'static str, String)> {
+        let scope = request.get("scope").and_then(Value::as_str).unwrap_or("");
+        segment("scope", scope)?;
+        let (recipe, source) = self.load(request.get("target"))?;
+        let base = self.check_base(scope, request)?;
+        let workbench = request
+            .get("workbench")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.clock += 1;
+        let program_id = source["program_id"].clone();
+        let preview_id = dl::canonical::content_id(&json!({
+            "scope": scope, "workbench": workbench, "base": base,
+            "program_id": program_id, "actor": principal, "at_ms": self.clock,
+        }))
+        .map_err(|err| ("invalid_arguments", err.to_string()))?;
+        let node_id = format!("pattern-language:local:preview:{preview_id}");
+        self.previews.insert(
+            preview_id.clone(),
+            json!({
+                "preview_id": preview_id, "node_id": node_id, "scope": scope,
+                "workbench": workbench, "base_revision_id": base, "program_id": program_id,
+                "recipe": recipe, "source": source, "status": "open",
+            }),
+        );
+        Ok((
+            json!({
+                "preview_id": preview_id,
+                "node_id": node_id,
+                "scope": scope,
+                "workbench": workbench,
+                "presentation": if workbench {
+                    "the whole workbench, explicitly selected"
+                } else {
+                    "the specimen only"
+                },
+                "base_revision_id": base,
+                "program_id": program_id,
+                "status": "open",
+                "note": "a preview changes no selection and persists no canonical data; cancel_preview closes it",
+            }),
+            vec![node_id],
+        ))
+    }
+
+    /// `cancel_preview`: closes an open preview; closing a closed one writes nothing.
+    fn cancel_preview(
+        &mut self,
+        request: &Value,
+        principal: &str,
+    ) -> Result<(Value, Vec<String>), (&'static str, String)> {
+        let preview_id = request
+            .get("preview_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let record = self.previews.get_mut(preview_id).ok_or((
+            "missing_reference",
+            format!("no preview record {preview_id:?} exists in this scope"),
+        ))?;
+        let open = record["status"] == "open";
+        if open {
+            record["status"] = json!("cancelled");
+            record["closed_by"] = json!(principal);
+        }
+        let node_id = record["node_id"].clone();
+        Ok((
+            json!({
+                "preview_id": preview_id,
+                "node_id": node_id,
+                "scope": record["scope"],
+                "workbench": record["workbench"],
+                "presentation": "closed",
+                "base_revision_id": record["base_revision_id"],
+                "program_id": record["program_id"],
+                "status": record["status"],
+                "note": "the preview is closed; the scope's selection was not touched",
+            }),
+            if open {
+                vec![node_id.as_str().unwrap_or_default().to_string()]
+            } else {
+                Vec::new()
+            },
+        ))
+    }
+
+    /// `read_receipt`: the receipt and the scope's selection now.
+    fn read_receipt(
+        &self,
+        request: &Value,
+    ) -> Result<(Value, Vec<String>), (&'static str, String)> {
+        let receipt_id = request
+            .get("receipt_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let receipt = self.receipts.get(receipt_id).ok_or((
+            "missing_reference",
+            format!("no activation record {receipt_id:?} exists in this scope"),
+        ))?;
+        let scope = receipt["scope"].as_str().unwrap_or_default();
+        let current = self.selections.get(scope);
+        Ok((
+            json!({
+                "receipt": receipt,
+                "node_id": format!("pattern-language:local:activation:{receipt_id}"),
+                "current": current,
+                "current_is_this_receipt": current.is_some_and(|c| c.receipt_id == receipt_id),
+            }),
+            Vec::new(),
+        ))
+    }
+}
+
+/// A scope or nonce as the service accepts it: 1 to 128 of letters, digits, '.', '_', '/'
+/// or '-'.
+fn segment(what: &str, value: &str) -> Result<(), (&'static str, String)> {
+    let ok = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err((
+            "invalid_arguments",
+            format!(
+                "{what} {value:?} must be 1 to 128 characters of letters, digits, '.', '_', '/' or '-'"
+            ),
+        ))
+    }
+}
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// `compose` as the service answers it: the same checks in the same order, the parts
+/// composed by the design language the service uses, and the node and head it writes.
+fn compose(request: &Value) -> Result<(Value, Vec<String>), (&'static str, String)> {
+    let text = |field: &str| request.get(field).and_then(Value::as_str).unwrap_or("");
+    let id = text("id");
+    let segment_ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if !segment_ok {
+        return Err((
+            "invalid_arguments",
+            format!(
+                "pattern id {id:?} must be 1 to 128 characters of letters, digits, '.', '_', '/' or '-'"
+            ),
+        ));
+    }
+    let parts = request
+        .get("parts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if parts.len() < 2 {
+        return Err((
+            "invalid_arguments",
+            "compose needs at least two parts".to_string(),
+        ));
+    }
+    let (name, context) = (text("name"), text("context"));
+    if name.trim().is_empty() || context.trim().is_empty() {
+        return Err((
+            "invalid_arguments",
+            "compose needs a name and a context".to_string(),
+        ));
+    }
+    let parts = parts
+        .iter()
+        .map(|part| match part.get("kind").and_then(Value::as_str) {
+            Some("starter") => {
+                let id = part.get("id").and_then(Value::as_str).unwrap_or("");
+                dl::pattern::starter(id)
+                    .ok_or(("missing_reference", format!("no starter pattern {id:?}")))
+            }
+            Some("inline") => {
+                serde_json::from_value(part.get("pattern").cloned().unwrap_or(Value::Null))
+                    .map_err(|err| ("invalid_arguments", format!("inline pattern: {err}")))
+            }
+            other => Err((
+                "unsupported_operation",
+                format!("the local owner composes starter and inline parts, not {other:?}"),
+            )),
+        })
+        .collect::<Result<Vec<dl::pattern::Pattern>, _>>()?;
+    let refs: Vec<&dl::pattern::Pattern> = parts.iter().collect();
+    let invalid = |err: dl::DesignError| ("invalid_program", format!("compose: {err}"));
+    let pattern = dl::pattern::Pattern::compose(id, name, context, &refs, &dl::Limits::default())
+        .map_err(invalid)?;
+    let content_id = pattern.content_id().map_err(invalid)?;
+    let node_id = format!("pattern-language:local:pattern:{id}@{content_id}");
+    let head_node_id = format!("pattern-language:local:pattern_head:{id}");
+    Ok((
+        json!({
+            "content_id": content_id,
+            "node_id": node_id,
+            "head_node_id": head_node_id,
+            "depends_on": pattern.depends_on,
+            "params": pattern.params.keys().collect::<Vec<_>>(),
+            "applies_to": pattern.applies_to,
+            "pattern": pattern,
+        }),
+        vec![node_id, head_node_id],
+    ))
 }
 
 impl ServerInner {
@@ -489,6 +1147,7 @@ impl LocalTheoremServer {
             send_unhold: Arc::new(Notify::new()),
             device_code_polls: BTreeMap::new(),
             events_changed: watch::Sender::new(0),
+            pattern_language: ScriptedPatternLanguage::default(),
         }));
 
         let router = Router::new()
@@ -520,6 +1179,10 @@ impl LocalTheoremServer {
                 post(handle_run_command),
             )
             .route("/api/resources/v1/resolve", post(handle_resolve_resource))
+            .route(
+                "/api/environment/v1/tools/{name}/call",
+                post(handle_native_tool_call),
+            )
             .with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -662,6 +1325,155 @@ impl LocalTheoremServer {
             st.thread.revision += 1;
             guard.flush();
         }
+    }
+
+    /// Script Pattern Language's workbench answer (closeout step 3): `revision_id` holds
+    /// `recipe` under `program_id`, and `scope` selects it under `receipt_id`, approved by
+    /// `approved_by`. A `program_id` other than the recipe's own is the mismatch a client
+    /// must refuse.
+    pub fn seed_shared_design(
+        &self,
+        scope: &str,
+        revision_id: &str,
+        recipe: &dl::Recipe,
+        program_id: &str,
+        receipt_id: &str,
+        approved_by: &str,
+    ) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let principal = guard.principal_id.clone();
+        let script = &mut guard.pattern_language;
+        script.revisions.insert(
+            revision_id.to_string(),
+            (recipe.clone(), program_id.to_string()),
+        );
+        script.selections.insert(
+            scope.to_string(),
+            ActiveSelection {
+                scope: scope.to_string(),
+                revision_id: Some(revision_id.to_string()),
+                program_id: Some(program_id.to_string()),
+                receipt_id: receipt_id.to_string(),
+                selected_at_ms: 1,
+                approved_by: approved_by.to_string(),
+            },
+        );
+        // The activation that made the selection, replacing nothing, so its rollback clears.
+        script.receipts.insert(
+            receipt_id.to_string(),
+            json!({
+                "receipt_id": receipt_id,
+                "scope": scope,
+                "revision_id": revision_id,
+                "program_id": program_id,
+                "approved_by": approved_by,
+                "approval_receipt_id": format!("agency-approval:{receipt_id}"),
+                "binding_id": format!("binding:{receipt_id}"),
+                "nonce": format!("seeded-{receipt_id}"),
+                "requested_by": principal,
+                "at_ms": 1,
+                "rollback": {
+                    "operation": "propose_activation",
+                    "scope": scope,
+                    "clear": true,
+                    "expected_base": revision_id,
+                },
+            }),
+        );
+    }
+
+    /// Answer `validate` or `compare` with `result`. The local owner does not compute them;
+    /// a test supplies the service's answer to see what the client does with it.
+    pub fn supply_pattern_language_answer(&self, operation: &str, result: Value) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard
+            .pattern_language
+            .supplied
+            .insert(operation.to_string(), Ok(result));
+    }
+
+    /// Refuse `validate` or `compare` with the service's `code` and `message`.
+    pub fn supply_pattern_language_refusal(
+        &self,
+        operation: &str,
+        code: &'static str,
+        message: &str,
+    ) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard
+            .pattern_language
+            .supplied
+            .insert(operation.to_string(), Err((code, message.to_string())));
+    }
+
+    /// Every Pattern Language request for `operation` the native door received, as it
+    /// arrived, oldest first.
+    pub fn pattern_language_requests(&self, operation: &str) -> Vec<Value> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard
+            .pattern_language
+            .requests
+            .iter()
+            .filter(|r| r.get("operation").and_then(Value::as_str) == Some(operation))
+            .cloned()
+            .collect()
+    }
+
+    /// The recipe and program id a published revision holds, if the owner has it.
+    pub fn pattern_language_revision(&self, revision_id: &str) -> Option<(dl::Recipe, String)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.revisions.get(revision_id).cloned()
+    }
+
+    /// The ids of the previews still open, in id order.
+    pub fn open_pattern_language_previews(&self) -> Vec<String> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard
+            .pattern_language
+            .previews
+            .iter()
+            .filter(|(_, record)| record["status"] == "open")
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The scope's selection, as the owner holds it.
+    pub fn pattern_language_selection(&self, scope: &str) -> Option<ActiveSelection> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.selections.get(scope).cloned()
+    }
+
+    /// Store Pattern Language answers larger than `spill.budget` behind a fetch handle
+    /// instead of returning them (closeout step 6).
+    pub fn spill_pattern_language(&self, spill: PatternLanguageSpill) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.spill = Some(spill);
+    }
+
+    /// Label the native door's envelopes with `schema` instead of the api's own, as a server
+    /// speaking a later contract would.
+    pub fn answer_with_native_schema(&self, schema: &str) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.envelope_schema = Some(schema.to_owned());
+    }
+
+    /// Every `tool_result_fetch` page the owner served, as (handle, offset), oldest first.
+    pub fn tool_result_fetches(&self) -> Vec<(String, usize)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.fetches.clone()
+    }
+
+    /// The captures Pattern Language's `import_evidence` received, oldest first (closeout
+    /// step 6): what actually left the client.
+    pub fn pattern_language_imports(&self) -> Vec<ReceivedCapture> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.imports.clone()
+    }
+
+    /// Every `compose` request Pattern Language received, as it arrived, oldest first.
+    pub fn pattern_language_composes(&self) -> Vec<Value> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.composes.clone()
     }
 
     /// Configure the owner model directory served on `GET /api/chat/v1/models` (`P4-AT-20`).
@@ -1937,93 +2749,134 @@ enum ApprovalOutcome {
 }
 
 /// The owner's `approval` / `permission-response` arm over a request's folded state.
+///
+/// The answer is validated before the request's state is consulted, so a malformed
+/// answer to a settled request is refused as malformed.
 fn decide_owner_approval(
     asked: &WireStoredPart,
     command: OwnerRunCommand,
 ) -> Result<ApprovalOutcome, CommandRefusal> {
     let request = &asked.payload;
-    let text = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_string);
-    let approval_id = text("approvalId").unwrap_or_else(|| asked.part_id.clone());
-    let offered: Vec<&Value> = request
+    let approval_id = payload_text(request, "approvalId").unwrap_or_else(|| asked.part_id.clone());
+    let decision = requested_decision(request, command)?;
+    if let Some(body) = already_settled(request, &approval_id, &decision)? {
+        return Ok(ApprovalOutcome::AlreadyDecided(body));
+    }
+    Ok(decided_outcome(request, approval_id, decision))
+}
+
+fn payload_text(payload: &Value, key: &str) -> Option<String> {
+    payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The decision a command asks for: one of the request's offered options, whose kind
+/// decides it, or, when the request offered none, an allow or deny word.
+fn requested_decision(
+    request: &Value,
+    command: OwnerRunCommand,
+) -> Result<OwnerDecision, CommandRefusal> {
+    let offered = request
         .get("options")
         .and_then(Value::as_array)
-        .map(|options| options.iter().collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let trimmed = |value: Option<String>| {
-        value
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let selected_option_id = if offered.is_empty() {
-        None
+    let (approved, selected_option_id) = if offered.is_empty() {
+        (approval_word(command.decision.as_deref())?, None)
     } else {
-        let option_id = trimmed(command.option_id)
-            .ok_or(CommandRefusal::Invalid("approval_option_id_required"))?;
-        if !offered.iter().any(|option| {
-            option.get("optionId").and_then(Value::as_str) == Some(option_id.as_str())
-        }) {
-            return Err(CommandRefusal::Invalid("approval_option_id_not_offered"));
-        }
-        Some(option_id)
+        let (option_id, kind) = offered_option(offered, command.option_id)?;
+        (
+            matches!(kind, Some("allow_once" | "allow_always")),
+            Some(option_id),
+        )
     };
-    let approved = match &selected_option_id {
-        Some(option_id) => offered
-            .iter()
-            .find(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id))
-            .and_then(|option| option.get("kind").and_then(Value::as_str))
-            .is_some_and(|kind| matches!(kind, "allow_once" | "allow_always")),
-        None => match command.decision.as_deref().map(str::trim) {
-            Some("allow" | "approved" | "approve") => true,
-            Some("reject" | "rejected" | "deny") => false,
-            _ => return Err(CommandRefusal::Invalid("approval_decision_invalid")),
-        },
-    };
-    let decision = OwnerDecision {
+    Ok(OwnerDecision {
         approved,
         reason: command.reason,
         selected_option_id,
-    };
+    })
+}
+
+/// The offered option a command names, trimmed, with its `kind`.
+fn offered_option(
+    offered: &[Value],
+    option_id: Option<String>,
+) -> Result<(String, Option<&str>), CommandRefusal> {
+    let option_id = option_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or(CommandRefusal::Invalid("approval_option_id_required"))?;
+    let option = offered
+        .iter()
+        .find(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id.as_str()))
+        .ok_or(CommandRefusal::Invalid("approval_option_id_not_offered"))?;
+    Ok((option_id, option.get("kind").and_then(Value::as_str)))
+}
+
+/// The owner's allow and deny words, for a request that offered no options.
+fn approval_word(decision: Option<&str>) -> Result<bool, CommandRefusal> {
+    match decision.map(str::trim) {
+        Some("allow" | "approved" | "approve") => Ok(true),
+        Some("reject" | "rejected" | "deny") => Ok(false),
+        _ => Err(CommandRefusal::Invalid("approval_decision_invalid")),
+    }
+}
+
+/// A request its owner already settled: an expired one refuses every answer, and a
+/// decided one accepts only the decision on record, reason included, and reports it
+/// instead of recording it again. `None` means the request is still open.
+fn already_settled(
+    request: &Value,
+    approval_id: &str,
+    decision: &OwnerDecision,
+) -> Result<Option<Value>, CommandRefusal> {
     match request.get("status").and_then(Value::as_str) {
-        Some("incomplete") => return Err(CommandRefusal::Conflict("approval_expired")),
+        Some("incomplete") => Err(CommandRefusal::Conflict("approval_expired")),
         Some("complete") => {
             let recorded = OwnerDecision {
                 approved: request
                     .get("approved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                reason: text("reason"),
-                selected_option_id: text("selectedOptionId"),
+                reason: payload_text(request, "reason"),
+                selected_option_id: payload_text(request, "selectedOptionId"),
             };
-            if recorded != decision {
+            if &recorded != decision {
                 return Err(CommandRefusal::Conflict("approval_already_decided"));
             }
-            return Ok(ApprovalOutcome::AlreadyDecided(json!({
+            Ok(Some(json!({
                 "approvalId": approval_id,
                 "status": "already_decided",
                 "approved": recorded.approved,
                 "selectedOptionId": recorded.selected_option_id,
-            })));
+            })))
         }
-        _ => {}
+        _ => Ok(None),
     }
-    let tool_call_id = text("toolCallId").unwrap_or_default();
-    let tool_name = text("toolName").unwrap_or_default();
+}
+
+/// A first decision on an open request: the `CHAT.APPROVAL.DECIDED` payload, with the
+/// decided part the owner folds over the request, and what the decision records.
+fn decided_outcome(
+    request: &Value,
+    approval_id: String,
+    decision: OwnerDecision,
+) -> ApprovalOutcome {
+    let tool_call_id = payload_text(request, "toolCallId").unwrap_or_default();
+    let tool_name = payload_text(request, "toolName").unwrap_or_default();
     let OwnerDecision {
         approved,
         reason,
         selected_option_id,
     } = decision;
+    let word = if approved { "allow" } else { "reject" };
     let (record_kind, value) = match &selected_option_id {
         Some(option_id) => ("option", option_id.clone()),
-        None => (
-            "decision",
-            if approved { "allow" } else { "reject" }.to_string(),
-        ),
+        None => ("decision", word.to_string()),
     };
     let payload = json!({
         "approvalId": approval_id,
         "toolCallId": tool_call_id,
-        "decision": if approved { "allow" } else { "reject" },
+        "decision": word,
         "part": {
             "type": "tool_approval",
             "partId": approval_id,
@@ -2045,11 +2898,11 @@ fn decide_owner_approval(
             "reason": reason,
         },
     });
-    Ok(ApprovalOutcome::Decided {
+    ApprovalOutcome::Decided {
         payload,
         record_kind,
         value,
-    })
+    }
 }
 
 /// Commands the owner implements that this server does not model.
@@ -2068,127 +2921,28 @@ async fn handle_run_command(
 ) -> Response {
     maybe_sleep_delay(&state, true).await;
     let mut guard = state.lock().expect("server lock poisoned");
-    if let Err(resp) = check_auth(&headers, &guard, true) {
-        return resp;
-    }
-    if let Some((status, ref code, ref detail)) = guard.faults.reject_commands_with {
-        let code_str = code.clone();
-        let detail_str = detail.clone();
-        let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        return problem(status_code, &code_str, &detail_str);
-    }
-    let Some(idem) = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
-    else {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "idempotency_key_required",
-            "Idempotency-Key header is required.",
-        );
+    let (idem, command) = match admit_command_request(&headers, &guard, &body) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refusal,
     };
-    let command: OwnerRunCommand = match serde_json::from_value(body.clone()) {
-        Ok(command) => command,
-        Err(error) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_chat_command",
-                &error.to_string(),
-            );
-        }
-    };
-
     let request_sig = format!(
         "cmd:{run_id}:{}",
         serde_json::to_string(&body).unwrap_or_default()
     );
-    if let Some((prev_sig, cached_resp)) = guard.state.idempotency_receipts.get(&idem) {
-        if prev_sig == &request_sig {
-            return (StatusCode::OK, Json(cached_resp.clone())).into_response();
-        }
-        return problem(
-            StatusCode::CONFLICT,
-            "chat_idempotency_conflict",
-            "Idempotency-Key reused with different command payload.",
-        );
+    if let Some(replayed) = replayed_command(&guard.state.idempotency_receipts, &idem, &request_sig)
+    {
+        return replayed;
     }
-
-    let Some(run) = guard.state.runs.get(&run_id) else {
-        return CommandRefusal::NotFound.into_response();
+    let response = match answer_on_run(&mut guard, &run_id, &idem, command) {
+        Ok(response) => response,
+        Err(refusal) => return refusal,
     };
-    match command.command.as_str() {
-        "approval" | "permission-response" => {}
-        known if UNMODELLED_OWNER_COMMANDS.contains(&known) => {
-            return problem(
-                StatusCode::NOT_IMPLEMENTED,
-                "local_command_unmodelled",
-                "The owner implements this command; the local server does not model it.",
-            );
-        }
-        _ => return CommandRefusal::Invalid("chat_command_unknown").into_response(),
-    }
-    let request = [&command.approval_id, &command.tool_call_id]
-        .into_iter()
-        .flatten()
-        .map(|id| id.trim())
-        .find(|id| !id.is_empty())
-        .and_then(|id| decision_on_run(&run.events, &run_id, id));
-    let Some(asked) = request else {
-        return CommandRefusal::NotFound.into_response();
-    };
-    let response = match decide_owner_approval(&asked, command) {
-        Err(refusal) => return refusal.into_response(),
-        Ok(ApprovalOutcome::AlreadyDecided(body)) => body,
-        Ok(ApprovalOutcome::Decided {
-            payload,
-            record_kind,
-            value,
-        }) => {
-            let request_id = payload["approvalId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            let seq = guard
-                .append_event(
-                    &run_id,
-                    "tool-call",
-                    "CHAT.APPROVAL.DECIDED",
-                    payload,
-                    Some(&idem),
-                )
-                .expect("verified run exists");
-            guard.state.admitted_approvals.push(AdmittedDecisionRecord {
-                run_id: run_id.clone(),
-                request_id,
-                kind: record_kind.into(),
-                value,
-                idempotency_key: idem.clone(),
-                seq,
-            });
-            let event = guard.state.runs[&run_id]
-                .events
-                .iter()
-                .find(|event| event.seq == seq)
-                .cloned()
-                .expect("the decision event was just appended");
-            serde_json::to_value(&event).unwrap_or(Value::Null)
-        }
-    };
-
     guard
         .state
         .idempotency_receipts
         .insert(idem, (request_sig, response.clone()));
-    let drop_response = if guard.faults.drop_command_response_after_admit {
-        guard.faults.drop_command_response_after_admit = false;
-        true
-    } else {
-        false
-    };
+    let drop_response = std::mem::take(&mut guard.faults.drop_command_response_after_admit);
     guard.flush();
-
     if drop_response {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2196,13 +2950,318 @@ async fn handle_run_command(
             "Transport dropped response after owner admitted the decision; retry with the same Idempotency-Key.",
         );
     }
-
     Json(response).into_response()
+}
+
+/// What the owner checks before it reads a command: authentication, an injected
+/// refusal, the `Idempotency-Key` and the command body.
+fn admit_command_request(
+    headers: &HeaderMap,
+    inner: &ServerInner,
+    body: &Value,
+) -> Result<(String, OwnerRunCommand), Response> {
+    check_auth(headers, inner, true)?;
+    if let Some((status, code, detail)) = &inner.faults.reject_commands_with {
+        let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(problem(status, code, detail));
+    }
+    let Some(idem) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+    else {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "Idempotency-Key header is required.",
+        ));
+    };
+    let command = serde_json::from_value(body.clone()).map_err(|error| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_chat_command",
+            &error.to_string(),
+        )
+    })?;
+    Ok((idem, command))
+}
+
+/// A key already used for a command: the same command on the same run replays its
+/// recorded answer, and anything else conflicts. `None` means the key is new.
+fn replayed_command(
+    receipts: &BTreeMap<String, (String, Value)>,
+    idem: &str,
+    request_sig: &str,
+) -> Option<Response> {
+    let (prev_sig, cached_resp) = receipts.get(idem)?;
+    if prev_sig == request_sig {
+        return Some((StatusCode::OK, Json(cached_resp.clone())).into_response());
+    }
+    Some(problem(
+        StatusCode::CONFLICT,
+        "chat_idempotency_conflict",
+        "Idempotency-Key reused with different command payload.",
+    ))
+}
+
+/// The owner's approval arms on one run: find the request the command answers, by its
+/// approval id or else its tool call id, decide it, and record a first decision.
+fn answer_on_run(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    command: OwnerRunCommand,
+) -> Result<Value, Response> {
+    let Some(run) = inner.state.runs.get(run_id) else {
+        return Err(CommandRefusal::NotFound.into_response());
+    };
+    admit_command_name(&command.command)?;
+    let asked = [&command.approval_id, &command.tool_call_id]
+        .into_iter()
+        .flatten()
+        .map(|id| id.trim())
+        .find(|id| !id.is_empty())
+        .and_then(|id| decision_on_run(&run.events, run_id, id))
+        .ok_or_else(|| CommandRefusal::NotFound.into_response())?;
+    match decide_owner_approval(&asked, command).map_err(CommandRefusal::into_response)? {
+        ApprovalOutcome::AlreadyDecided(body) => Ok(body),
+        ApprovalOutcome::Decided {
+            payload,
+            record_kind,
+            value,
+        } => Ok(record_decision(
+            inner,
+            run_id,
+            idem,
+            payload,
+            record_kind,
+            value,
+        )),
+    }
+}
+
+/// Only the approval arms are modelled: the owner's other commands are not implemented
+/// here, and any other name is unknown.
+fn admit_command_name(name: &str) -> Result<(), Response> {
+    match name {
+        "approval" | "permission-response" => Ok(()),
+        known if UNMODELLED_OWNER_COMMANDS.contains(&known) => Err(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "local_command_unmodelled",
+            "The owner implements this command; the local server does not model it.",
+        )),
+        _ => Err(CommandRefusal::Invalid("chat_command_unknown").into_response()),
+    }
+}
+
+/// Append a first decision as the run's `CHAT.APPROVAL.DECIDED` event, keep the owner's
+/// record of it, and answer with that event.
+fn record_decision(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    mut payload: Value,
+    record_kind: &'static str,
+    value: String,
+) -> Value {
+    let request_id = payload["approvalId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if inner.faults.decided_event_omits_part
+        && let Some(fields) = payload.as_object_mut()
+    {
+        fields.remove("part");
+    }
+    let seq = inner
+        .append_event(
+            run_id,
+            "tool-call",
+            "CHAT.APPROVAL.DECIDED",
+            payload,
+            Some(idem),
+        )
+        .expect("verified run exists");
+    inner.state.admitted_approvals.push(AdmittedDecisionRecord {
+        run_id: run_id.to_string(),
+        request_id,
+        kind: record_kind.into(),
+        value,
+        idempotency_key: idem.to_string(),
+        seq,
+    });
+    let event = inner.state.runs[run_id]
+        .events
+        .iter()
+        .find(|event| event.seq == seq)
+        .cloned()
+        .expect("the decision event was just appended");
+    serde_json::to_value(&event).unwrap_or(Value::Null)
 }
 
 #[derive(Deserialize)]
 struct ResolveResourceBody {
     resource: TypedResourceRef,
+}
+
+/// `POST /api/environment/v1/tools/{name}/call`: the native tool door, for the scripted
+/// Pattern Language answers only. Domain refusals come back in-band, as the door returns them.
+async fn handle_native_tool_call(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    maybe_sleep_delay(&state, false).await;
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, true) {
+        return resp;
+    }
+    if name == TOOL_RESULT_FETCH_TOOL {
+        return tool_result_fetch(&mut guard.pattern_language, &request);
+    }
+    if name != PATTERN_LANGUAGE_TOOL {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "unknown_tool",
+            &format!("The local owner has no native tool {name}."),
+        );
+    }
+    let operation = request
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let inner = &mut *guard;
+    inner.pattern_language.requests.push(request.clone());
+    let (ok, result, refusal) = match inner.pattern_language.answer(
+        operation,
+        &request,
+        &inner.tenant_id,
+        &inner.principal_id,
+    ) {
+        Ok((result, writes)) => {
+            let receipt = json!({
+                "service": "theorem.pattern-language/1",
+                "operation": operation,
+                "tenant": guard.tenant_id,
+                "actor": guard.principal_id,
+                "at_ms": 1,
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "read_only": writes.is_empty(),
+                "writes": writes,
+                "edges": [],
+                "active_changed": false,
+            });
+            let body = json!({"operation": operation, "result": result, "receipt": receipt});
+            (true, guard.pattern_language.budget(body), Value::Null)
+        }
+        Err((code, message)) => (
+            false,
+            json!({"error": code, "message": message}),
+            json!({"code": "domain_error", "message": message, "class": "domain"}),
+        ),
+    };
+    Json(json!({
+        "schema": guard.pattern_language.envelope_schema(),
+        "capability_id": "harness.design.pattern_language",
+        "operation": PATTERN_LANGUAGE_TOOL,
+        "ok": ok,
+        "result": result,
+        "refusal": refusal,
+        "duration_ms": 0,
+    }))
+    .into_response()
+}
+
+impl ScriptedPatternLanguage {
+    /// `body`, or the truncation notice the api's result budget returns in its place.
+    fn budget(&mut self, body: Value) -> Value {
+        let text = body.to_string();
+        let Some(spill) = self.spill.filter(|spill| text.len() > spill.budget) else {
+            return body;
+        };
+        let handle = format!("tool-blob:{}", self.stored.len() + 1);
+        let digest = match spill.digest {
+            SpillDigest::Correct => json!(blake3::hash(text.as_bytes()).to_hex().as_str()),
+            SpillDigest::Wrong => json!(blake3::hash(b"some other answer").to_hex().as_str()),
+            SpillDigest::Absent => Value::Null,
+        };
+        let mut notice = json!({
+            "budgeted": true, "truncated": true, "spilled": true,
+            "tool_name": PATTERN_LANGUAGE_TOOL, "family": "pattern_language",
+            "original_bytes": text.len(), "returned_bytes": spill.budget,
+            "fetch_handle": handle, "spill_digest": digest,
+            "next_cursor": {"handle": handle, "offset": 0},
+            "message": "Tool result stored outside the graph; use tool_result_fetch to retrieve its bytes.",
+        });
+        if digest.is_null() {
+            notice
+                .as_object_mut()
+                .expect("object")
+                .remove("spill_digest");
+        }
+        self.stored.insert(handle, text);
+        notice
+    }
+}
+
+/// `tool_result_fetch` over the stored answers: one page from `offset`, at most `max_bytes`
+/// (and at most the script's page size), cut on a character boundary as the api cuts it.
+fn tool_result_fetch(script: &mut ScriptedPatternLanguage, request: &Value) -> Response {
+    let handle = request
+        .get("fetch_handle")
+        .or_else(|| request.get("handle"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_bytes = request
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(16 * 1024) as usize;
+    script.fetches.push((handle.clone(), offset));
+    let schema = script.envelope_schema();
+    let envelope = |ok: bool, result: Value, refusal: Value| {
+        Json(json!({
+            "schema": schema,
+            "capability_id": Value::Null,
+            "operation": TOOL_RESULT_FETCH_TOOL,
+            "ok": ok,
+            "result": result,
+            "refusal": refusal,
+            "duration_ms": 0,
+        }))
+        .into_response()
+    };
+    let Some(body) = script.stored.get(&handle) else {
+        return envelope(
+            false,
+            Value::Null,
+            json!({"code": "jsonrpc_-32602", "message": "tool result unavailable", "class": "usage"}),
+        );
+    };
+    let page = script
+        .spill
+        .map_or(max_bytes, |spill| spill.page_bytes.min(max_bytes));
+    let floor = |mut index: usize| {
+        index = index.min(body.len());
+        while index > 0 && !body.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    };
+    let start = floor(offset);
+    let end = floor(start.saturating_add(page));
+    envelope(
+        true,
+        json!({
+            "fetch_handle": handle, "offset": start,
+            "next_offset": (end < body.len()).then_some(end),
+            "total_bytes": body.len(), "text": &body[start..end], "spilled": true,
+        }),
+        Value::Null,
+    )
 }
 
 async fn handle_resolve_resource(
@@ -2423,7 +3482,16 @@ mod tests {
         assert_eq!(audit.classification, "current-typed-theorem");
         assert_eq!(audit.mcp_chat_calls, 0);
         assert_eq!(audit.retired_runtime_calls, 0);
-        assert!(!audit.source_paths.is_empty());
+        // Each route is recorded once, by its template, never with a concrete id.
+        assert_eq!(
+            audit.source_paths,
+            vec![
+                "/api/chat/v1/bootstrap",
+                "/api/chat/v1/projects/:project_id/threads",
+                "/api/chat/v1/threads/:thread_id/messages",
+                "/api/chat/v1/runs/:run_id/events",
+            ]
+        );
     }
 
     #[tokio::test]

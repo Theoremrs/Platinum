@@ -56,6 +56,7 @@ enum PaletteCommand {
     OpenHome,
     OpenDevices,
     OpenSettings,
+    OpenDesignLab,
     ToggleTerminal,
     ToggleGitDiff,
     ShowThemes,
@@ -155,6 +156,14 @@ impl Render for CommandPaletteView {
                     category: "Navigation",
                     shortcut: Some("⌘,"),
                     command: PaletteCommand::OpenSettings,
+                },
+                PaletteRow {
+                    id: "cmd-open-design-lab".to_string(),
+                    icon: IconName::Palette,
+                    title: "Open Design Lab".to_string(),
+                    category: "Appearance",
+                    shortcut: Some("⌥⌘,"),
+                    command: PaletteCommand::OpenDesignLab,
                 },
                 PaletteRow {
                     id: "cmd-change-theme".to_string(),
@@ -299,6 +308,9 @@ impl Render for CommandPaletteView {
                                                 PaletteCommand::OpenSettings => {
                                                     ctrl.active_surface = ActiveSurface::Settings;
                                                     cx.notify();
+                                                }
+                                                PaletteCommand::OpenDesignLab => {
+                                                    ctrl.open_design_lab(cx);
                                                 }
                                                 PaletteCommand::ToggleTerminal => {
                                                     if ctrl.terminal_drawer_open {

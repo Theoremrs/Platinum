@@ -2308,6 +2308,574 @@ fn pass4_at_01_02_03_04_05_owner_confirmed_decisions_failure_retry_scoping_and_c
     server.shutdown();
 }
 
+/// An approval asking `request_id` on `run`, awaiting the user.
+fn approval_part(request_id: &str, run: &str) -> MessagePart {
+    MessagePart::Approval {
+        part_id: PartId::new(format!("part-{request_id}")),
+        request_id: RequestId::new(request_id),
+        run_id: (!run.is_empty()).then(|| platinum_core::ids::RunId::new(run)),
+        action_summary: format!("Run {request_id}"),
+        status: "requires_action".to_string(),
+        delivery: RequestDeliveryState::Pending,
+    }
+}
+
+/// Show `parts` on `key`'s thread in one assistant message.
+fn show_decisions(
+    ctrl: &mut DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    parts: Vec<MessagePart>,
+) {
+    let thread = ctrl.catalog.thread_mut(key).expect("thread");
+    thread.messages.push(ThreadMessage::new(
+        MessageId::new(format!("msg-{}", thread.messages.len())),
+        MessageRole::Assistant,
+        None,
+        None,
+        1,
+        parts,
+    ));
+}
+
+/// The part asking `request_id` on `key`'s thread.
+fn decision_part(
+    ctrl: &DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    request_id: &str,
+) -> Option<MessagePart> {
+    let request = RequestId::new(request_id);
+    ctrl.catalog
+        .thread(key)?
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .find(|part| part.request_id() == Some(&request))
+        .cloned()
+}
+
+fn delivery_of(
+    ctrl: &DesktopController,
+    key: &platinum_core::ids::ScopedThreadKey,
+    request_id: &str,
+) -> Option<RequestDeliveryState> {
+    decision_part(ctrl, key, request_id)?.effective_delivery()
+}
+
+/// A decision is sent only for a request on a thread, on a run, over a connection. A
+/// request without a run or a connection fails as retryable and says why, every retry of
+/// the same choice keeps the first attempt's idempotency key so the owner records it
+/// once, and a request in flight or answered is left alone.
+#[gpui_kit::test]
+fn a_decision_waits_for_its_run_and_connection_and_keeps_its_key_across_retries(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::{RunId, ScopedThreadKey, ThreadId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (_win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "decide-token", LocalProviderMode::default());
+    let env = EnvironmentId::new("local");
+    let key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env.clone(),
+                "Decisions",
+                server.base_url(),
+                Some("decide-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Decisions".into()), cx)
+                .expect("thread");
+            show_decisions(ctrl, &key, vec![approval_part("req-wait", "")]);
+            key
+        })
+    });
+    let request = RequestId::new("req-wait");
+    let decide = |cx: &mut TestAppContext, key: &ScopedThreadKey, request: &RequestId| {
+        cx.update(|cx| {
+            ctrl.update(cx, |ctrl, cx| {
+                ctrl.submit_decision(key, request, DecisionChoice::Allow, cx)
+                    .map_err(|err| err.to_string())
+            })
+        })
+    };
+
+    let missing = ScopedThreadKey::new(env.clone(), ThreadId::new("no-such-thread"));
+    let refused = decide(cx, &missing, &request).expect_err("no thread");
+    assert!(
+        refused.starts_with("thread `") && refused.ends_with("` not found"),
+        "{refused}"
+    );
+    assert_eq!(
+        decide(cx, &key, &RequestId::new("req-unknown")),
+        Err("decision request `req-unknown` not found".into())
+    );
+
+    let no_run = "No active Theorem run is bound to this decision request.";
+    assert_eq!(decide(cx, &key, &request), Err(no_run.into()));
+    let first_key = cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(ctrl.last_error.as_deref(), Some(no_run));
+        match delivery_of(ctrl, &key, "req-wait") {
+            Some(RequestDeliveryState::RetryableFailure {
+                attempted_value,
+                error,
+                idempotency_key,
+                attempt_count,
+            }) => {
+                assert_eq!(
+                    (attempted_value.as_str(), error.as_str(), attempt_count),
+                    ("allow", no_run, 1)
+                );
+                idempotency_key
+            }
+            other => panic!("expected a retryable failure, got {other:?}"),
+        }
+    });
+
+    // The thread's run is known now, but its environment is not connected.
+    server.seed_pending_approval(key.thread_id.as_str(), "run-wait", "req-wait", "cargo");
+    let entry = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.catalog.thread_mut(&key).expect("thread").active_run_id =
+                Some(RunId::new("run-wait"));
+            ctrl.environments.remove(&env)
+        })
+    });
+    let offline = "Environment `local` is not connected; the decision was not sent.";
+    assert_eq!(decide(cx, &key, &request), Err(offline.into()));
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(ctrl.last_error.as_deref(), Some(offline));
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-wait"),
+            Some(RequestDeliveryState::RetryableFailure {
+                attempted_value: "allow".into(),
+                error: offline.into(),
+                idempotency_key: first_key.clone(),
+                attempt_count: 2,
+            })
+        );
+    });
+
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.environments
+                .insert(env.clone(), entry.expect("connected environment"))
+        })
+    });
+    assert_eq!(decide(cx, &key, &request), Ok(()));
+    let submitting = Some(RequestDeliveryState::Submitting {
+        submitted_value: "allow".into(),
+        idempotency_key: first_key.clone(),
+    });
+    cx.update(|cx| assert_eq!(delivery_of(ctrl.read(cx), &key, "req-wait"), submitting));
+    assert_eq!(decide(cx, &key, &request), Ok(()), "a request in flight");
+    cx.update(|cx| assert_eq!(delivery_of(ctrl.read(cx), &key, "req-wait"), submitting));
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                delivery_of(ctrl.read(cx), &key, "req-wait"),
+                Some(RequestDeliveryState::Acknowledged { .. })
+            )
+        })
+    });
+    let answered = cx.update(|cx| delivery_of(ctrl.read(cx), &key, "req-wait"));
+    assert_eq!(decide(cx, &key, &request), Ok(()), "an answered request");
+    cx.update(|cx| assert_eq!(delivery_of(ctrl.read(cx), &key, "req-wait"), answered));
+    pump_gpui_for(cx, Duration::from_millis(200));
+
+    let admitted = server
+        .read_owner_state(Some(key.thread_id.as_str()))
+        .admitted_approvals;
+    assert_eq!(
+        admitted
+            .iter()
+            .map(|decision| (
+                decision.request_id.as_str(),
+                decision.idempotency_key.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("req-wait", first_key.as_str())],
+        "the owner recorded the decision once, under the first attempt's key"
+    );
+
+    // A request asked on an earlier run is answered on that run, not the thread's current one.
+    server.seed_pending_approval(
+        key.thread_id.as_str(),
+        "run-earlier",
+        "req-earlier",
+        "cargo",
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            show_decisions(
+                ctrl,
+                &key,
+                vec![approval_part("req-earlier", "run-earlier")],
+            );
+        })
+    });
+    assert_eq!(decide(cx, &key, &RequestId::new("req-earlier")), Ok(()));
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            !matches!(
+                delivery_of(ctrl.read(cx), &key, "req-earlier"),
+                Some(RequestDeliveryState::Submitting { .. })
+            )
+        })
+    });
+    cx.update(|cx| {
+        assert!(matches!(
+            delivery_of(ctrl.read(cx), &key, "req-earlier"),
+            Some(RequestDeliveryState::Acknowledged { .. })
+        ))
+    });
+    let answered_on = server
+        .read_owner_state(None)
+        .admitted_approvals
+        .into_iter()
+        .find(|decision| decision.request_id == "req-earlier")
+        .map(|decision| decision.run_id);
+    assert_eq!(answered_on.as_deref(), Some("run-earlier"));
+    server.shutdown();
+}
+
+/// A late reply changes only the request whose attempt sent it: not once the thread is
+/// gone, has moved to another account, has lost the request, or holds a newer state for
+/// it. A receipt without the decided part is acknowledged from the user's own choice at
+/// the receipt's sequence; an owner that already holds the same answer acknowledges it
+/// without one. Either clears the last error and says the owner recorded it.
+#[gpui_kit::test]
+fn a_decision_reply_lands_only_on_the_attempt_that_sent_it(cx: &mut TestAppContext) {
+    use platinum_core::ids::{AccountId, IdempotencyKey, RunId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (_win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(&rt, "reply-token", LocalProviderMode::default());
+    let env = EnvironmentId::new("local");
+    let requests = [
+        "req-account",
+        "req-superseded",
+        "req-removed",
+        "req-allow",
+        "req-reject",
+        "req-repeat",
+        "req-recorded",
+        "req-failed",
+    ];
+    let (key, gone) = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env.clone(),
+                "Replies",
+                server.base_url(),
+                Some("reply-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Replies".into()), cx)
+                .expect("thread");
+            let gone = ctrl.create_thread(Some("Gone".into()), cx).expect("thread");
+            server.seed_pending_decision(
+                key.thread_id.as_str(),
+                "run-r",
+                "req-q",
+                "deploy",
+                &[
+                    ("deploy-now", "Deploy now", "allow_once"),
+                    ("hold", "Hold", "reject_once"),
+                ],
+            );
+            for request in requests {
+                server.emit_pending_decision("run-r", request, "cargo", &[]);
+            }
+            server.seed_pending_approval(gone.thread_id.as_str(), "run-g", "req-gone", "cargo");
+            let mut parts = vec![MessagePart::Question {
+                part_id: PartId::new("part-req-q"),
+                request_id: RequestId::new("req-q"),
+                run_id: Some(RunId::new("run-r")),
+                prompt: "Deploy?".to_string(),
+                options: vec![
+                    DecisionOption {
+                        option_id: "deploy-now".into(),
+                        name: "Deploy now".into(),
+                        kind: Some("allow_once".into()),
+                    },
+                    DecisionOption {
+                        option_id: "hold".into(),
+                        name: "Hold".into(),
+                        kind: Some("reject_once".into()),
+                    },
+                ],
+                answered: None,
+                delivery: RequestDeliveryState::Pending,
+            }];
+            parts.extend(requests.map(|request| approval_part(request, "run-r")));
+            show_decisions(ctrl, &key, parts);
+            show_decisions(ctrl, &gone, vec![approval_part("req-gone", "run-g")]);
+            ctrl.last_notice = None;
+            (key, gone)
+        })
+    });
+    let decide = |ctrl: &mut DesktopController,
+                  key: &platinum_core::ids::ScopedThreadKey,
+                  request: &str,
+                  choice: DecisionChoice,
+                  cx: &mut gpui_kit::Context<DesktopController>| {
+        ctrl.submit_decision(key, &RequestId::new(request), choice, cx)
+            .expect("submitted");
+    };
+
+    // Each change lands in the same update as its submission, before any reply can.
+    let bound_account = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            decide(ctrl, &gone, "req-gone", DecisionChoice::Allow, cx);
+            ctrl.catalog.remove_deleted_thread(&gone);
+
+            decide(ctrl, &key, "req-account", DecisionChoice::Allow, cx);
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            let bound = thread.selected_account_id.clone();
+            thread.selected_account_id = Some(AccountId::new("another-account"));
+
+            decide(ctrl, &key, "req-superseded", DecisionChoice::Reject, cx);
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            let superseded = RequestId::new("req-superseded");
+            let removed = RequestId::new("req-removed");
+            for part in &mut thread.messages[0].parts {
+                if part.request_id() == Some(&superseded) {
+                    *part.delivery_mut().expect("asks a decision") = RequestDeliveryState::Pending;
+                }
+            }
+
+            decide(ctrl, &key, "req-removed", DecisionChoice::Allow, cx);
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            thread.messages[0]
+                .parts
+                .retain(|part| part.request_id() != Some(&removed));
+            bound
+        })
+    });
+    // The owner records all four; their replies then come back to this workbench.
+    pump_gpui_until(cx, Duration::from_secs(3), |_| {
+        server.read_owner_state(None).admitted_approvals.len() == 4
+    });
+    pump_gpui_for(cx, Duration::from_millis(400));
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(ctrl.last_notice, None, "no late reply was applied");
+        assert!(
+            matches!(
+                delivery_of(ctrl, &key, "req-account"),
+                Some(RequestDeliveryState::Submitting { .. })
+            ),
+            "a reply for another account's view does not cross over"
+        );
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-superseded"),
+            Some(RequestDeliveryState::Pending),
+            "a reply for a replaced attempt changes nothing"
+        );
+        assert_eq!(decision_part(ctrl, &key, "req-removed"), None);
+    });
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.catalog
+                .thread_mut(&key)
+                .expect("thread")
+                .selected_account_id = bound_account;
+            ctrl.last_error = Some("an earlier failure".into());
+        })
+    });
+
+    // The owner records these decisions without their part.
+    server.update_faults(|faults| faults.decided_event_omits_part = true);
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            decide(
+                ctrl,
+                &key,
+                "req-q",
+                DecisionChoice::Option("deploy-now".into()),
+                cx,
+            );
+            decide(ctrl, &key, "req-allow", DecisionChoice::Allow, cx);
+            decide(ctrl, &key, "req-reject", DecisionChoice::Reject, cx);
+        })
+    });
+    let acknowledged = |cx: &mut TestAppContext, request: &str| {
+        cx.update(|cx| {
+            matches!(
+                delivery_of(ctrl.read(cx), &key, request),
+                Some(RequestDeliveryState::Acknowledged { .. })
+            )
+        })
+    };
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        ["req-q", "req-allow", "req-reject"]
+            .iter()
+            .all(|request| acknowledged(cx, request))
+    });
+    let seq_of = |request: &str| {
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .admitted_approvals
+            .into_iter()
+            .find(|decision| decision.request_id == request)
+            .map(|decision| decision.seq)
+    };
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        let outcome = |request: &str, outcome: &str| {
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: outcome.into(),
+                receipt_seq: seq_of(request),
+            })
+        };
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-q"),
+            outcome("req-q", "Deploy now")
+        );
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-allow"),
+            outcome("req-allow", "approved")
+        );
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-reject"),
+            outcome("req-reject", "denied")
+        );
+        assert!(matches!(
+            decision_part(ctrl, &key, "req-q"),
+            Some(MessagePart::Question { answered: Some(answer), .. }) if answer == "Deploy now"
+        ));
+        assert!(matches!(
+            decision_part(ctrl, &key, "req-reject"),
+            Some(MessagePart::Approval { status, .. }) if status == "complete"
+        ));
+        assert_eq!(ctrl.last_error, None);
+        assert!(
+            ctrl.last_notice.as_deref().is_some_and(
+                |notice| notice.starts_with("The owner recorded the decision for req-")
+            ),
+            "{:?}",
+            ctrl.last_notice
+        );
+    });
+
+    // Another client answered req-repeat first; the same answer from here is acknowledged.
+    server.update_faults(|faults| faults.decided_event_omits_part = false);
+    let client = cx.update(|cx| ctrl.read(cx).environments[&env].client.clone());
+    rt.block_on(client.decide_approval(
+        &RunId::new("run-r"),
+        "req-repeat",
+        &DecisionChoice::Allow,
+        &IdempotencyKey::new("answered-elsewhere"),
+    ))
+    .expect("decided elsewhere");
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.last_error = Some("an earlier failure".into());
+            ctrl.last_notice = None;
+            decide(ctrl, &key, "req-repeat", DecisionChoice::Allow, cx);
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        acknowledged(cx, "req-repeat")
+    });
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        assert_eq!(
+            delivery_of(ctrl, &key, "req-repeat"),
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: None,
+            })
+        );
+        assert_eq!(ctrl.last_error, None);
+        assert_eq!(
+            ctrl.last_notice.as_deref(),
+            Some("The owner recorded the decision for req-repeat")
+        );
+    });
+
+    // A receipt carrying the decided part is folded in at the receipt's sequence.
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            decide(ctrl, &key, "req-recorded", DecisionChoice::Allow, cx);
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        acknowledged(cx, "req-recorded")
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            delivery_of(ctrl.read(cx), &key, "req-recorded"),
+            Some(RequestDeliveryState::Acknowledged {
+                outcome: "approved".into(),
+                receipt_seq: seq_of("req-recorded"),
+            })
+        );
+    });
+
+    // A refused decision stays retryable under its attempt's key and says why.
+    server.update_faults(|faults| {
+        faults.reject_commands_with = Some((
+            409,
+            "approval_conflict".into(),
+            "Run paused before decision".into(),
+        ));
+    });
+    let attempt_key = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.last_error = None;
+            decide(ctrl, &key, "req-failed", DecisionChoice::Reject, cx);
+            match delivery_of(ctrl, &key, "req-failed") {
+                Some(RequestDeliveryState::Submitting {
+                    idempotency_key, ..
+                }) => idempotency_key,
+                other => panic!("expected the decision in flight, got {other:?}"),
+            }
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            matches!(
+                delivery_of(ctrl.read(cx), &key, "req-failed"),
+                Some(RequestDeliveryState::RetryableFailure { .. })
+            )
+        })
+    });
+    cx.update(|cx| {
+        let ctrl = ctrl.read(cx);
+        match delivery_of(ctrl, &key, "req-failed") {
+            Some(RequestDeliveryState::RetryableFailure {
+                attempted_value,
+                error,
+                idempotency_key,
+                attempt_count,
+            }) => {
+                assert_eq!(
+                    (
+                        attempted_value.as_str(),
+                        idempotency_key.as_str(),
+                        attempt_count
+                    ),
+                    ("reject", attempt_key.as_str(), 1)
+                );
+                assert!(error.contains("Run paused before decision"), "{error}");
+                assert_eq!(ctrl.last_error.as_deref(), Some(error.as_str()));
+            }
+            other => panic!("expected a retryable failure, got {other:?}"),
+        }
+    });
+    server.shutdown();
+}
+
 #[gpui_kit::test]
 fn pass4_at_06_inline_queue_editor_and_active_draft_isolation(cx: &mut TestAppContext) {
     let tmp = TempDir::new().expect("temp dir");
@@ -5355,6 +5923,205 @@ fn pass4_r6_a_turn_that_cannot_be_recorded_is_not_sent(cx: &mut TestAppContext) 
     server.shutdown();
 }
 
+/// A send is checked before it is recorded: a draft mid-composition or without text, a
+/// thread that does not exist, has no branch or cannot be authorized, an environment that
+/// is not connected and file context that no longer resolves are all refused, and none of
+/// them reaches the owner. Refusals caused by the thread or its owner are also shown in
+/// the workbench; a send with no explicit text takes the composer's draft.
+#[gpui_kit::test]
+fn a_send_is_refused_until_its_draft_thread_and_environment_can_take_it(cx: &mut TestAppContext) {
+    use platinum_core::file_context::{FileContextMode, FileRootDomain};
+    use platinum_core::ids::{ScopedThreadKey, ThreadId};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let notes = tmp.path().join("notes");
+    std::fs::create_dir_all(&notes).expect("notes dir");
+    std::fs::write(notes.join("spec.md"), "# Spec\n").expect("write spec");
+    let (_win, _view, ctrl) = mount_workbench(cx, &tmp.path().join("profile"), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "refusal-token",
+        LocalProviderMode::FixedReply("Sent.".into()),
+    );
+    let env = EnvironmentId::new("local");
+    let (key, notes_root) = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                env.clone(),
+                "Refusals",
+                server.base_url(),
+                Some("refusal-token".into()),
+                cx,
+            )
+            .expect("connect");
+            let key = ctrl
+                .create_thread(Some("Refusals".into()), cx)
+                .expect("thread");
+            let root = ctrl.admit_file_root(
+                env.clone(),
+                FileRootDomain::PersonalFolder,
+                "Notes",
+                notes.clone(),
+                false,
+                cx,
+            );
+            (key, root)
+        })
+    });
+    // Each send starts with no notice, and reports what it returned and what it showed.
+    let send = |cx: &mut TestAppContext, key: &ScopedThreadKey, text: Option<&str>| {
+        cx.update(|cx| {
+            ctrl.update(cx, |ctrl, cx| {
+                ctrl.last_error = None;
+                let refused = ctrl
+                    .send_prompt_async(key.clone(), text.map(str::to_string), cx)
+                    .err()
+                    .map(|err| err.to_string());
+                (refused, ctrl.last_error.clone())
+            })
+        })
+    };
+
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.begin_ime(&key, "にほん")));
+    assert_eq!(
+        send(cx, &key, Some("typed")),
+        (
+            Some("cannot send while IME composition preedit is active".into()),
+            None
+        )
+    );
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.cancel_ime(&key)));
+
+    let empty = (Some("message cannot be empty".to_string()), None);
+    assert_eq!(send(cx, &key, Some("  \n")), empty);
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.set_text(&key, "   ")));
+    assert_eq!(send(cx, &key, None), empty, "a blank draft is empty too");
+
+    let missing = ScopedThreadKey::new(env.clone(), ThreadId::new("no-such-thread"));
+    let (refused, shown) = send(cx, &missing, Some("hello"));
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|err| err.starts_with("thread `") && err.ends_with("` not found")),
+        "{refused:?}"
+    );
+    assert_eq!(shown, None);
+
+    let archived = "Thread is archived. Restore it before sending new messages.";
+    cx.update(|cx| ctrl.update(cx, |ctrl, cx| ctrl.set_thread_archived(&key, true, cx)))
+        .expect("archive");
+    assert_eq!(
+        send(cx, &key, Some("hello")),
+        (Some(archived.into()), Some(archived.into()))
+    );
+    cx.update(|cx| ctrl.update(cx, |ctrl, cx| ctrl.set_thread_archived(&key, false, cx)))
+        .expect("restore");
+
+    let branch = cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            let thread = ctrl.catalog.thread_mut(&key).expect("thread");
+            thread.selected_branch_id.take().expect("owner branch")
+        })
+    });
+    let no_branch = "This thread has no branch from its owner yet. Refresh it, then send.";
+    assert_eq!(
+        send(cx, &key, Some("hello")),
+        (Some(no_branch.into()), Some(no_branch.into()))
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.catalog
+                .thread_mut(&key)
+                .expect("thread")
+                .selected_branch_id = Some(branch);
+        })
+    });
+
+    let entry = cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.environments.remove(&env)));
+    assert_eq!(
+        send(cx, &key, Some("hello")),
+        (Some("environment `local` not connected".into()), None)
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            ctrl.environments
+                .insert(env.clone(), entry.expect("connected environment"));
+        })
+    });
+
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, cx| {
+            ctrl.select_thread(key.clone(), cx);
+            ctrl.attach_file_to_active_thread(
+                &notes_root,
+                "spec.md",
+                FileContextMode::LiveReference,
+                None,
+                cx,
+            )
+            .expect("attach live spec");
+        })
+    });
+    std::fs::remove_file(notes.join("spec.md")).expect("remove spec");
+    let (refused, shown) = send(cx, &key, Some("with context"));
+    assert!(refused.is_some(), "context that no longer resolves refuses");
+    assert_eq!(shown, refused, "the context refusal is shown");
+    assert!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages
+            .is_empty(),
+        "no refused send reached the owner"
+    );
+
+    std::fs::write(notes.join("spec.md"), "# Spec\n").expect("restore spec");
+    cx.update(|cx| ctrl.update(cx, |ctrl, _| ctrl.drafts.set_text(&key, "From the draft")));
+    assert_eq!(send(cx, &key, None), (None, None));
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update(|cx| controller_phase(&ctrl, &key, cx) == Some(RunPhase::Completed))
+    });
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages,
+        vec!["From the draft".to_string()],
+        "a send without explicit text takes the draft"
+    );
+
+    server.update_faults(|faults| faults.revoked = true);
+    let project = cx.update(|cx| {
+        ctrl.read(cx)
+            .catalog
+            .thread(&key)
+            .expect("thread")
+            .project_id
+            .clone()
+    });
+    cx.update(|cx| {
+        ctrl.update(cx, |ctrl, _| {
+            assert!(ctrl.refresh_project_threads(&env, &project).is_err());
+        })
+    });
+    let (refused, shown) = send(cx, &key, Some("after revocation"));
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|err| err.starts_with("unauthorized: ")),
+        "{refused:?}"
+    );
+    assert_eq!(shown, refused, "the authorization refusal is shown");
+    assert_eq!(
+        server
+            .read_owner_state(Some(key.thread_id.as_str()))
+            .user_messages
+            .len(),
+        1,
+        "the unauthorized send never reached the owner"
+    );
+    server.shutdown();
+}
+
 /// Let background work run for `span` without waiting on any condition.
 fn pump_gpui_for(cx: &mut TestAppContext, span: Duration) {
     let deadline = Instant::now() + span;
@@ -5976,4 +6743,4709 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
         );
     })
     .unwrap();
+}
+
+/// Mounted acceptance tests for the Design Lab (SPEC-THEOREM-DESIGN-LAB-1.0, `DL-AT-05`,
+/// `DL-AT-07`, `DL-AT-09` to `DL-AT-13`, `DL-AT-15`). Every test drives the real workbench in a
+/// headless GPUI window through its own routes, element ids, pointer and keyboard.
+mod design_lab_acceptance {
+    use super::*;
+
+    use platinum_desktop::composer::composer_surface;
+    use platinum_desktop::sidebar::navigation_surface;
+
+    use gpui_kit::{
+        App, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+        PlatformInput, Point, ScrollDelta, Window, point,
+    };
+    use platinum_core::design::{ActivationAuthority, PreviewScope};
+    use platinum_desktop::design_lab::{DesignLabView, Handle, LabMode, PUCK, TRACK};
+
+    const PUCK_END: f64 = (TRACK - PUCK) as f64;
+
+    /// A tall window so every specimen is on screen without scrolling.
+    fn mount_lab(
+        cx: &mut TestAppContext,
+        profile_dir: &Path,
+    ) -> (
+        AnyWindowHandle,
+        Entity<WorkbenchView>,
+        Entity<DesktopController>,
+        Entity<DesignLabView>,
+    ) {
+        let (window, view, controller) = mount_workbench(cx, profile_dir, Vec::new());
+        cx.simulate_window_resize(window, size(px(1440.0), px(1800.0)));
+        // Focus the workbench as a launched window does, so its keys and menu actions route.
+        cx.update_window(window, |_, w, cx| {
+            let focus = view.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        let lab = cx.update(|cx| view.read(cx).design_lab());
+        (window, view, controller, lab)
+    }
+
+    /// Open the Lab with its bound key (`alt-cmd-,`, the same action as the app menu item).
+    fn open_lab_by_key(window: &mut Window, cx: &mut App) {
+        window.render_frame(cx);
+        window.press("alt-cmd-,", cx);
+        window.render_frame(cx);
+    }
+
+    fn value_of(window: &Window, id: &str) -> String {
+        window
+            .find(id.to_string())
+            .value()
+            .unwrap_or_else(|| panic!("{id} exposes no value"))
+            .to_string()
+    }
+
+    fn center(window: &Window, id: &str) -> Point<Pixels> {
+        window.find(id.to_string()).bounds().center()
+    }
+
+    fn move_to(window: &mut Window, position: Point<Pixels>, pressed: bool, cx: &mut App) {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: pressed.then_some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    }
+
+    fn press_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
+        move_to(window, position, false, cx);
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    }
+
+    fn release_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    }
+
+    /// Type into a kit input the way a person does: focus it, select all, type, Return.
+    /// Replace a field's text and press Enter, each key in its own event cycle as the
+    /// platform delivers them: the field's `PressEnter` reaches its subscriber when the
+    /// cycle's effects flush, so this cannot run inside a caller's window update.
+    fn submit_text(
+        cx: &mut TestAppContext,
+        win: AnyWindowHandle,
+        input: &Entity<gpui_kit::component::input::InputState>,
+        text: &str,
+    ) {
+        cx.update_window(win, |_, window, cx| {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("cmd-a", cx);
+            window.input(text, cx);
+            assert_eq!(
+                input.read(cx).value().as_str(),
+                text,
+                "typed into the field"
+            );
+        })
+        .unwrap();
+        cx.update_window(win, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// One delivered key: its handlers and anything they defer run before the next step.
+    fn press_flushed(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
+        cx.update_window(win, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// Render real frames until the motion specimen rests (the spring runs on wall time).
+    fn settle_puck(window: &mut Window, lab: &Entity<DesignLabView>, cx: &mut App) {
+        for _ in 0..400 {
+            if lab.read(cx).puck_at_rest() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(8));
+            window.render_frame(cx);
+        }
+        panic!("the motion specimen did not come to rest");
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_11_lab_opens_by_command_key_and_settings_and_its_specimens_respond(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Route 1: the command palette.
+            window.click("platinum-tb-cmd", cx);
+            window.render_frame(cx);
+            window.click("cmd-open-design-lab", cx);
+            window.render_frame(cx);
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::DesignLab);
+            assert_eq!(
+                window.find_all("design-lab").len(),
+                1,
+                "one Lab, mounted in the workbench shell"
+            );
+            assert!(window.find("design-lab-specimen-composer").visible());
+
+            // Route 2: the bound key (the app menu's action).
+            open_lab_by_key(window, cx);
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::DesignLab);
+        })
+        .unwrap();
+
+        // Escape leaves the Lab and hands focus back, so the next shortcut routes.
+        press_flushed(cx, win, "escape");
+        cx.update(|cx| {
+            assert_ne!(
+                controller.read(cx).active_surface,
+                ActiveSurface::DesignLab,
+                "Escape leaves the Lab"
+            )
+        });
+        press_flushed(cx, win, "cmd-,");
+
+        cx.update_window(win, |_, window, cx| {
+            // Route 3: Settings > Appearance > Design > Open Design Lab.
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::Settings);
+            window.within("0-1").click("sidebar-item", cx);
+            window.render_frame(cx);
+            window.click("platinum-open-design-lab", cx);
+            window.render_frame(cx);
+            assert_eq!(controller.read(cx).active_surface, ActiveSurface::DesignLab);
+
+            // Real specimens respond to the pointer: a navigation row selects by fill and
+            // picks its role in the inspector.
+            window.click("design-lab-specimen-row-2", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("design-lab-specimen-row-2").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("design-lab-specimen-row-0").selected(),
+                Some(false)
+            );
+            assert_eq!(lab.read(cx).selected_role(), dl_role("row"));
+
+            // Light and dark: the specimens repaint from the candidate's other scheme. The Lab
+            // starts in the app's own scheme (Dark by default), so begin from Light.
+            window.click("design-lab-scheme-light", cx);
+            window.render_frame(cx);
+            assert!(!lab.read(cx).conditions().dark);
+            let light_send = value_of(window, "design-lab-icon-send");
+            window.click("design-lab-scheme-dark", cx);
+            window.render_frame(cx);
+            assert!(lab.read(cx).conditions().dark);
+            let dark_send = value_of(window, "design-lab-icon-send");
+            assert_ne!(light_send, dark_send, "dark specimens use the dark scheme");
+            window.click("design-lab-scheme-light", cx);
+            window.render_frame(cx);
+            assert_eq!(value_of(window, "design-lab-icon-send"), light_send);
+
+            // Narrow and wide: the composer specimen takes the narrow width.
+            let wide = window
+                .find("design-lab-specimen-composer")
+                .bounds()
+                .size
+                .width;
+            window.click("design-lab-width-narrow", cx);
+            window.render_frame(cx);
+            let narrow = window
+                .find("design-lab-specimen-composer")
+                .bounds()
+                .size
+                .width;
+            assert!(
+                narrow < wide,
+                "narrow {narrow:?} is narrower than wide {wide:?}"
+            );
+            window.click("design-lab-width-wide", cx);
+            window.render_frame(cx);
+
+            // Keyboard: the corner handle steps by one point with an arrow key.
+            window.click("design-lab-corner-handle", cx);
+            window.render_frame(cx);
+            let before = lab.read(cx).handle_value(Handle::Corner).expect("corner");
+            window.press("up", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).handle_value(Handle::Corner),
+                Some(before + 1.0)
+            );
+            assert_eq!(
+                value_of(window, "design-lab-corner-handle"),
+                format!("{} px", before + 1.0)
+            );
+            window.press("cmd-z", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(before));
+        })
+        .unwrap();
+
+        // A narrow window hides the library behind its toggle.
+        cx.simulate_window_resize(win, size(px(1000.0), px(1800.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("design-lab-library").is_none());
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.find("design-lab-library").visible());
+        })
+        .unwrap();
+    }
+
+    fn dl_role(name: &str) -> platinum_core::design::dl::Role {
+        platinum_core::design::dl::Role::ALL
+            .into_iter()
+            .find(|r| r.as_str() == name)
+            .expect("role")
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_12_corner_handle_inspector_and_graph_editor_share_one_parameter(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        let inspector = "design-lab-inspector-param-surface.shape-radius";
+        let start = cx
+            .update_window(win, |_, window, cx| {
+                open_lab_by_key(window, cx);
+                assert_eq!(value_of(window, "design-lab-corner-handle"), "14 px");
+                assert_eq!(value_of(window, inspector), "14 px");
+                // The dependency origin is visible: the composer's shape is a shared node.
+                assert!(
+                    value_of(window, "design-lab-inspector-slot-shape")
+                        .starts_with("Bound to surface.shape"),
+                    "slot origin names the bound node"
+                );
+                assert!(window.find("design-lab-inspector-shared").visible());
+
+                // Drag the corner handle inward: +12 px of radius, one gesture.
+                let start = center(window, "design-lab-corner-handle");
+                window.drag(start, point(start.x - px(12.0), start.y + px(12.0)), cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(26.0));
+                assert_eq!(value_of(window, "design-lab-corner-handle"), "26 px");
+                assert_eq!(value_of(window, inspector), "26 px");
+                // The handle follows the corner it controls.
+                let moved = center(window, "design-lab-corner-handle");
+                assert!((f32::from(moved.x - start.x) + 12.0).abs() < 0.5);
+                assert!((f32::from(moved.y - start.y) - 12.0).abs() < 0.5);
+
+                // The whole drag is one undo step.
+                window.press("cmd-z", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(14.0));
+                window.press("shift-cmd-z", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(26.0));
+
+                // The inspector's row opens the same parameter in the graph editor.
+                window.click(inspector, cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).mode(), LabMode::Graph);
+                let value_input = lab.read(cx).graph_value_input();
+                assert_eq!(value_input.read(cx).value().as_str(), "26");
+                start
+            })
+            .unwrap();
+
+        let value_input = cx.update(|cx| lab.read(cx).graph_value_input());
+        submit_text(cx, win, &value_input, "31");
+        cx.update_window(win, |_, window, cx| {
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(31.0));
+            assert_eq!(value_of(window, "design-lab-corner-handle"), "31 px");
+            assert_eq!(value_of(window, inspector), "31 px");
+            assert_eq!(
+                value_of(window, "design-lab-graph-param-surface.shape-radius"),
+                "31 px"
+            );
+            let after_graph = center(window, "design-lab-corner-handle");
+            assert!((f32::from(after_graph.x - start.x) + 17.0).abs() < 0.5);
+
+            window.click("design-lab-graph-increment", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(32.0));
+
+            // Undo walks back through graph edits and the drag; redo returns. Focus is still
+            // in the value field, where cmd-z belongs to the field's own text, so the walk
+            // uses the Lab's Undo and Redo controls.
+            for expected in [31.0, 26.0, 14.0] {
+                window.click("design-lab-undo", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(expected));
+            }
+            for expected in [26.0, 31.0, 32.0] {
+                window.click("design-lab-redo", cx);
+                window.render_frame(cx);
+                assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(expected));
+            }
+
+            // The light handle edits the light's angle the graph editor shows.
+            let dial = window.find("design-lab-light-dial").bounds();
+            let handle = center(window, "design-lab-light-handle");
+            let start_angle = lab.read(cx).handle_value(Handle::Light).expect("light");
+            let c = dial.center();
+            let radius =
+                (f32::from(handle.x - c.x).powi(2) + f32::from(handle.y - c.y).powi(2)).sqrt();
+            window.drag(handle, point(c.x + px(radius), c.y), cx);
+            window.render_frame(cx);
+            let angle = lab.read(cx).handle_value(Handle::Light).expect("light");
+            assert!(
+                angle.abs() < 1.0,
+                "dragged to 0 degrees from {start_angle}, got {angle}"
+            );
+            assert_eq!(value_of(window, "design-lab-graph-param-light-angle"), "0°");
+            window.press("cmd-z", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Light), Some(start_angle));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_13_specimen_candidate_leaves_the_workbench_alone_until_previewed(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+
+        let committed_primary = cx.update(|cx| Theme::global(cx).primary);
+        let send_before = cx
+            .update_window(win, |_, window, cx| {
+                open_lab_by_key(window, cx);
+                value_of(window, "design-lab-icon-send")
+            })
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            // The specimens show the candidate; the workbench does not.
+            assert_ne!(value_of(window, "design-lab-icon-send"), send_before);
+            let store = &controller.read(cx).appearance;
+            assert_eq!(
+                store.design_candidate().map(|c| c.scope),
+                Some(PreviewScope::Specimen)
+            );
+            assert!(!controller.read(cx).workbench_preview_active());
+            assert_eq!(Theme::global(cx).primary, committed_primary);
+            let dark = Theme::global(cx).is_dark();
+            assert!(composer_surface(controller.read(cx), dark).is_none());
+            assert!(navigation_surface(controller.read(cx), dark).is_none());
+
+            // An explicit workbench preview changes appearance only.
+            window.click("design-lab-scope-workbench", cx);
+            window.render_frame(cx);
+            assert!(controller.read(cx).workbench_preview_active());
+            assert_ne!(Theme::global(cx).primary, committed_primary);
+            // The real composer and navigation take the candidate's surfaces, not only its
+            // colors: the composer's corner is the candidate's composer corner.
+            let candidate = controller
+                .read(cx)
+                .appearance
+                .design_candidate()
+                .expect("a staged candidate")
+                .design
+                .resolved
+                .clone();
+            let composer = composer_surface(controller.read(cx), dark).expect("composer surface");
+            let candidate_corner = platinum_core::design::corner_radius(
+                &candidate.roles[&platinum_core::design::dl::Role::Composer].shape,
+            )
+            .unwrap_or(0.0);
+            assert_eq!(composer.radius, candidate_corner as f32);
+            assert!(navigation_surface(controller.read(cx), dark).is_some());
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_library()
+                    .revisions
+                    .is_empty()
+            );
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .is_none()
+            );
+
+            // Discard returns the exact committed appearance.
+            window.click("design-lab-cancel", cx);
+            window.render_frame(cx);
+            assert!(!controller.read(cx).workbench_preview_active());
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+            assert_eq!(Theme::global(cx).primary, committed_primary);
+            assert_eq!(value_of(window, "design-lab-icon-send"), send_before);
+            assert!(composer_surface(controller.read(cx), dark).is_none());
+            assert!(navigation_surface(controller.read(cx), dark).is_none());
+        })
+        .unwrap();
+
+        // Preview again and leave it previewed across a restart.
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-scope-workbench", cx);
+            window.render_frame(cx);
+            assert_ne!(Theme::global(cx).primary, committed_primary);
+        })
+        .unwrap();
+
+        drop(lab);
+        close_workbench(cx, win, view, controller);
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_candidate().is_none(), "a draft is not saved");
+            assert!(
+                store.effective_design().is_none(),
+                "a draft never activates"
+            );
+            assert!(store.design_library().revisions.is_empty());
+            assert_eq!(Theme::global(cx).primary, committed_primary);
+        })
+        .unwrap();
+    }
+
+    /// A whole-workbench preview chosen in the Lab stays in the Lab: whichever way the person
+    /// leaves (Escape, or the app menu's Settings and Home), the candidate goes back to the
+    /// specimens and the workbench shows the committed appearance again. Escape is the path
+    /// that already did this, so it is the control for the assertion. Each round reopens the
+    /// Lab by its key, so focus must also have come back to the workbench after each exit.
+    #[gpui_kit::test]
+    fn dl_at_13_leaving_the_lab_by_any_path_ends_its_workbench_preview(cx: &mut TestAppContext) {
+        use platinum_desktop::actions::{OpenHome, OpenSettings};
+        /// One way out of the Lab, named for the failure message.
+        type Exit = (&'static str, fn(&mut Window, &mut App));
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let committed_primary = cx.update(|cx| Theme::global(cx).primary);
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+
+        let exits: [Exit; 3] = [
+            ("Escape", |window, cx| window.press("escape", cx)),
+            ("Settings", |window, cx| {
+                window.dispatch_action(Box::new(OpenSettings), cx)
+            }),
+            ("Home", |window, cx| {
+                window.dispatch_action(Box::new(OpenHome), cx)
+            }),
+        ];
+        for (exit, leave) in exits {
+            cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+                .unwrap();
+            submit_text(cx, win, &accent, "#1f6feb");
+            cx.update_window(win, |_, window, cx| {
+                window.click("design-lab-scope-workbench", cx);
+                window.render_frame(cx);
+                assert!(
+                    controller.read(cx).workbench_preview_active(),
+                    "{exit}: previewed on the workbench"
+                );
+                assert_ne!(Theme::global(cx).primary, committed_primary);
+                leave(window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let ctrl = controller.read(cx);
+                assert_ne!(
+                    ctrl.active_surface,
+                    ActiveSurface::DesignLab,
+                    "{exit}: left"
+                );
+                assert!(
+                    !ctrl.workbench_preview_active(),
+                    "{exit}: the workbench preview ended with the Lab"
+                );
+                assert_eq!(
+                    ctrl.appearance.design_candidate().map(|c| c.scope),
+                    Some(PreviewScope::Specimen),
+                    "{exit}: the candidate is kept on the specimens"
+                );
+                assert_eq!(
+                    Theme::global(cx).primary,
+                    committed_primary,
+                    "{exit}: the workbench is back to the committed appearance"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    /// The Lab's segmented choices and on/off buttons tell assistive technology which one is
+    /// on, not only what each is called. Each is a toggle button whose pressed state follows
+    /// the selection, as the kit's own button group marks its segments. The observer reads the
+    /// AccessKit node the platform adapter gets, so this is what VoiceOver is given.
+    #[gpui_kit::test]
+    fn design_lab_segmented_choices_announce_their_selection(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, _lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let pressed = |window: &Window, id: &str| window.find(id.to_string()).checked();
+
+            // Positive control: the segment is observed, with the label it already announced.
+            assert_eq!(
+                window.find("design-lab-mode-make").label(),
+                Some("Make"),
+                "the mode segment is observed by its label"
+            );
+            for (id, on) in [
+                ("design-lab-mode-make", true),
+                ("design-lab-mode-graph", false),
+                ("design-lab-mode-understand", false),
+                ("design-lab-scope-specimen", true),
+                ("design-lab-scope-workbench", false),
+                ("design-lab-inspector-toggle", true),
+            ] {
+                assert_eq!(
+                    pressed(window, id),
+                    Some(on),
+                    "{id} announces its selection"
+                );
+            }
+
+            // The pressed state follows the selection, not the build.
+            window.click("design-lab-mode-graph", cx);
+            window.render_frame(cx);
+            assert_eq!(pressed(window, "design-lab-mode-graph"), Some(true));
+            assert_eq!(pressed(window, "design-lab-mode-make"), Some(false));
+            window.click("design-lab-inspector-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(pressed(window, "design-lab-inspector-toggle"), Some(false));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_05_pointer_targets_follow_the_painted_corner_and_handles_are_enlarged(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let handle = window.find("design-lab-corner-handle").bounds();
+            assert_eq!(
+                handle.size.width,
+                px(24.0),
+                "the handle's target is 24 points"
+            );
+
+            // A press 11 points from the dot's center, outside the 10 point dot but inside the
+            // target, takes the handle and selects nothing behind it.
+            window.click_at("design-lab-corner-handle", point(px(1.0), px(1.0)), cx);
+            window.render_frame(cx);
+            assert!(lab.read(cx).pointer_roles().is_empty());
+            for _ in 0..6 {
+                window.press("shift-up", cx);
+            }
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).handle_value(Handle::Corner), Some(62.0));
+
+            let composer = window.find("design-lab-specimen-composer").bounds();
+            let (w, h) = (composer.size.width, composer.size.height);
+            let hit = |window: &mut Window, x: Pixels, y: Pixels, cx: &mut App| {
+                window.click_at("design-lab-specimen-composer", point(x, y), cx);
+                window.render_frame(cx);
+                *lab.read(cx).pointer_roles().last().expect("a pick")
+            };
+            let ground = dl_role("workspace_ground");
+            let composer_role = dl_role("composer");
+            // Outside the 62 point curve at the top-right and bottom-right corners: the press
+            // falls through to the ground behind the composer.
+            assert_eq!(hit(window, w - px(2.0), px(2.0), cx), ground);
+            assert_eq!(hit(window, w - px(2.0), h - px(2.0), cx), ground);
+            assert_eq!(hit(window, px(2.0), h - px(2.0), cx), ground);
+            // Inside the curve and on the straight edges: the composer.
+            assert_eq!(hit(window, w - px(40.0), h - px(40.0), cx), composer_role);
+            assert_eq!(hit(window, w / 2.0, px(1.0), cx), composer_role);
+            assert_eq!(hit(window, w / 2.0, h / 2.0, cx), composer_role);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_07_accent_edit_updates_every_icon_layer_and_status_keeps_its_cues(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        let icons = |window: &mut Window, cx: &mut App| {
+            // Row 0 (Home) starts selected; select row 1 to also read Home's own layer.
+            window.click("design-lab-specimen-row-0", cx);
+            window.render_frame(cx);
+            let selection = value_of(window, "design-lab-icon-selection");
+            let folder = value_of(window, "design-lab-icon-folder");
+            let profile = value_of(window, "design-lab-icon-profile");
+            let send = value_of(window, "design-lab-icon-send");
+            window.click("design-lab-specimen-row-1", cx);
+            window.render_frame(cx);
+            let home = value_of(window, "design-lab-icon-home");
+            [home, folder, send, profile, selection]
+        };
+        let cues = |window: &Window| {
+            ["warning", "error", "success", "approval"].map(|k| {
+                let chip = window.find(format!("design-lab-specimen-status-{k}"));
+                (
+                    chip.label().unwrap_or_default().to_string(),
+                    chip.value().unwrap_or_default().to_string(),
+                )
+            })
+        };
+
+        let before = cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            {
+                use platinum_core::design::dl::palette::{ColorOrigin, ColorRole};
+                let design = lab.read(cx).resolved().expect("resolves");
+                let origin = &design.palette.light.colors[&ColorRole::IconHome].origin;
+                assert!(
+                    matches!(origin, ColorOrigin::Derived { from: ColorRole::ActionAccent, rule } if rule.starts_with("accent hue")),
+                    "Calm harmonizes icon layers with the accent: {origin:?}"
+                );
+            }
+            icons(window, cx)
+        })
+        .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            let after = icons(window, cx);
+            for (i, name) in ["home", "folder", "send", "profile", "selection"]
+                .iter()
+                .enumerate()
+            {
+                assert_ne!(before[i], after[i], "{name} icon follows the accent");
+            }
+        })
+        .unwrap();
+
+        // A red accent sits near the error hue: status keeps distinct glyph cues and
+        // labels, and the Lab reports the proximity.
+        submit_text(cx, win, &accent, "#c0392b");
+        cx.update_window(win, |_, window, cx| {
+            let cues = cues(window);
+            for (i, (label, cue)) in cues.iter().enumerate() {
+                assert!(!cue.is_empty(), "{label} has a glyph cue");
+                for (other_label, other_cue) in &cues[i + 1..] {
+                    assert_ne!(label, other_label);
+                    assert_ne!(cue, other_cue, "{label} and {other_label} differ without color");
+                }
+            }
+            let near_status = lab
+                .read(cx)
+                .resolved()
+                .expect("resolves")
+                .palette
+                .diagnostics
+                .iter()
+                .any(|d| {
+                    matches!(
+                        d,
+                        platinum_core::design::dl::palette::PaletteDiagnostic::AccentNearStatus { .. }
+                    )
+                });
+            assert!(near_status, "a near-status accent is reported");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_09_motion_specimen_keeps_its_grip_reverses_interrupts_and_honours_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let puck = window.find("design-lab-motion-puck").bounds();
+            let grip = puck.center();
+            let size_before = puck.size;
+            assert_eq!(lab.read(cx).puck_position(), 0.0);
+
+            // Rapid drag right, reverse, release: the puck stays under the same grip point.
+            press_at(window, grip, cx);
+            window.render_frame(cx);
+            for dx in [30.0_f32, 90.0, 140.0, 100.0, 40.0] {
+                // Pointer events about one display frame apart, as a fast hand produces.
+                thread::sleep(Duration::from_millis(8));
+                move_to(window, point(grip.x + px(dx), grip.y), true, cx);
+                let x = lab.read(cx).puck_position();
+                assert!((x - f64::from(dx)).abs() < 0.01, "grip held at {dx}: {x}");
+            }
+            release_at(window, point(grip.x + px(40.0), grip.y), cx);
+            // Release does not jump: the spring starts where the hand let go.
+            assert!((lab.read(cx).puck_position() - 40.0).abs() < 0.01);
+            assert!(
+                !lab.read(cx).puck_at_rest(),
+                "released below half: it springs home"
+            );
+
+            // Interrupt mid-flight: grabbing it again holds it exactly where it is.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let in_flight = lab.read(cx).puck_position();
+            let at = window.find("design-lab-motion-puck").bounds().center();
+            press_at(window, at, cx);
+            assert!((lab.read(cx).puck_position() - in_flight).abs() < 0.01);
+            assert!(!lab.read(cx).puck_at_rest(), "the grab holds it");
+            // Throw it to the far end.
+            thread::sleep(Duration::from_millis(8));
+            move_to(window, point(at.x + px(150.0), at.y), true, cx);
+            release_at(window, point(at.x + px(150.0), at.y), cx);
+            settle_puck(window, &lab, cx);
+            assert_eq!(lab.read(cx).puck_position(), PUCK_END);
+            let size_after = window.find("design-lab-motion-puck").bounds().size;
+            assert_eq!(size_before, size_after, "no unrequested scale change");
+
+            // Reduced motion: the same gesture lands without animating, and keys still work.
+            window.click("design-lab-reduced-motion", cx);
+            window.render_frame(cx);
+            let at = window.find("design-lab-motion-puck").bounds().center();
+            press_at(window, at, cx);
+            move_to(window, point(at.x - px(150.0), at.y), true, cx);
+            release_at(window, point(at.x - px(150.0), at.y), cx);
+            assert!(lab.read(cx).puck_at_rest());
+            assert_eq!(lab.read(cx).puck_position(), 0.0);
+            window.render_frame(cx);
+            window.press("right", cx);
+            assert!(lab.read(cx).puck_at_rest());
+            assert_eq!(lab.read(cx).puck_position(), PUCK_END);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_10_15_live_work_survives_design_preview_activation_and_restore(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap");
+                ctrl.create_thread(Some("Design continuity".to_string()), cx)
+                    .expect("create thread");
+                ctrl.open_terminal(tmp.path().to_path_buf(), 24, 80, cx)
+                    .expect("open real pty");
+            });
+        });
+        let pid = cx.update(|cx| {
+            controller
+                .read(cx)
+                .active_terminal_snapshot()
+                .expect("terminal")
+                .pid
+        });
+        let draft = "Keep this draft while the design changes";
+
+        let (thread, threads, terminal, composer_rect) = cx
+            .update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let composer = view.read(cx).composer(cx);
+                let textarea = composer.read(cx).textarea_state();
+                let focus = textarea.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                window.render_frame(cx);
+                window.input(draft, cx);
+                window.render_frame(cx);
+                let obs = controller.read(cx).observe(cx);
+                let rect = window.find("platinum-send-btn").bounds();
+
+                // Late previews arrive while the person types (DL-AT-10): the composer keeps
+                // its anchor, its focus, its text and its send action.
+                let calm = platinum_core::design::dl::Recipe::calm();
+                for accent in ["#1f6feb", "#2e8b57", "#7b3a2c"] {
+                    let mut recipe = calm.clone();
+                    if let Some(node) = recipe.graph.get_mut("palette") {
+                        node.params.insert(
+                            "accent".into(),
+                            platinum_core::design::dl::graph::ParamValue::text(accent),
+                        );
+                    }
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.stage_design("Late", recipe, PreviewScope::Workbench, Some(window), cx)
+                            .expect("stage")
+                    });
+                    window.render_frame(cx);
+                    window.input(" ", cx);
+                    window.render_frame(cx);
+                    assert!(focus.is_focused(window), "focus stays in the composer");
+                    assert_eq!(window.find("platinum-send-btn").bounds(), rect);
+                    assert!(window.find("platinum-send-btn").visible());
+                }
+                controller.update(cx, |ctrl, cx| ctrl.cancel_design_preview(Some(window), cx));
+                window.render_frame(cx);
+                assert_eq!(window.find("platinum-send-btn").bounds(), rect);
+                assert_eq!(
+                    textarea.read(cx).value().as_str(),
+                    format!("{draft}   "),
+                    "typing during previews landed in the same draft"
+                );
+                (
+                    obs.active_thread,
+                    obs.thread_count,
+                    obs.active_terminal_id,
+                    rect,
+                )
+            })
+            .unwrap();
+
+        // Open the Lab, make, save and activate a design, then return to the conversation.
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            assert_eq!(
+                platinum_core::design_editor::text_param(
+                    lab.read(cx).editor().recipe(),
+                    "palette",
+                    "accent"
+                ),
+                Some("#1f6feb"),
+                "the accent edit is part of the saved design"
+            );
+            window.click("design-lab-save", cx);
+            window.render_frame(cx);
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .is_some(),
+                "the saved revision is active"
+            );
+        })
+        .unwrap();
+        press_flushed(cx, win, "escape");
+        cx.update(|cx| assert_eq!(controller.read(cx).active_surface, ActiveSurface::Thread));
+
+        let check = |cx: &mut TestAppContext, when: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let obs = controller.read(cx).observe(cx);
+                assert_eq!(obs.active_thread, thread, "{when}: same conversation");
+                assert_eq!(
+                    obs.thread_count, threads,
+                    "{when}: no duplicate conversation"
+                );
+                assert_eq!(obs.active_terminal_id, terminal, "{when}: same terminal");
+                assert_eq!(
+                    controller.read(cx).all_terminal_snapshots().len(),
+                    1,
+                    "{when}: no respawned terminal"
+                );
+                let composer = view.read(cx).composer(cx);
+                let textarea = composer.read(cx).textarea_state();
+                assert_eq!(
+                    textarea.read(cx).value().as_str(),
+                    format!("{draft}   "),
+                    "{when}: draft kept"
+                );
+                assert_eq!(
+                    window.find("platinum-send-btn").bounds(),
+                    composer_rect,
+                    "{when}: composer anchor kept"
+                );
+            })
+            .unwrap();
+            assert!(process_is_alive(pid), "{when}: PTY process alive");
+        };
+        check(cx, "after activation");
+
+        // An agent-style activation and restore while the composer holds focus.
+        cx.update_window(win, |_, window, cx| {
+            let composer = view.read(cx).composer(cx);
+            let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            let active = controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone();
+            controller.update(cx, |ctrl, cx| {
+                ctrl.restore_design(
+                    None,
+                    active.as_deref(),
+                    ActivationAuthority::user("test.restore"),
+                    Some(window),
+                    cx,
+                )
+                .expect("restore built-in")
+            });
+            window.render_frame(cx);
+            assert!(focus.is_focused(window), "focus survives restore");
+            assert!(controller.read(cx).appearance.effective_design().is_none());
+        })
+        .unwrap();
+        check(cx, "after restore");
+
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                let _ = ctrl.terminate_terminal_process(cx);
+            });
+        });
+        server.shutdown();
+    }
+
+    fn calm_with_accent(hex: &str) -> platinum_core::design::dl::Recipe {
+        let mut recipe = platinum_core::design::dl::Recipe::calm();
+        recipe
+            .graph
+            .get_mut("palette")
+            .expect("calm has a palette node")
+            .params
+            .insert(
+                "accent".into(),
+                platinum_core::design::dl::graph::ParamValue::text(hex),
+            );
+        recipe
+    }
+
+    /// Make an atomic replace of `path` fail: a non-empty directory sits where the file goes.
+    /// Returns where the original file was set aside, if there was one.
+    fn block_file(path: &Path) -> Option<std::path::PathBuf> {
+        let saved = path.exists().then(|| {
+            let saved = path.with_extension("json.saved");
+            std::fs::rename(path, &saved).expect("set the file aside");
+            saved
+        });
+        std::fs::create_dir(path).expect("block the path");
+        std::fs::write(path.join("occupied"), b"x").expect("occupy the block");
+        saved
+    }
+
+    fn unblock_file(path: &Path, saved: Option<std::path::PathBuf>) {
+        std::fs::remove_dir_all(path).expect("unblock");
+        if let Some(saved) = saved {
+            std::fs::rename(saved, path).expect("put the file back");
+        }
+    }
+
+    fn notice(lab: &Entity<DesignLabView>, cx: &App) -> String {
+        lab.read(cx).notice_text().unwrap_or_default()
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_14_failures_keep_last_good_and_recovery_stays_reachable(cx: &mut TestAppContext) {
+        use platinum_core::design_editor::text_param;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let config = tmp.path().join("appearance.json");
+        let library = tmp
+            .path()
+            .join(platinum_core::appearance::DESIGN_LIBRARY_FILE);
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+        let builtin_primary = cx.update(|cx| Theme::global(cx).primary);
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+
+        // Compile failure: an accent that is not a color is refused. The candidate, the
+        // specimens and the store keep the last candidate that compiled.
+        submit_text(cx, win, &accent, "#2c5d7b");
+        let good_send = cx
+            .update_window(win, |_, window, _| value_of(window, "design-lab-icon-send"))
+            .unwrap();
+        submit_text(cx, win, &accent, "#zz");
+        cx.update_window(win, |_, window, cx| {
+            let text = notice(&lab, cx);
+            assert!(text.contains("does not compile"), "refusal shown: {text}");
+            let recipe = lab.read(cx).editor().recipe().clone();
+            assert_eq!(text_param(&recipe, "palette", "accent"), Some("#2c5d7b"));
+            let store = &controller.read(cx).appearance;
+            let candidate = store.design_candidate().expect("the candidate is kept");
+            assert_eq!(
+                text_param(&candidate.design.recipe, "palette", "accent"),
+                Some("#2c5d7b")
+            );
+            assert_eq!(value_of(window, "design-lab-icon-send"), good_send);
+            assert!(store.design_library().revisions.is_empty());
+            assert_eq!(Theme::global(cx).primary, builtin_primary);
+        })
+        .unwrap();
+
+        // Failed durable write on Save: refused, nothing published.
+        let set_aside = block_file(&library);
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-save", cx);
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(
+                text.contains("could not be saved"),
+                "write refusal shown: {text}"
+            );
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_library().revisions.is_empty());
+            assert!(store.design_selection().active.is_none());
+            assert!(store.design_receipts().is_empty());
+        })
+        .unwrap();
+        unblock_file(&library, set_aside);
+
+        // Failed durable write on Activate: no selection, no receipt, the same appearance.
+        let a = cx
+            .update_window(win, |_, window, cx| {
+                window.click("design-lab-save", cx);
+                window.render_frame(cx);
+                assert!(
+                    notice(&lab, cx).starts_with("Saved"),
+                    "{}",
+                    notice(&lab, cx)
+                );
+                controller.read(cx).appearance.design_library().history[0].clone()
+            })
+            .unwrap();
+        let set_aside = block_file(&config);
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(
+                text.contains("could not be saved"),
+                "write refusal shown: {text}"
+            );
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_selection().active.is_none());
+            assert!(store.design_receipts().is_empty(), "no success receipt");
+            assert!(store.effective_design().is_none());
+            assert_eq!(Theme::global(cx).primary, builtin_primary);
+        })
+        .unwrap();
+        unblock_file(&config, set_aside);
+        let a_primary = cx
+            .update_window(win, |_, window, cx| {
+                window.click("design-lab-activate", cx);
+                window.render_frame(cx);
+                let store = &controller.read(cx).appearance;
+                assert_eq!(store.design_selection().active.as_deref(), Some(a.as_str()));
+                assert_eq!(store.design_receipts().len(), 1);
+                assert_ne!(Theme::global(cx).primary, builtin_primary);
+                Theme::global(cx).primary
+            })
+            .unwrap();
+
+        // Stale base: an agent with a grant activates another design while this Lab session
+        // still holds A as its base. Activation is refused until the person reconciles.
+        submit_text(cx, win, &accent, "#8a5a2b");
+        let b = cx
+            .update_window(win, |_, window, cx| {
+                window.click("design-lab-save", cx);
+                window.render_frame(cx);
+                lab.read(cx)
+                    .editor()
+                    .parent()
+                    .expect("saved as a revision")
+                    .to_string()
+            })
+            .unwrap();
+        let (c, c_primary) = cx
+            .update_window(win, |_, window, cx| {
+                let c = controller.update(cx, |ctrl, cx| {
+                    let c = ctrl
+                        .appearance
+                        .publish_design("Agent pick", calm_with_accent("#2e8b57"), None)
+                        .expect("publish");
+                    ctrl.activate_design(
+                        &c.id,
+                        Some(&a),
+                        ActivationAuthority::Agent {
+                            agent: "codex".into(),
+                            grant: Some("grant-dl-at-14".into()),
+                        },
+                        Some(window),
+                        cx,
+                    )
+                    .expect("granted agent activation");
+                    c.id
+                });
+                window.render_frame(cx);
+                (c, Theme::global(cx).primary)
+            })
+            .unwrap();
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            assert!(
+                notice(&lab, cx).contains("became active after you started"),
+                "{}",
+                notice(&lab, cx)
+            );
+            assert!(window.find("design-lab-rebase").visible());
+            let store = &controller.read(cx).appearance;
+            assert_eq!(store.design_selection().active.as_deref(), Some(c.as_str()));
+            assert_eq!(
+                store.design_receipts().len(),
+                2,
+                "no receipt for the refusal"
+            );
+            assert_eq!(Theme::global(cx).primary, c_primary);
+
+            window.click("design-lab-rebase", cx);
+            window.render_frame(cx);
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            assert_eq!(store.design_selection().active.as_deref(), Some(b.as_str()));
+            assert_eq!(store.design_receipts().len(), 3);
+        })
+        .unwrap();
+
+        // Invalid imported graph through the Import control: refused, library unchanged.
+        let library_before =
+            cx.update(|cx| controller.read(cx).appearance.design_library().clone());
+        let bundle = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .export_design(&a)
+                .expect("export")
+        });
+        let tampered = String::from_utf8(bundle).expect("utf-8 bundle").replacen(
+            "continuous_rect",
+            "continuous_recx",
+            1,
+        );
+        let bad = tmp.path().join("tampered.design.json");
+        std::fs::write(&bad, tampered).expect("write bundle");
+        cx.update_window(win, |_, window, cx| window.click("design-lab-import", cx))
+            .unwrap();
+        assert!(cx.did_prompt_for_paths(), "Import opens the file panel");
+        cx.simulate_path_prompt_response(|_| Some(vec![bad.clone()]));
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(text.contains("could not be imported"), "{text}");
+            assert_eq!(
+                controller.read(cx).appearance.design_library(),
+                &library_before
+            );
+        })
+        .unwrap();
+
+        // A revision that stops verifying at load: the app opens on last-good, keeps the
+        // durable selection and shows recovery in the Lab, whose protected restore works.
+        let last_good = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .last_good
+                .clone()
+                .expect("activation recorded a last-good revision")
+        });
+        let last_good_primary = if last_good == c { c_primary } else { a_primary };
+        drop(lab);
+        close_workbench(cx, win, view, controller);
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&library).expect("library file"))
+                .expect("library json");
+        stored["revisions"][&b]["recipe"]["seed"] = json!("7");
+        std::fs::write(&library, serde_json::to_vec(&stored).unwrap()).expect("tamper");
+
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            let recovery = store.design_recovery().expect("B no longer verifies");
+            assert_eq!(recovery.failed, b);
+            assert_eq!(recovery.showing.as_deref(), Some(last_good.as_str()));
+            assert_eq!(store.design_selection().active.as_deref(), Some(b.as_str()));
+            assert_eq!(
+                Theme::global(cx).primary,
+                last_good_primary,
+                "last-good is shown"
+            );
+
+            open_lab_by_key(window, cx);
+            assert!(window.find("design-lab-restore-last-good").visible());
+            assert!(window.find("design-lab-restore-builtin").visible());
+            window.click("design-lab-restore-last-good", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            assert!(store.design_recovery().is_none());
+            assert_eq!(
+                store.design_selection().active.as_deref(),
+                Some(last_good.as_str())
+            );
+            assert_eq!(Theme::global(cx).primary, last_good_primary);
+            let _ = &lab;
+        })
+        .unwrap();
+    }
+
+    /// The Lab and Settings name a revision by its digest. Every design-language id begins
+    /// "dl1-sha256:", so cutting the whole id named no revision: the Lab's rows showed, and
+    /// took their element ids from, "dl1-sha256:" and one digit, and Settings showed
+    /// "dl1-sha256" and none. The row's text is not registered with the test observer, so the
+    /// Lab is checked by its row's element id.
+    #[gpui_kit::test]
+    fn design_revisions_are_named_by_their_digest_in_the_lab_and_settings(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        let id = cx
+            .update_window(win, |_, window, cx| {
+                let id = controller.update(cx, |ctrl, cx| {
+                    let revision = ctrl
+                        .appearance
+                        .publish_design("Short ids", calm_with_accent("#2e8b57"), None)
+                        .expect("publish");
+                    ctrl.activate_design(
+                        &revision.id,
+                        None,
+                        ActivationAuthority::User {
+                            control: "design-lab-activate".into(),
+                        },
+                        Some(window),
+                        cx,
+                    )
+                    .expect("activate");
+                    revision.id
+                });
+                open_lab_by_key(window, cx);
+                window.render_frame(cx);
+                id
+            })
+            .unwrap();
+        let digest = id
+            .strip_prefix("dl1-sha256:")
+            .expect("a design-language content id")[..12]
+            .to_string();
+        cx.update_window(win, |_, window, _| {
+            assert_eq!(
+                window
+                    .find_all(gpui_kit::SharedString::from(format!(
+                        "design-lab-revision-{digest}"
+                    )))
+                    .len(),
+                1,
+                "the Lab's revision row is named by its digest"
+            );
+        })
+        .unwrap();
+        press_flushed(cx, win, "escape");
+        press_flushed(cx, win, "cmd-,");
+        cx.update_window(win, |_, window, cx| {
+            // Settings > Appearance > Design.
+            window.within("0-1").click("sidebar-item", cx);
+            window.render_frame(cx);
+            let expected = format!("Short ids (revision {digest})");
+            assert!(
+                painted_contains(window, &expected),
+                "Settings shows {expected:?}; it painted {:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dl_at_16_export_and_import_controls_round_trip_pins_and_opaque_fields(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#3366aa");
+
+        // Pin the dark value of one of the selected role's colors with its inspector
+        // control, then save. Each scheme has its own row, so this pin fixes dark only.
+        let (pinned_role, pinned_hex) = cx
+            .update_window(win, |_, window, cx| {
+                let role = dl::palette::ColorRole::ALL
+                    .into_iter()
+                    .find(|r| {
+                        window
+                            .try_find(format!("design-lab-pin-{}-dark", r.as_str()))
+                            .is_some()
+                    })
+                    .expect("the inspector offers a dark color to pin");
+                assert!(
+                    window
+                        .try_find(format!("design-lab-pin-{}-light", role.as_str()))
+                        .is_some(),
+                    "the light value has its own row"
+                );
+                let hex = value_of(window, &format!("design-lab-color-{}-dark", role.as_str()));
+                window.click(format!("design-lab-pin-{}-dark", role.as_str()), cx);
+                window.render_frame(cx);
+                let pin = lab
+                    .read(cx)
+                    .editor()
+                    .recipe()
+                    .pins
+                    .iter()
+                    .find(|p| p.role == role)
+                    .map(|p| p.pin.clone())
+                    .unwrap_or_else(|| panic!("the pin is in the candidate: {}", notice(&lab, cx)));
+                assert_eq!(pin.dark.as_deref(), Some(hex.as_str()), "dark is pinned");
+                assert_eq!(pin.light, None, "light still derives");
+                window.click("design-lab-save", cx);
+                window.render_frame(cx);
+                (role, hex)
+            })
+            .unwrap();
+
+        // Export through the Export control and the save panel.
+        let exported = tmp.path().join("exported.design.json");
+        cx.update_window(win, |_, window, cx| window.click("design-lab-export", cx))
+            .unwrap();
+        assert!(cx.did_prompt_for_new_path(), "Export opens the save panel");
+        cx.simulate_new_path_selection(|_| Some(exported.clone()));
+        cx.run_until_parked();
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&exported).expect("exported file"))
+                .expect("bundle json");
+        let exported_notice = cx.update(|cx| notice(&lab, cx));
+        assert!(
+            exported_notice.starts_with("Exported to"),
+            "{exported_notice}"
+        );
+        let name = lab_name(&lab, cx);
+        assert_eq!(bundle["recipe"]["name"], json!(name));
+        let exported_pin = bundle["recipe"]["pins"]
+            .as_array()
+            .and_then(|pins| {
+                pins.iter()
+                    .find(|p| p["role"] == json!(pinned_role.as_str()))
+            })
+            .unwrap_or_else(|| panic!("the pin is exported: {}", bundle["recipe"]["pins"]));
+        assert_eq!(exported_pin["pin"]["dark"], json!(pinned_hex));
+        assert!(exported_pin["pin"].get("light").is_none(), "{exported_pin}");
+        assert!(
+            bundle["recipe"]["graph"]
+                .as_object()
+                .is_some_and(|g| g.values().all(|n| n["version"].is_u64())),
+            "every node names its operator version"
+        );
+        assert!(
+            bundle["content_id"].is_string(),
+            "the bundle is content-addressed"
+        );
+
+        // Another build adds an operator this version does not know, and re-signs.
+        let mut json = bundle;
+        json["recipe"]["graph"]["future"] = json!({"op": "shape.blob", "version": 3, "params": {}});
+        let obj = json.as_object_mut().expect("object");
+        obj.remove("content_id");
+        let id = dl::canonical::content_id(&json!({
+            "schema": obj["schema"],
+            "recipe": obj["recipe"],
+            "patterns": obj["patterns"],
+            "requires": obj["requires"],
+        }))
+        .expect("content id");
+        obj.insert("content_id".into(), serde_json::Value::String(id));
+        let incoming = tmp.path().join("incoming.design.json");
+        std::fs::write(
+            &incoming,
+            dl::canonical::canonical_bytes(&json).expect("bytes"),
+        )
+        .expect("write incoming");
+
+        // Import through the Import control: kept, reported, never executed or activated.
+        let revisions_before = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_library()
+                .revisions
+                .len()
+        });
+        cx.update_window(win, |_, window, cx| window.click("design-lab-import", cx))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![incoming.clone()]));
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let text = notice(&lab, cx);
+            assert!(text.contains("Kept 1 unsupported field"), "{text}");
+            let store = &controller.read(cx).appearance;
+            assert_eq!(store.design_library().revisions.len(), revisions_before + 1);
+            assert!(
+                store.design_selection().active.is_none(),
+                "import never activates"
+            );
+            let id = lab
+                .read(cx)
+                .editor()
+                .parent()
+                .expect("the import opens in the Lab")
+                .to_string();
+            let revision = store.design_library().revision(&id).expect("imported");
+            let pin = revision
+                .recipe
+                .pins
+                .iter()
+                .find(|p| p.role == pinned_role)
+                .expect("the pin survives import");
+            assert_eq!(pin.pin.dark.as_deref(), Some(pinned_hex.as_str()));
+        })
+        .unwrap();
+
+        // Export the import again: the unknown operator is written back as it came.
+        let again_path = tmp.path().join("again.design.json");
+        cx.update_window(win, |_, window, cx| window.click("design-lab-export", cx))
+            .unwrap();
+        cx.simulate_new_path_selection(|_| Some(again_path.clone()));
+        cx.run_until_parked();
+        let again: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&again_path).expect("second export"))
+                .expect("json");
+        assert_eq!(
+            again["recipe"]["graph"]["future"],
+            json!({"op": "shape.blob", "version": 3, "params": {}})
+        );
+    }
+
+    /// DL-AT-16 (web half): the Lab's "Export for Theorem UI" control writes the
+    /// projector's output for the design on screen, with every effect the web cannot
+    /// draw listed. `PLATINUM_DESIGN_EVIDENCE=1` also keeps the file as the fixture the
+    /// Theorem UI consumer is tested against (`evidence/web/`).
+    #[gpui_kit::test]
+    fn dl_at_16_web_export_writes_the_theorem_ui_projection(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#3366aa");
+        // A representative material through the inspector: refractive glass on the
+        // composer, which the web can only approximate with its `liquid` material.
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-role-composer", cx);
+            window.render_frame(cx);
+            window.click("design-lab-material-glass", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let path = tmp.path().join("calm.theorem-ui.json");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-export-web", cx)
+        })
+        .unwrap();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Export for Theorem UI opens the save panel"
+        );
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        let bytes = std::fs::read(&path).expect("exported projection");
+        let written: serde_json::Value = serde_json::from_slice(&bytes).expect("projection json");
+
+        // The file is exactly what the projector makes of the design on screen.
+        let name = lab_name(&lab, cx);
+        let expected = cx.update(|cx| {
+            let lab = lab.read(cx);
+            let design = lab.resolved().expect("the design resolves");
+            serde_json::to_value(dl::project::web(design, &name)).expect("projection value")
+        });
+        assert_eq!(written, expected);
+        assert_eq!(written["schema"], json!(dl::project::WEB_PROJECTION_SCHEMA));
+        let program_id = cx.update(|cx| {
+            lab.read(cx)
+                .resolved()
+                .expect("resolves")
+                .program_id
+                .clone()
+        });
+        assert_eq!(written["program_id"], json!(program_id));
+
+        let overrides = &written["overrides"];
+        assert_eq!(overrides["palette"], json!("custom"));
+        assert_eq!(overrides["customPalette"]["name"], json!(name));
+        for scheme in ["light", "dark"] {
+            let tokens = overrides["customPalette"][scheme]
+                .as_object()
+                .unwrap_or_else(|| panic!("{scheme} tokens"));
+            assert!(
+                tokens.len() >= 10,
+                "{scheme} carries the palette: {tokens:?}"
+            );
+            assert!(
+                tokens.values().all(|v| v
+                    .as_str()
+                    .is_some_and(|h| h.len() == 7 && h.starts_with('#'))),
+                "{scheme} values are hex colors"
+            );
+        }
+        let materials = overrides["materials"].as_object().expect("materials");
+        assert_eq!(
+            materials.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "artifact",
+                "canvas",
+                "composer",
+                "navigation",
+                "popover",
+                "status"
+            ]
+        );
+        assert_eq!(materials["composer"], json!("liquid"), "{materials:?}");
+        assert!(
+            materials
+                .values()
+                .all(|m| ["flat", "paper", "glass", "liquid"]
+                    .contains(&m.as_str().unwrap_or_default())),
+            "{materials:?}"
+        );
+
+        // Nothing the web cannot draw is claimed: each gap is named with what the web does instead.
+        let unsupported = written["unsupported"].as_array().expect("unsupported");
+        assert!(
+            unsupported
+                .iter()
+                .any(|u| u["effect"] == json!("spring motion parameters")),
+            "{unsupported:?}"
+        );
+        assert!(
+            unsupported
+                .iter()
+                .any(|u| u["role"] == json!("composer")
+                    && u["consumer"] == json!("material `liquid`")),
+            "refraction parity is never claimed: {unsupported:?}"
+        );
+        assert!(
+            unsupported
+                .iter()
+                .all(|u| ["role", "effect", "consumer", "reason"]
+                    .iter()
+                    .all(|k| u[*k].as_str().is_some_and(|s| !s.is_empty()))),
+            "{unsupported:?}"
+        );
+        let text = cx.update(|cx| notice(&lab, cx));
+        assert!(text.starts_with("Exported for Theorem UI to"), "{text}");
+        assert!(
+            text.contains(&format!("{} effects are not supported", unsupported.len())),
+            "{text}"
+        );
+
+        if std::env::var_os("PLATINUM_DESIGN_EVIDENCE").is_some() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evidence/web");
+            std::fs::create_dir_all(&dir).expect("evidence dir");
+            std::fs::write(dir.join("calm-glass.theorem-ui.json"), &bytes).expect("write evidence");
+        }
+    }
+
+    /// Every text painted in the window's last frame.
+    fn painted(window: &Window) -> Vec<String> {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|snapshot| snapshot.text().to_string())
+            .collect()
+    }
+
+    fn painted_contains(window: &Window, needle: &str) -> bool {
+        painted(window).iter().any(|text| text.contains(needle))
+    }
+
+    /// GPU-003 to GPU-006 and GPU-008 in the native Lab: the host-pass specimens are
+    /// mounted beside ordinary controls that stay operable, the bench is built only
+    /// when its mode first opens, the SDF recipe is edited live with a refused edit
+    /// keeping the drawn generation, and the Lab's conditions reach the specimens.
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn gpu_003_lab_gpu_mode_mounts_specimens_beside_working_controls(cx: &mut TestAppContext) {
+        use platinum_desktop::design_lab::GpuSpecimen;
+        use platinum_desktop::gpu::specimens::SDF_PARAMETER_SETS;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            // GPU-008: nothing of the GPU mode exists until it opens.
+            assert_eq!(lab.read(cx).gpu_specimen(), None);
+            assert!(window.try_find("design-lab-gpu-specimen").is_none());
+
+            window.click("design-lab-mode-gpu", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).mode(), LabMode::Gpu);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Particles));
+            let stage = window.find("design-lab-gpu-specimen").bounds();
+            assert!(f32::from(stage.size.width) >= 400.0, "{stage:?}");
+            // The mode leads with its specimens: the component stage is not drawn above them.
+            assert!(window.try_find("design-lab-motion-puck").is_none());
+            assert!(
+                f32::from(stage.origin.y) < 400.0,
+                "the GPU stage is below the fold: {stage:?}"
+            );
+            assert!(painted_contains(
+                window,
+                "Drawn by host passes on the Metal renderer"
+            ));
+
+            // Particles: the person's pause and the Lab's reduced motion both stop the field.
+            assert!(painted_contains(
+                window,
+                "Running while this window is active."
+            ));
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Paused."));
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Running while this window is active."
+            ));
+            window.click("design-lab-reduced-motion", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Paused: Reduce motion is on in the Lab."
+            ));
+            // The pause control is disabled while motion is reduced: a click changes nothing.
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            window.click("design-lab-reduced-motion", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(window, "Running while this window is active."),
+                "the disabled pause did not latch: {:?}",
+                painted(window)
+            );
+
+            // Skin: an ordinary button laid on the shader stays operable.
+            window.click("design-lab-gpu-skin", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Skin));
+            window.click("design-lab-gpu-skin-action", cx);
+            window.render_frame(cx);
+            window.click("design-lab-gpu-skin-action", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "The action has run 2 times."));
+
+            // Counters are read on request, for the specimen shown.
+            window.click("design-lab-gpu-counters", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Pass: "), "{:?}", painted(window));
+
+            window.click("design-lab-gpu-sdf", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Sdf));
+            assert!(
+                !painted_contains(window, "Pass: "),
+                "counters belong to the specimen read"
+            );
+        })
+        .unwrap();
+
+        // SDF: a refused recipe keeps the drawn generation; a preset applies live.
+        let (generation, status) = cx
+            .update(|cx| lab.read(cx).gpu_sdf_status())
+            .expect("bench");
+        assert_eq!(generation, 1);
+        assert!(status.contains("as edit 1."), "{status}");
+        let source = cx
+            .update(|cx| lab.read(cx).gpu_sdf_source())
+            .expect("bench");
+        cx.update_window(win, |_, window, cx| {
+            source.update(cx, |state, cx| {
+                state.set_value("{ not a recipe", window, cx)
+            });
+            window.render_frame(cx);
+            window.click("design-lab-gpu-sdf-apply", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (generation, status) = cx.update(|cx| lab.read(cx).gpu_sdf_status()).unwrap();
+        assert_eq!(generation, 1, "a refused recipe installs nothing");
+        assert!(
+            status.starts_with("Not applied: ") && status.ends_with("Edit 1 is still drawn."),
+            "{status}"
+        );
+        let (name, recipe) = SDF_PARAMETER_SETS[1];
+        cx.update_window(win, |_, window, cx| {
+            window.click(format!("design-lab-gpu-sdf-recipe-{name}"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // Edits are numbered as requested: the refused one used 2.
+        let (generation, status) = cx.update(|cx| lab.read(cx).gpu_sdf_status()).unwrap();
+        assert_eq!(generation, 3, "{status}");
+        assert_eq!(status, "Applied as edit 3.");
+        cx.update_window(win, |_, window, _| {
+            assert!(
+                painted_contains(window, "Applied as edit 3."),
+                "{:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| source.read(cx).value().to_string()), recipe);
+
+        // Glass: the Lab's reduced transparency and the Lab's own choice name the fallback.
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-gpu-glass", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).gpu_specimen(), Some(GpuSpecimen::Glass));
+            window.click("design-lab-reduced-transparency", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(
+                    window,
+                    "Fallback: opaque, because reduce transparency is on"
+                ),
+                "{:?}",
+                painted(window)
+            );
+            window.click("design-lab-reduced-transparency", cx);
+            window.render_frame(cx);
+            window.click("design-lab-gpu-glass-frosted-tint", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Fallback: frosted tint, because you chose it"
+            ));
+            window.click("design-lab-gpu-glass-opaque", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Fallback: opaque, because you chose it"
+            ));
+            assert!(
+                painted_contains(window, "Refractive glass"),
+                "{:?}",
+                painted(window)
+            );
+            window.click("design-lab-gpu-glass-frost", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(window, "Alpha frost"),
+                "{:?}",
+                painted(window)
+            );
+            assert!(!painted_contains(window, "Refractive glass"));
+        })
+        .unwrap();
+        // The Lab's choice is the Lab's: the app-wide glass choice is untouched.
+        assert_eq!(
+            platinum_desktop::gpu::glass::user_override(),
+            platinum_desktop::gpu::glass::GlassOverride::Auto
+        );
+
+        // At the app's minimum window size the stage and its controls stay inside the
+        // window: nothing of the mode is cut off at the right edge.
+        cx.simulate_window_resize(win, size(px(880.0), px(560.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-gpu-particles", cx);
+            window.render_frame(cx);
+            let viewport = f32::from(window.viewport_size().width);
+            for id in [
+                "design-lab-gpu-specimen",
+                "design-lab-gpu-particles-pause",
+                "design-lab-gpu-counters",
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(
+                    f32::from(bounds.origin.x) >= 0.0 && f32::from(bounds.right()) <= viewport,
+                    "{id} is cut off at the minimum window width: {bounds:?} in {viewport}"
+                );
+            }
+            // The controls wrap below the stage; the Lab's column scrolls them into view.
+            let height = f32::from(window.viewport_size().height);
+            window.scroll(
+                "design-lab-gpu-specimen",
+                ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+                cx,
+            );
+            window.render_frame(cx);
+            let pause = window.find("design-lab-gpu-particles-pause").bounds();
+            assert!(
+                f32::from(pause.bottom()) <= height,
+                "the pause control does not scroll into view: {pause:?} in {height}"
+            );
+            window.click("design-lab-gpu-particles-pause", cx);
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Paused."));
+        })
+        .unwrap();
+    }
+
+    /// A composer on a uniform ground with a flat fill, as one screenshot would show it.
+    fn flat_composer_capture() -> Vec<u8> {
+        flat_composer_capture_in("#e9e4d8", "#f4f7fb")
+    }
+
+    /// A flat composer on `canvas`, its surface pinned to `surface`.
+    fn flat_composer_capture_in(canvas: &str, surface: &str) -> Vec<u8> {
+        use dl::palette::{ColorRole, Pin, Scheme};
+        use dl::recipe::{Edit, Role, Scope};
+        use platinum_core::design::dl;
+        let limits = dl::Limits::default();
+        let mut recipe = dl::Recipe::calm();
+        for edit in [
+            Edit::SetParam {
+                node: "palette".into(),
+                param: "canvas".into(),
+                value: dl::graph::ParamValue::text(canvas),
+            },
+            Edit::Pin {
+                scope: Scope::Role(Role::Composer),
+                role: ColorRole::Elevated,
+                pin: Some(Pin::both(surface)),
+            },
+        ] {
+            recipe = recipe.apply(&edit, &limits).unwrap();
+        }
+        let design = recipe
+            .resolve(&dl::ResolveOptions::default(), &limits)
+            .unwrap();
+        let scene = dl::raster::Scene::single(
+            Role::Composer,
+            dl::geometry::Size::new(160.0, 56.0),
+            48.0,
+            1.0,
+            Scheme::Light,
+        );
+        dl::raster::render(&design, &scene)
+            .unwrap()
+            .to_png()
+            .unwrap()
+    }
+
+    /// `PL-004`, `DL-011`: one screenshot of a flat fill does not show whether the surface is
+    /// opaque or a translucent tint over its ground. Understand keeps every material the
+    /// capture allows as a recipe to use, says what is not identifiable and what would tell
+    /// them apart, and never reports the fill as observed pigment. Using one stages it as
+    /// the candidate and nothing else.
+    #[gpui_kit::test]
+    fn design_lab_understand_keeps_the_materials_one_capture_allows(cx: &mut TestAppContext) {
+        use platinum_core::design::dl::infer::Origin;
+        use platinum_core::design::dl::recipe::Role;
+        use platinum_desktop::design_lab::Job;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(3200.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("design-lab-inferring").visible(),
+                "the fit runs off the UI thread"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("design-lab-inferring").is_none());
+            assert!(window.find("design-lab-inference-method").visible());
+            assert!(painted_contains(window, "Fitted by"));
+            // The section title is painted text (positive control), and it names the
+            // candidates in words rather than as a debug dump of the fitter's method.
+            assert!(painted_contains(window, "shape candidate"));
+            assert!(
+                !painted_contains(window, "Method {"),
+                "the method is described in words, not as a debug dump"
+            );
+            let local = match lab.read(cx).inference() {
+                Some(Job::Done(Ok(local))) => local.clone(),
+                other => panic!("inference did not finish: {other:?}"),
+            };
+            for candidate in &local.inference.candidates {
+                let material = candidate
+                    .estimates
+                    .iter()
+                    .filter(|e| e.name == "material")
+                    .collect::<Vec<_>>();
+                assert_eq!(material.len(), 1, "{}: {material:?}", candidate.label);
+                assert_eq!(material[0].origin, Origin::Unidentifiable, "{material:?}");
+            }
+            assert!(
+                local
+                    .inference
+                    .next_evidence
+                    .iter()
+                    .any(|n| n.contains("high-frequency backdrop")),
+                "{:?}",
+                local.inference.next_evidence
+            );
+            for kind in ["pigment", "frost"] {
+                assert!(
+                    window.find(format!("design-lab-material-{kind}")).visible(),
+                    "{kind} is offered"
+                );
+            }
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+            window.click("design-lab-material-frost-compose", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            let candidate = store
+                .design_candidate()
+                .expect("using a material stages it");
+            assert_eq!(candidate.scope, PreviewScope::Specimen);
+            assert_eq!(
+                candidate.design.resolved.roles[&Role::Composer]
+                    .material
+                    .kind_name(),
+                "frost"
+            );
+        })
+        .unwrap();
+    }
+
+    /// `DL-011`: a result inferred from a capture of the composer is built on its own prior,
+    /// with a palette and pins fitted to the capture. The Lab says what applying it to the
+    /// composer changes before anything is applied. Applying it changes the composer, and
+    /// the input that draws from it, as one undo step; the palette, the light, the global
+    /// pins and every other role stay as they were. Replacing the whole design with the
+    /// result is a separate command.
+    #[gpui_kit::test]
+    fn design_lab_applies_a_capture_to_its_role_and_replaces_only_on_request(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl::recipe::{Role, Scope};
+        use platinum_core::design::dl::{Limits, Recipe, ResolveOptions, ResolvedDesign};
+        use platinum_desktop::design_lab::Job;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(3200.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.run_until_parked();
+        let resolve = |r: &Recipe| -> ResolvedDesign {
+            r.resolve(&ResolveOptions::default(), &Limits::default())
+                .unwrap()
+        };
+        let global = |r: &Recipe| -> Vec<_> {
+            r.pins
+                .iter()
+                .filter(|p| p.scope == Scope::Global)
+                .cloned()
+                .collect()
+        };
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let result = match lab.read(cx).inference() {
+                Some(Job::Done(Ok(local))) => local.inference.candidates[0].recipe.clone(),
+                other => panic!("inference did not finish: {other:?}"),
+            };
+            let before = lab.read(cx).editor().recipe().clone();
+            // Positive control: the result's prior is not the design being edited.
+            assert_ne!(result.graph["palette"], before.graph["palette"]);
+            assert_ne!(global(&result), global(&before));
+
+            // What applying changes is shown before anything is applied.
+            assert!(window.find("design-lab-candidate-0-diff").visible());
+            assert!(painted_contains(window, "Shape:"), "{:?}", painted(window));
+            assert!(painted_contains(
+                window,
+                "The palette, light and other roles stay as they are."
+            ));
+            assert!(window.find("design-lab-candidate-0-replace").visible());
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+
+            window.click("design-lab-candidate-0-compose", cx);
+            window.render_frame(cx);
+            let after = lab.read(cx).editor().recipe().clone();
+            let staged = controller
+                .read(cx)
+                .appearance
+                .design_candidate()
+                .expect("applying stages the design")
+                .design
+                .recipe
+                .clone();
+            assert_eq!(staged, after);
+            assert_eq!(after.graph["palette"], before.graph["palette"]);
+            assert_eq!(after.graph["light"], before.graph["light"]);
+            assert_eq!(global(&after), global(&before));
+            let (b, a, r) = (resolve(&before), resolve(&after), resolve(&result));
+            let changed: Vec<Role> = Role::ALL
+                .into_iter()
+                .filter(|role| b.roles[role] != a.roles[role])
+                .collect();
+            assert!(changed.contains(&Role::Composer), "{changed:?}");
+            assert!(
+                changed
+                    .iter()
+                    .all(|role| [Role::Composer, Role::Input].contains(role)),
+                "only the composer and the input that draws from it change: {changed:?}"
+            );
+            assert_eq!(
+                a.roles[&Role::Composer].shape,
+                r.roles[&Role::Composer].shape
+            );
+            assert_eq!(
+                lab.read(cx).notice_text().as_deref(),
+                Some("Applied to the composer. Undo puts the design back.")
+            );
+
+            // One undo step puts the design back.
+            window.click("design-lab-undo", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).editor().recipe(), &before);
+
+            // Replacing is its own command, and takes the result as it is.
+            window.click("design-lab-candidate-0-replace", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).editor().recipe(), &result.normalized());
+        })
+        .unwrap();
+    }
+
+    /// Closeout step 6, visual alternatives (`DL-011`): every result card draws its role as
+    /// the design is now, after Apply (when applying changes the role) and after Replace, each
+    /// on its design's ground and described in words. The pictures predict the commands:
+    /// after Apply, "Now" describes what "After Apply" described, and the card, with nothing
+    /// left to apply, draws no "After Apply". After Replace, "Now" describes what "After
+    /// Replace" described. A material alternative's "After Apply" names its own material.
+    #[gpui_kit::test]
+    fn step_6_result_cards_draw_the_role_now_and_after_each_command(cx: &mut TestAppContext) {
+        use gpui_kit::Role as AxRole;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(3200.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.run_until_parked();
+        // A specimen's description, and the same without its caption.
+        let label = |window: &Window, id: &str| -> String {
+            window
+                .find(id.to_string())
+                .label()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let said = |window: &Window, id: &str| -> String {
+            let label = label(window, id);
+            label
+                .split_once(": ")
+                .map_or(label.clone(), |(_, rest)| rest.to_string())
+        };
+        let card = "design-lab-candidate-0";
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let outer = window.find(card).bounds();
+            for (suffix, caption) in [
+                ("now", "Now"),
+                ("applied", "After Apply"),
+                ("replaced", "After Replace"),
+            ] {
+                let id = format!("{card}-{suffix}");
+                let node = window.find(id.clone());
+                assert!(node.visible(), "{id} is drawn");
+                assert_eq!(node.role(), Some(AxRole::Image), "{id} is an image");
+                let b = node.bounds();
+                // 64 x 32 on the kit's 1.5 spacing step (0.375 rem), inside a 1 px border.
+                // Layout rounds to whole pixels.
+                let pad = f32::from(window.rem_size()) * 0.375;
+                let (want_w, want_h) = (64.0 + 2.0 * pad + 2.0, 32.0 + 2.0 * pad + 2.0);
+                assert!(
+                    (f32::from(b.size.width) - want_w).abs() < 1.0
+                        && (f32::from(b.size.height) - want_h).abs() < 1.0,
+                    "{id} is the specimen's size, {want_w} x {want_h}: {b:?}"
+                );
+                assert!(
+                    b.left() >= outer.left()
+                        && b.right() <= outer.right()
+                        && b.top() >= outer.top()
+                        && b.bottom() <= outer.bottom(),
+                    "{id} lies inside its card: {b:?} in {outer:?}"
+                );
+                let text = label(window, &id);
+                assert!(
+                    text.starts_with(&format!("{caption}: the composer. "))
+                        && text.contains("corners"),
+                    "{id} says what it shows: {text:?}"
+                );
+            }
+
+            // A material alternative's picture is its own material, not the design's.
+            let frost = said(window, "design-lab-material-frost-applied");
+            assert!(frost.contains("Frost:"), "{frost:?}");
+            assert!(
+                !said(window, "design-lab-material-frost-now").contains("Frost:"),
+                "positive control: the composer is not frost now"
+            );
+
+            let applied = said(window, &format!("{card}-applied"));
+            let replaced = said(window, &format!("{card}-replaced"));
+            let before = lab
+                .read(cx)
+                .resolved()
+                .expect("the design resolves")
+                .clone();
+            let (applied_design, replaced_design) = lab
+                .read(cx)
+                .drawn_preview(card)
+                .expect("the card was drawn");
+            let applied_design = applied_design.expect("applying changes the composer");
+            let replaced_design = replaced_design.expect("the result resolves");
+            // Positive controls: the three pictures come from three different designs.
+            assert_ne!(
+                applied_design, before,
+                "After Apply is not the design as it is"
+            );
+            assert_ne!(
+                applied_design, replaced_design,
+                "After Apply keeps the palette, so it is not the whole result"
+            );
+            window.click(format!("{card}-compose"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &applied_design,
+                "After Apply drew exactly the design Apply makes"
+            );
+            assert_eq!(
+                said(window, &format!("{card}-now")),
+                applied,
+                "after Apply, the composer is what After Apply showed"
+            );
+            assert!(
+                window.try_find(format!("{card}-applied")).is_none(),
+                "nothing is left to apply, so there is no After Apply"
+            );
+            assert!(painted_contains(
+                window,
+                "The composer already looks like this."
+            ));
+
+            window.click(format!("{card}-replace"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &replaced_design,
+                "After Replace drew exactly the design Replace makes"
+            );
+            assert_eq!(
+                said(window, &format!("{card}-now")),
+                replaced,
+                "after Replace, the composer is what After Replace showed"
+            );
+        })
+        .unwrap();
+
+        // A new capture's cards draw that capture's results, though the design is unchanged.
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(
+                flat_composer_capture_in("#20242c", "#3b4252"),
+                "dark-composer.png",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let (_, replaced_design) = lab
+                .read(cx)
+                .drawn_preview(card)
+                .expect("the card was drawn");
+            let replaced_design = replaced_design.expect("the result resolves");
+            assert_ne!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &replaced_design,
+                "positive control: the new capture's result is not the design"
+            );
+            window.click(format!("{card}-replace"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                lab.read(cx).resolved().expect("the design resolves"),
+                &replaced_design,
+                "After Replace drew the new capture's result"
+            );
+        })
+        .unwrap();
+    }
+
+    /// `PL-001`: Pattern Language runs in Theorem. With no Theorem environment connected,
+    /// asking it about a capture is refused with that reason; nothing is staged.
+    #[gpui_kit::test]
+    fn design_lab_says_why_pattern_language_cannot_answer(cx: &mut TestAppContext) {
+        use platinum_desktop::design_lab::Job;
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("design-lab-ask-pattern-language").is_none(),
+                "no capture yet"
+            );
+        })
+        .unwrap();
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(flat_composer_capture(), "composer.png", cx)
+        });
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("design-lab-ask-pattern-language", cx);
+            window.render_frame(cx);
+            match lab.read(cx).service_run() {
+                Some(Job::Done(Err(reason))) => {
+                    assert!(
+                        reason.contains("no Theorem environment is connected"),
+                        "{reason}"
+                    )
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            assert!(painted_contains(
+                window,
+                "no Theorem environment is connected"
+            ));
+            assert!(controller.read(cx).appearance.design_candidate().is_none());
+        })
+        .unwrap();
+    }
+
+    /// Closeout step 3, through the mounted Lab and the native tool route: the Lab reads the
+    /// design Theorem's workbench scope selected, shows what it wants against what this Mac
+    /// paints (with the roles this host draws differently), previews it, applies it through
+    /// the appearance store and shows the readback. A selection whose program is not the
+    /// revision's, and an apply over a design activated here since the read, change nothing.
+    #[gpui_kit::test]
+    fn step_3_the_lab_previews_and_applies_the_workbench_scopes_design(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_core::design::dl::graph::{Node, ParamValue};
+        use platinum_core::design::dl::recipe::{Edit, Slot};
+        use platinum_desktop::design_lab::Job;
+
+        fn glass_composer(name: &str) -> dl::Recipe {
+            let limits = dl::Limits::default();
+            let mut recipe = dl::Recipe::calm()
+                .apply(
+                    &Edit::AddNode {
+                        node: "glass".into(),
+                        value: Node::new("material.glass").with("tint", ParamValue::text("panel")),
+                    },
+                    &limits,
+                )
+                .unwrap()
+                .apply(
+                    &Edit::Bind {
+                        role: dl::Role::Composer,
+                        slot: Slot::Material,
+                        node: Some("glass".into()),
+                    },
+                    &limits,
+                )
+                .unwrap();
+            recipe.name = name.into();
+            recipe
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        let shared = glass_composer("Shared glass");
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        let read = |cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("design-lab-shared-read", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+        };
+
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).shared_design() {
+                Some(Job::Done(Ok(read))) => {
+                    assert_eq!(read.desired.program_id, program);
+                    assert_eq!(read.desired.receipt_id, "service-receipt-1");
+                    assert_eq!(read.base, None, "the built-in theme was active");
+                }
+                other => panic!("expected the shared design, got {other:?}"),
+            }
+            assert!(painted_contains(window, "approved by user:travis"));
+            assert!(painted_contains(window, "Not applied"));
+            assert!(painted_contains(
+                window,
+                "This Mac shows the built-in theme."
+            ));
+            assert!(
+                painted_contains(window, "Composer: glass is drawn as frost here."),
+                "the projected role is shown"
+            );
+
+            // Preview stages the shared design on the workbench and commits nothing.
+            window.click("design-lab-shared-preview", cx);
+            window.render_frame(cx);
+            let store = &controller.read(cx).appearance;
+            let candidate = store.design_candidate().expect("a preview is staged");
+            assert_eq!(candidate.scope, PreviewScope::Workbench);
+            assert_eq!(candidate.design.recipe.program_id().unwrap(), program);
+            assert_eq!(store.design_selection().active, None, "nothing committed");
+
+            // Apply commits it through the store and shows the readback.
+            window.click("design-lab-shared-apply", cx);
+            window.render_frame(cx);
+            let receipt = match lab.read(cx).shared_applied() {
+                Some(Ok(receipt)) => receipt.clone(),
+                other => panic!("expected an apply receipt, got {other:?}"),
+            };
+            assert!(receipt.read_back_as_written, "{:?}", receipt.readback);
+            assert!(receipt.readback.persisted, "the profile is on disk");
+            assert_eq!(receipt.service_revision, "service-rev-1");
+            assert_eq!(receipt.service_receipt, "service-receipt-1");
+            assert_eq!(
+                receipt.local.authority,
+                ActivationAuthority::Service {
+                    scope: "workbench".into(),
+                    receipt: "service-receipt-1".into(),
+                    approved_by: "user:travis".into(),
+                }
+            );
+            let store = &controller.read(cx).appearance;
+            assert_eq!(
+                store.design_selection().active.as_deref(),
+                Some(receipt.revision.as_str())
+            );
+            assert!(
+                store.design_candidate().is_none(),
+                "the preview is committed"
+            );
+            assert!(painted_contains(
+                window,
+                "Storage reads back what was written."
+            ));
+            assert!(painted_contains(window, "Applied"));
+        })
+        .unwrap();
+
+        // A selection whose program is not its revision's is refused before anything is staged.
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-2",
+            &dl::Recipe::calm(),
+            &program,
+            "service-receipt-2",
+            "user:travis",
+        );
+        let applied = cx.update(|cx| controller.read(cx).appearance.design_selection().clone());
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "is not the program the workbench scope selected"
+            ));
+            assert!(
+                window.try_find("design-lab-shared-apply").is_none(),
+                "no apply for a mismatched program"
+            );
+            assert_eq!(
+                controller.read(cx).appearance.design_selection(),
+                &applied,
+                "nothing changed"
+            );
+        })
+        .unwrap();
+
+        // A design activated here after the read is not silently replaced.
+        let next = glass_composer("Next shared")
+            .apply(
+                &Edit::SetParam {
+                    node: dl::Recipe::calm().palette,
+                    param: "accent".into(),
+                    value: ParamValue::text("#1f6feb"),
+                },
+                &dl::Limits::default(),
+            )
+            .unwrap();
+        let next_program = next.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-3",
+            &next,
+            &next_program,
+            "service-receipt-3",
+            "user:travis",
+        );
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            let mine = controller.update(cx, |ctrl, cx| {
+                let base = ctrl.appearance.design_selection().active.clone();
+                let rev = ctrl
+                    .appearance
+                    .publish_design("Mine", dl::Recipe::calm(), None)
+                    .expect("publish");
+                ctrl.activate_design(
+                    &rev.id,
+                    base.as_deref(),
+                    ActivationAuthority::user("test.activate"),
+                    Some(window),
+                    cx,
+                )
+                .expect("activate mine");
+                rev.id
+            });
+            window.render_frame(cx);
+            window.click("design-lab-shared-apply", cx);
+            window.render_frame(cx);
+            match lab.read(cx).shared_applied() {
+                Some(Err(reason)) => {
+                    assert!(
+                        reason.contains("changed after Theorem was checked"),
+                        "{reason}"
+                    )
+                }
+                other => panic!("expected a stale-base refusal, got {other:?}"),
+            }
+            assert!(painted_contains(
+                window,
+                "changed after Theorem was checked"
+            ));
+            assert_eq!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .as_deref(),
+                Some(mine.as_str()),
+                "the design activated here stays"
+            );
+        })
+        .unwrap();
+        server.shutdown();
+    }
+
+    /// Closeout step 6, through the mounted Lab and the native tool route: a capture's size
+    /// is checked before it is read and its header before it is decoded; dragging across the
+    /// thumbnail selects the part analyzed and sent; only those pixels reach Theorem, re-encoded
+    /// without the file's metadata; and the evidence and its receipt stay when inference fails.
+    #[gpui_kit::test]
+    fn step_6_the_lab_sends_only_the_selection_and_keeps_its_evidence(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_core::design_capture::{CaptureRect, MAX_CAPTURE_BYTES};
+        use platinum_desktop::design_lab::Job;
+
+        const GROUND: [u8; 4] = [240, 240, 236, 255];
+        const SURFACE: [u8; 4] = [60, 90, 160, 255];
+
+        /// A PNG signature, header chunk and end chunk with no pixel data.
+        fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in bytes {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            for (kind, data) in [
+                (&b"IHDR"[..], {
+                    let mut ihdr = width.to_be_bytes().to_vec();
+                    ihdr.extend_from_slice(&height.to_be_bytes());
+                    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+                    ihdr
+                }),
+                (&b"IEND"[..], Vec::new()),
+            ] {
+                let mut chunk = kind.to_vec();
+                chunk.extend_from_slice(&data);
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(&chunk);
+                out.extend_from_slice(&crc32(&chunk).to_be_bytes());
+            }
+            out
+        }
+
+        // A surface on its ground in the left half; the right half is ground only.
+        let (width, height) = (200u32, 100u32);
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let on_surface = (20..80).contains(&x) && (30..70).contains(&y);
+                rgba.extend_from_slice(if on_surface { &SURFACE } else { &GROUND });
+            }
+        }
+        let source = dl::raster::Image {
+            width,
+            height,
+            rgba,
+        }
+        .to_png()
+        .unwrap();
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let settled = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).inference(), Some(Job::Done(_))))
+            });
+        };
+        let analyzed = |cx: &mut TestAppContext| {
+            cx.update(|cx| match lab.read(cx).inference() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished local inference, got {other:?}"),
+            })
+        };
+        let refusal = |cx: &mut TestAppContext| -> String {
+            cx.update(|cx| match lab.read(cx).inference() {
+                Some(Job::Done(Err(reason))) => {
+                    assert!(
+                        lab.read(cx).capture_selection().is_none(),
+                        "nothing is kept"
+                    );
+                    reason.clone()
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            })
+        };
+
+        // A file larger than the Lab reads is refused from its size alone: this one cannot
+        // even be opened for reading, so any read would fail differently.
+        let oversized = tmp.path().join("oversized.png");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_CAPTURE_BYTES + 1).unwrap();
+        drop(file);
+        let mut perms = std::fs::metadata(&oversized).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o200);
+        std::fs::set_permissions(&oversized, perms).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(oversized.clone(), cx));
+        settled(cx);
+        let reason = refusal(cx);
+        assert!(
+            reason.contains(&format!(
+                "the Lab reads images up to {MAX_CAPTURE_BYTES} bytes"
+            )),
+            "{reason}"
+        );
+        // A header claiming more pixels than the Lab decodes is refused before decoding: the
+        // file holds no pixel data, so a decode would fail differently.
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(header_only_png(5000, 5000), "huge.png", cx)
+        });
+        settled(cx);
+        let reason = refusal(cx);
+        assert!(
+            reason.contains("5000 × 5000 pixels; the Lab reads images up to"),
+            "{reason}"
+        );
+        lab.update(cx, |lab, cx| {
+            lab.infer_png(b"not a png".to_vec(), "notes.txt", cx)
+        });
+        settled(cx);
+        let reason = refusal(cx);
+        assert!(reason.contains("not a PNG the Lab can read"), "{reason}");
+
+        // A readable capture: the whole image until a drag selects its right half.
+        let file = tmp.path().join("surface.png");
+        std::fs::write(&file, &source).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(file.clone(), cx));
+        settled(cx);
+        let whole = CaptureRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let right = CaptureRect {
+            x: 100,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(
+            cx.update(|cx| lab.read(cx).capture_selection()),
+            Some(whole)
+        );
+        let of_whole = analyzed(cx);
+        assert!(of_whole.is_ok(), "the surface is found: {of_whole:?}");
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(window, "Whole image, 200 × 100 px."));
+            // The Lab's column scrolls the thumbnail, and the drag's end below it, into view.
+            let viewport = f32::from(window.viewport_size().height);
+            for _ in 0..12 {
+                let thumb = window.find("design-lab-capture-thumbnail").bounds();
+                if f32::from(thumb.bottom()) + 12.0 <= viewport {
+                    break;
+                }
+                window.scroll(
+                    "design-lab-capture-thumbnail",
+                    ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            let thumb = window.find("design-lab-capture-thumbnail").bounds();
+            assert!(
+                f32::from(thumb.bottom()) + 12.0 <= viewport,
+                "the thumbnail does not scroll into view: {thumb:?} in {viewport}"
+            );
+            let from = point(
+                thumb.origin.x + thumb.size.width * 0.5 + px(0.5),
+                thumb.origin.y + px(0.25),
+            );
+            let to = point(
+                thumb.origin.x + thumb.size.width + px(10.0),
+                thumb.origin.y + thumb.size.height + px(10.0),
+            );
+            window.drag(from, to, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| lab.read(cx).capture_selection()),
+            Some(right)
+        );
+        settled(cx);
+        match analyzed(cx) {
+            Err(reason) => assert!(
+                reason.contains("no surface distinct from the ground"),
+                "the selection, ground only, is what is analyzed here: {reason}"
+            ),
+            Ok(_) => panic!("the selection holds no surface; analyzing it should say so"),
+        }
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                "Selection 100 × 100 px of 200 × 100. Only the selection is analyzed and sent."
+            ));
+            window.click("design-lab-ask-pattern-language", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).service_run(), Some(Job::Done(_))))
+        });
+
+        // What reached Theorem: the selection's pixels and nothing else.
+        let imports = server.pattern_language_imports();
+        assert_eq!(imports.len(), 1, "one capture was sent");
+        let received = &imports[0];
+        assert_eq!(
+            received.selection, None,
+            "the Lab crops; it does not ask the service to"
+        );
+        let kept = dl::raster::Image::from_png(&received.png).unwrap();
+        assert_eq!((kept.width, kept.height), (100, 100));
+        assert!(
+            kept.rgba.as_chunks::<4>().0.iter().all(|px| *px == GROUND),
+            "no pixel from outside the selection was sent"
+        );
+        assert_eq!(
+            received.title.as_deref(),
+            Some("surface.png (selection 100×100 at 100,0 of 200×100)")
+        );
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).service_run() {
+                Some(Job::Done(Ok(run))) => {
+                    assert_eq!(run.sent.rect, right);
+                    assert_eq!(run.sent.source.width, width);
+                    assert_eq!(
+                        run.sent.source_id,
+                        dl::canonical::content_id_of_bytes(&source)
+                    );
+                    assert_eq!(
+                        run.sent.upload_id,
+                        dl::canonical::content_id_of_bytes(&received.png)
+                    );
+                    assert_eq!(run.sent.bytes, received.png.len());
+                    assert_eq!(run.evidence.evidence_id, "evidence-1");
+                    assert_eq!(
+                        run.import_receipt.writes,
+                        std::slice::from_ref(&run.evidence.node_id)
+                    );
+                    match &run.inferred {
+                        Err(reason) => assert!(reason.contains("not infer"), "{reason}"),
+                        Ok(_) => panic!("the local owner does not script infer"),
+                    }
+                }
+                other => panic!("expected the import with a refused inference, got {other:?}"),
+            }
+            assert!(painted_contains(
+                window,
+                "Sent the selection, 100 × 100 px of 200 × 100"
+            ));
+            assert!(painted_contains(
+                window,
+                "Theorem stored it as evidence evidence-1."
+            ));
+            assert!(painted_contains(
+                window,
+                "The evidence stays in Theorem; asking again uses it."
+            ));
+
+            // The whole image again: analyzed anew, and the earlier run no longer shown.
+            window.click("design-lab-capture-whole", cx);
+            window.render_frame(cx);
+            assert_eq!(lab.read(cx).capture_selection(), Some(whole));
+            assert!(lab.read(cx).service_run().is_none());
+        })
+        .unwrap();
+        settled(cx);
+        assert_eq!(analyzed(cx), of_whole);
+        server.shutdown();
+    }
+
+    /// Closeout step 6: the Lab says where its work goes, local or shared, and an answer from
+    /// a Theorem environment it no longer sends to is not used. Switching the active
+    /// environment and connecting the same environment again each change the destination;
+    /// evidence already stored at the old one is named, and a shared design read there can
+    /// be neither previewed nor applied until it is read again.
+    #[gpui_kit::test]
+    fn step_6_the_lab_names_its_destination_and_drops_a_stale_answer(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+
+        const GROUND: [u8; 4] = [240, 240, 236, 255];
+        const SURFACE: [u8; 4] = [60, 90, 160, 255];
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        let (local, other) = (EnvironmentId::new("local"), EnvironmentId::new("other"));
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                for (id, label) in [(&local, "Local Theorem"), (&other, "Other Theorem")] {
+                    ctrl.connect_environment(
+                        id.clone(),
+                        label,
+                        server.base_url(),
+                        Some("tok".to_string()),
+                        cx,
+                    )
+                    .expect("bootstrap local theorem");
+                }
+            });
+            assert_eq!(
+                controller.read(cx).active_environment.as_ref(),
+                Some(&local),
+                "the first environment connected is the active one"
+            );
+        });
+        // Theorem answers late, so each answer arrives while the Lab is already waiting for
+        // it. The Lab collects it on the UI thread; were the IO thread to wake a UI task,
+        // the test scheduler would fail this test at its end.
+        server.update_faults(|faults| faults.global_delay_ms = Some(150));
+        let select_in = |cx: &mut App, id: &EnvironmentId| {
+            controller
+                .update(cx, |ctrl, cx| ctrl.select_environment(id.clone(), cx))
+                .unwrap();
+        };
+        let select =
+            |cx: &mut TestAppContext, id: &EnvironmentId| cx.update(|cx| select_in(cx, id));
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        let answered = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).service_run(), Some(Job::Done(_))))
+            });
+            cx.update(|cx| match lab.read(cx).service_run() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished Pattern Language call, got {other:?}"),
+            })
+        };
+        let read_back = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+            cx.update(|cx| match lab.read(cx).shared_design() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished read of the shared design, got {other:?}"),
+            })
+        };
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (width, height) = (200u32, 100u32);
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let on_surface = (20..80).contains(&x) && (30..70).contains(&y);
+                rgba.extend_from_slice(if on_surface { &SURFACE } else { &GROUND });
+            }
+        }
+        let source = dl::raster::Image {
+            width,
+            height,
+            rgba,
+        }
+        .to_png()
+        .unwrap();
+        let file = tmp.path().join("surface.png");
+        std::fs::write(&file, &source).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(file.clone(), cx));
+        pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).inference(), Some(Job::Done(_))))
+        });
+
+        // Both destinations are named before anything is sent.
+        assert!(painted(cx, "Analyzed here. Nothing was sent."));
+        assert!(painted(
+            cx,
+            "Shared: sends the selected pixels to \"Local Theorem\", where Pattern Language stores them as evidence"
+        ));
+
+        // The active environment changes while Pattern Language is answering.
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.ask_pattern_language(cx));
+            select_in(cx, &other);
+        });
+        match answered(cx) {
+            Err(reason) => assert_eq!(
+                reason,
+                "Pattern Language answered from \"Local Theorem\", but the Lab now sends to \
+                 \"Other Theorem\", so the answer is not used. The selection stays there as \
+                 evidence evidence-1. Ask again to use the current environment."
+            ),
+            Ok(run) => panic!(
+                "an answer from \"{}\" was used after the Lab switched environments",
+                run.destination.label
+            ),
+        }
+        assert_eq!(
+            server.pattern_language_imports().len(),
+            1,
+            "the call reached Theorem before the switch was noticed"
+        );
+        assert!(painted(
+            cx,
+            "Shared: sends the selected pixels to \"Other Theorem\""
+        ));
+        assert!(painted(cx, "so the answer is not used."));
+
+        // Asked again with nothing changing, the answer is used and names where it went.
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.ask_pattern_language(cx)));
+        match answered(cx) {
+            Ok(run) => {
+                assert_eq!(run.destination.label, "Other Theorem");
+                assert_eq!(run.destination.environment_id, other);
+                assert_eq!(run.evidence.evidence_id, "evidence-2");
+            }
+            Err(reason) => panic!("the current environment's answer was refused: {reason}"),
+        }
+        assert!(painted(
+            cx,
+            "bytes, pixels only) to \"Other Theorem\". Theorem stored it as evidence evidence-2."
+        ));
+
+        // The same environment is connected again while it answers: a new connection is a
+        // new destination too.
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.ask_pattern_language(cx));
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment_async(
+                    other.clone(),
+                    "Other Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    false,
+                    cx,
+                )
+            });
+        });
+        match answered(cx) {
+            Err(reason) => assert!(
+                reason.contains(
+                    "answered from \"Other Theorem\", but \"Other Theorem\" has been connected \
+                     again since, so the answer is not used. The selection stays there as \
+                     evidence evidence-3."
+                ),
+                "{reason}"
+            ),
+            Ok(_) => panic!("an answer from a superseded connection was used"),
+        }
+        pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+            cx.update(|cx| controller.read(cx).connecting_environments.is_empty())
+        });
+
+        // The shared design: read from one environment, used only while it is current.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Shared calm".into();
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.read_shared_design(cx));
+            select_in(cx, &local);
+        });
+        match read_back(cx) {
+            Err(reason) => assert_eq!(
+                reason,
+                "The shared design was read from \"Other Theorem\", but the Lab now sends to \
+                 \"Local Theorem\", so it is not used. Check again."
+            ),
+            Ok(_) => panic!("a shared design read from another environment was used"),
+        }
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.read_shared_design(cx)));
+        match read_back(cx) {
+            Ok(read) => {
+                assert_eq!(read.source.label, "Local Theorem");
+                assert_eq!(read.desired.program_id, program);
+            }
+            Err(reason) => panic!("the current environment's shared design was refused: {reason}"),
+        }
+        assert!(painted(
+            cx,
+            "approved by user:travis, read from \"Local Theorem\"."
+        ));
+
+        select(cx, &other);
+        cx.update_window(win, |_, window, cx| {
+            lab.update(cx, |lab, cx| {
+                lab.preview_shared_design(window, cx);
+                lab.apply_shared_design(window, cx);
+            });
+        })
+        .unwrap();
+        let changed = "The shared design was read from \"Local Theorem\", but the Lab now sends \
+                       to \"Other Theorem\". Check again before using it.";
+        cx.update(|cx| {
+            assert_eq!(lab.read(cx).notice_text().as_deref(), Some(changed));
+            match lab.read(cx).shared_applied() {
+                Some(Err(reason)) => assert_eq!(reason, changed),
+                other => panic!("expected the apply to be refused, got {other:?}"),
+            }
+            let appearance = &controller.read(cx).appearance;
+            assert!(
+                appearance.design_candidate().is_none(),
+                "nothing was previewed"
+            );
+            assert_eq!(
+                appearance.design_selection().active,
+                None,
+                "nothing was applied"
+            );
+        });
+
+        // Positive control: back on the environment it was read from, the same apply works.
+        select(cx, &local);
+        cx.update_window(win, |_, window, cx| {
+            lab.update(cx, |lab, cx| lab.apply_shared_design(window, cx));
+        })
+        .unwrap();
+        cx.update(|cx| match lab.read(cx).shared_applied() {
+            Some(Ok(receipt)) => assert_eq!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .as_ref(),
+                Some(&receipt.revision)
+            ),
+            other => panic!("expected the shared design applied, got {other:?}"),
+        });
+        server.shutdown();
+    }
+
+    /// PL-AT-07 through the mounted Lab and the native tool route: related-corners and
+    /// raised-functional-surface, picked in that order, are composed in Theorem into a new
+    /// named pattern. The Lab shows its order, the exact versions it was built from and its
+    /// namespaced parameters, and resolves the one program it makes at three densities and
+    /// two other aspects: the corners follow each size with nothing rebuilt. Apply uses it
+    /// and Undo takes it off. A composition answered after the Lab changed environments is
+    /// not used, and names where it stays saved.
+    #[gpui_kit::test]
+    fn pl_at_07_the_lab_composes_patterns_in_theorem_and_reuses_them(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        let (local, other) = (EnvironmentId::new("local"), EnvironmentId::new("other"));
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                for (id, label) in [(&local, "Local Theorem"), (&other, "Other Theorem")] {
+                    ctrl.connect_environment(
+                        id.clone(),
+                        label,
+                        server.base_url(),
+                        Some("tok".to_string()),
+                        cx,
+                    )
+                    .expect("bootstrap local theorem");
+                }
+            });
+        });
+        // Each answer arrives while the Lab waits for it.
+        server.update_faults(|faults| faults.global_delay_ms = Some(150));
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        let click = |cx: &mut TestAppContext, id: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let name_it = |cx: &mut TestAppContext, name: &str| {
+            cx.update_window(win, |_, window, cx| {
+                let input = lab.read(cx).compose_name_input();
+                input.update(cx, |state, cx| {
+                    state.set_value(name.to_string(), window, cx)
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let composed = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).composed(), Some(Job::Done(_))))
+            });
+            cx.update(|cx| match lab.read(cx).composed() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished composition, got {other:?}"),
+            })
+        };
+        let recipe =
+            |cx: &mut TestAppContext| cx.update(|cx| lab.read(cx).editor().recipe().clone());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let before = recipe(cx);
+        let corners = dl::pattern::starter("related-corners").unwrap();
+        let raised = dl::pattern::starter("raised-functional-surface").unwrap();
+
+        // One part composes nothing, from the button or from Enter in the name field (which
+        // calls `compose_patterns` itself): the call is never made.
+        click(cx, "design-lab-pattern-add-related-corners");
+        name_it(cx, "Calm rows and composer");
+        click(cx, "design-lab-compose-send");
+        cx.update(|cx| assert!(lab.read(cx).composed().is_none()));
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.compose_patterns(cx)));
+        cx.update(|cx| assert!(lab.read(cx).composed().is_none()));
+        assert!(server.pattern_language_composes().is_empty());
+
+        // The second part, in order; adding the first again changes nothing.
+        click(cx, "design-lab-pattern-add-raised-functional-surface");
+        click(cx, "design-lab-pattern-add-related-corners");
+        cx.update(|cx| {
+            let ids: Vec<&str> = lab
+                .read(cx)
+                .compose_parts()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect();
+            assert_eq!(ids, ["related-corners", "raised-functional-surface"]);
+        });
+        assert!(painted(cx, "1. Related corners"));
+        assert!(painted(cx, "2. Raised functional surface"));
+        assert!(painted(cx, "Saves to \"Local Theorem\"."));
+
+        click(cx, "design-lab-compose-send");
+        let result = match composed(cx) {
+            Ok(result) => result,
+            Err(reason) => panic!("the composition was refused: {reason}"),
+        };
+
+        // What Theorem was asked: the starters by id, in the order picked.
+        let context = format!("{} {}", corners.context, raised.context);
+        let requests = server.pattern_language_composes();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0],
+            serde_json::json!({
+                "operation": "compose",
+                "id": "calm-rows-and-composer",
+                "name": "Calm rows and composer",
+                "context": context,
+                "parts": [
+                    {"kind": "starter", "id": "related-corners"},
+                    {"kind": "starter", "id": "raised-functional-surface"},
+                ],
+            })
+        );
+
+        // The pattern the design language composes from those versions, and its lineage.
+        let expected = dl::pattern::Pattern::compose(
+            "calm-rows-and-composer",
+            "Calm rows and composer",
+            &context,
+            &[&corners, &raised],
+            &dl::Limits::default(),
+        )
+        .unwrap();
+        let content_id = expected.content_id().unwrap();
+        assert_eq!(result.destination.label, "Local Theorem");
+        assert_eq!(result.composed.pattern, expected);
+        assert_eq!(result.composed.content_id, content_id);
+        assert_eq!(
+            result.composed.depends_on,
+            vec![
+                (corners.id.clone(), corners.content_id().unwrap()),
+                (raised.id.clone(), raised.content_id().unwrap()),
+            ]
+        );
+        let mut params: Vec<String> = corners
+            .params
+            .keys()
+            .map(|k| format!("related-corners.{k}"))
+            .chain(
+                raised
+                    .params
+                    .keys()
+                    .map(|k| format!("raised-functional-surface.{k}")),
+            )
+            .collect();
+        params.sort();
+        assert_eq!(result.composed.params, params);
+        assert_eq!(params.len(), 8);
+        assert_eq!(recipe(cx), before, "composing changes nothing here");
+
+        let short = |id: &str| id["dl1-sha256:".len()..][..12].to_string();
+        assert!(painted(
+            cx,
+            &format!(
+                "Saved in \"Local Theorem\" as calm-rows-and-composer@{}.",
+                short(&content_id)
+            )
+        ));
+        assert!(painted(
+            cx,
+            "Apply in order: Related corners, then Raised functional surface."
+        ));
+        assert!(painted(
+            cx,
+            &format!(
+                "Built from related-corners {}, raised-functional-surface {}.",
+                short(&corners.content_id().unwrap()),
+                short(&raised.content_id().unwrap())
+            )
+        ));
+        assert!(painted(
+            cx,
+            "8 parameters, each named for the part it came from:"
+        ));
+        assert!(painted(cx, "related-corners.ratio = 0.25"));
+        assert!(painted(cx, "raised-functional-surface.radius = 14 px"));
+
+        // One program at five sizes: rows at the three density heights, a small control and
+        // a square tile. The rule is the starter's own: a quarter of the shortest side, at
+        // most 10 px. The composer keeps its 14 px and the input its 6 px inset of it.
+        let reuse = cx
+            .update(|cx| lab.read(cx).drawn_reuse())
+            .expect("the card resolved its reuse")
+            .expect("the composed pattern resolves on this design");
+        let sizes: Vec<(f64, f64)> = reuse.sizes.iter().map(|s| (s.width, s.height)).collect();
+        assert_eq!(
+            sizes,
+            [
+                (320.0, 28.0),
+                (320.0, 32.0),
+                (320.0, 36.0),
+                (64.0, 24.0),
+                (48.0, 48.0)
+            ]
+        );
+        let rule: Vec<Option<f64>> = sizes
+            .iter()
+            .map(|(w, h)| Some((w.min(*h) * 0.25).min(10.0)))
+            .collect();
+        assert_eq!(
+            rule,
+            [Some(7.0), Some(8.0), Some(9.0), Some(6.0), Some(10.0)]
+        );
+        let corners_of = |role: dl::Role| {
+            reuse
+                .corners
+                .iter()
+                .find(|(r, _)| *r == role)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no reuse for {role:?}"))
+        };
+        for role in [
+            dl::Role::Toolbar,
+            dl::Role::Row,
+            dl::Role::TerminalHost,
+            dl::Role::BrowserHost,
+        ] {
+            assert_eq!(corners_of(role), rule, "{role:?}");
+        }
+        assert_eq!(corners_of(dl::Role::Composer), vec![Some(14.0); 5]);
+        assert_eq!(corners_of(dl::Role::Input), vec![Some(8.0); 5]);
+        assert!(painted(
+            cx,
+            "Rows 28, 32 and 36 px high (Compact, Standard, Comfortable), a 64 × 24 control and a 48 × 48 tile:"
+        ));
+        assert!(painted(cx, "Composer: 14 px corners at every size."));
+        assert!(painted(
+            cx,
+            "Row, Terminal host, Browser host: 7, 8, 9, 6 and 10 px corners."
+        ));
+        assert!(painted(cx, "Input: 8 px corners at every size."));
+
+        // Apply makes the candidate exactly that program; Undo puts the design back. The
+        // card ends the library panel, which scrolls to it as a person would.
+        cx.update_window(win, |_, window, cx| {
+            window.scroll(
+                "design-lab-library",
+                ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+                cx,
+            );
+        })
+        .unwrap();
+        click(cx, "design-lab-composed-apply");
+        let applied = recipe(cx);
+        assert_eq!(
+            applied
+                .patterns
+                .last()
+                .map(|a| (a.pattern.as_str(), a.content_id.as_str())),
+            Some(("calm-rows-and-composer", content_id.as_str()))
+        );
+        assert_eq!(
+            applied.program_id().unwrap(),
+            reuse.program_id,
+            "the program resolved at each size is the one applied"
+        );
+        let (by_hand, _) = dl::pattern::apply_patterns(
+            &before,
+            &[(&expected, BTreeMap::new())],
+            &dl::Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(applied.program_id().unwrap(), by_hand.program_id().unwrap());
+        // Applied, the card reads the candidate as it is rather than applying it twice.
+        let after = cx
+            .update(|cx| lab.read(cx).drawn_reuse())
+            .expect("the card resolved its reuse again")
+            .expect("it resolves");
+        assert_eq!(after.program_id, reuse.program_id);
+        assert_eq!(after.corners, reuse.corners);
+        click(cx, "design-lab-undo");
+        assert_eq!(recipe(cx), before);
+
+        // Theorem answers after the Lab changed environments: not used, and named.
+        name_it(cx, "Calm pair");
+        let pair = dl::pattern::Pattern::compose(
+            "calm-pair",
+            "Calm pair",
+            &context,
+            &[&corners, &raised],
+            &dl::Limits::default(),
+        )
+        .unwrap()
+        .content_id()
+        .unwrap();
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.compose_patterns(cx));
+            controller
+                .update(cx, |ctrl, cx| ctrl.select_environment(other.clone(), cx))
+                .unwrap();
+        });
+        let stale = format!(
+            "Theorem composed the pattern in \"Local Theorem\", but the Lab now sends to \
+             \"Other Theorem\", so it is not used here. It stays saved there as calm-pair@{}. \
+             Compose again to save it in the current environment.",
+            short(&pair)
+        );
+        match composed(cx) {
+            Err(reason) => assert_eq!(reason, stale),
+            Ok(result) => panic!(
+                "a composition saved in \"{}\" was used after the Lab switched environments",
+                result.destination.label
+            ),
+        }
+        assert_eq!(server.pattern_language_composes().len(), 2);
+        assert!(painted(cx, "so it is not used here."));
+        assert!(!painted(cx, "Saved in \"Local Theorem\" as calm-pair"));
+
+        // Composed again with nothing changing, it is saved in the current environment.
+        click(cx, "design-lab-compose-send");
+        match composed(cx) {
+            Ok(result) => {
+                assert_eq!(result.destination.label, "Other Theorem");
+                assert_eq!(result.composed.content_id, pair);
+            }
+            Err(reason) => panic!("the current environment's composition was refused: {reason}"),
+        }
+        assert!(painted(
+            cx,
+            &format!("Saved in \"Other Theorem\" as calm-pair@{}.", short(&pair))
+        ));
+        server.shutdown();
+    }
+
+    /// Closeout step 6, through the mounted Lab and the native tool route: a shared design
+    /// too large for the tool's inline budget comes back as a fetch handle, and the Lab reads
+    /// it back with `tool_result_fetch` in pages instead of failing. A stored answer whose
+    /// bytes do not match the digest Theorem stamped on it is refused, not used.
+    #[gpui_kit::test]
+    fn step_6_the_lab_reads_back_a_shared_design_too_large_to_return_inline(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::local_server::{PatternLanguageSpill, SpillDigest};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("local"),
+                    "Local Theorem",
+                    server.base_url(),
+                    Some("tok".to_string()),
+                    cx,
+                )
+                .expect("bootstrap local theorem");
+            });
+        });
+        // Multi-byte characters, so a page boundary can fall inside one.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Grüne Stille \u{2014} geteilt".into();
+        let program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "service-rev-1",
+            &shared,
+            &program,
+            "service-receipt-1",
+            "user:travis",
+        );
+        server.spill_pattern_language(PatternLanguageSpill {
+            budget: 256,
+            page_bytes: 97,
+            digest: SpillDigest::Correct,
+        });
+        let read = |cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("design-lab-shared-read", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+            });
+        };
+
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        read(cx);
+        cx.update(|cx| match lab.read(cx).shared_design() {
+            Some(Job::Done(Ok(read))) => {
+                assert_eq!(read.desired.program_id, program);
+                assert_eq!(read.desired.recipe, shared, "the whole recipe came back");
+                assert_eq!(read.desired.receipt_id, "service-receipt-1");
+            }
+            other => panic!("expected the shared design read back, got {other:?}"),
+        });
+        // Both answers (the scope and the revision's program) were stored and read in
+        // pages, each from offset 0 onward, in order.
+        let fetches = server.tool_result_fetches();
+        let handles: std::collections::BTreeSet<_> = fetches.iter().map(|(h, _)| h).collect();
+        assert_eq!(handles.len(), 2, "{fetches:?}");
+        for handle in handles {
+            let offsets: Vec<usize> = fetches
+                .iter()
+                .filter(|(h, _)| h == handle)
+                .map(|(_, offset)| *offset)
+                .collect();
+            assert!(
+                offsets.len() > 1,
+                "{handle} was read in one page: {offsets:?}"
+            );
+            assert_eq!(offsets[0], 0);
+            assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+        }
+
+        // A stored answer that is not the one Theorem described is refused.
+        server.spill_pattern_language(PatternLanguageSpill {
+            budget: 256,
+            page_bytes: 97,
+            digest: SpillDigest::Wrong,
+        });
+        read(cx);
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).shared_design() {
+                Some(Job::Done(Err(err))) => {
+                    assert!(err.contains("has digest"), "{err}");
+                    assert!(painted_contains(window, err), "the refusal is shown");
+                }
+                other => panic!("expected the corrupt answer refused, got {other:?}"),
+            }
+        })
+        .unwrap();
+        server.shutdown();
+    }
+
+    /// Choosing a mode shows that mode's own controls without scrolling: a tab keeps its
+    /// promise. In a 1440 x 900 window, with the library and inspector open, Make, Graph
+    /// and Understand draw their panel beside the specimen stage, starting near the top.
+    /// In a narrower window the panel wraps below the stage and stays inside the window.
+    #[gpui_kit::test]
+    fn design_lab_mode_panel_is_in_view_when_its_mode_is_chosen(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, _controller, _lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1440.0), px(900.0)));
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            let height = f32::from(window.viewport_size().height);
+            for tab in [
+                "design-lab-mode-make",
+                "design-lab-mode-graph",
+                "design-lab-mode-understand",
+            ] {
+                window.click(tab, cx);
+                window.render_frame(cx);
+                let stage = window.find("design-lab-stage").bounds();
+                let panel = window.find("design-lab-mode-panel").bounds();
+                assert!(
+                    panel.origin.x >= stage.right(),
+                    "{tab}: the panel is not beside the stage: {panel:?} vs {stage:?}"
+                );
+                assert!(
+                    f32::from(panel.top()) < height / 3.0,
+                    "{tab}: the panel starts out of view: {panel:?} in {height}"
+                );
+            }
+        })
+        .unwrap();
+
+        // The library hides below 1180 wide; the inspector stays open. The column is then
+        // too narrow for both, so the panel wraps below the stage, still inside the window.
+        cx.simulate_window_resize(win, size(px(1024.0), px(700.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let width = f32::from(window.viewport_size().width);
+            let stage = window.find("design-lab-stage").bounds();
+            let panel = window.find("design-lab-mode-panel").bounds();
+            assert!(
+                panel.top() >= stage.bottom(),
+                "the panel does not wrap below the stage: {panel:?} vs {stage:?}"
+            );
+            assert!(
+                f32::from(panel.right()) <= width,
+                "the panel is cut off at the right edge: {panel:?} in {width}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The Lab's chrome is measured in the text size, not in fixed pixels: at 21 px text
+    /// the library and inspector are half again as wide as at 14 px, and the window width
+    /// below which the library hides grows with them, so larger text never squeezes the
+    /// panes into the stage.
+    #[gpui_kit::test]
+    fn design_lab_panes_scale_with_the_text_size(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1800.0), px(1200.0)));
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let pane_widths = |font_size: f32, cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.set_font_size(font_size, Some(window), cx)
+                        .expect("font size")
+                });
+                window.render_frame(cx);
+                ["design-lab-library", "design-lab-inspector"]
+                    .map(|id| f32::from(window.find(id).bounds().size.width))
+            })
+            .unwrap()
+        };
+        let at_14 = pane_widths(14.0, cx);
+        let at_21 = pane_widths(21.0, cx);
+        for (name, small, large) in [
+            ("library", at_14[0], at_21[0]),
+            ("inspector", at_14[1], at_21[1]),
+        ] {
+            assert!(
+                (large / small - 1.5).abs() < 0.02,
+                "the {name} does not follow the text size: {small} wide at 14 px, {large} at 21 px"
+            );
+        }
+
+        // 1440 wide holds the library at 14 px text but not at 21 px; the inspector stays.
+        cx.simulate_window_resize(win, size(px(1440.0), px(1200.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("design-lab-library").is_none(),
+                "at 21 px text a 1440-wide window still holds the library"
+            );
+            assert!(window.try_find("design-lab-inspector").is_some());
+        })
+        .unwrap();
+    }
+
+    /// The appearance owner resolves designs against what the host can draw: a glass
+    /// material falls back while `backdrop` is missing and draws as glass once the
+    /// renderer reports it, in the Lab's inspector as well as the workbench.
+    #[gpui_kit::test]
+    fn design_host_backdrop_capability_reaches_the_lab(cx: &mut TestAppContext) {
+        use std::collections::BTreeSet;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-role-composer", cx);
+            window.render_frame(cx);
+            window.click("design-lab-material-glass", cx);
+            window.render_frame(cx);
+            assert!(
+                painted_contains(window, "Drawn as a fallback"),
+                "without backdrop the glass composer falls back: {:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+
+        let set = |names: &[&str], cx: &mut TestAppContext| {
+            let names: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
+            cx.update_window(win, |_, window, cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.set_design_environment(names, false, Some(window), cx)
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        };
+        set(&["backdrop"], cx);
+        cx.update_window(win, |_, window, cx| {
+            assert!(
+                !painted_contains(window, "Drawn as a fallback"),
+                "with backdrop the glass composer draws as glass: {:?}",
+                painted(window)
+            );
+            let _ = cx;
+        })
+        .unwrap();
+        set(&[], cx);
+        cx.update_window(win, |_, window, _| {
+            assert!(painted_contains(window, "Drawn as a fallback"));
+        })
+        .unwrap();
+    }
+
+    /// PL-AT-01 through the mounted Lab against a running Theorem server, not the stand-in:
+    /// the Lab connects to it, a drag selects part of a capture, "Ask Pattern Language"
+    /// sends the cropped selection and infers, and "Read shared design" reads the workbench
+    /// scope's selection back. Set `PLATINUM_PL_LIVE_URL`, `PLATINUM_PL_LIVE_TOKEN_FILE`,
+    /// `PLATINUM_PL_LIVE_CAPTURE` and `PLATINUM_PL_LIVE_SELECTION` (x,y,width,height) as for
+    /// `platinum-theorem`'s `live_pattern_language` test, which also activates a revision so
+    /// the scope has one to read. The token is read from its file and never printed.
+    #[gpui_kit::test]
+    #[ignore = "needs a running Theorem server; see the doc comment"]
+    fn pl_at_01_live_the_lab_asks_a_running_theorem(cx: &mut TestAppContext) {
+        use platinum_core::design_capture::CaptureRect;
+        use platinum_desktop::design_lab::Job;
+
+        let var = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} (see the doc comment)"))
+        };
+        let base_url = var("PLATINUM_PL_LIVE_URL");
+        let token = std::fs::read_to_string(var("PLATINUM_PL_LIVE_TOKEN_FILE"))
+            .expect("read the token file")
+            .trim()
+            .to_owned();
+        let source = std::fs::read(var("PLATINUM_PL_LIVE_CAPTURE")).expect("read the capture");
+        let wanted: Vec<u32> = var("PLATINUM_PL_LIVE_SELECTION")
+            .split(',')
+            .map(|p| p.trim().parse().expect("selection is x,y,width,height"))
+            .collect();
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("pl-live"),
+                    "Live Theorem",
+                    base_url.clone(),
+                    Some(token),
+                    cx,
+                )
+                .expect("bootstrap the running theorem");
+            });
+        });
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-mode-understand", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let file = tmp.path().join("capture.png");
+        std::fs::write(&file, &source).unwrap();
+        lab.update(cx, |lab, cx| lab.infer_file(file.clone(), cx));
+        pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).inference(), Some(Job::Done(_))))
+        });
+        let whole = cx
+            .update(|cx| lab.read(cx).capture_selection())
+            .expect("the capture is loaded");
+
+        // Drag across the wanted rectangle on the thumbnail, as a person selects it.
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let viewport = f32::from(window.viewport_size().height);
+            for _ in 0..12 {
+                let thumb = window.find("design-lab-capture-thumbnail").bounds();
+                if f32::from(thumb.bottom()) + 12.0 <= viewport {
+                    break;
+                }
+                window.scroll(
+                    "design-lab-capture-thumbnail",
+                    ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            let thumb = window.find("design-lab-capture-thumbnail").bounds();
+            let at = |x: u32, y: u32| {
+                point(
+                    thumb.origin.x + thumb.size.width * (x as f32 / whole.width as f32),
+                    thumb.origin.y + thumb.size.height * (y as f32 / whole.height as f32),
+                )
+            };
+            window.drag(
+                at(wanted[0], wanted[1]),
+                at(wanted[0] + wanted[2], wanted[1] + wanted[3]),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let selected: CaptureRect = cx
+            .update(|cx| lab.read(cx).capture_selection())
+            .expect("a selection");
+        let near = |a: u32, b: u32, tol: u32| a.abs_diff(b) <= tol;
+        let tol = whole.width.div_ceil(100).max(8);
+        assert!(
+            near(selected.x, wanted[0], tol)
+                && near(selected.y, wanted[1], tol)
+                && near(selected.width, wanted[2], 2 * tol)
+                && near(selected.height, wanted[3], 2 * tol),
+            "the drag selects about {wanted:?}: {selected:?}"
+        );
+        println!(
+            "selected {selected:?} of {} x {}",
+            whole.width, whole.height
+        );
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("design-lab-ask-pattern-language", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(120), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).service_run(), Some(Job::Done(_))))
+        });
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            match lab.read(cx).service_run() {
+                Some(Job::Done(Ok(run))) => {
+                    assert_eq!(run.destination.base_url, base_url);
+                    assert_eq!(run.sent.rect, selected, "only the selection was sent");
+                    assert!(run.evidence.evidence_id.starts_with("dl1-sha256:"));
+                    let inferred = run.inferred.as_ref().expect("the service inferred");
+                    assert_eq!(
+                        inferred.result.recipe.program_id().unwrap(),
+                        inferred.result.program_id
+                    );
+                    println!(
+                        "sent {} bytes as evidence {}; run {} program {} with {} alternatives",
+                        run.sent.bytes,
+                        run.evidence.evidence_id,
+                        inferred.result.run_node_id,
+                        inferred.result.program_id,
+                        inferred.result.alternatives.len()
+                    );
+                }
+                other => panic!("expected the service's answer, got {other:?}"),
+            }
+            assert!(
+                window
+                    .try_find("design-lab-pattern-language-program")
+                    .is_some(),
+                "the inferred program is offered as a result"
+            );
+            assert!(painted_contains(window, "Sent the selection"));
+        })
+        .unwrap();
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("design-lab-shared-read", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).shared_design(), Some(Job::Done(_))))
+        });
+        cx.update(|cx| match lab.read(cx).shared_design() {
+            Some(Job::Done(Ok(shared))) => {
+                assert_eq!(
+                    shared.desired.recipe.program_id().unwrap(),
+                    shared.desired.program_id
+                );
+                println!(
+                    "shared design: program {} from receipt {}",
+                    shared.desired.program_id, shared.desired.receipt_id
+                );
+            }
+            other => panic!("expected the workbench scope's design, got {other:?}"),
+        });
+    }
+
+    /// PL-AT-09 through the mounted Lab and the native tool route: the draft is checked
+    /// claim by claim, compared with the workbench's revision, staged as a preview against
+    /// it (the specimen unless the whole workbench is asked for) and closed, and published
+    /// as a named revision; the shared design's activation receipt is read back. None of it
+    /// changes Theorem's selection or this Mac's active design. A preview against a revision
+    /// the person no longer sees is refused as a stale base, and an answer from an
+    /// environment the Lab stopped sending to is not shown and names what it left there.
+    ///
+    /// The local stand-in does not compute `validate` or `compare`; this test supplies
+    /// those answers, so it proves the Lab's requests, decoding and display, not the
+    /// service's checks.
+    #[gpui_kit::test]
+    fn pl_at_09_the_lab_checks_compares_previews_and_publishes_without_activating(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::pattern_language::{ClaimStatus, PreviewStatus};
+        use serde_json::json;
+
+        /// The id as the Lab prints it.
+        fn short(id: &str) -> &str {
+            let id = id.split_once("sha256:").map_or(id, |(_, digest)| digest);
+            &id[..id.len().min(12)]
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        let (local, other) = (EnvironmentId::new("local"), EnvironmentId::new("other"));
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                for (id, label) in [(&local, "Local Theorem"), (&other, "Other Theorem")] {
+                    ctrl.connect_environment(
+                        id.clone(),
+                        label,
+                        server.base_url(),
+                        Some("tok".to_string()),
+                        cx,
+                    )
+                    .expect("bootstrap local theorem");
+                }
+            });
+        });
+        server.update_faults(|faults| faults.global_delay_ms = Some(150));
+        let select = |cx: &mut TestAppContext, id: &EnvironmentId| {
+            cx.update(|cx| {
+                controller
+                    .update(cx, |ctrl, cx| ctrl.select_environment(id.clone(), cx))
+                    .unwrap()
+            });
+        };
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        // Scroll the library so the control sits mid-panel, then click it as a person would.
+        let click = |cx: &mut TestAppContext, id: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let panel = window.find("design-lab-library").bounds();
+                let target = window.find(id.to_string()).bounds();
+                window.scroll(
+                    "design-lab-library",
+                    ScrollDelta::Pixels(point(px(0.0), panel.center().y - target.center().y)),
+                    cx,
+                );
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let settle = |cx: &mut TestAppContext, done: fn(&DesignLabView) -> bool| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| done(lab.read(cx)))
+            });
+        };
+        let staged = |cx: &mut TestAppContext| {
+            settle(cx, |lab| matches!(lab.staged(), Some(Job::Done(_))));
+            cx.update(|cx| match lab.read(cx).staged() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished preview call, got {other:?}"),
+            })
+        };
+        let read_shared = |cx: &mut TestAppContext| {
+            click(cx, "design-lab-shared-read");
+            settle(cx, |lab| matches!(lab.shared_design(), Some(Job::Done(_))));
+            cx.update(|cx| {
+                assert!(matches!(
+                    lab.read(cx).shared_design(),
+                    Some(Job::Done(Ok(_)))
+                ))
+            });
+        };
+
+        // Theorem's workbench selects rev-1.
+        let mut shared = dl::Recipe::calm();
+        shared.name = "Shared calm".into();
+        let shared_program = shared.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "rev-1",
+            &shared,
+            &shared_program,
+            "receipt-1",
+            "user:travis",
+        );
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // The draft differs from rev-1 by its accent.
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#2e8b57");
+        let draft = cx.update(|cx| lab.read(cx).editor().recipe().clone());
+        let draft_program = draft.program_id().unwrap();
+        assert_ne!(draft_program, shared_program);
+        let draft_json = serde_json::to_value(&draft).unwrap();
+        let active_before = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone()
+        });
+        assert!(painted(cx, "The draft goes to \"Local Theorem\"."));
+
+        // Check: every claim with its own status, no aggregate.
+        server.supply_pattern_language_answer(
+            "validate",
+            json!({
+                "target": {"kind": "inline", "program_id": draft_program},
+                "program_id": draft_program,
+                "claims": [
+                    {"kind": "structural", "check": "graph", "consumer": "lab", "status": "passed", "detail": "acyclic"},
+                    {"kind": "accessibility", "check": "contrast", "consumer": "lab", "status": "failed",
+                     "subject": "accent", "detail": "2.9:1 on ground", "measured": 2.9},
+                    {"kind": "interaction", "check": "focus", "consumer": "lab", "status": "pending", "detail": "not mounted"},
+                ],
+                "summary": {
+                    "structural": {"passed": 1, "failed": 0, "pending": 0, "unsupported": 0},
+                    "accessibility": {"passed": 0, "failed": 1, "pending": 0, "unsupported": 0},
+                    "interaction": {"passed": 0, "failed": 0, "pending": 1, "unsupported": 0},
+                },
+                "note": "no aggregate score",
+            }),
+        );
+        click(cx, "design-lab-send-validate");
+        settle(cx, |lab| matches!(lab.checked(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).checked() {
+            Some(Job::Done(Ok(sent))) => {
+                assert_eq!(sent.destination.label, "Local Theorem");
+                assert_eq!(sent.program_id.as_deref(), Some(draft_program.as_str()));
+                assert_eq!(sent.result.claims[1].status, ClaimStatus::Failed);
+            }
+            other => panic!("expected the draft checked, got {other:?}"),
+        });
+        let sent = server.pattern_language_requests("validate");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            json!({"operation": "validate", "target": {"kind": "inline", "recipe": draft_json}})
+        );
+        assert!(painted(cx, "Accessibility: 0 passed, 1 failed."));
+        assert!(painted(cx, "Interaction: 0 passed, 1 pending."));
+        assert!(painted(cx, "Failed: contrast (accent): 2.9:1 on ground"));
+
+        // Compare: nothing was read here yet, so against Theorem's selection now.
+        server.supply_pattern_language_answer(
+            "compare",
+            json!({
+                "a": {"kind": "revision", "node_id": "n", "revision_id": "rev-1", "program_id": shared_program},
+                "b": {"kind": "inline", "program_id": draft_program},
+                "same_program": false,
+                "nodes": [],
+                "params": [{"node": "palette", "param": "accent",
+                            "a": {"kind": "text", "value": "#3d6fd9"},
+                            "b": {"kind": "text", "value": "#2e8b57"},
+                            "affects": ["composer"]}],
+                "pins_only_in_a": [], "pins_only_in_b": [],
+                "roles": [],
+                "colors": [{"palette": "calm", "scheme": "light", "role": "action_accent", "a": "#3d6fd9", "b": "#2e8b57"}],
+                "visual": {"renderer": "raster", "a_content_id": "a", "b_content_id": "b",
+                           "pixels": {"max_channel": 90, "mean_abs": 1.5, "over_threshold": 0.04, "threshold": 8},
+                           "features": {"ground_delta_e": 0.0, "fill_delta_e": 3.1, "size_error_px": 0.0}},
+                "note": "nothing here ranks one side above the other",
+            }),
+        );
+        click(cx, "design-lab-send-compare");
+        settle(cx, |lab| matches!(lab.compared(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).compared() {
+            Some(Job::Done(Ok(sent))) => assert!(!sent.result.same_program),
+            other => panic!("expected the draft compared, got {other:?}"),
+        });
+        let sent = server.pattern_language_requests("compare");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            json!({
+                "operation": "compare",
+                "a": {"kind": "revision", "revision_id": "rev-1"},
+                "b": {"kind": "inline", "recipe": draft_json},
+            })
+        );
+        assert!(painted(
+            cx,
+            "Compared with revision rev-1 in \"Local Theorem\"."
+        ));
+        assert!(painted(cx, "palette.accent: #3d6fd9 → #2e8b57 (Composer)."));
+        assert!(painted(cx, "Action accent, light: #3d6fd9 → #2e8b57."));
+        assert!(painted(
+            cx,
+            "Rendered by raster: 4% of pixels differ by more than 8 (largest 90); ground ΔE 0, fill ΔE 3.1, size off by 0 px."
+        ));
+
+        // A side whose render shows no surface: the service reports the features as not
+        // measured and why, and keeps the rest of the comparison.
+        server.supply_pattern_language_answer(
+            "compare",
+            json!({
+                "a": {"kind": "revision", "node_id": "n", "revision_id": "rev-1", "program_id": shared_program},
+                "b": {"kind": "inline", "program_id": draft_program},
+                "same_program": false,
+                "nodes": [], "params": [], "pins_only_in_a": [], "pins_only_in_b": [],
+                "roles": [], "colors": [],
+                "visual": {"renderer": "raster", "a_content_id": "a", "b_content_id": "b",
+                           "pixels": {"max_channel": 90, "mean_abs": 1.5, "over_threshold": 0.04, "threshold": 8},
+                           "limitations": ["features not measured for a: node `evidence` parameter `surface`: no surface distinct from the ground was found"]},
+                "note": "nothing here ranks one side above the other",
+            }),
+        );
+        click(cx, "design-lab-send-compare");
+        settle(cx, |lab| matches!(lab.compared(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).compared() {
+            Some(Job::Done(Ok(sent))) => assert_eq!(sent.result.visual.features, None),
+            other => panic!("expected the unmeasured comparison, got {other:?}"),
+        });
+        assert!(painted(
+            cx,
+            "Rendered by raster: 4% of pixels differ by more than 8 (largest 90)."
+        ));
+        assert!(painted(
+            cx,
+            "Features not measured for a: node `evidence` parameter `surface`: no surface distinct from the ground was found."
+        ));
+        assert!(!painted(cx, "ground ΔE"));
+
+        // Preview: the specimen unless asked, against rev-1; one open at a time; closed.
+        click(cx, "design-lab-send-preview");
+        let preview = match staged(cx) {
+            Ok(sent) => sent,
+            Err(reason) => panic!("the preview was refused: {reason}"),
+        };
+        assert_eq!(preview.result.status, PreviewStatus::Open);
+        assert!(!preview.result.workbench);
+        assert_eq!(preview.result.base_revision_id.as_deref(), Some("rev-1"));
+        assert_eq!(preview.result.program_id, draft_program);
+        let sent = server.pattern_language_requests("preview");
+        assert_eq!(
+            sent.last().unwrap(),
+            &json!({
+                "operation": "preview",
+                "scope": "workbench",
+                "target": {"kind": "inline", "recipe": draft_json},
+                "expected_base": "rev-1",
+            })
+        );
+        assert_eq!(
+            server.open_pattern_language_previews(),
+            std::slice::from_ref(&preview.result.preview_id)
+        );
+        assert!(painted(cx, "It selects nothing."));
+        assert!(painted(cx, "on the specimen, against revision rev-1."));
+        // From the button, which is disabled, and from a direct call, as an agent would.
+        click(cx, "design-lab-send-preview");
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.stage_preview(cx)));
+        // Read synchronously: a second call would already have replaced the open preview.
+        cx.update(|cx| match lab.read(cx).staged() {
+            Some(Job::Done(Ok(open))) => {
+                assert_eq!(open.result.preview_id, preview.result.preview_id)
+            }
+            other => panic!("a second preview was staged while one is open: {other:?}"),
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            server.pattern_language_requests("preview").len(),
+            sent.len(),
+            "a second preview is not staged while one is open"
+        );
+        click(cx, "design-lab-send-close-preview");
+        match staged(cx) {
+            Ok(sent) => assert_eq!(sent.result.status, PreviewStatus::Cancelled),
+            Err(reason) => panic!("the preview was not closed: {reason}"),
+        }
+        assert!(server.open_pattern_language_previews().is_empty());
+        assert!(painted(
+            cx,
+            "is closed. Theorem's selection did not change."
+        ));
+
+        click(cx, "design-lab-send-workbench");
+        cx.update(|cx| assert!(lab.read(cx).stage_workbench()));
+        click(cx, "design-lab-send-preview");
+        match staged(cx) {
+            Ok(sent) => assert!(sent.result.workbench),
+            Err(reason) => panic!("the workbench preview was refused: {reason}"),
+        }
+        assert_eq!(
+            server.pattern_language_requests("preview").last().unwrap()["workbench"],
+            json!(true)
+        );
+        assert!(painted(cx, "on the whole workbench"));
+        click(cx, "design-lab-send-close-preview");
+        staged(cx).expect("closed");
+        click(cx, "design-lab-send-workbench");
+
+        // Stale base: the person read rev-1, then Theorem moved to rev-2.
+        read_shared(cx);
+        let mut moved = dl::Recipe::calm();
+        moved.name = "Moved calm".into();
+        let moved_program = moved.program_id().unwrap();
+        server.seed_shared_design(
+            "workbench",
+            "rev-2",
+            &moved,
+            &moved_program,
+            "receipt-2",
+            "user:travis",
+        );
+        let selection = server.pattern_language_selection("workbench");
+        click(cx, "design-lab-send-preview");
+        match staged(cx) {
+            Err(reason) => assert!(
+                reason.contains(
+                    "(stale_base): scope \"workbench\" is at rev-2 but the call expected rev-1"
+                ),
+                "{reason}"
+            ),
+            Ok(_) => panic!("a preview against a revision Theorem left was staged"),
+        }
+        assert!(server.open_pattern_language_previews().is_empty());
+        // Positive control: read again, and the same preview is staged against rev-2.
+        read_shared(cx);
+        click(cx, "design-lab-send-preview");
+        match staged(cx) {
+            Ok(sent) => assert_eq!(sent.result.base_revision_id.as_deref(), Some("rev-2")),
+            Err(reason) => panic!("the preview against the current base was refused: {reason}"),
+        }
+
+        // Closing from another environment is refused there; the preview stays open.
+        select(cx, &other);
+        click(cx, "design-lab-send-close-preview");
+        cx.update(|cx| {
+            assert_eq!(
+                lab.read(cx).notice_text().as_deref(),
+                Some(
+                    format!(
+                        "Preview {} is open in \"Local Theorem\", but the Lab now sends to \"Other Theorem\", so it is not closed from here.",
+                        match lab.read(cx).staged() {
+                            Some(Job::Done(Ok(sent))) => short(&sent.result.preview_id).to_string(),
+                            other => panic!("expected the open preview, got {other:?}"),
+                        }
+                    )
+                    .as_str()
+                )
+            )
+        });
+        assert_eq!(server.open_pattern_language_previews().len(), 1);
+        select(cx, &local);
+        click(cx, "design-lab-send-close-preview");
+        staged(cx).expect("closed from its own environment");
+        assert!(server.open_pattern_language_previews().is_empty());
+
+        // The receipt of the selection read here, which is still current.
+        click(cx, "design-lab-shared-receipt-read");
+        settle(cx, |lab| matches!(lab.shared_receipt(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).shared_receipt() {
+            Some(Job::Done(Ok(sent))) => {
+                assert_eq!(sent.result.receipt.receipt_id, "receipt-2");
+                assert!(sent.result.current_is_this_receipt);
+            }
+            other => panic!("expected the receipt read back, got {other:?}"),
+        });
+        assert!(painted(cx, "It is still Theorem's workbench selection."));
+
+        // Publish: a named revision holding the draft's program, not active.
+        click(cx, "design-lab-send-publish");
+        settle(cx, |lab| matches!(lab.published(), Some(Job::Done(_))));
+        let revision_id = cx.update(|cx| match lab.read(cx).published() {
+            Some(Job::Done(Ok(sent))) => {
+                assert!(!sent.result.active);
+                assert!(!sent.result.already_present);
+                assert_eq!(sent.result.program_id, draft_program);
+                sent.result.revision_id.clone()
+            }
+            other => panic!("expected the draft published, got {other:?}"),
+        });
+        let (stored, stored_program) = server
+            .pattern_language_revision(&revision_id)
+            .expect("the revision is stored");
+        assert_eq!(stored_program, draft_program);
+        assert_eq!(stored.program_id().unwrap(), draft_program);
+        assert!(painted(cx, "It is not active."));
+
+        // An answer from an environment the Lab stopped sending to is not shown.
+        click(cx, "design-lab-send-publish");
+        select(cx, &other);
+        settle(cx, |lab| matches!(lab.published(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).published() {
+            Some(Job::Done(Err(reason))) => assert_eq!(
+                reason,
+                &format!(
+                    "Theorem's answer to the publish came from \"Local Theorem\", but the Lab now sends to \"Other Theorem\", so it is not shown. It stays published there as revision {}. Send it again.",
+                    short(&revision_id)
+                )
+            ),
+            other => panic!("an answer from another environment was shown: {other:?}"),
+        });
+
+        // Nothing here selected or applied anything.
+        assert_eq!(server.pattern_language_selection("workbench"), selection);
+        cx.update(|cx| {
+            assert_eq!(
+                controller.read(cx).appearance.design_selection().active,
+                active_before
+            )
+        });
+        assert!(
+            server
+                .pattern_language_requests("propose_activation")
+                .is_empty()
+        );
+        assert!(server.pattern_language_requests("activate").is_empty());
+        server.shutdown();
+    }
+
+    /// PL-AT-07 through the mounted Lab against a running Theorem server: the Lab composes
+    /// related-corners and raised-functional-surface there, shows the saved pattern and its
+    /// lineage, and applies the one program it resolves at each size. Set
+    /// `PLATINUM_PL_LIVE_URL` and `PLATINUM_PL_LIVE_TOKEN_FILE` as for
+    /// `pl_at_01_live_the_lab_asks_a_running_theorem`. The token is never printed.
+    #[gpui_kit::test]
+    #[ignore = "needs a running Theorem server; see the doc comment"]
+    fn pl_at_07_live_the_lab_composes_in_a_running_theorem(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+
+        let var = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} (see the doc comment)"))
+        };
+        let base_url = var("PLATINUM_PL_LIVE_URL");
+        let token = std::fs::read_to_string(var("PLATINUM_PL_LIVE_TOKEN_FILE"))
+            .expect("read the token file")
+            .trim()
+            .to_owned();
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("pl-live"),
+                    "Live Theorem",
+                    base_url.clone(),
+                    Some(token),
+                    cx,
+                )
+                .expect("bootstrap the running theorem");
+            });
+        });
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let name = format!("Lab live pair {stamp}");
+        let id = format!("lab-live-pair-{stamp}");
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+            window.click("design-lab-pattern-add-related-corners", cx);
+            window.render_frame(cx);
+            window.click("design-lab-pattern-add-raised-functional-surface", cx);
+            let input = lab.read(cx).compose_name_input();
+            input.update(cx, |state, cx| state.set_value(name.clone(), window, cx));
+            window.render_frame(cx);
+            window.click("design-lab-compose-send", cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).composed(), Some(Job::Done(_))))
+        });
+        let result = cx.update(|cx| match lab.read(cx).composed() {
+            Some(Job::Done(Ok(result))) => result.clone(),
+            other => panic!("expected Theorem's composition, got {other:?}"),
+        });
+        let corners = dl::pattern::starter("related-corners").unwrap();
+        let raised = dl::pattern::starter("raised-functional-surface").unwrap();
+        let expected = dl::pattern::Pattern::compose(
+            &id,
+            &name,
+            &format!("{} {}", corners.context, raised.context),
+            &[&corners, &raised],
+            &dl::Limits::default(),
+        )
+        .unwrap();
+        let content_id = expected.content_id().unwrap();
+        assert_eq!(result.destination.label, "Live Theorem");
+        assert_eq!(result.composed.pattern, expected);
+        assert_eq!(result.composed.content_id, content_id);
+        assert_eq!(
+            result.composed.depends_on,
+            vec![
+                (corners.id.clone(), corners.content_id().unwrap()),
+                (raised.id.clone(), raised.content_id().unwrap()),
+            ]
+        );
+        assert!(
+            result
+                .composed
+                .node_id
+                .ends_with(&format!("{id}@{content_id}")),
+            "{}",
+            result.composed.node_id
+        );
+        let short = &content_id["dl1-sha256:".len()..][..12];
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                &format!("Saved in \"Live Theorem\" as {id}@{short}.")
+            ));
+            assert!(painted_contains(
+                window,
+                "Row, Terminal host, Browser host: 7, 8, 9, 6 and 10 px corners."
+            ));
+            window.scroll(
+                "design-lab-library",
+                ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let reuse = cx
+            .update(|cx| lab.read(cx).drawn_reuse())
+            .expect("the card resolved its reuse")
+            .expect("it resolves");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-composed-apply", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let applied = cx.update(|cx| lab.read(cx).editor().recipe().clone());
+        assert_eq!(applied.program_id().unwrap(), reuse.program_id);
+        println!(
+            "compose through the Lab: {} saved {} (built from {:?}); applied program {}",
+            result.destination.label,
+            result.composed.node_id,
+            result.composed.depends_on,
+            reuse.program_id
+        );
+    }
+
+    /// PL-AT-08 and PL-AT-09 through the mounted Lab against a running Theorem server: the
+    /// service itself checks the draft and compares it with the workbench revision the
+    /// person read, a preview is staged against that revision and closed, the draft is
+    /// published, and the shared design's receipt is read. Theorem's selection is the same
+    /// afterwards. Needs `PLATINUM_PL_LIVE_URL` and `PLATINUM_PL_LIVE_TOKEN_FILE` as for
+    /// `pl_at_01_live_the_lab_asks_a_running_theorem`, and a workbench scope that selects a
+    /// revision. The token is never printed.
+    #[gpui_kit::test]
+    #[ignore = "needs a running Theorem server; see the doc comment"]
+    fn pl_at_09_live_the_lab_checks_compares_previews_and_publishes_in_a_running_theorem(
+        cx: &mut TestAppContext,
+    ) {
+        use platinum_desktop::design_lab::Job;
+        use platinum_theorem::pattern_language::PreviewStatus;
+
+        let var = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} (see the doc comment)"))
+        };
+        let base_url = var("PLATINUM_PL_LIVE_URL");
+        let token = std::fs::read_to_string(var("PLATINUM_PL_LIVE_TOKEN_FILE"))
+            .expect("read the token file")
+            .trim()
+            .to_owned();
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("pl-live"),
+                    "Live Theorem",
+                    base_url.clone(),
+                    Some(token),
+                    cx,
+                )
+                .expect("bootstrap the running theorem");
+            });
+        });
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        let click = |cx: &mut TestAppContext, id: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let panel = window.find("design-lab-library").bounds();
+                let target = window.find(id.to_string()).bounds();
+                window.scroll(
+                    "design-lab-library",
+                    ScrollDelta::Pixels(point(px(0.0), panel.center().y - target.center().y)),
+                    cx,
+                );
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let settle = |cx: &mut TestAppContext, done: fn(&DesignLabView) -> bool| {
+            pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+                cx.update(|cx| done(lab.read(cx)))
+            });
+        };
+        let read_shared = |cx: &mut TestAppContext| {
+            click(cx, "design-lab-shared-read");
+            settle(cx, |lab| matches!(lab.shared_design(), Some(Job::Done(_))));
+            cx.update(|cx| match lab.read(cx).shared_design() {
+                Some(Job::Done(Ok(shared))) => shared.desired.clone(),
+                other => panic!("expected the workbench's selection, got {other:?}"),
+            })
+        };
+
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#2e8b57");
+        let draft_program = cx.update(|cx| lab.read(cx).editor().recipe().program_id().unwrap());
+        let active_before = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone()
+        });
+        let selected = read_shared(cx);
+        assert_ne!(selected.program_id, draft_program);
+
+        click(cx, "design-lab-send-validate");
+        settle(cx, |lab| matches!(lab.checked(), Some(Job::Done(_))));
+        let checked = cx.update(|cx| match lab.read(cx).checked() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected Theorem's check, got {other:?}"),
+        });
+        assert_eq!(checked.destination.label, "Live Theorem");
+        assert_eq!(checked.result.program_id, draft_program);
+        assert!(!checked.result.claims.is_empty());
+        let short = |id: &str| -> String {
+            let id = id.split_once("sha256:").map_or(id, |(_, digest)| digest);
+            id[..id.len().min(12)].to_owned()
+        };
+        assert!(painted(
+            cx,
+            &format!(
+                "Theorem checked program {} in \"Live Theorem\".",
+                short(&draft_program)
+            )
+        ));
+
+        click(cx, "design-lab-send-compare");
+        settle(cx, |lab| matches!(lab.compared(), Some(Job::Done(_))));
+        let compared = cx.update(|cx| match lab.read(cx).compared() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected Theorem's comparison, got {other:?}"),
+        });
+        assert!(!compared.result.same_program);
+        assert!(
+            compared
+                .result
+                .params
+                .iter()
+                .any(|change| change.param == "accent"),
+            "the comparison names the accent: {:?}",
+            compared.result.params
+        );
+        assert!(painted(
+            cx,
+            &format!("Compared with revision {}", short(&selected.revision_id))
+        ));
+        assert!(painted(cx, "Rendered by "));
+
+        click(cx, "design-lab-send-preview");
+        settle(cx, |lab| matches!(lab.staged(), Some(Job::Done(_))));
+        let preview = cx.update(|cx| match lab.read(cx).staged() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected Theorem's preview, got {other:?}"),
+        });
+        assert_eq!(preview.result.status, PreviewStatus::Open);
+        assert!(!preview.result.workbench);
+        assert_eq!(
+            preview.result.base_revision_id.as_deref(),
+            Some(selected.revision_id.as_str())
+        );
+        assert_eq!(preview.result.program_id, draft_program);
+        assert!(painted(cx, "It selects nothing."));
+        click(cx, "design-lab-send-close-preview");
+        settle(
+            cx,
+            |lab| matches!(lab.staged(), Some(Job::Done(Ok(sent))) if sent.result.status != PreviewStatus::Open),
+        );
+        cx.update(|cx| match lab.read(cx).staged() {
+            Some(Job::Done(Ok(sent))) => {
+                assert_eq!(sent.result.status, PreviewStatus::Cancelled);
+                assert_eq!(sent.result.preview_id, preview.result.preview_id);
+            }
+            other => panic!("expected the preview closed, got {other:?}"),
+        });
+
+        click(cx, "design-lab-send-publish");
+        settle(cx, |lab| matches!(lab.published(), Some(Job::Done(_))));
+        let published = cx.update(|cx| match lab.read(cx).published() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected the draft published, got {other:?}"),
+        });
+        assert_eq!(published.result.program_id, draft_program);
+        assert!(!published.result.active);
+        assert!(painted(
+            cx,
+            "It is not active. Activating it is not available from the Lab yet."
+        ));
+
+        click(cx, "design-lab-shared-receipt-read");
+        settle(cx, |lab| matches!(lab.shared_receipt(), Some(Job::Done(_))));
+        let receipt = cx.update(|cx| match lab.read(cx).shared_receipt() {
+            Some(Job::Done(Ok(sent))) => sent.clone(),
+            other => panic!("expected the shared receipt, got {other:?}"),
+        });
+
+        let after = read_shared(cx);
+        assert_eq!(after.revision_id, selected.revision_id);
+        assert_eq!(after.receipt_id, selected.receipt_id);
+        let active_after = cx.update(|cx| {
+            controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone()
+        });
+        assert_eq!(active_after, active_before);
+        println!(
+            "the Lab in \"Live Theorem\": checked {} ({} claims), compared with {} ({} params), \
+             preview {} against {} closed, published {} (already present: {}), read receipt {:?}",
+            checked.result.program_id,
+            checked.result.claims.len(),
+            selected.revision_id,
+            compared.result.params.len(),
+            preview.result.preview_id,
+            selected.revision_id,
+            published.result.revision_id,
+            published.result.already_present,
+            receipt.result
+        );
+    }
+
+    fn lab_name(lab: &Entity<DesignLabView>, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| lab.read(cx).editor().name().to_string())
+    }
 }

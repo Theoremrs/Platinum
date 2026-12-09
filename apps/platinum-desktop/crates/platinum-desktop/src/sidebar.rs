@@ -58,6 +58,7 @@ impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
+        let surface = navigation_surface(ctrl, theme.is_dark());
         let active_thread = ctrl.active_thread.clone();
         let active_surface = ctrl.active_surface;
         let query = ctrl.sidebar_search.trim().to_string();
@@ -135,9 +136,23 @@ impl Render for SidebarView {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(theme.sidebar)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .map(|el| match &surface {
+                // An accepted or previewed design draws the navigation role's material,
+                // edge and elevation. The sidebar meets the window frame and the title bar on
+                // its top, leading and bottom sides, so the only part of the role's outline
+                // that can show is its trailing edge, where the built-in border is; its
+                // corners always meet the frame.
+                // A glass role samples what is behind the sidebar through the renderer's
+                // backdrop pass, on a rectangle because its corners meet the frame.
+                Some(s) if s.glass.is_some() => el
+                    .relative()
+                    .border_color(s.edge)
+                    .shadow(s.shadows.clone())
+                    .child(s.clone().docked().material_layer()),
+                Some(s) => el.bg(s.fill).border_color(s.edge).shadow(s.shadows.clone()),
+                None => el.bg(theme.sidebar).border_color(theme.sidebar_border),
+            })
             .text_color(theme.sidebar_foreground)
             .child(
                 // Compact top filter + icon-only New Thread / Archive controls (no duplicate brand bar)
@@ -438,6 +453,7 @@ impl Render for SidebarView {
                             }),
                     ),
             )
+            .test_support()
     }
 }
 
@@ -576,5 +592,20 @@ fn render_thread_row(
                         .bg(dot_color),
                 )
             }),
+    )
+}
+
+/// The navigation role's surface in the effective design, or `None` when the built-in theme
+/// is showing.
+#[must_use]
+pub fn navigation_surface(
+    ctrl: &DesktopController,
+    dark: bool,
+) -> Option<crate::design_paint::RoleSurface> {
+    let design = ctrl.appearance.effective_design()?;
+    crate::design_paint::RoleSurface::resolve(
+        &design.resolved,
+        platinum_core::design::dl::Role::Navigation,
+        dark,
     )
 }

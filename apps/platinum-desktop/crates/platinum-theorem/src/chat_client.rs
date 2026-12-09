@@ -29,6 +29,11 @@ use tokio::sync::mpsc;
 /// Contract schema identifier checked at the Theorem chat boundary.
 pub const THEOREM_CHAT_SCHEMA: &str = "theorem-chat/1";
 
+/// Wire schema of the native tool door's envelope (`NATIVE_INVOKE_SCHEMA` in Theorem's
+/// `api::native_invoke`). Theorem names a new string when a field changes meaning, so an
+/// envelope under any other schema is refused rather than read as this one.
+pub const NATIVE_INVOKE_SCHEMA: &str = "theorem.native.invoke/v1";
+
 /// Classification reported in transport audits (`PTD-AT-02`).
 pub const TRANSPORT_CLASSIFICATION: &str = "current-typed-theorem";
 
@@ -144,6 +149,10 @@ pub enum TheoremChatError {
     Decode(#[from] serde_json::Error),
     #[error("client must call bootstrap before mutating (missing CSRF token)")]
     MissingCsrfToken,
+    #[error(
+        "theorem server answered under native envelope schema {found:?}; this client reads {NATIVE_INVOKE_SCHEMA}"
+    )]
+    UnsupportedNativeSchema { found: String },
 }
 
 /// Canonical stored part wire format (`ChatStoredPart` in Theorem `origin/main`).
@@ -707,14 +716,7 @@ impl WireProjectedEvent {
     pub fn into_stream_chunk(self) -> StreamChunkEvent {
         let kind = match self.source_event_type.as_str() {
             "CHAT.MESSAGE.PART" => live_part_kind(&self.payload),
-            // The event that records a decision is that decision's receipt.
-            "CHAT.APPROVAL.DECIDED" => match self.payload.get("part").and_then(part_upsert) {
-                Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
-                    part.record_receipt(self.seq);
-                    StreamEventKind::PartUpserted { part_id, part }
-                }
-                _ => StreamEventKind::Sequenced,
-            },
+            "CHAT.APPROVAL.DECIDED" => decided_part_kind(&self.payload, self.seq),
             "RUN.CREATED" => StreamEventKind::PhaseChanged {
                 phase: RunPhase::Accepted,
             },
@@ -760,6 +762,18 @@ fn live_part_kind(payload: &Value) -> StreamEventKind {
             text: text.to_string(),
         },
         None => StreamEventKind::Sequenced,
+    }
+}
+
+/// Project a `CHAT.APPROVAL.DECIDED` payload `{part, ...}`: the decided part replaces the
+/// request, and the event that records a decision is that decision's receipt.
+fn decided_part_kind(payload: &Value, seq: u64) -> StreamEventKind {
+    match payload.get("part").and_then(part_upsert) {
+        Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
+            part.record_receipt(seq);
+            StreamEventKind::PartUpserted { part_id, part }
+        }
+        _ => StreamEventKind::Sequenced,
     }
 }
 
@@ -950,6 +964,56 @@ pub struct WireRunSnapshot {
     pub has_more: bool,
 }
 
+/// One native capability invocation, as `POST /api/environment/v1/tools/:name/call`
+/// returns it (`NativeInvokeEnvelope` in Theorem's `api::native_invoke`). The status
+/// comes from the envelope's own outcome: a refusal is a non-2xx response that still
+/// carries this body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireNativeInvocation {
+    pub schema: String,
+    /// The canonical descriptor id, when the tool has one.
+    #[serde(default)]
+    pub capability_id: Option<String>,
+    /// The owner dispatch name that ran.
+    pub operation: String,
+    /// True when the owner produced a non-error result.
+    pub ok: bool,
+    /// The owner's structured result (for a refusal, its in-band error body).
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub content_text: Option<String>,
+    /// Owner metadata and receipts, verbatim.
+    #[serde(rename = "_meta", default)]
+    pub receipt: Option<Value>,
+    #[serde(default)]
+    pub refusal: Option<WireInvokeRefusal>,
+    /// Set instead of `result` when the result was too large to return inline.
+    #[serde(default)]
+    pub artifact: Option<WireInvokeArtifact>,
+    pub duration_ms: u64,
+}
+
+/// Why a native invocation did not succeed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireInvokeRefusal {
+    /// The owner's own error code (`unauthorized_scope`, `invalid_arguments`, ...).
+    pub code: String,
+    pub message: String,
+    /// Outcome class: `usage`, `authorization`, `not_found`, `conflict`, `domain`, `backend`.
+    pub class: String,
+    #[serde(default)]
+    pub data: Option<Value>,
+}
+
+/// A native result too large to return inline, materialized by content hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireInvokeArtifact {
+    pub uri: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
 /// Production HTTP/SSE client for Theorem's `theorem-chat/1` contract.
 #[derive(Clone)]
 pub struct TheoremChatClient {
@@ -1003,6 +1067,21 @@ impl TheoremChatClient {
         if !guard.source_paths.iter().any(|p| p == path) {
             guard.source_paths.push(path.to_string());
         }
+    }
+
+    /// A `GET` of `path` with the common headers, recorded in the audit under `route` (the
+    /// path's template, such as `/api/chat/v1/threads/:thread_id`).
+    fn get_request(
+        &self,
+        path: &str,
+        route: &str,
+    ) -> Result<reqwest::RequestBuilder, TheoremChatError> {
+        self.record_path(route);
+        let headers = self.common_headers(None, None, false)?;
+        Ok(self
+            .http
+            .get(format!("{}{path}", self.config.base_url))
+            .headers(headers))
     }
 
     fn common_headers(
@@ -1113,14 +1192,7 @@ impl TheoremChatClient {
     /// Call `GET /api/chat/v1/bootstrap` to establish tenant/principal and CSRF token.
     pub async fn bootstrap(&self) -> Result<WireBootstrapResponse, TheoremChatError> {
         let path = "/api/chat/v1/bootstrap";
-        self.record_path(path);
-        let headers = self.common_headers(None, None, false)?;
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
-            .send()
-            .await?;
+        let resp = self.get_request(path, path)?.send().await?;
         let data: WireBootstrapResponse = Self::decode_or_problem(resp).await?;
         *self.csrf_token.lock().expect("csrf lock poisoned") = Some(data.csrf_token.clone());
         Ok(data)
@@ -1153,12 +1225,7 @@ impl TheoremChatClient {
         search: Option<&str>,
     ) -> Result<WireChatPage<WireChatThread>, TheoremChatError> {
         let path = format!("/api/chat/v1/projects/{project_id}/threads");
-        self.record_path("/api/chat/v1/projects/:project_id/threads");
-        let headers = self.common_headers(None, None, false)?;
-        let mut req = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers);
+        let mut req = self.get_request(&path, "/api/chat/v1/projects/:project_id/threads")?;
         if let Some(q) = search {
             req = req.query(&[("search", q)]);
         }
@@ -1193,12 +1260,8 @@ impl TheoremChatClient {
         thread_id: &ThreadId,
     ) -> Result<WireThreadView, TheoremChatError> {
         let path = format!("/api/chat/v1/threads/{thread_id}");
-        self.record_path("/api/chat/v1/threads/:thread_id");
-        let headers = self.common_headers(None, None, false)?;
         let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
+            .get_request(&path, "/api/chat/v1/threads/:thread_id")?
             .send()
             .await?;
         Self::decode_or_problem(resp).await
@@ -1282,14 +1345,7 @@ impl TheoremChatClient {
     /// Read the owner's model catalog via `GET /api/chat/v1/models`.
     pub async fn list_models(&self) -> Result<WireModelCatalog, TheoremChatError> {
         let path = "/api/chat/v1/models";
-        self.record_path(path);
-        let headers = self.common_headers(None, None, false)?;
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
-            .send()
-            .await?;
+        let resp = self.get_request(path, path)?.send().await?;
         Self::decode_or_problem(resp).await
     }
 
@@ -1301,12 +1357,8 @@ impl TheoremChatClient {
         limit: usize,
     ) -> Result<WireRunSnapshot, TheoremChatError> {
         let path = format!("/api/chat/v1/runs/{run_id}");
-        self.record_path("/api/chat/v1/runs/:run_id");
-        let headers = self.common_headers(None, None, false)?;
         let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
+            .get_request(&path, "/api/chat/v1/runs/:run_id")?
             .query(&[
                 ("after_seq", after_seq.to_string()),
                 ("limit", limit.clamp(1, 200).to_string()),
@@ -1323,17 +1375,13 @@ impl TheoremChatClient {
         after_seq: u64,
     ) -> Result<mpsc::Receiver<StreamChunkEvent>, TheoremChatError> {
         let path = format!("/api/chat/v1/runs/{run_id}/events");
-        self.record_path("/api/chat/v1/runs/:run_id/events");
-        let mut headers = self.common_headers(None, None, false)?;
+        let mut req = self.get_request(&path, "/api/chat/v1/runs/:run_id/events")?;
         if after_seq > 0
             && let Ok(hv) = HeaderValue::from_str(&after_seq.to_string())
         {
-            headers.insert("Last-Event-ID", hv);
+            req = req.header("Last-Event-ID", hv);
         }
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.config.base_url))
-            .headers(headers)
+        let resp = req
             .query(&[("after_seq", after_seq.to_string())])
             .send()
             .await?;
@@ -1417,6 +1465,68 @@ impl TheoremChatClient {
             .await?;
         let body: Value = Self::decode_or_problem(resp).await?;
         Ok(DecisionReceipt::from_owner_response(body)?)
+    }
+
+    /// Invoke one registered native capability via
+    /// `POST /api/environment/v1/tools/:name/call` (product mutation admission: CSRF and
+    /// an idempotency key, plus the token's `graph:read`). Bootstraps first when no CSRF
+    /// token is held. An owner refusal is returned as an envelope with `ok == false`, not
+    /// as an error; transport, admission and route problems are errors.
+    pub async fn call_native_tool(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<WireNativeInvocation, TheoremChatError> {
+        if self
+            .csrf_token
+            .lock()
+            .expect("csrf lock poisoned")
+            .is_none()
+        {
+            self.bootstrap().await?;
+        }
+        let path = format!("/api/environment/v1/tools/{name}/call");
+        self.record_path("/api/environment/v1/tools/:name/call");
+        let key = IdempotencyKey::new(uuid::Uuid::new_v4().to_string());
+        let headers = self.common_headers(Some(&key), None, true)?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(arguments)
+            .send()
+            .await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        // The envelope is the body for success and for owner refusals alike; anything
+        // else (admission, scope, unknown route) is the server's problem shape.
+        if let Ok(envelope) = serde_json::from_slice::<WireNativeInvocation>(&bytes)
+            && (status.is_success() || envelope.refusal.is_some())
+        {
+            if envelope.schema != NATIVE_INVOKE_SCHEMA {
+                return Err(TheoremChatError::UnsupportedNativeSchema {
+                    found: envelope.schema,
+                });
+            }
+            return Ok(envelope);
+        }
+        let problem = serde_json::from_slice::<TheoremProblem>(&bytes);
+        let (code, detail) = match problem {
+            Ok(problem) => (problem.code, problem.detail.unwrap_or(problem.title)),
+            Err(_) => (
+                "http_error".to_string(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ),
+        };
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(TheoremChatError::Unauthorized { code, detail });
+        }
+        Err(TheoremChatError::Problem {
+            status: status.as_u16(),
+            code,
+            detail,
+        })
     }
 }
 

@@ -2283,3 +2283,98 @@ fn driver_admission(
         upload_ids: Vec::new(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use platinum_core::ids::Revision;
+
+    use super::*;
+
+    /// A driver turn names the branch and revision its owner gave the thread: from the
+    /// driver's catalog when the thread is there, otherwise as the owner describes it. The
+    /// step's account is used when it names one, `local` otherwise; a thread its owner
+    /// does not know, or one with no branch, is refused.
+    #[test]
+    fn a_driver_turn_names_the_branch_and_revision_its_owner_gave_the_thread() {
+        let rt = Runtime::new().expect("runtime");
+        let mut server = rt
+            .block_on(LocalTheoremServer::start(
+                "tenant-driver",
+                "principal-driver",
+                "driver-token",
+                None,
+                LocalProviderMode::default(),
+            ))
+            .expect("local owner");
+        let env = EnvironmentId::new("local");
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            env.clone(),
+            server.base_url(),
+            "driver-token",
+        ))
+        .expect("client");
+        rt.block_on(client.bootstrap()).expect("bootstrap");
+        let owned = rt
+            .block_on(client.create_thread(
+                &ProjectId::new("proj-default"),
+                "Driver",
+                &IdempotencyKey::new("create-driver-thread"),
+            ))
+            .expect("thread")
+            .record
+            .into_domain(env.clone());
+        let key = owned.key.clone();
+        let owner_branch = owned.selected_branch_id.clone().expect("owner branch");
+        let mut catalog = ThreadCatalog::new();
+
+        let fetched = driver_admission(&rt, &client, &catalog, &key, None, "hello".into())
+            .expect("admitted from the owner");
+        assert_eq!(fetched.thread_key, key);
+        assert_eq!(fetched.branch_id, owner_branch);
+        assert_eq!(fetched.expected_revision, owned.revision.0);
+        assert_eq!(fetched.prompt_text, "hello");
+        assert_eq!(fetched.account_id, AccountId::new("local"));
+        assert_eq!(fetched.model_id, ModelId::new("theorem-default"));
+
+        let mut known = owned;
+        known.selected_branch_id = Some("branch-known".into());
+        known.revision = Revision(7);
+        catalog.upsert_thread(known);
+        let admitted = driver_admission(
+            &rt,
+            &client,
+            &catalog,
+            &key,
+            Some(AccountId::new("account-b")),
+            "again".into(),
+        )
+        .expect("admitted from the catalog");
+        assert_eq!(
+            (admitted.branch_id.as_str(), admitted.expected_revision),
+            ("branch-known", 7)
+        );
+        assert_eq!(admitted.account_id, AccountId::new("account-b"));
+        assert_ne!(
+            admitted.idempotency_key, fetched.idempotency_key,
+            "each turn has its own key"
+        );
+
+        let unknown = ScopedThreadKey::new(env, ThreadId::new("no-such-thread"));
+        assert!(driver_admission(&rt, &client, &catalog, &unknown, None, "hi".into()).is_err());
+
+        catalog
+            .thread_mut(&key)
+            .expect("known thread")
+            .selected_branch_id = None;
+        let refused = driver_admission(&rt, &client, &catalog, &key, None, "hi".into())
+            .expect_err("no branch");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "thread `{}` has no branch from its owner",
+                key.thread_id.as_str()
+            )
+        );
+        server.shutdown();
+    }
+}

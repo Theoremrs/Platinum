@@ -1,0 +1,2730 @@
+{
+  "suite": "platinum-desktop --test gpu",
+  "environment": {
+    "macos": "27.0.1",
+    "hw_model": "MacBookPro18,4",
+    "build": "debug",
+    "renderer": "gpui-pre-apple 0.3.15 Metal (headless offscreen windows)"
+  },
+  "sdf_tolerance_8bit": 3,
+  "results": [
+    {
+      "id": "GPU-AT-04a",
+      "title": "CPU Sdf2d translation matches independent analytic distances",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "samples": 16000,
+        "worst_abs_coverage_error": 0.000010437329081014468,
+        "tolerance": 0.001
+      }
+    },
+    {
+      "id": "GPU-AT-04b",
+      "title": "GPU SDF material matches the committed CPU references",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "tolerance": 3,
+        "sets": [
+          {
+            "set": "shapes",
+            "reference_sha256": "e3afd1fa9eefa552faafd0262db7048aca41463c3c18a0e2d241d7717d4b01cb",
+            "max_channel_error": 0,
+            "mean_channel_error": 0.0,
+            "histogram_0_to_8plus": [
+              256000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "flipped_pixels_over_tolerance": 72078,
+            "collage": {
+              "path": "evidence/collages/gpu/sdf-material@shapes.png",
+              "sha256": "d778107b133dbcc6f306e5cb0d2e43c47e5d014ff91f02a386093d217e894c4a"
+            }
+          },
+          {
+            "set": "gloop",
+            "reference_sha256": "640bb9d3fd51f6772ada376e09c816502c2ae14cb833d4773e033e70f553400e",
+            "max_channel_error": 1,
+            "mean_channel_error": 0.085375,
+            "histogram_0_to_8plus": [
+              234144,
+              21856,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "flipped_pixels_over_tolerance": 63718,
+            "collage": {
+              "path": "evidence/collages/gpu/sdf-material@gloop.png",
+              "sha256": "8485a265a8534f903e9e999f1cab2d76279afd22b6bdeeb880e2287781b19e72"
+            }
+          },
+          {
+            "set": "shadow",
+            "reference_sha256": "9210d17fc8090e2c5e739b22fca704e4c12ef18c0563cb016e8adfb2972d804a",
+            "max_channel_error": 1,
+            "mean_channel_error": 0.11491015625,
+            "histogram_0_to_8plus": [
+              226583,
+              29417,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "flipped_pixels_over_tolerance": 70038,
+            "collage": {
+              "path": "evidence/collages/gpu/sdf-material@shadow.png",
+              "sha256": "23e08caa0b7dafedfdb3531b44476bd9e1f41f18010931aedf6fd6b5a84ae839"
+            }
+          },
+          {
+            "set": "pattern",
+            "reference_sha256": "ca0851739ae2e83a805ecd63cde7930b0ac0dba153b50602d4b3fb695140835b",
+            "max_channel_error": 0,
+            "mean_channel_error": 0.0,
+            "histogram_0_to_8plus": [
+              256000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "flipped_pixels_over_tolerance": 141238,
+            "collage": {
+              "path": "evidence/collages/gpu/sdf-material@pattern.png",
+              "sha256": "bb68d80e9fdd1b889908206b0755285d07b3665e58b23ccadf0022fa481f09dc"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "GPU-AT-04c",
+      "title": "live recipe edit replaces only the program buffer",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "before": {
+          "encode_calls": 1,
+          "encodes": 1,
+          "reused": 0,
+          "texture_allocations": 1,
+          "resident_texture_bytes": 1024000,
+          "buffer_uploads": 1,
+          "pipeline_builds": 1,
+          "rejections": 0,
+          "failures": 0
+        },
+        "after": {
+          "encode_calls": 2,
+          "encodes": 2,
+          "reused": 0,
+          "texture_allocations": 1,
+          "resident_texture_bytes": 1024000,
+          "buffer_uploads": 2,
+          "pipeline_builds": 1,
+          "rejections": 0,
+          "failures": 0
+        },
+        "changed_pixels": 121617,
+        "edited_vs_reference_max_error": 1
+      }
+    },
+    {
+      "id": "GPU-AT-01",
+      "title": "custom surface on GPUI's device, oriented, no readback",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "bindings": [
+          {
+            "renderer_id": 6,
+            "device": 515482959872,
+            "texture": 515493363712,
+            "width": 640,
+            "height": 400
+          }
+        ],
+        "first_frame": "RendererStats { frames: 1, frames_with_custom: 1, custom_passes_encoded: 1, custom_command_buffers: 1, custom_surfaces_composited: 1, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 1, image_buffer_surfaces: 0 }",
+        "unchanged_frames": "RendererStats { frames: 2, frames_with_custom: 2, custom_passes_encoded: 2, custom_command_buffers: 0, custom_surfaces_composited: 2, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 2, image_buffer_surfaces: 0 }",
+        "external_frame_path": "not compared: no CVPixelBuffer producer runs in this suite"
+      }
+    },
+    {
+      "id": "GPU-AT-02a",
+      "title": "particles animate beside working controls",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "differing_pixels_between_400ms_frames": [
+          419056,
+          396197,
+          382972
+        ],
+        "counters_per_frame": [
+          {
+            "encode_calls": 1,
+            "encodes": 1,
+            "reused": 0,
+            "texture_allocations": 1,
+            "resident_texture_bytes": 2309120,
+            "buffer_uploads": 1,
+            "pipeline_builds": 1,
+            "rejections": 0,
+            "failures": 0
+          },
+          {
+            "encode_calls": 1,
+            "encodes": 1,
+            "reused": 0,
+            "texture_allocations": 1,
+            "resident_texture_bytes": 2309120,
+            "buffer_uploads": 1,
+            "pipeline_builds": 1,
+            "rejections": 0,
+            "failures": 0
+          },
+          {
+            "encode_calls": 1,
+            "encodes": 1,
+            "reused": 0,
+            "texture_allocations": 1,
+            "resident_texture_bytes": 2309120,
+            "buffer_uploads": 1,
+            "pipeline_builds": 1,
+            "rejections": 0,
+            "failures": 0
+          },
+          {
+            "encode_calls": 1,
+            "encodes": 1,
+            "reused": 0,
+            "texture_allocations": 1,
+            "resident_texture_bytes": 2309120,
+            "buffer_uploads": 1,
+            "pipeline_builds": 1,
+            "rejections": 0,
+            "failures": 0
+          }
+        ],
+        "after_controls": {
+          "encode_calls": 1,
+          "encodes": 1,
+          "reused": 0,
+          "texture_allocations": 1,
+          "resident_texture_bytes": 2309120,
+          "buffer_uploads": 1,
+          "pipeline_builds": 1,
+          "rejections": 0,
+          "failures": 0
+        },
+        "collage": {
+          "path": "evidence/collages/gpu/particles.png",
+          "sha256": "f09b44bdb7dab7a125b92d720cb5f096f9a4c0078cf6ac54fdb86be767dfb8eb"
+        },
+        "sequence": {
+          "path": "evidence/collages/gpu/particles-sequence.png",
+          "sha256": "a517fbd3a22bbd5e54d380404b81de614b684975dc1b6fe8d4f4827e12cc1ddd"
+        }
+      }
+    },
+    {
+      "id": "GPU-AT-02b",
+      "title": "bounds, clipping, transparent edges, z-order",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "pixels_checked_around_specimen": 18576,
+        "darkest_specimen_luminance": 0.15736857056617737,
+        "luminance_floor": 0.15315155684947968,
+        "particle_pixels": 278283,
+        "skin_stats": {
+          "encode_calls": 3,
+          "encodes": 1,
+          "reused": 2,
+          "texture_allocations": 1,
+          "resident_texture_bytes": 2309120,
+          "buffer_uploads": 0,
+          "pipeline_builds": 1,
+          "rejections": 0,
+          "failures": 0
+        },
+        "button_center_rgb": [
+          23,
+          23,
+          23,
+          255
+        ],
+        "control_pixels_changed_by_press": 16257
+      }
+    },
+    {
+      "id": "GPU-AT-02c",
+      "title": "resize and backing-scale changes",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "start": [
+          {
+            "renderer_id": 14,
+            "device": 515482959872,
+            "texture": 515493363712,
+            "width": 880,
+            "height": 656
+          }
+        ],
+        "after_resize": [
+          {
+            "renderer_id": 14,
+            "device": 515482959872,
+            "texture": 515493366912,
+            "width": 1240,
+            "height": 776
+          }
+        ],
+        "after_scale": [
+          {
+            "renderer_id": 14,
+            "device": 515482959872,
+            "texture": 515493364992,
+            "width": 620,
+            "height": 388
+          }
+        ],
+        "stats": {
+          "encode_calls": 3,
+          "encodes": 3,
+          "reused": 0,
+          "texture_allocations": 3,
+          "resident_texture_bytes": 962240,
+          "buffer_uploads": 1,
+          "pipeline_builds": 1,
+          "rejections": 0,
+          "failures": 0
+        }
+      }
+    },
+    {
+      "id": "GPU-AT-02-lab",
+      "title": "the native Lab's GPU mode draws with host passes beside working controls",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "window_active": true,
+        "stage_bounds_pt": "Bounds { origin: Point { x: 245px, y: 255.5px }, size: Size { 480px × 240px } }",
+        "differing_pixels_between_400ms_frames": [
+          407984,
+          379749
+        ],
+        "while_running": "RendererStats { frames: 3, frames_with_custom: 3, custom_passes_encoded: 3, custom_command_buffers: 3, custom_surfaces_composited: 3, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 3, image_buffer_surfaces: 0 }",
+        "paused_differing_pixels": 0,
+        "while_paused": "RendererStats { frames: 1, frames_with_custom: 1, custom_passes_encoded: 1, custom_command_buffers: 0, custom_surfaces_composited: 1, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 1, image_buffer_surfaces: 0 }",
+        "skin_distinct_colors": 465,
+        "skin_steady": "RendererStats { frames: 4, frames_with_custom: 4, custom_passes_encoded: 4, custom_command_buffers: 0, custom_surfaces_composited: 4, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 0, image_buffer_surfaces: 0 }",
+        "before_mode_opened": "RendererStats { frames: 4, frames_with_custom: 0, custom_passes_encoded: 0, custom_command_buffers: 0, custom_surfaces_composited: 0, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 0, image_buffer_surfaces: 0 }",
+        "after_mode_left": "RendererStats { frames: 4, frames_with_custom: 0, custom_passes_encoded: 0, custom_command_buffers: 0, custom_surfaces_composited: 0, custom_rejected: 0, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 0, image_buffer_surfaces: 0 }",
+        "collages": [
+          {
+            "path": "evidence/collages/lab/gpu-particles.png",
+            "sha256": "f70ffc22872bfddf2a2a197f8c8e76c0fa124060749ee9b41e74c62973458413"
+          },
+          {
+            "path": "evidence/collages/lab/gpu-skin.png",
+            "sha256": "619bac6678e7b834643d4cda9de1b56005bb8d4739715458cbe8eab9ba07df24"
+          }
+        ]
+      }
+    },
+    {
+      "id": "GPU-HOST",
+      "title": "the host reports backdrop and reduce transparency to the appearance owner",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "real": "DesignHost { capabilities: {\"backdrop\"}, reduced_transparency: false }",
+        "unsupported": "DesignHost { capabilities: {}, reduced_transparency: false }",
+        "device_error": "DesignHost { capabilities: {}, reduced_transparency: false }",
+        "reduced_transparency": "DesignHost { capabilities: {\"backdrop\"}, reduced_transparency: true }"
+      }
+    },
+    {
+      "id": "DL-AT-13-workbench",
+      "title": "a workbench preview draws the candidate's composer and navigation; Cancel restores the exact pixels",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "composer_bounds_pt": "Bounds { origin: Point { x: 248px, y: 656px }, size: Size { 1032px × 144px } }",
+        "composer_pixels_changed_by_corner_14_to_28": 7152,
+        "pixels_changed_outside_composer": 0,
+        "sidebar_pixels_changed_by_material_canvas_to_selection": 717448,
+        "pixels_changed_outside_sidebar": 0,
+        "sidebar_device_pixels_leading_top_trailing_ground": [
+          [
+            29,
+            27,
+            25,
+            255
+          ],
+          [
+            29,
+            27,
+            25,
+            255
+          ],
+          [
+            59,
+            56,
+            54,
+            255
+          ],
+          [
+            29,
+            27,
+            25,
+            255
+          ]
+        ],
+        "pixels_different_after_cancel": 0,
+        "max_channel_difference_after_cancel": 0,
+        "collages": [
+          {
+            "path": "evidence/collages/workbench/composer-corner.png",
+            "sha256": "0e3a33e799a05a45687b94a4fbc8d05bc0392d3cfadb7258186c09fa13860a52"
+          },
+          {
+            "path": "evidence/collages/workbench/navigation-material.png",
+            "sha256": "2ee26372205f8d5044022efbd838e4d7adcc9a9dc3e107a7d53036868e6b85c8"
+          },
+          {
+            "path": "evidence/collages/workbench/committed-and-preview.png",
+            "sha256": "2d3645e24af705be1d3d1a9d891bc1eb048a1ff092c75321bca8440533927241"
+          },
+          {
+            "path": "evidence/collages/workbench/cancel-restores.png",
+            "sha256": "bf2e23e9cc7c2216e65c1f83d314a0bdadeda1f5cc37dee99307967ab2713e12"
+          }
+        ]
+      }
+    },
+    {
+      "id": "DL-GLASS-workbench",
+      "title": "a workbench preview paints the candidate's glass composer; edge light isolated; Cancel restores",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "composer_bounds_pt": "Bounds { origin: Point { x: 428px, y: 659.5px }, size: Size { 672px × 106px } }",
+        "backdrop_captures": {
+          "committed": 0,
+          "pigment": 0,
+          "glass": 1,
+          "reduce_transparency": 0
+        },
+        "glass_vs_pigment_pixels": {
+          "inside_composer": 269920,
+          "away_from_composer": 0
+        },
+        "edge_light_pixels": {
+          "rim": 246,
+          "rim_brighter": 246,
+          "rim_darker": 0,
+          "deep_interior": 0,
+          "outside_outline": 0
+        },
+        "pixels_different_after_cancel": 0,
+        "collages": [
+          {
+            "path": "evidence/collages/workbench/composer-glass.png",
+            "sha256": "37a1d558cd8899a0b8cacf265e09fab4d7b74acea54da71104a71c7f06591745"
+          },
+          {
+            "path": "evidence/collages/workbench/composer-edge-light.png",
+            "sha256": "53a28999e0d9fda76fca9c0139aaf7a9de59ca17c9b3cf34f8fab47a9cc90205"
+          }
+        ]
+      }
+    },
+    {
+      "id": "DL-GLASS-lab",
+      "title": "the Lab's composer paints the design's glass: blur and refraction isolated, a moving backdrop, fallbacks, two windows, two scales",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "composer_bounds_pt": "Bounds { origin: Point { x: 263.5px, y: 232px }, size: Size { 460px × 132px } }",
+        "status_glass": "Glass: samples the scene behind it (blur 0, refraction 0, edge light 0.00)",
+        "backdrop_captures_per_glass_frame": 3,
+        "band_energy": {
+          "pigment": 0.0,
+          "glass_blur_0": 0.004161859396845102,
+          "glass_blur_16": 0.000025607876523281448,
+          "scale_1_blur_0": 0.008334718644618988,
+          "scale_1_blur_16": 0.0000512833685206715
+        },
+        "pixels_outside_outline_changed": {
+          "blur": 0,
+          "refraction": 0,
+          "blur_scale_1": 0
+        },
+        "refraction_pixels": {
+          "deep_interior": 0,
+          "rim": 40375
+        },
+        "moving_backdrop_band_pixels": {
+          "glass": 33440,
+          "pigment": 0,
+          "ring_around_pigment": 54384
+        },
+        "repaint_max_difference": 0,
+        "superellipse_glass_vs_pigment_pixels": {
+          "outside_outline": 0,
+          "inside_outline": 220746
+        },
+        "worst_text_contrast_over_glass": 7.050357818603516,
+        "fallbacks": [
+          {
+            "case": "lab reduce transparency",
+            "status": "Glass requested; drawn as pigment: an opaque fill, because reduced transparency",
+            "captures": 0
+          },
+          {
+            "case": "unsupported renderer",
+            "status": "Glass: samples the scene behind it (blur 16, refraction 0, edge light 0.00). Fallback: frosted tint, because this renderer cannot sample the background",
+            "captures": 0
+          },
+          {
+            "case": "opaque override",
+            "status": "Glass: samples the scene behind it (blur 16, refraction 0, edge light 0.00). Fallback: opaque, because you chose it",
+            "captures": 0
+          }
+        ],
+        "two_windows_band_energy": {
+          "stripes": 0.004161859396845102,
+          "plain": 0.0
+        },
+        "collages": [
+          {
+            "path": "evidence/collages/lab/glass-blur-0-vs-16.png",
+            "sha256": "b4b2cf7c887496f05c9025c89bd82521c83b611681afd6bf3bcbe49615ce22dd"
+          },
+          {
+            "path": "evidence/collages/lab/glass-refraction-0-vs-12.png",
+            "sha256": "44f71444de841c377b79775a5f22a323769f685eeb091f636855d280284e9961"
+          },
+          {
+            "path": "evidence/collages/lab/glass-follows-moving-backdrop.png",
+            "sha256": "882bfa1f464d2a070a496f8c86cc9fbde9b3ed694d26b9ccfe5af57e2cb27379"
+          }
+        ]
+      }
+    },
+    {
+      "id": "DL-LAB-window",
+      "title": "the whole Lab window, light and dark, wide and narrow: panes inside, no overlap, the appearance's background",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "frames": [
+          {
+            "frame": "wide light",
+            "size": [
+              1440.0,
+              900.0
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ],
+            "background_share": 0.647,
+            "library": "Bounds { origin: Point { x: 0px, y: 36px }, size: Size { 231px × 811.5px } }",
+            "evidence": {
+              "path": "evidence/collages/lab/window-wide-light.png",
+              "sha256": "519376eaa1e85af5e3aa3fa7de01092639ff34ff1009ce931481860954309dbd"
+            }
+          },
+          {
+            "frame": "narrow light",
+            "size": [
+              1024.0,
+              700.0
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ],
+            "background_share": 0.583,
+            "library": null,
+            "evidence": {
+              "path": "evidence/collages/lab/window-narrow-light.png",
+              "sha256": "fbdf6ba6b66799041d10a1e6c2e89097381cacfe020201a2ba2de5fb70bbd807"
+            }
+          },
+          {
+            "frame": "wide dark",
+            "size": [
+              1440.0,
+              900.0
+            ],
+            "background": [
+              17,
+              18,
+              20
+            ],
+            "background_share": 0.628,
+            "library": "Bounds { origin: Point { x: 0px, y: 36px }, size: Size { 231px × 811.5px } }",
+            "evidence": {
+              "path": "evidence/collages/lab/window-wide-dark.png",
+              "sha256": "9ad4ffd6514f692d098d333d289e279e88b3ff91a60e7eeccea48ecba14cf94e"
+            }
+          },
+          {
+            "frame": "narrow dark",
+            "size": [
+              1024.0,
+              700.0
+            ],
+            "background": [
+              17,
+              18,
+              20
+            ],
+            "background_share": 0.572,
+            "library": null,
+            "evidence": {
+              "path": "evidence/collages/lab/window-narrow-dark.png",
+              "sha256": "3bf7628a17326cdf236cb305ffe297c55eaf02ca3d38adeb54351be411f2e24a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "GPU-AT-03",
+      "title": "two windows, close and reopen",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "two_windows": [
+          {
+            "renderer_id": 22,
+            "device": 515482959872,
+            "texture": 515493366272,
+            "width": 640,
+            "height": 400
+          },
+          {
+            "renderer_id": 23,
+            "device": 515482959872,
+            "texture": 515493368832,
+            "width": 640,
+            "height": 400
+          }
+        ],
+        "after_resize": [
+          {
+            "renderer_id": 22,
+            "device": 515482959872,
+            "texture": 515493366272,
+            "width": 640,
+            "height": 400
+          },
+          {
+            "renderer_id": 23,
+            "device": 515482959872,
+            "texture": 515493368832,
+            "width": 640,
+            "height": 400
+          }
+        ],
+        "after_close": [
+          {
+            "renderer_id": 23,
+            "device": 515482959872,
+            "texture": 515493368832,
+            "width": 640,
+            "height": 400
+          }
+        ],
+        "resident_bytes": [
+          2048000,
+          1024000
+        ],
+        "reopened": [
+          {
+            "renderer_id": 23,
+            "device": 515482959872,
+            "texture": 515493368832,
+            "width": 640,
+            "height": 400
+          },
+          {
+            "renderer_id": 24,
+            "device": 515482959872,
+            "texture": 515493368192,
+            "width": 640,
+            "height": 400
+          }
+        ],
+        "release_rule": "a closed renderer's target is dropped at the next encode; Metal command buffers retain the textures they reference until they complete"
+      }
+    },
+    {
+      "id": "GPU-AT-03-ladybird",
+      "title": "external Ladybird frame lease regression",
+      "status": "blocked",
+      "message": "blocked: no Ladybird crate on this head to run its frame lease tests",
+      "measured": {
+        "blocked": "blocked: no Ladybird crate on this head to run its frame lease tests"
+      }
+    },
+    {
+      "id": "GPU-AT-05",
+      "title": "glass refracts only the earlier prefix, inside the material",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "outside_material_differing_pixels": 0,
+        "rim_displacement_device_px": {
+          "x": [
+            [
+              13.5,
+              93.5,
+              null
+            ],
+            [
+              34.5,
+              525.5,
+              3.826416015625
+            ],
+            [
+              19.5,
+              99.5,
+              null
+            ],
+            [
+              28.5,
+              531.5,
+              null
+            ],
+            [
+              25.5,
+              105.5,
+              null
+            ],
+            [
+              22.5,
+              537.5,
+              null
+            ],
+            [
+              31.5,
+              111.5,
+              -14.779647827148438
+            ],
+            [
+              16.5,
+              543.5,
+              null
+            ],
+            [
+              37.5,
+              117.5,
+              -1.0471649169921875
+            ],
+            [
+              10.5,
+              549.5,
+              null
+            ],
+            [
+              7.5,
+              87.5,
+              null
+            ],
+            [
+              40.5,
+              519.5,
+              0.4415283203125
+            ]
+          ],
+          "y": [
+            [
+              14.5,
+              429.5,
+              null
+            ],
+            [
+              8.5,
+              435.5,
+              null
+            ],
+            [
+              38.5,
+              405.5,
+              1.04718017578125
+            ],
+            [
+              32.5,
+              411.5,
+              14.779632568359375
+            ],
+            [
+              20.5,
+              423.5,
+              null
+            ]
+          ]
+        },
+        "center_displacement_device_px": {
+          "x": [
+            [
+              61.5,
+              141.5,
+              0.0
+            ],
+            [
+              109.5,
+              189.5,
+              0.0
+            ],
+            [
+              157.5,
+              237.5,
+              0.0
+            ],
+            [
+              205.5,
+              285.5,
+              0.0
+            ],
+            [
+              226.5,
+              333.5,
+              0.0
+            ],
+            [
+              178.5,
+              381.5,
+              0.0
+            ],
+            [
+              130.5,
+              429.5,
+              0.0
+            ],
+            [
+              82.5,
+              477.5,
+              0.0
+            ],
+            [
+              67.5,
+              147.5,
+              0.0
+            ],
+            [
+              115.5,
+              195.5,
+              0.0
+            ],
+            [
+              163.5,
+              243.5,
+              0.0
+            ],
+            [
+              211.5,
+              291.5,
+              0.0
+            ],
+            [
+              220.5,
+              339.5,
+              0.0
+            ],
+            [
+              172.50003051757812,
+              387.4999694824219,
+              0.0
+            ],
+            [
+              124.5,
+              435.5,
+              0.0
+            ],
+            [
+              76.5,
+              483.5,
+              0.0
+            ],
+            [
+              73.5,
+              153.5,
+              0.0
+            ],
+            [
+              121.5,
+              201.5,
+              0.0
+            ],
+            [
+              169.50001525878906,
+              249.50001525878906,
+              0.0
+            ],
+            [
+              217.5,
+              297.5,
+              0.0
+            ],
+            [
+              214.50003051757812,
+              345.4999694824219,
+              0.0
+            ],
+            [
+              166.5,
+              393.5,
+              0.0
+            ],
+            [
+              118.49996948242188,
+              441.5000305175781,
+              0.0
+            ],
+            [
+              70.49996948242188,
+              489.5000305175781,
+              0.0
+            ],
+            [
+              79.5,
+              159.5,
+              0.0
+            ],
+            [
+              127.5,
+              207.5,
+              0.0
+            ],
+            [
+              175.5,
+              255.5,
+              0.0
+            ],
+            [
+              223.5,
+              303.5,
+              0.0
+            ],
+            [
+              208.5,
+              351.5,
+              0.0
+            ],
+            [
+              160.5,
+              399.5,
+              0.0
+            ],
+            [
+              112.49996948242188,
+              447.5000305175781,
+              0.0
+            ],
+            [
+              64.49996948242188,
+              495.5000305175781,
+              0.0
+            ],
+            [
+              85.5,
+              165.5,
+              0.0
+            ],
+            [
+              133.5,
+              213.5,
+              0.0
+            ],
+            [
+              181.5,
+              261.5,
+              0.0
+            ],
+            [
+              229.5,
+              309.5,
+              0.0
+            ],
+            [
+              202.5,
+              357.5,
+              0.0
+            ],
+            [
+              154.5,
+              405.5,
+              0.0
+            ],
+            [
+              106.5,
+              453.5,
+              0.0
+            ],
+            [
+              58.5,
+              501.5,
+              0.0
+            ],
+            [
+              97.5,
+              177.5,
+              0.0
+            ],
+            [
+              145.5,
+              225.5,
+              0.0
+            ],
+            [
+              193.5,
+              273.5,
+              0.0
+            ],
+            [
+              238.5,
+              321.5,
+              0.0
+            ],
+            [
+              190.5,
+              369.5,
+              0.0
+            ],
+            [
+              142.5,
+              417.5,
+              0.0
+            ],
+            [
+              94.50003051757812,
+              465.4999694824219,
+              0.0
+            ],
+            [
+              55.5,
+              135.5,
+              0.0
+            ],
+            [
+              103.5,
+              183.5,
+              0.0
+            ],
+            [
+              151.5,
+              231.5,
+              0.0
+            ],
+            [
+              199.5,
+              279.5,
+              0.0
+            ],
+            [
+              232.5,
+              327.5,
+              0.0
+            ],
+            [
+              184.49996948242188,
+              375.5000305175781,
+              0.0
+            ],
+            [
+              136.5,
+              423.5,
+              0.0
+            ],
+            [
+              88.5,
+              471.5,
+              0.0
+            ]
+          ],
+          "y": [
+            [
+              158.5,
+              285.5,
+              0.0
+            ],
+            [
+              110.5,
+              333.5,
+              0.0
+            ],
+            [
+              62.5,
+              381.5,
+              0.0
+            ],
+            [
+              152.5,
+              291.5,
+              0.0
+            ],
+            [
+              104.5,
+              339.5,
+              0.0
+            ],
+            [
+              56.5,
+              387.5,
+              0.0
+            ],
+            [
+              146.5,
+              297.5,
+              0.0
+            ],
+            [
+              98.5,
+              345.5,
+              0.0
+            ],
+            [
+              140.5,
+              303.5,
+              0.0
+            ],
+            [
+              92.5,
+              351.5,
+              0.0
+            ],
+            [
+              134.5,
+              309.5,
+              0.0
+            ],
+            [
+              86.5,
+              357.5,
+              0.0
+            ],
+            [
+              128.5,
+              315.5,
+              0.0
+            ],
+            [
+              80.5,
+              363.5,
+              0.0
+            ],
+            [
+              116.5,
+              327.5,
+              0.0
+            ],
+            [
+              68.5,
+              375.5,
+              0.0
+            ]
+          ]
+        },
+        "displacement_entries": "(depth from nearest panel edge, control line position, glass minus control), device px, over 8 grid phases",
+        "unmatched_means": "no glass line within half a grid period of the control line",
+        "rim_max": 14.779647827148438,
+        "center_max": 0.0,
+        "interior_pixels_changed_by_grid_motion": 12608,
+        "overlay_leak_pixels": 0,
+        "title_edge_strength": {
+          "glass": 0.8185607194900513,
+          "opaque": 0.9839838743209839
+        },
+        "renderer_counters_after_captures": "RendererStats { frames: 79, frames_with_custom: 37, custom_passes_encoded: 37, custom_command_buffers: 25, custom_surfaces_composited: 37, custom_rejected: 0, backdrop_captures: 36, backdrop_captured_bytes: 20897664, backdrop_fallbacks: 0, backdrop_encoder_splits: 36, readbacks: 67, image_buffer_surfaces: 0 }",
+        "collage": {
+          "path": "evidence/collages/gpu/glass-grid.png",
+          "sha256": "57bebb66dc2942ecf63fe8e29028ce9ac437e1b11fbfeab8ac8de33d4ba49b9d"
+        },
+        "story_collage": {
+          "path": "evidence/collages/gpu/glass-grid-story.png",
+          "sha256": "d13d3c2d6c62f2c70d24e0e2c4a13f14aa026d830be697bae3b288a225f1962d"
+        },
+        "limitation": "imported frames (LB-01 surfaces, such as Ladybird's BGRA frames) and native views are excluded from sampling, sample margin included, by the renderer's BackdropOverExternalSurface and BackdropOverNativeView rules; neither is exercised here: the imported-frame rule is tested in gpui-pre-apple's metal_renderer tests at the real IOSurface path, and no native view runs headless"
+      }
+    },
+    {
+      "id": "GPU-AT-06",
+      "title": "named fallbacks keep focus, input, status and contrast",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "resolutions": [
+          {
+            "case": "reduced-transparency",
+            "status": "Fallback: opaque, because reduce transparency is on",
+            "diagnostic": "glass fallback Opaque/ReducedTransparency (renderer Backdrop, reduce transparency true, override Auto, scale 2)"
+          },
+          {
+            "case": "unsupported-renderer",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "diagnostic": "glass fallback FrostedTint/UnsupportedRenderer (renderer Unsupported, reduce transparency false, override Auto, scale 2)"
+          },
+          {
+            "case": "device-error",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "diagnostic": "glass fallback FrostedTint/DeviceError (renderer DeviceError, reduce transparency false, override Auto, scale 2)"
+          },
+          {
+            "case": "resource-limit",
+            "status": "Fallback: frosted tint, because the panel exceeds the renderer's sampling limit",
+            "diagnostic": "glass fallback FrostedTint/ResourceLimit (renderer Backdrop, reduce transparency false, override Auto, scale 2)"
+          },
+          {
+            "case": "user-override",
+            "status": "Fallback: opaque, because you chose it",
+            "diagnostic": "glass fallback Opaque/UserOverride (renderer Backdrop, reduce transparency false, override Opaque, scale 2)"
+          }
+        ],
+        "measured_contrast": [
+          {
+            "panel": "opaque fallback",
+            "appearance": "Light",
+            "backdrop": "Black",
+            "ratio": 19.798145294189453,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ]
+          },
+          {
+            "panel": "opaque fallback",
+            "appearance": "Light",
+            "backdrop": "White",
+            "ratio": 19.798145294189453,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ]
+          },
+          {
+            "panel": "opaque fallback",
+            "appearance": "Light",
+            "backdrop": "Checker",
+            "ratio": 19.798145294189453,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ]
+          },
+          {
+            "panel": "opaque fallback",
+            "appearance": "Dark",
+            "backdrop": "Black",
+            "ratio": 18.968008041381836,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              10,
+              10,
+              10
+            ]
+          },
+          {
+            "panel": "opaque fallback",
+            "appearance": "Dark",
+            "backdrop": "White",
+            "ratio": 18.968008041381836,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              10,
+              10,
+              10
+            ]
+          },
+          {
+            "panel": "opaque fallback",
+            "appearance": "Dark",
+            "backdrop": "Checker",
+            "ratio": 18.968008041381836,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              10,
+              10,
+              10
+            ]
+          },
+          {
+            "panel": "refractive material",
+            "status": "Material: refractive glass",
+            "appearance": "Light",
+            "backdrop": "Black",
+            "ratio": 4.612360954284668,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              122,
+              122,
+              122
+            ]
+          },
+          {
+            "panel": "refractive material",
+            "status": "Material: refractive glass",
+            "appearance": "Light",
+            "backdrop": "White",
+            "ratio": 19.798145294189453,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ]
+          },
+          {
+            "panel": "refractive material",
+            "status": "Material: refractive glass",
+            "appearance": "Light",
+            "backdrop": "Checker",
+            "ratio": 10.424884796142578,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              188,
+              188,
+              188
+            ]
+          },
+          {
+            "panel": "refractive material",
+            "status": "Material: refractive glass",
+            "appearance": "Dark",
+            "backdrop": "Black",
+            "ratio": 19.41240692138672,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              6,
+              6,
+              6
+            ]
+          },
+          {
+            "panel": "refractive material",
+            "status": "Material: refractive glass",
+            "appearance": "Dark",
+            "backdrop": "White",
+            "ratio": 4.608861923217773,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              114,
+              114,
+              114
+            ]
+          },
+          {
+            "panel": "refractive material",
+            "status": "Material: refractive glass",
+            "appearance": "Dark",
+            "backdrop": "Checker",
+            "ratio": 10.568479537963867,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              60,
+              60,
+              60
+            ]
+          },
+          {
+            "panel": "frosted tint (unsupported renderer)",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "appearance": "Light",
+            "backdrop": "Black",
+            "ratio": 14.299464225769043,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              219,
+              219,
+              219
+            ]
+          },
+          {
+            "panel": "frosted tint (unsupported renderer)",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "appearance": "Light",
+            "backdrop": "White",
+            "ratio": 19.798145294189453,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ]
+          },
+          {
+            "panel": "frosted tint (unsupported renderer)",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "appearance": "Light",
+            "backdrop": "Checker",
+            "ratio": 14.299464225769043,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              219,
+              219,
+              219
+            ]
+          },
+          {
+            "panel": "frosted tint (unsupported renderer)",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "appearance": "Dark",
+            "backdrop": "Black",
+            "ratio": 19.07718849182129,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              9,
+              9,
+              9
+            ]
+          },
+          {
+            "panel": "frosted tint (unsupported renderer)",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "appearance": "Dark",
+            "backdrop": "White",
+            "ratio": 13.379645347595215,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              44,
+              44,
+              44
+            ]
+          },
+          {
+            "panel": "frosted tint (unsupported renderer)",
+            "status": "Fallback: frosted tint, because this renderer cannot sample the background",
+            "appearance": "Dark",
+            "backdrop": "Checker",
+            "ratio": 13.379645347595215,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              44,
+              44,
+              44
+            ]
+          },
+          {
+            "panel": "frosted tint (device error)",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "appearance": "Light",
+            "backdrop": "Black",
+            "ratio": 14.299464225769043,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              219,
+              219,
+              219
+            ]
+          },
+          {
+            "panel": "frosted tint (device error)",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "appearance": "Light",
+            "backdrop": "White",
+            "ratio": 19.798145294189453,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              255,
+              255,
+              255
+            ]
+          },
+          {
+            "panel": "frosted tint (device error)",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "appearance": "Light",
+            "backdrop": "Checker",
+            "ratio": 14.299464225769043,
+            "text": [
+              10,
+              10,
+              10
+            ],
+            "background": [
+              219,
+              219,
+              219
+            ]
+          },
+          {
+            "panel": "frosted tint (device error)",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "appearance": "Dark",
+            "backdrop": "Black",
+            "ratio": 19.07718849182129,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              9,
+              9,
+              9
+            ]
+          },
+          {
+            "panel": "frosted tint (device error)",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "appearance": "Dark",
+            "backdrop": "White",
+            "ratio": 13.379645347595215,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              44,
+              44,
+              44
+            ]
+          },
+          {
+            "panel": "frosted tint (device error)",
+            "status": "Fallback: frosted tint, because the graphics device reported an error",
+            "appearance": "Dark",
+            "backdrop": "Checker",
+            "ratio": 13.379645347595215,
+            "text": [
+              250,
+              250,
+              250
+            ],
+            "background": [
+              44,
+              44,
+              44
+            ]
+          }
+        ],
+        "target": 4.5,
+        "limitation": "the AccessKit tree is not built in headless test windows (no assistive client activates it); semantics were read through gpui-kit's element and text snapshots"
+      }
+    },
+    {
+      "id": "GPU-AT-07",
+      "title": "governance rejects before work; stale results never install",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "depth": {
+          "rejection": "recipe shape tree is 10 deep; at most 8 is allowed",
+          "micros": 114
+        },
+        "bytes": {
+          "rejection": "recipe of 65571 bytes exceeds 65536 bytes",
+          "micros": 0
+        },
+        "code-import": {
+          "rejection": "field \"shader\" would import code; recipes are data for the trusted kernel",
+          "micros": 5
+        },
+        "unauthorized-sample": {
+          "rejection": "sample source \"window\" is not in the trusted registry",
+          "micros": 32
+        },
+        "binary": {
+          "rejection": "field \"library\" would import code; recipes are data for the trusted kernel",
+          "micros": 4
+        },
+        "stats_unchanged_by_rejections": {
+          "encode_calls": 0,
+          "encodes": 0,
+          "reused": 0,
+          "texture_allocations": 0,
+          "resident_texture_bytes": 0,
+          "buffer_uploads": 0,
+          "pipeline_builds": 0,
+          "rejections": 5,
+          "failures": 0
+        },
+        "oversized_surface": {
+          "renderer": "RendererStats { frames: 1, frames_with_custom: 1, custom_passes_encoded: 0, custom_command_buffers: 0, custom_surfaces_composited: 0, custom_rejected: 1, backdrop_captures: 0, backdrop_captured_bytes: 0, backdrop_fallbacks: 0, backdrop_encoder_splits: 0, readbacks: 1, image_buffer_surfaces: 0 }",
+          "diagnostics": "[RenderDiagnostic { renderer_id: 71, frame_index: 1, kind: OversizedSurface { width: 4800, height: 600 } }]"
+        },
+        "step_budget": {
+          "first": {
+            "encode_calls": 1,
+            "encodes": 1,
+            "reused": 0,
+            "texture_allocations": 1,
+            "resident_texture_bytes": 4147200,
+            "buffer_uploads": 1,
+            "pipeline_builds": 1,
+            "rejections": 0,
+            "failures": 0
+          },
+          "after_jump": {
+            "encode_calls": 2,
+            "encodes": 2,
+            "reused": 0,
+            "texture_allocations": 2,
+            "resident_texture_bytes": 4147200,
+            "buffer_uploads": 2,
+            "pipeline_builds": 1,
+            "rejections": 1,
+            "failures": 0
+          },
+          "idle": {
+            "encode_calls": 4,
+            "encodes": 2,
+            "reused": 2,
+            "texture_allocations": 2,
+            "resident_texture_bytes": 4147200,
+            "buffer_uploads": 2,
+            "pipeline_builds": 1,
+            "rejections": 1,
+            "failures": 0
+          }
+        },
+        "paused_clock": [
+          0.033032292,
+          0.03303425,
+          0.03303425
+        ]
+      }
+    },
+    {
+      "id": "GPU-AT-08-offscreen",
+      "title": "per-state frame cost of the frozen workload; no unused pass encoding",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "claim": "offscreen frame cost only: no display, so no present intervals, refresh or dropped-frame statistics; the live window profile is evidence/gpu/profile.json",
+        "workload": {
+          "module": "platinum_desktop::gpu::profile",
+          "clock": {
+            "stepped": {
+              "frame_seconds": 0.008333333333333333
+            }
+          },
+          "window_points": [
+            1180.0,
+            640.0
+          ],
+          "scale": 2.0,
+          "frames": {
+            "mount": 10,
+            "settle": 10,
+            "steady": 120
+          },
+          "frame_path": "render_frame + present_if_needed per frame: layout, paint, encode, commit without waiting; no readback"
+        },
+        "metal_library_compiles_before": {
+          "count": 1,
+          "seconds": 0.000470208
+        },
+        "metal_library_compiles_after": {
+          "count": 1,
+          "seconds": 0.000470208
+        },
+        "mount_note": "mount = the first frames after the state appears; earlier cases in this process may already have built the Metal library and pipelines",
+        "checks": [
+          {
+            "state": "disabled",
+            "steady": {
+              "custom_passes_encoded": 0,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 0,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "native-only",
+            "steady": {
+              "custom_passes_encoded": 0,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 0,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "custom-material",
+            "steady": {
+              "custom_passes_encoded": 240,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 240,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "glass",
+            "steady": {
+              "custom_passes_encoded": 0,
+              "custom_command_buffers": 0,
+              "custom_surfaces_composited": 0,
+              "backdrop_captures": 240,
+              "readbacks": 0
+            }
+          },
+          {
+            "state": "particles",
+            "steady": {
+              "custom_passes_encoded": 120,
+              "custom_command_buffers": 120,
+              "custom_surfaces_composited": 120,
+              "backdrop_captures": 0,
+              "readbacks": 0
+            }
+          }
+        ],
+        "states": [
+          {
+            "state": "disabled",
+            "mount": {
+              "seconds": 0.007645958,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.379042,
+                "p95": 0.440792,
+                "p99": 0.440792,
+                "max": 0.440792
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.231125,
+                "p95": 0.952458,
+                "p99": 0.952458,
+                "max": 0.952458
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.28000003658235073,
+                "p95": 0.460416660644114,
+                "p99": 0.460416660644114,
+                "max": 0.460416660644114
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.762042,
+                "p95": 1.397125,
+                "p99": 1.397125,
+                "max": 1.397125
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 44859392
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.761583,
+                "p95": 1.372333,
+                "p99": 1.372333,
+                "max": 1.372333
+              }
+            },
+            "steady": {
+              "seconds": 0.076906375,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.36174999999999996,
+                "p95": 0.5565840000000001,
+                "p99": 0.754375,
+                "max": 0.857833
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.139125,
+                "p95": 0.200042,
+                "p99": 0.657875,
+                "max": 1.066917
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.2789166755974293,
+                "p95": 0.468374986667186,
+                "p99": 0.634874973911792,
+                "max": 0.7646249723620713
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.5766249999999999,
+                "p95": 1.063292,
+                "p99": 1.550375,
+                "max": 7.167708
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 49053696
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.5742079999999999,
+                "p95": 0.9803749999999999,
+                "p99": 1.5115,
+                "max": 1.515291
+              }
+            }
+          },
+          {
+            "state": "native-only",
+            "mount": {
+              "seconds": 0.008944166,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.442208,
+                "p95": 1.440792,
+                "p99": 1.440792,
+                "max": 1.440792
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.156375,
+                "p95": 0.236666,
+                "p99": 0.236666,
+                "max": 0.236666
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.2936249948106706,
+                "p95": 0.30204164795577526,
+                "p99": 0.30204164795577526,
+                "max": 0.30204164795577526
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.817708,
+                "p95": 1.863042,
+                "p99": 1.863042,
+                "max": 1.863042
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 49053696
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.720167,
+                "p95": 1.9487079999999999,
+                "p99": 1.9487079999999999,
+                "max": 1.9487079999999999
+              }
+            },
+            "steady": {
+              "seconds": 0.081793041,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.377042,
+                "p95": 0.838583,
+                "p99": 1.349958,
+                "max": 1.504583
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.137959,
+                "p95": 0.213375,
+                "p99": 0.346792,
+                "max": 0.38983300000000004
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.28991670114919543,
+                "p95": 0.4377916338853538,
+                "p99": 0.8156666881404817,
+                "max": 0.8304999792017043
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.5878329999999999,
+                "p95": 1.311375,
+                "p99": 1.838417,
+                "max": 6.92925
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 0,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 49053696
+              },
+              "specimens": [],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.5885830000000001,
+                "p95": 1.240959,
+                "p99": 1.734625,
+                "max": 1.8795000000000002
+              }
+            }
+          },
+          {
+            "state": "custom-material",
+            "mount": {
+              "seconds": 0.008363833,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.416458,
+                "p95": 0.817208,
+                "p99": 0.817208,
+                "max": 0.817208
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.209459,
+                "p95": 0.679084,
+                "p99": 0.679084,
+                "max": 0.679084
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.28662499971687794,
+                "p95": 0.29087497387081385,
+                "p99": 0.29087497387081385,
+                "max": 0.29087497387081385
+              },
+              "custom_pass_gpu_ms": {
+                "n": 1,
+                "p50": 0.40962500497698784,
+                "p95": 0.40962500497698784,
+                "p99": 0.40962500497698784,
+                "max": 0.40962500497698784
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.760917,
+                "p95": 1.1797909999999998,
+                "p99": 1.1797909999999998,
+                "max": 1.1797909999999998
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 10,
+                "custom_passes_encoded": 20,
+                "custom_command_buffers": 1,
+                "custom_surfaces_composited": 20,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 50659328
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 10,
+                    "encodes": 1,
+                    "reused": 9,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 10,
+                    "encodes": 1,
+                    "reused": 9,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.765459,
+                "p95": 1.187042,
+                "p99": 1.187042,
+                "max": 1.187042
+              }
+            },
+            "steady": {
+              "seconds": 0.0774585,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.348792,
+                "p95": 0.512375,
+                "p99": 1.0065840000000001,
+                "max": 1.1485
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.16470800000000002,
+                "p95": 0.23608400000000002,
+                "p99": 0.36416699999999996,
+                "max": 0.379459
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.28974999440833926,
+                "p95": 0.4315833211876452,
+                "p99": 0.5295000155456364,
+                "max": 0.5842917016707361
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.5795,
+                "p95": 1.089292,
+                "p99": 1.692042,
+                "max": 6.9719999999999995
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 120,
+                "custom_passes_encoded": 240,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 240,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 0,
+                "device_allocated_bytes_max": 50659328
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.579083,
+                "p95": 0.94275,
+                "p99": 1.465125,
+                "max": 1.789833
+              }
+            }
+          },
+          {
+            "state": "glass",
+            "mount": {
+              "seconds": 0.013359125,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.574708,
+                "p95": 0.839959,
+                "p99": 0.839959,
+                "max": 0.839959
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.5998340000000001,
+                "p95": 0.712208,
+                "p99": 0.712208,
+                "max": 0.712208
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 3.0342916725203395,
+                "p95": 3.7878750008530915,
+                "p99": 3.7878750008530915,
+                "max": 3.7878750008530915
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 1.3229170000000001,
+                "p95": 1.6805839999999999,
+                "p99": 1.6805839999999999,
+                "max": 1.6805839999999999
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 20,
+                "backdrop_captured_bytes": 21892160,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 20,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 53837824
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 1.29525,
+                "p95": 1.912166,
+                "p99": 1.912166,
+                "max": 1.912166
+              }
+            },
+            "steady": {
+              "seconds": 0.150495709,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.530167,
+                "p95": 0.981083,
+                "p99": 1.343958,
+                "max": 1.457541
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.49712499999999993,
+                "p95": 0.831083,
+                "p99": 1.1642919999999999,
+                "max": 1.896167
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.8408750290982425,
+                "p95": 1.6051249695010483,
+                "p99": 2.3438750067725778,
+                "max": 2.4543749750591815
+              },
+              "custom_pass_gpu_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null,
+                "p99": null,
+                "max": null
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 1.125,
+                "p95": 1.9620829999999998,
+                "p99": 3.1905,
+                "max": 7.822875
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 0,
+                "custom_passes_encoded": 0,
+                "custom_command_buffers": 0,
+                "custom_surfaces_composited": 0,
+                "custom_rejected": 0,
+                "backdrop_captures": 240,
+                "backdrop_captured_bytes": 262705920,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 240,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 1382400,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 53837824
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 1.131125,
+                "p95": 1.879584,
+                "p99": 2.3422080000000003,
+                "max": 3.151709
+              }
+            }
+          },
+          {
+            "state": "particles",
+            "mount": {
+              "seconds": 0.010641708,
+              "frames_encoded": 10,
+              "frames_with_gpu_span": 10,
+              "cpu_ui_ms": {
+                "n": 10,
+                "p50": 0.44983399999999996,
+                "p95": 1.143459,
+                "p99": 1.143459,
+                "max": 1.143459
+              },
+              "cpu_encode_ms": {
+                "n": 10,
+                "p50": 0.293875,
+                "p95": 1.192875,
+                "p99": 1.192875,
+                "max": 1.192875
+              },
+              "gpu_ms": {
+                "n": 10,
+                "p50": 0.1677083782851696,
+                "p95": 0.20608335034921765,
+                "p99": 0.20608335034921765,
+                "max": 0.20608335034921765
+              },
+              "custom_pass_gpu_ms": {
+                "n": 10,
+                "p50": 0.1087500131689012,
+                "p95": 0.41149999015033245,
+                "p99": 0.41149999015033245,
+                "max": 0.41149999015033245
+              },
+              "render_interval_ms": {
+                "n": 10,
+                "p50": 0.8402909999999999,
+                "p95": 2.683834,
+                "p99": 2.683834,
+                "max": 2.683834
+              },
+              "renderer": {
+                "frames": 10,
+                "frames_with_custom": 10,
+                "custom_passes_encoded": 10,
+                "custom_command_buffers": 10,
+                "custom_surfaces_composited": 10,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 4331520,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 57147392
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "particle-field",
+                  "stats": {
+                    "encode_calls": 10,
+                    "encodes": 10,
+                    "reused": 0,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 2949120,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 1,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 10,
+                "p50": 0.8334170000000001,
+                "p95": 2.6355,
+                "p99": 2.6355,
+                "max": 2.6355
+              }
+            },
+            "steady": {
+              "seconds": 0.09541425,
+              "frames_encoded": 120,
+              "frames_with_gpu_span": 120,
+              "cpu_ui_ms": {
+                "n": 120,
+                "p50": 0.380625,
+                "p95": 0.59875,
+                "p99": 1.1255,
+                "max": 2.449417
+              },
+              "cpu_encode_ms": {
+                "n": 120,
+                "p50": 0.24491600000000002,
+                "p95": 0.47091700000000003,
+                "p99": 0.800042,
+                "max": 0.802875
+              },
+              "gpu_ms": {
+                "n": 120,
+                "p50": 0.2722499775700271,
+                "p95": 0.6033749668858945,
+                "p99": 0.9285417036153376,
+                "max": 1.0847499943338335
+              },
+              "custom_pass_gpu_ms": {
+                "n": 120,
+                "p50": 0.13562501408159733,
+                "p95": 0.5601249868050218,
+                "p99": 0.7732916856184602,
+                "max": 0.8725000079721212
+              },
+              "render_interval_ms": {
+                "n": 120,
+                "p50": 0.702833,
+                "p95": 1.31325,
+                "p99": 2.928417,
+                "max": 7.465833
+              },
+              "renderer": {
+                "frames": 120,
+                "frames_with_custom": 120,
+                "custom_passes_encoded": 120,
+                "custom_command_buffers": 120,
+                "custom_surfaces_composited": 120,
+                "custom_rejected": 0,
+                "backdrop_captures": 0,
+                "backdrop_captured_bytes": 0,
+                "backdrop_fallbacks": 0,
+                "backdrop_encoder_splits": 0,
+                "readbacks": 0,
+                "image_buffer_surfaces": 0
+              },
+              "memory": {
+                "resident_pass_texture_bytes": 4331520,
+                "resident_backdrop_bytes": 3145728,
+                "device_allocated_bytes_max": 57147392
+              },
+              "specimens": [
+                {
+                  "name": "sdf-material",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "shader-skin",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 1,
+                    "reused": 139,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 691200,
+                    "buffer_uploads": 0,
+                    "pipeline_builds": 1,
+                    "rejections": 0,
+                    "failures": 0
+                  }
+                },
+                {
+                  "name": "particle-field",
+                  "stats": {
+                    "encode_calls": 140,
+                    "encodes": 140,
+                    "reused": 0,
+                    "texture_allocations": 1,
+                    "resident_texture_bytes": 2949120,
+                    "buffer_uploads": 1,
+                    "pipeline_builds": 1,
+                    "rejections": 1,
+                    "failures": 0
+                  }
+                }
+              ],
+              "frame_cpu_ms": {
+                "n": 120,
+                "p50": 0.705958,
+                "p95": 1.239166,
+                "p99": 1.677584,
+                "max": 2.893792
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "STORIES",
+      "title": "story registry matches evidence/stories.json",
+      "status": "pass",
+      "message": "",
+      "measured": {
+        "stories": [
+          {
+            "id": "gpu/particles",
+            "size": [
+              1440,
+              720
+            ]
+          },
+          {
+            "id": "gpu/shader-skin",
+            "size": [
+              1440,
+              720
+            ]
+          },
+          {
+            "id": "gpu/sdf-material",
+            "size": [
+              1200,
+              464
+            ]
+          },
+          {
+            "id": "gpu/glass-grid",
+            "size": [
+              2160,
+              600
+            ]
+          },
+          {
+            "id": "gpu/glass-fallback-reduced-transparency",
+            "size": [
+              1280,
+              600
+            ]
+          }
+        ],
+        "manifest_sha256": "cbed7fa19fc46c038d649ec41e0e1e2a553521cf01eb0422c9cbf5137be9305b"
+      }
+    }
+  ]
+}

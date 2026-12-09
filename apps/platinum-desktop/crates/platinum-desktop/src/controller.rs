@@ -13,6 +13,10 @@ use platinum_core::connections::{
     ActiveRunAttachment, AdmissionRefused, SavedEnvironmentDescriptor, TurnAdmission,
     WorkspaceConnectionsStore,
 };
+use platinum_core::design::{
+    ActivationAuthority, ActivationReceipt, ApplyReceipt, AuthorizedDesign, DesignRefusal,
+    PreviewScope, dl,
+};
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
     VoiceDeliveryOutcome,
@@ -57,6 +61,7 @@ use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
+use platinum_theorem::pattern_language::PatternLanguageClient;
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
     AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
@@ -81,6 +86,8 @@ pub enum ActiveSurface {
     Thread,
     Devices,
     Settings,
+    /// The Design Lab (SPEC-THEOREM-DESIGN-LAB-1.0 section 6).
+    DesignLab,
 }
 
 /// Human-friendly display name for known setting keys (keeps raw storage keys
@@ -101,6 +108,20 @@ pub type ThemePresetSpec = platinum_core::appearance::BuiltinThemePreset;
 /// Canonical list of built-in Platinum Desktop themes backed by resolved semantic palettes.
 pub fn builtin_theme_presets() -> Vec<ThemePresetSpec> {
     platinum_core::appearance::builtin_theme_presets()
+}
+
+/// Where a Pattern Language call goes: the Theorem environment, the server it is connected
+/// to, and the connection generation (see [`DesktopController::pattern_language_destination`]).
+/// Another environment becoming active, a connection to another server, a newer connect
+/// attempt or a revoked session each make it a different destination, so an answer can be
+/// checked against the destination it was asked of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternLanguageDestination {
+    pub environment_id: EnvironmentId,
+    /// The environment's name, as shown in the Lab.
+    pub label: String,
+    pub base_url: String,
+    generation: u64,
 }
 
 /// Live Theorem environment client & stream state.
@@ -334,6 +355,7 @@ impl DesktopController {
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
+            appearance.design_library_quarantined(),
             onboarding.quarantined(),
             panels.quarantined(),
             drafts.quarantined(),
@@ -1730,44 +1752,8 @@ impl DesktopController {
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<TurnAdmission> {
-        if let Some(draft) = self.drafts.draft(target)
-            && draft.ime_preedit.is_some()
-        {
-            return Err(anyhow!(
-                "cannot send while IME composition preedit is active"
-            ));
-        }
-        let text = match explicit_text {
-            Some(t) => t,
-            None => self
-                .drafts
-                .draft(target)
-                .map(|d| d.text.clone())
-                .unwrap_or_default(),
-        };
-        if text.trim().is_empty() {
-            return Err(anyhow!("message cannot be empty"));
-        }
-        let thread = self
-            .catalog
-            .thread(target)
-            .cloned()
-            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
-        if !thread.accepts_new_sends() {
-            return Err(self.refuse_send(
-                anyhow!("Thread is archived. Restore it before sending new messages."),
-                cx,
-            ));
-        }
-        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
-            return Err(self.refuse_send(anyhow!(reason), cx));
-        }
-        let Some(branch_id) = thread.selected_branch_id.clone() else {
-            return Err(self.refuse_send(
-                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
-                cx,
-            ));
-        };
+        let text = self.prompt_text(target, explicit_text)?;
+        let (thread, branch_id) = self.sendable_thread(target, cx)?;
         let env = self
             .environments
             .get(&target.environment_id)
@@ -1803,6 +1789,58 @@ impl DesktopController {
             .record_pending_send(admission.clone())
             .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
         Ok(admission)
+    }
+
+    /// The text a send carries: the explicit text, or else the thread's draft. A draft still
+    /// composing (IME preedit) cannot be sent, and neither can blank text.
+    fn prompt_text(
+        &self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+    ) -> Result<String> {
+        let draft = self.drafts.draft(target);
+        if draft.is_some_and(|draft| draft.ime_preedit.is_some()) {
+            return Err(anyhow!(
+                "cannot send while IME composition preedit is active"
+            ));
+        }
+        let text = explicit_text
+            .unwrap_or_else(|| draft.map(|draft| draft.text.clone()).unwrap_or_default());
+        if text.trim().is_empty() {
+            return Err(anyhow!("message cannot be empty"));
+        }
+        Ok(text)
+    }
+
+    /// The thread a send goes to and the branch it extends. A missing thread refuses the
+    /// send; an archived or unauthorized thread, or one with no branch from its owner yet,
+    /// refuses it and says why.
+    fn sendable_thread(
+        &mut self,
+        target: &ScopedThreadKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(ThreadRecord, String)> {
+        let thread = self
+            .catalog
+            .thread(target)
+            .cloned()
+            .ok_or_else(|| anyhow!("thread `{target:?}` not found"))?;
+        if !thread.accepts_new_sends() {
+            return Err(self.refuse_send(
+                anyhow!("Thread is archived. Restore it before sending new messages."),
+                cx,
+            ));
+        }
+        if let Err(reason) = self.supervisor.verify_authorized(&target.environment_id) {
+            return Err(self.refuse_send(anyhow!(reason), cx));
+        }
+        let Some(branch_id) = thread.selected_branch_id.clone() else {
+            return Err(self.refuse_send(
+                anyhow!("This thread has no branch from its owner yet. Refresh it, then send."),
+                cx,
+            ));
+        };
+        Ok((thread, branch_id))
     }
 
     /// The thread's admitted turn was refused: drop its record (see [`Self::pending_send_resolved`]).
@@ -2270,17 +2308,12 @@ impl DesktopController {
             .retry_idempotency_key_for(&attempted_value)
             .map_or(fresh_key, IdempotencyKey::new);
         let attempt_count = delivery.failure_count() + 1;
-        let sendable = match (part_run.or(thread_run), connected) {
-            (Some(run_id), Some((client, _))) => Ok((run_id, client)),
-            (None, _) => {
-                Err("No active Theorem run is bound to this decision request.".to_string())
-            }
-            (_, None) => Err(format!(
-                "Environment `{}` is not connected; the decision was not sent.",
-                target.environment_id
-            )),
-        };
-        let (run_id, client) = match sendable {
+        let route = decision_route(
+            part_run.or(thread_run),
+            connected.map(|(client, _)| client),
+            &target.environment_id,
+        );
+        let (run_id, client) = match route {
             Ok(sendable) => sendable,
             Err(error) => {
                 *delivery = RequestDeliveryState::RetryableFailure {
@@ -2317,21 +2350,10 @@ impl DesktopController {
             let _ = tx.send(reply);
         });
         cx.spawn(async move |this, cx| {
-            let reply = loop {
-                match rx.try_recv() {
-                    Ok(reply) => break reply.map_err(|err| err.to_string()),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        break Err(
-                            "The decision was cancelled before its owner confirmed it.".into()
-                        );
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
-                    }
-                }
-            };
+            let reply = receive_polled(rx, cx).await.map_or_else(
+                || Err("The decision was cancelled before its owner confirmed it.".to_string()),
+                |reply| reply.map_err(|err| err.to_string()),
+            );
             let _ = this.update(cx, |ctrl, cx| ctrl.apply_decision_reply(attempt, reply, cx));
         })
         .detach();
@@ -2369,26 +2391,9 @@ impl DesktopController {
         reply: Result<DecisionReceipt, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(thread) = self.catalog.thread_mut(&attempt.target) else {
+        let Some(part) = attempted_decision_part(&mut self.catalog, &attempt) else {
             return;
         };
-        // A reply sent from another account's view of this thread does not cross over.
-        if let (Some(bound), Some(origin)) = (&thread.selected_account_id, &attempt.origin_account)
-            && bound != origin
-        {
-            return;
-        }
-        let Some((part, _)) = decision_part_mut(&mut thread.messages, &attempt.request_id) else {
-            return;
-        };
-        let sent_by_this_attempt = matches!(
-            part.effective_delivery(),
-            Some(RequestDeliveryState::Submitting { idempotency_key, .. })
-                if idempotency_key == attempt.idempotency_key
-        );
-        if !sent_by_this_attempt {
-            return;
-        }
         match reply {
             Ok(DecisionReceipt::Recorded {
                 seq,
@@ -2398,11 +2403,7 @@ impl DesktopController {
                 part.record_receipt(seq);
             }
             Ok(DecisionReceipt::Recorded { seq, part: None }) => {
-                let (approved, option_id) = match &attempt.choice {
-                    DecisionChoice::Allow => (true, None),
-                    DecisionChoice::Reject => (false, None),
-                    DecisionChoice::Option(option_id) => (true, Some(option_id.as_str())),
-                };
+                let (approved, option_id) = chosen_outcome(&attempt.choice);
                 part.acknowledge(approved, option_id, Some(seq));
             }
             Ok(DecisionReceipt::AlreadyDecided {
@@ -2611,12 +2612,23 @@ impl DesktopController {
         candidate.mode = preset.mode;
         candidate.theme_name = preset.id.to_string();
         candidate.semantic_overrides = preset.to_overrides();
+        // A preset is the built-in theme path: while a design is active its palette would
+        // hide the preset, so the preview shows the theme path and committing restores it.
+        candidate.design.active = None;
         if preview_only {
-            self.appearance.begin_preview(candidate.clone())?;
+            self.appearance.begin_preview(candidate)?;
         } else {
-            self.appearance.commit(candidate.clone())?;
+            if let Some(active) = self.appearance.design_selection().active.clone() {
+                self.appearance.restore_design(
+                    None,
+                    Some(&active),
+                    ActivationAuthority::user("settings.theme-preset"),
+                )?;
+            }
+            self.appearance.commit(candidate)?;
         }
-        apply_appearance_to_theme(&candidate, window, cx);
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
         cx.notify();
         Ok(())
     }
@@ -3015,6 +3027,221 @@ impl DesktopController {
 
     pub fn export_theme_json(&self) -> Result<String> {
         Ok(self.appearance.export_theme_json()?)
+    }
+
+    // ---- Design recipes (SPEC-THEOREM-DESIGN-LAB-1.0 `DL-008`, `DL-010`) ----
+
+    /// Theorem's Pattern Language service for the active environment (`PL-001`), with the
+    /// destination its calls go to. The Lab calls the same registered operations an agent
+    /// does, over the native tool route; with no connected environment there is no service
+    /// to call, and the refusal says so.
+    pub fn pattern_language_client(
+        &self,
+    ) -> Result<(PatternLanguageClient, PatternLanguageDestination)> {
+        let environment_id = self.active_environment.as_ref().ok_or_else(|| {
+            anyhow!("no Theorem environment is connected; Pattern Language runs in Theorem")
+        })?;
+        let client = PatternLanguageClient::new(self.connected_client(environment_id)?);
+        let destination = self
+            .pattern_language_destination()
+            .ok_or_else(|| anyhow!("environment `{environment_id}` not connected"))?;
+        Ok((client, destination))
+    }
+
+    /// Where Pattern Language calls go now: the active environment, its server and the
+    /// connection generation. `None` with no connected environment.
+    pub fn pattern_language_destination(&self) -> Option<PatternLanguageDestination> {
+        let environment_id = self.active_environment.as_ref()?;
+        let environment = self.environments.get(environment_id)?;
+        Some(PatternLanguageDestination {
+            environment_id: environment_id.clone(),
+            label: environment.label.clone(),
+            base_url: environment.base_url.clone(),
+            generation: self.connection_generation(environment_id),
+        })
+    }
+
+    /// Show the Design Lab. Every route (menu, keybinding, command palette, Settings) comes
+    /// here. Panels, terminal processes and drafts stay as they are.
+    pub fn open_design_lab(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = false;
+        self.command_palette_open = false;
+        self.active_surface = ActiveSurface::DesignLab;
+        cx.notify();
+    }
+    //
+    // Staging, activation and restore change what the workbench may paint, so each one
+    // re-applies the theme. Publishing, saving patterns and export/import change only the
+    // library and are called on `self.appearance` directly.
+
+    /// Validate and stage `recipe` as the Design Lab candidate. `Specimen` scope leaves the
+    /// workbench as it is; `Workbench` scope previews the candidate on the real workbench.
+    /// A refused recipe leaves the previous candidate and everything shown unchanged.
+    pub fn stage_design(
+        &mut self,
+        name: &str,
+        recipe: dl::Recipe,
+        scope: PreviewScope,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DesignRefusal> {
+        let was_workbench = self.workbench_preview_active();
+        self.appearance.stage_design(name, recipe, scope)?;
+        if was_workbench || scope == PreviewScope::Workbench {
+            let active = self.appearance.active().clone();
+            apply_appearance_to_theme(&active, window, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Drop the Design Lab candidate and any workbench preview of it.
+    pub fn cancel_design_preview(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let was_workbench = self.workbench_preview_active();
+        self.appearance.cancel_design_preview();
+        if was_workbench {
+            let active = self.appearance.active().clone();
+            apply_appearance_to_theme(&active, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Leave Settings, Devices or the Design Lab for the conversation (or Home). A workbench
+    /// preview belongs to the Lab, so leaving the Lab keeps the candidate as a specimen
+    /// preview and the workbench returns to the committed appearance.
+    pub fn leave_focused_surface(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.active_surface == ActiveSurface::DesignLab {
+            self.end_lab_workbench_preview(window, cx);
+        }
+        self.active_surface = if self.active_thread.is_some() {
+            ActiveSurface::Thread
+        } else {
+            ActiveSurface::Home
+        };
+        cx.notify();
+    }
+
+    /// The person left the Design Lab: a workbench preview chosen there goes back to the
+    /// specimens and the workbench returns to the committed appearance. Every path out of
+    /// the Lab ends here (Back and Escape directly; the menu, palette and sidebar through
+    /// the workbench's surface observer). A preview staged on the workbench from outside
+    /// the Lab, as an agent's late preview is, is not the Lab's and stays.
+    pub fn end_lab_workbench_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench_preview_active()
+            && let Some(candidate) = self.appearance.design_candidate().cloned()
+        {
+            let _ = self.stage_design(
+                &candidate.design.name,
+                candidate.design.recipe,
+                PreviewScope::Specimen,
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// True while a design candidate is previewed on the whole workbench.
+    pub fn workbench_preview_active(&self) -> bool {
+        self.appearance
+            .design_candidate()
+            .is_some_and(|c| c.scope == PreviewScope::Workbench)
+    }
+
+    /// Make a published revision active against the base the caller saw.
+    pub fn activate_design(
+        &mut self,
+        revision: &str,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        let receipt = self
+            .appearance
+            .activate_design(revision, expected_base, authority)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(receipt)
+    }
+
+    /// Return to a published revision, or to the built-in theme path with `None`. Works
+    /// even when the active design no longer resolves.
+    pub fn restore_design(
+        &mut self,
+        target: Option<&str>,
+        expected_base: Option<&str>,
+        authority: ActivationAuthority,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<ActivationReceipt, DesignRefusal> {
+        let receipt = self
+            .appearance
+            .restore_design(target, expected_base, authority)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(receipt)
+    }
+
+    /// Preview, on the whole workbench, the design a shared scope selected in Theorem. The
+    /// store refuses it unless the recipe is the program that scope selected (closeout
+    /// step 3); nothing is committed.
+    pub fn preview_authorized_design(
+        &mut self,
+        desired: &AuthorizedDesign,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DesignRefusal> {
+        self.appearance.stage_authorized(desired)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Commit the design a shared scope selected, against the base the caller saw, and
+    /// read it back from storage. The store stays the only presentation owner; the receipt
+    /// says whether storage holds what was written.
+    pub fn apply_authorized_design(
+        &mut self,
+        desired: &AuthorizedDesign,
+        expected_base: Option<&str>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<ApplyReceipt, DesignRefusal> {
+        let receipt = self.appearance.apply_authorized(desired, expected_base)?;
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
+        Ok(receipt)
+    }
+
+    /// Tell the appearance owner which host capabilities designs can use (for example
+    /// `backdrop`) and whether reduced transparency is on. Nothing is re-applied when
+    /// both are unchanged, so the launcher can report the host as often as it checks it.
+    pub fn set_design_environment(
+        &mut self,
+        capabilities: BTreeSet<String>,
+        reduced_transparency: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.appearance.design_options();
+        if current.capabilities == capabilities
+            && current.reduced_transparency == reduced_transparency
+        {
+            return;
+        }
+        self.appearance
+            .set_design_environment(capabilities, reduced_transparency);
+        let active = self.appearance.active().clone();
+        apply_appearance_to_theme(&active, window, cx);
+        cx.notify();
     }
 
     // ---- Onboarding (`PTD-016`, `PTD-AT-13`) ----
@@ -5180,6 +5407,73 @@ struct DecisionAttempt {
     attempted_value: String,
     idempotency_key: String,
     attempt_count: u32,
+}
+
+/// Where a decision is sent: the request's run over its environment's connection, or
+/// why it cannot be sent without one of them.
+fn decision_route(
+    run: Option<RunId>,
+    connected: Option<TheoremChatClient>,
+    environment_id: &EnvironmentId,
+) -> Result<(RunId, TheoremChatClient), String> {
+    match (run, connected) {
+        (Some(run_id), Some(client)) => Ok((run_id, client)),
+        (None, _) => Err("No active Theorem run is bound to this decision request.".to_string()),
+        (_, None) => Err(format!(
+            "Environment `{environment_id}` is not connected; the decision was not sent."
+        )),
+    }
+}
+
+/// Wait off the UI thread for the one value `rx` will carry, checking it every frame.
+/// `None` means its sender went away without sending.
+async fn receive_polled<T>(
+    rx: std::sync::mpsc::Receiver<T>,
+    cx: &mut gpui_kit::AsyncApp,
+) -> Option<T> {
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Some(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        }
+    }
+}
+
+/// The part a decision attempt's reply applies to: its request on its thread, while the
+/// thread is still viewed from the attempt's account and the request is still being
+/// submitted under the attempt's idempotency key. A reply finding anything else is stale.
+fn attempted_decision_part<'a>(
+    catalog: &'a mut ThreadCatalog,
+    attempt: &DecisionAttempt,
+) -> Option<&'a mut MessagePart> {
+    let thread = catalog.thread_mut(&attempt.target)?;
+    // A reply sent from another account's view of this thread does not cross over.
+    if let (Some(bound), Some(origin)) = (&thread.selected_account_id, &attempt.origin_account)
+        && bound != origin
+    {
+        return None;
+    }
+    let (part, _) = decision_part_mut(&mut thread.messages, &attempt.request_id)?;
+    let sent_by_this_attempt = matches!(
+        part.effective_delivery(),
+        Some(RequestDeliveryState::Submitting { idempotency_key, .. })
+            if idempotency_key == attempt.idempotency_key
+    );
+    sent_by_this_attempt.then_some(part)
+}
+
+/// What a choice answers: whether it approves, and the option it selects.
+fn chosen_outcome(choice: &DecisionChoice) -> (bool, Option<&str>) {
+    match choice {
+        DecisionChoice::Allow => (true, None),
+        DecisionChoice::Reject => (false, None),
+        DecisionChoice::Option(option_id) => (true, Some(option_id.as_str())),
+    }
 }
 
 /// The decision request `request_id` among `messages`, with the run it belongs to: the
