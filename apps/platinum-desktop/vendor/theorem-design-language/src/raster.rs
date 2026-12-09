@@ -48,7 +48,11 @@ impl Image {
         for _ in 0..width * height {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
-        Ok(Self { width, height, rgba })
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
     }
 
     pub fn get(&self, x: u32, y: u32) -> Srgb {
@@ -91,8 +95,11 @@ impl Image {
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
             enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-            let mut w = enc.write_header().map_err(|e| DesignError::Parse(e.to_string()))?;
-            w.write_image_data(&self.rgba).map_err(|e| DesignError::Parse(e.to_string()))?;
+            let mut w = enc
+                .write_header()
+                .map_err(|e| DesignError::Parse(e.to_string()))?;
+            w.write_image_data(&self.rgba)
+                .map_err(|e| DesignError::Parse(e.to_string()))?;
         }
         Ok(out)
     }
@@ -106,12 +113,16 @@ impl Image {
             },
         );
         dec.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = dec.read_info().map_err(|e| DesignError::Parse(e.to_string()))?;
+        let mut reader = dec
+            .read_info()
+            .map_err(|e| DesignError::Parse(e.to_string()))?;
         let size = reader
             .output_buffer_size()
             .ok_or_else(|| DesignError::Parse("png too large".into()))?;
         let mut buf = vec![0; size];
-        let info = reader.next_frame(&mut buf).map_err(|e| DesignError::Parse(e.to_string()))?;
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| DesignError::Parse(e.to_string()))?;
         let (w, h) = (info.width, info.height);
         if u64::from(w) * u64::from(h) > MAX_PIXELS {
             return Err(DesignError::Limit {
@@ -153,7 +164,12 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
     pub fn size(&self) -> Size {
         Size::new(self.width, self.height)
@@ -173,7 +189,11 @@ pub struct Specimen {
 pub enum Backdrop {
     None,
     /// High-contrast grid lines, `pitch` logical pixels apart, shifted by `phase`.
-    Grid { pitch: f64, phase: f64, line: f64 },
+    Grid {
+        pitch: f64,
+        phase: f64,
+        line: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,10 +215,21 @@ impl Scene {
         let content_x = nav_w + pad;
         let content_w = width - content_x - pad;
         let composer_h = 72.0_f64.min(height * 0.25);
-        let composer = Rect::new(content_x + content_w * 0.08, height - composer_h - pad, content_w * 0.84, composer_h);
+        let composer = Rect::new(
+            content_x + content_w * 0.08,
+            height - composer_h - pad,
+            content_w * 0.84,
+            composer_h,
+        );
         let mut items = vec![
-            Specimen { role: Role::Navigation, rect: Rect::new(0.0, 0.0, nav_w, height) },
-            Specimen { role: Role::Toolbar, rect: Rect::new(content_x, pad, content_w.min(280.0), 32.0) },
+            Specimen {
+                role: Role::Navigation,
+                rect: Rect::new(0.0, 0.0, nav_w, height),
+            },
+            Specimen {
+                role: Role::Toolbar,
+                rect: Rect::new(content_x, pad, content_w.min(280.0), 32.0),
+            },
         ];
         for i in 0..4 {
             items.push(Specimen {
@@ -208,16 +239,29 @@ impl Scene {
         }
         items.push(Specimen {
             role: Role::Content,
-            rect: Rect::new(content_x, 64.0, content_w, (composer.y - 64.0 - pad).max(0.0)),
+            rect: Rect::new(
+                content_x,
+                64.0,
+                content_w,
+                (composer.y - 64.0 - pad).max(0.0),
+            ),
         });
-        items.push(Specimen { role: Role::Composer, rect: composer });
+        items.push(Specimen {
+            role: Role::Composer,
+            rect: composer,
+        });
         items.push(Specimen {
             role: Role::Input,
             rect: Rect::new(composer.x, composer.y, composer.width, composer.height),
         });
         items.push(Specimen {
             role: Role::Popover,
-            rect: Rect::new(width - pad - 220.0_f64.min(content_w), 56.0, 220.0_f64.min(content_w), 120.0_f64.min(height * 0.3)),
+            rect: Rect::new(
+                width - pad - 220.0_f64.min(content_w),
+                56.0,
+                220.0_f64.min(content_w),
+                120.0_f64.min(height * 0.3),
+            ),
         });
         Scene {
             size: Size::new(width, height),
@@ -280,7 +324,11 @@ pub type Window = [u32; 4];
 
 /// Render only the pixels inside `window` (the rest keep the ground color).
 /// Used by inverse fitting to evaluate candidates on a corner patch.
-pub fn render_window(design: &ResolvedDesign, scene: &Scene, window: Option<Window>) -> DesignResult<Image> {
+pub fn render_window(
+    design: &ResolvedDesign,
+    scene: &Scene,
+    window: Option<Window>,
+) -> DesignResult<Image> {
     scene.size.validate()?;
     if !(scene.scale.is_finite() && (0.25..=8.0).contains(&scene.scale)) {
         return Err(DesignError::InvalidParam {
@@ -292,12 +340,27 @@ pub fn render_window(design: &ResolvedDesign, scene: &Scene, window: Option<Wind
     let w = (scene.size.width * scene.scale).round() as u32;
     let h = (scene.size.height * scene.scale).round() as u32;
     let ground_role = &design.roles[&Role::WorkspaceGround];
-    let ground_palette = design.palette_for(Role::WorkspaceGround).scheme(scene.scheme);
-    let mut img = Image::new(w.max(1), h.max(1), ground_palette.srgb(ground_role.effective_material.base_role()))?;
+    let ground_palette = design
+        .palette_for(Role::WorkspaceGround)
+        .scheme(scene.scheme);
+    let mut img = Image::new(
+        w.max(1),
+        h.max(1),
+        ground_palette.srgb(ground_role.effective_material.base_role()),
+    )?;
     // Ground material across the whole canvas.
     let full = Rect::new(0.0, 0.0, scene.size.width, scene.size.height);
     let ground_field = ground_role.shape.field(full.size())?;
-    fill(&mut img, scene, window, &ground_field, full, &ground_role.effective_material, ground_palette, 0.0)?;
+    fill(
+        &mut img,
+        scene,
+        window,
+        &ground_field,
+        full,
+        &ground_role.effective_material,
+        ground_palette,
+        0.0,
+    )?;
     paint_backdrop(&mut img, scene, window);
 
     let mut prepared = Vec::new();
@@ -313,10 +376,22 @@ pub fn render_window(design: &ResolvedDesign, scene: &Scene, window: Option<Wind
         let r = &design.roles[&p.role];
         let palette = design.palette_for(p.role).scheme(scene.scheme);
         let dark = scene.scheme == Scheme::Dark;
-        for shadow in [&r.elevation.ambient, &r.elevation.contact].into_iter().flatten() {
+        for shadow in [&r.elevation.ambient, &r.elevation.contact]
+            .into_iter()
+            .flatten()
+        {
             paint_shadow(&mut img, scene, window, &p.field, p.rect, shadow, dark);
         }
-        fill(&mut img, scene, window, &p.field, p.rect, &r.effective_material, palette, r.elevation.edge_light)?;
+        fill(
+            &mut img,
+            scene,
+            window,
+            &p.field,
+            p.rect,
+            &r.effective_material,
+            palette,
+            r.elevation.edge_light,
+        )?;
     }
     Ok(img)
 }
@@ -348,13 +423,21 @@ fn paint_backdrop(img: &mut Image, scene: &Scene, window: Option<Window>) {
     }
 }
 
-fn bounds(img: &Image, scene: &Scene, window: Option<Window>, rect: Rect, margin: f64) -> (u32, u32, u32, u32) {
+fn bounds(
+    img: &Image,
+    scene: &Scene,
+    window: Option<Window>,
+    rect: Rect,
+    margin: f64,
+) -> (u32, u32, u32, u32) {
     let s = scene.scale;
     let [wx0, wy0, wx1, wy1] = window.unwrap_or([0, 0, img.width, img.height]);
     let x0 = (((rect.x - margin) * s).floor().max(0.0) as u32).clamp(wx0, wx1.min(img.width));
     let y0 = (((rect.y - margin) * s).floor().max(0.0) as u32).clamp(wy0, wy1.min(img.height));
-    let x1 = (((rect.x + rect.width + margin) * s).ceil().max(0.0) as u32).clamp(x0, wx1.min(img.width));
-    let y1 = (((rect.y + rect.height + margin) * s).ceil().max(0.0) as u32).clamp(y0, wy1.min(img.height));
+    let x1 =
+        (((rect.x + rect.width + margin) * s).ceil().max(0.0) as u32).clamp(x0, wx1.min(img.width));
+    let y1 = (((rect.y + rect.height + margin) * s).ceil().max(0.0) as u32)
+        .clamp(y0, wy1.min(img.height));
     (x0, y0, x1, y1)
 }
 
@@ -366,8 +449,17 @@ fn local(scene: &Scene, rect: Rect, x: u32, y: u32) -> Point {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_shadow(img: &mut Image, scene: &Scene, window: Option<Window>, field: &Field, rect: Rect, shadow: &Shadow, dark: bool) {
-    let margin = shadow.blur + shadow.offset_x.abs().max(shadow.offset_y.abs()) + shadow.spread.abs() + 2.0;
+fn paint_shadow(
+    img: &mut Image,
+    scene: &Scene,
+    window: Option<Window>,
+    field: &Field,
+    rect: Rect,
+    shadow: &Shadow,
+    dark: bool,
+) {
+    let margin =
+        shadow.blur + shadow.offset_x.abs().max(shadow.offset_y.abs()) + shadow.spread.abs() + 2.0;
     let (x0, y0, x1, y1) = bounds(img, scene, window, rect, margin);
     let factor = if dark { 1.8 } else { 1.0 };
     for y in y0..y1 {
@@ -431,7 +523,11 @@ fn fill(
                 Material::Gradient { from, to } => {
                     let t = (p.y / rect.height.max(1e-9)).clamp(0.0, 1.0);
                     let (a0, b0) = (palette.srgb(*from), palette.srgb(*to));
-                    Srgb::new(a0.r + (b0.r - a0.r) * t, a0.g + (b0.g - a0.g) * t, a0.b + (b0.b - a0.b) * t)
+                    Srgb::new(
+                        a0.r + (b0.r - a0.r) * t,
+                        a0.g + (b0.g - a0.g) * t,
+                        a0.b + (b0.b - a0.b) * t,
+                    )
                 }
                 Material::Frost { role, opacity } => palette.srgb(*role).over(*opacity, under),
                 Material::Glass {
@@ -525,7 +621,12 @@ pub fn diff_heatmap(a: &Image, b: &Image) -> DesignResult<Image> {
     for y in 0..a.height {
         for x in 0..a.width {
             let (ca, cb) = (a.get(x, y), b.get(x, y));
-            let d = ((ca.r - cb.r).abs().max((ca.g - cb.g).abs()).max((ca.b - cb.b).abs()) * 4.0).min(1.0);
+            let d = ((ca.r - cb.r)
+                .abs()
+                .max((ca.g - cb.g).abs())
+                .max((ca.b - cb.b).abs())
+                * 4.0)
+                .min(1.0);
             out.set(x, y, Srgb::new(d, d * 0.35, 0.0));
         }
     }
@@ -556,7 +657,9 @@ mod tests {
     use crate::recipe::{Recipe, ResolveOptions};
 
     fn calm() -> ResolvedDesign {
-        Recipe::calm().resolve(&ResolveOptions::default(), &Limits::default()).unwrap()
+        Recipe::calm()
+            .resolve(&ResolveOptions::default(), &Limits::default())
+            .unwrap()
     }
 
     #[test]
@@ -574,7 +677,13 @@ mod tests {
     #[test]
     fn composer_is_raised_input_is_flat() {
         let d = calm();
-        let scene = Scene::single(Role::Composer, Size::new(120.0, 48.0), 16.0, 1.0, Scheme::Light);
+        let scene = Scene::single(
+            Role::Composer,
+            Size::new(120.0, 48.0),
+            16.0,
+            1.0,
+            Scheme::Light,
+        );
         let img = render(&d, &scene).unwrap();
         let ground = d.palette.light.srgb(crate::palette::ColorRole::Canvas);
         // Below the composer there is shadow; above it, far less.
@@ -587,8 +696,28 @@ mod tests {
     #[test]
     fn retina_scale_matches_logical_geometry() {
         let d = calm();
-        let s1 = render(&d, &Scene::single(Role::Toolbar, Size::new(64.0, 32.0), 8.0, 1.0, Scheme::Light)).unwrap();
-        let s2 = render(&d, &Scene::single(Role::Toolbar, Size::new(64.0, 32.0), 8.0, 2.0, Scheme::Light)).unwrap();
+        let s1 = render(
+            &d,
+            &Scene::single(
+                Role::Toolbar,
+                Size::new(64.0, 32.0),
+                8.0,
+                1.0,
+                Scheme::Light,
+            ),
+        )
+        .unwrap();
+        let s2 = render(
+            &d,
+            &Scene::single(
+                Role::Toolbar,
+                Size::new(64.0, 32.0),
+                8.0,
+                2.0,
+                Scheme::Light,
+            ),
+        )
+        .unwrap();
         assert_eq!((s2.width, s2.height), (s1.width * 2, s1.height * 2));
     }
 

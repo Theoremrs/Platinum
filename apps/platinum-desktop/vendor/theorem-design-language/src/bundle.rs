@@ -42,7 +42,12 @@ struct RevisionIdentity<'a> {
 }
 
 impl Revision {
-    pub fn new(name: &str, recipe: Recipe, parent: Option<String>, limits: &Limits) -> DesignResult<Self> {
+    pub fn new(
+        name: &str,
+        recipe: Recipe,
+        parent: Option<String>,
+        limits: &Limits,
+    ) -> DesignResult<Self> {
         let mut recipe = recipe.normalized();
         recipe.name = name.to_string();
         recipe.validate(limits)?;
@@ -112,18 +117,26 @@ fn recipe_wire(recipe: &Recipe) -> DesignResult<Json> {
     let mut r = recipe.normalized();
     let unsupported = std::mem::take(&mut r.unsupported);
     let mut json = serde_json::to_value(&r).map_err(|e| DesignError::Parse(e.to_string()))?;
-    let obj = json.as_object_mut().expect("recipe serializes to an object");
+    let obj = json
+        .as_object_mut()
+        .expect("recipe serializes to an object");
     for (key, value) in unsupported {
         if let Some(node) = key.strip_prefix(UNSUPPORTED_NODE) {
-            let graph = obj.entry("graph").or_insert_with(|| Json::Object(Map::new()));
+            let graph = obj
+                .entry("graph")
+                .or_insert_with(|| Json::Object(Map::new()));
             if let Some(g) = graph.as_object_mut() {
                 g.insert(node.to_string(), value);
             }
         } else if let Some(rest) = key.strip_prefix(UNSUPPORTED_BINDING) {
             if let Some((role, slot)) = rest.split_once('.') {
-                let roles = obj.entry("roles").or_insert_with(|| Json::Object(Map::new()));
+                let roles = obj
+                    .entry("roles")
+                    .or_insert_with(|| Json::Object(Map::new()));
                 if let Some(roles) = roles.as_object_mut() {
-                    let binding = roles.entry(role.to_string()).or_insert_with(|| serde_json::json!({ "slots": {} }));
+                    let binding = roles
+                        .entry(role.to_string())
+                        .or_insert_with(|| serde_json::json!({ "slots": {} }));
                     if let Some(slots) = binding.get_mut("slots").and_then(Json::as_object_mut) {
                         slots.insert(slot.to_string(), value);
                     }
@@ -139,7 +152,11 @@ fn recipe_wire(recipe: &Recipe) -> DesignResult<Json> {
 }
 
 /// Export a recipe and the patterns it depends on as canonical bundle bytes.
-pub fn export_bundle(recipe: &Recipe, patterns: &[Pattern], limits: &Limits) -> DesignResult<Vec<u8>> {
+pub fn export_bundle(
+    recipe: &Recipe,
+    patterns: &[Pattern],
+    limits: &Limits,
+) -> DesignResult<Vec<u8>> {
     recipe.validate(limits)?;
     let recipe_json = recipe_wire(recipe)?;
     let pattern_json: Vec<Json> = patterns
@@ -163,16 +180,33 @@ pub fn export_bundle(recipe: &Recipe, patterns: &[Pattern], limits: &Limits) -> 
 }
 
 const KNOWN_RECIPE_FIELDS: &[&str] = &[
-    "schema", "name", "seed", "graph", "palette", "lighting", "roles", "pins", "patterns", "requires", "unsupported",
+    "schema",
+    "name",
+    "seed",
+    "graph",
+    "palette",
+    "lighting",
+    "roles",
+    "pins",
+    "patterns",
+    "requires",
+    "unsupported",
 ];
 
 /// Import bundle bytes. Refuses oversize, malformed, wrong-schema or
 /// hash-mismatched input and invalid supported content; preserves
 /// unsupported nodes, bindings and fields as opaque data.
-pub fn import_bundle(bytes: &[u8], limits: &Limits, capabilities: &BTreeSet<String>) -> DesignResult<ImportReport> {
+pub fn import_bundle(
+    bytes: &[u8],
+    limits: &Limits,
+    capabilities: &BTreeSet<String>,
+) -> DesignResult<ImportReport> {
     limits.check("bundle bytes", bytes.len(), limits.max_bundle_bytes)?;
-    let full: Json = serde_json::from_slice(bytes).map_err(|e| DesignError::Parse(e.to_string()))?;
-    let obj = full.as_object().ok_or_else(|| DesignError::Parse("bundle is not an object".into()))?;
+    let full: Json =
+        serde_json::from_slice(bytes).map_err(|e| DesignError::Parse(e.to_string()))?;
+    let obj = full
+        .as_object()
+        .ok_or_else(|| DesignError::Parse("bundle is not an object".into()))?;
     let schema = obj.get("schema").and_then(Json::as_str).unwrap_or_default();
     if schema != BUNDLE_SCHEMA {
         return Err(DesignError::Schema {
@@ -185,14 +219,19 @@ pub fn import_bundle(bytes: &[u8], limits: &Limits, capabilities: &BTreeSet<Stri
         .and_then(Json::as_str)
         .ok_or_else(|| DesignError::Parse("bundle has no content_id".into()))?
         .to_string();
-    let recipe_json = obj.get("recipe").cloned().ok_or_else(|| DesignError::Parse("bundle has no recipe".into()))?;
+    let recipe_json = obj
+        .get("recipe")
+        .cloned()
+        .ok_or_else(|| DesignError::Parse("bundle has no recipe".into()))?;
     let pattern_json: Vec<Json> = match obj.get("patterns") {
         Some(Json::Array(a)) => a.clone(),
         None => Vec::new(),
         _ => return Err(DesignError::Parse("patterns is not an array".into())),
     };
     let requires: BTreeSet<String> = match obj.get("requires") {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| DesignError::Parse(e.to_string()))?,
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| DesignError::Parse(e.to_string()))?
+        }
         None => BTreeSet::new(),
     };
     let computed = content_id(&BundleBody {
@@ -220,7 +259,11 @@ pub fn import_bundle(bytes: &[u8], limits: &Limits, capabilities: &BTreeSet<Stri
         });
     }
     // Unknown top-level fields.
-    let unknown_fields: Vec<String> = r.keys().filter(|k| !KNOWN_RECIPE_FIELDS.contains(&k.as_str())).cloned().collect();
+    let unknown_fields: Vec<String> = r
+        .keys()
+        .filter(|k| !KNOWN_RECIPE_FIELDS.contains(&k.as_str()))
+        .cloned()
+        .collect();
     for k in unknown_fields {
         let v = r.remove(&k).expect("key listed");
         unsupported.push(UnsupportedItem {
@@ -249,7 +292,9 @@ pub fn import_bundle(bytes: &[u8], limits: &Limits, capabilities: &BTreeSet<Stri
                 let op = v.get("op").and_then(Json::as_str).unwrap_or("?");
                 unsupported.push(UnsupportedItem {
                     path: format!("recipe.graph.{id}"),
-                    reason: format!("operator `{op}` is not implemented here; preserved, not executed"),
+                    reason: format!(
+                        "operator `{op}` is not implemented here; preserved, not executed"
+                    ),
                 });
                 opaque.insert(format!("{UNSUPPORTED_NODE}{id}"), v);
                 unknown_nodes.insert(id);
@@ -275,8 +320,13 @@ pub fn import_bundle(bytes: &[u8], limits: &Limits, capabilities: &BTreeSet<Stri
             }
         }
     }
-    limits.check("unsupported entries", opaque.len(), limits.max_unsupported_entries)?;
-    let mut recipe: Recipe = serde_json::from_value(Json::Object(r)).map_err(|e| DesignError::Parse(e.to_string()))?;
+    limits.check(
+        "unsupported entries",
+        opaque.len(),
+        limits.max_unsupported_entries,
+    )?;
+    let mut recipe: Recipe =
+        serde_json::from_value(Json::Object(r)).map_err(|e| DesignError::Parse(e.to_string()))?;
     recipe.unsupported = opaque;
     recipe.validate(limits)?;
 
@@ -290,7 +340,11 @@ pub fn import_bundle(bytes: &[u8], limits: &Limits, capabilities: &BTreeSet<Stri
             }),
         }
     }
-    let missing_capabilities = requires.iter().filter(|c| !capabilities.contains(*c)).cloned().collect();
+    let missing_capabilities = requires
+        .iter()
+        .filter(|c| !capabilities.contains(*c))
+        .cloned()
+        .collect();
     Ok(ImportReport {
         recipe,
         patterns,
@@ -323,13 +377,21 @@ mod tests {
     fn tampering_and_oversize_are_refused() {
         let limits = Limits::default();
         let bytes = export_bundle(&Recipe::calm(), &[], &limits).unwrap();
-        let text = String::from_utf8(bytes.clone()).unwrap().replace("#7b3a2c", "#7b3a2d");
+        let text = String::from_utf8(bytes.clone())
+            .unwrap()
+            .replace("#7b3a2c", "#7b3a2d");
         assert!(matches!(
             import_bundle(text.as_bytes(), &limits, &BTreeSet::new()),
             Err(DesignError::HashMismatch { .. })
         ));
-        let tiny = Limits { max_bundle_bytes: 64, ..limits };
-        assert!(matches!(import_bundle(&bytes, &tiny, &BTreeSet::new()), Err(DesignError::Limit { .. })));
+        let tiny = Limits {
+            max_bundle_bytes: 64,
+            ..limits
+        };
+        assert!(matches!(
+            import_bundle(&bytes, &tiny, &BTreeSet::new()),
+            Err(DesignError::Limit { .. })
+        ));
         assert!(import_bundle(b"not json", &limits, &BTreeSet::new()).is_err());
     }
 
@@ -339,7 +401,8 @@ mod tests {
         let bytes = export_bundle(&Recipe::calm(), &[], &limits).unwrap();
         let mut json: Json = serde_json::from_slice(&bytes).unwrap();
         let recipe = json.get_mut("recipe").unwrap();
-        recipe["graph"]["future"] = serde_json::json!({"op": "shape.blob", "version": 3, "params": {}});
+        recipe["graph"]["future"] =
+            serde_json::json!({"op": "shape.blob", "version": 3, "params": {}});
         recipe["roles"]["row"] = serde_json::json!({"slots": {"shape": "future"}});
         recipe["future_field"] = serde_json::json!({"x": 1});
         let obj = json.as_object_mut().unwrap();

@@ -12,22 +12,56 @@ use crate::limits::Limits;
 
 /// Context variables an expression may read. Time is deliberately absent:
 /// recipe identity is pure; animation state enters only through motion nodes.
-pub const CONTEXT_VARS: &[&str] = &["width", "height", "min_side", "max_side", "density", "scale"];
+pub const CONTEXT_VARS: &[&str] = &[
+    "width", "height", "min_side", "max_side", "density", "scale",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Expr {
-    Const { value: f64 },
-    Var { name: String },
-    Port { node: String },
-    Add { a: Box<Expr>, b: Box<Expr> },
-    Sub { a: Box<Expr>, b: Box<Expr> },
-    Mul { a: Box<Expr>, b: Box<Expr> },
-    Div { a: Box<Expr>, b: Box<Expr> },
-    Min { a: Box<Expr>, b: Box<Expr> },
-    Max { a: Box<Expr>, b: Box<Expr> },
-    Clamp { x: Box<Expr>, lo: Box<Expr>, hi: Box<Expr> },
-    Lerp { a: Box<Expr>, b: Box<Expr>, t: Box<Expr> },
+    Const {
+        value: f64,
+    },
+    Var {
+        name: String,
+    },
+    Port {
+        node: String,
+    },
+    Add {
+        a: Box<Expr>,
+        b: Box<Expr>,
+    },
+    Sub {
+        a: Box<Expr>,
+        b: Box<Expr>,
+    },
+    Mul {
+        a: Box<Expr>,
+        b: Box<Expr>,
+    },
+    Div {
+        a: Box<Expr>,
+        b: Box<Expr>,
+    },
+    Min {
+        a: Box<Expr>,
+        b: Box<Expr>,
+    },
+    Max {
+        a: Box<Expr>,
+        b: Box<Expr>,
+    },
+    Clamp {
+        x: Box<Expr>,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+    },
+    Lerp {
+        a: Box<Expr>,
+        b: Box<Expr>,
+        t: Box<Expr>,
+    },
     Noise {
         #[serde(with = "u64_string")]
         seed: u64,
@@ -122,7 +156,9 @@ impl Expr {
             Expr::Var { name } if !CONTEXT_VARS.contains(&name.as_str()) => {
                 return Err(DesignError::Expression {
                     path: path.into(),
-                    reason: format!("unknown context variable `{name}` (allowed: {CONTEXT_VARS:?})"),
+                    reason: format!(
+                        "unknown context variable `{name}` (allowed: {CONTEXT_VARS:?})"
+                    ),
                 })
             }
             _ => {}

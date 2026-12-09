@@ -51,10 +51,23 @@ pub enum Step {
         #[serde(default)]
         params: BTreeMap<String, Arg>,
     },
-    Bind { role: Role, slot: Slot, node: NodeId },
-    Unbind { role: Role, slot: Slot },
-    Pin { scope: Scope, role: ColorRole, pin: Pin },
-    Require { capability: String },
+    Bind {
+        role: Role,
+        slot: Slot,
+        node: NodeId,
+    },
+    Unbind {
+        role: Role,
+        slot: Slot,
+    },
+    Pin {
+        scope: Scope,
+        role: ColorRole,
+        pin: Pin,
+    },
+    Require {
+        capability: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,9 +125,17 @@ pub struct Conflict {
 pub enum CompositionDiagnostic {
     Conflict(Conflict),
     /// The pattern does not declare the role it touched in `applies_to`.
-    OutsideApplicability { pattern: String, role: Role },
+    OutsideApplicability {
+        pattern: String,
+        role: Role,
+    },
     /// A node was replaced because its operator differed.
-    Replaced { pattern: String, node: NodeId, old_op: String, new_op: String },
+    Replaced {
+        pattern: String,
+        node: NodeId,
+        old_op: String,
+        new_op: String,
+    },
 }
 
 /// One stage in an unfolding: the recipe after a step.
@@ -165,7 +186,12 @@ impl Pattern {
                 found: self.schema.clone(),
             });
         }
-        if self.id.is_empty() || !self.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        if self.id.is_empty()
+            || !self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
             return Err(DesignError::PatternStep {
                 pattern: self.id.clone(),
                 step: 0,
@@ -173,7 +199,12 @@ impl Pattern {
             });
         }
         limits.check("pattern steps", self.steps.len(), limits.max_steps)?;
-        for text in [&self.name, &self.context, &self.construction, &self.provenance] {
+        for text in [
+            &self.name,
+            &self.context,
+            &self.construction,
+            &self.provenance,
+        ] {
             limits.check("pattern text length", text.len(), limits.max_text_len)?;
         }
         for (i, step) in self.steps.iter().enumerate() {
@@ -184,7 +215,8 @@ impl Pattern {
             };
             match step {
                 Step::Node { op, params, .. } => {
-                    let def = operator(op, 1).ok_or_else(|| fail(format!("unknown operator `{op}`")))?;
+                    let def =
+                        operator(op, 1).ok_or_else(|| fail(format!("unknown operator `{op}`")))?;
                     for (name, arg) in params {
                         if !def.params.iter().any(|p| p.name == name) {
                             return Err(fail(format!("operator `{op}` has no parameter `{name}`")));
@@ -205,7 +237,11 @@ impl Pattern {
         Ok(())
     }
 
-    fn arg_value(&self, arg: &Arg, bound: &BTreeMap<String, ParamValue>) -> DesignResult<ParamValue> {
+    fn arg_value(
+        &self,
+        arg: &Arg,
+        bound: &BTreeMap<String, ParamValue>,
+    ) -> DesignResult<ParamValue> {
         match arg {
             Arg::Literal { value } => Ok(value.clone()),
             Arg::Param { name } => bound
@@ -222,7 +258,13 @@ impl Pattern {
 
     /// Compose this pattern's ordered steps after `others`' into a new named
     /// pattern (PL-006). The result depends on the exact revisions used.
-    pub fn compose(id: &str, name: &str, context: &str, parts: &[&Pattern], limits: &Limits) -> DesignResult<Pattern> {
+    pub fn compose(
+        id: &str,
+        name: &str,
+        context: &str,
+        parts: &[&Pattern],
+        limits: &Limits,
+    ) -> DesignResult<Pattern> {
         let mut params = BTreeMap::new();
         let mut steps = Vec::new();
         let mut applies_to = BTreeSet::new();
@@ -259,14 +301,26 @@ impl Pattern {
             forces,
             construction: format!(
                 "Apply in order: {}",
-                parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", then ")
+                parts
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", then ")
             ),
             params,
             applies_to,
-            invariants: parts.iter().flat_map(|p| p.invariants.iter().cloned()).collect(),
+            invariants: parts
+                .iter()
+                .flat_map(|p| p.invariants.iter().cloned())
+                .collect(),
             related: parts.iter().map(|p| p.id.clone()).collect(),
             alternatives: Vec::new(),
-            checks: parts.iter().flat_map(|p| p.checks.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect(),
+            checks: parts
+                .iter()
+                .flat_map(|p| p.checks.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             provenance: "composed".into(),
             depends_on,
             steps,
@@ -301,10 +355,15 @@ fn step_edits(
                 None => Node::new(op),
             };
             for (name, arg) in params {
-                fresh.params.insert(name.clone(), pattern.arg_value(arg, bound)?);
+                fresh
+                    .params
+                    .insert(name.clone(), pattern.arg_value(arg, bound)?);
             }
             fresh.pattern = Some(pattern.id.clone());
-            edits.push(Edit::AddNode { node: node.clone(), value: fresh });
+            edits.push(Edit::AddNode {
+                node: node.clone(),
+                value: fresh,
+            });
             edits
         }
         Step::Bind { role, slot, node } => vec![Edit::Bind {
@@ -326,7 +385,11 @@ fn step_edits(
     })
 }
 
-fn step_targets(pattern: &Pattern, step: &Step, bound: &BTreeMap<String, ParamValue>) -> Vec<(String, String)> {
+fn step_targets(
+    pattern: &Pattern,
+    step: &Step,
+    bound: &BTreeMap<String, ParamValue>,
+) -> Vec<(String, String)> {
     let show = |v: &ParamValue| serde_json::to_string(v).unwrap_or_default();
     match step {
         Step::Node { node, op, params } => {
@@ -338,8 +401,14 @@ fn step_targets(pattern: &Pattern, step: &Step, bound: &BTreeMap<String, ParamVa
             }
             out
         }
-        Step::Bind { role, slot, node } => vec![(format!("bind:{}.{}", role.as_str(), slot.as_str()), node.clone())],
-        Step::Unbind { role, slot } => vec![(format!("bind:{}.{}", role.as_str(), slot.as_str()), "none".into())],
+        Step::Bind { role, slot, node } => vec![(
+            format!("bind:{}.{}", role.as_str(), slot.as_str()),
+            node.clone(),
+        )],
+        Step::Unbind { role, slot } => vec![(
+            format!("bind:{}.{}", role.as_str(), slot.as_str()),
+            "none".into(),
+        )],
         Step::Pin { scope, role, pin } => vec![(
             format!("pin:{}.{}", scope.label(), role.as_str()),
             serde_json::to_string(pin).unwrap_or_default(),
@@ -403,11 +472,13 @@ pub fn unfold(
                 current.requires.insert(capability.clone());
             }
             for edit in step_edits(pattern, step, bound, &current, &mut diagnostics)? {
-                current = current.apply(&edit, limits).map_err(|e| DesignError::PatternStep {
-                    pattern: pattern.id.clone(),
-                    step: i,
-                    reason: e.to_string(),
-                })?;
+                current = current
+                    .apply(&edit, limits)
+                    .map_err(|e| DesignError::PatternStep {
+                        pattern: pattern.id.clone(),
+                        step: i,
+                        reason: e.to_string(),
+                    })?;
             }
             stages.push(Stage {
                 pattern: pattern.id.clone(),
@@ -425,7 +496,10 @@ pub fn unfold(
             last.recipe = current.clone();
         }
     }
-    Ok(Unfolding { stages, diagnostics })
+    Ok(Unfolding {
+        stages,
+        diagnostics,
+    })
 }
 
 /// Apply patterns and return only the result and diagnostics.
@@ -438,7 +512,14 @@ pub fn apply_patterns(
     Ok((u.result().clone(), u.diagnostics))
 }
 
-fn pattern(id: &str, name: &str, context: &str, forces: &[&str], construction: &str, applies_to: &[Role]) -> Pattern {
+fn pattern(
+    id: &str,
+    name: &str,
+    context: &str,
+    forces: &[&str],
+    construction: &str,
+    applies_to: &[Role],
+) -> Pattern {
     Pattern {
         schema: PATTERN_SCHEMA.into(),
         id: id.into(),
@@ -474,7 +555,10 @@ fn node_step(node: &str, op: &str, params: &[(&str, Arg)]) -> Step {
     Step::Node {
         node: node.into(),
         op: op.into(),
-        params: params.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        params: params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
     }
 }
 
@@ -504,27 +588,60 @@ pub fn starter_patterns() -> Vec<Pattern> {
         "Preserve the content ground; bind the functional role to one material surface, derive geometry and contact/ambient shadow from its own parameters, keep the inner field an inset of the same outline.",
         &[Role::Composer, Role::Input],
     );
-    p = with_param(p, "radius", ParamValue::px(14.0), "corner extent of the surface");
-    p = with_param(p, "smoothing", ParamValue::number(0.6), "corner continuity (0 = circular arc)");
+    p = with_param(
+        p,
+        "radius",
+        ParamValue::px(14.0),
+        "corner extent of the surface",
+    );
+    p = with_param(
+        p,
+        "smoothing",
+        ParamValue::number(0.6),
+        "corner continuity (0 = circular arc)",
+    );
     p = with_param(p, "level", ParamValue::text("raised"), "elevation level");
-    p = with_param(p, "material", ParamValue::text("elevated"), "surface color role");
-    p = with_param(p, "inset", ParamValue::px(6.0), "inner field offset from the surface outline");
+    p = with_param(
+        p,
+        "material",
+        ParamValue::text("elevated"),
+        "surface color role",
+    );
+    p = with_param(
+        p,
+        "inset",
+        ParamValue::px(6.0),
+        "inner field offset from the surface outline",
+    );
     p.steps = vec![
         node_step(
             "surface.shape",
             "shape.continuous_rect",
-            &[("radius", Arg::param("radius")), ("smoothing", Arg::param("smoothing"))],
+            &[
+                ("radius", Arg::param("radius")),
+                ("smoothing", Arg::param("smoothing")),
+            ],
         ),
-        node_step("surface.material", "material.pigment", &[("role", Arg::param("material"))]),
+        node_step(
+            "surface.material",
+            "material.pigment",
+            &[("role", Arg::param("material"))],
+        ),
         node_step(
             "surface.elevation",
             "elevation",
-            &[("level", Arg::param("level")), ("lighting", Arg::lit(ParamValue::reference("light")))],
+            &[
+                ("level", Arg::param("level")),
+                ("lighting", Arg::lit(ParamValue::reference("light"))),
+            ],
         ),
         node_step(
             "inner.shape",
             "shape.inset",
-            &[("base", Arg::lit(ParamValue::reference("surface.shape"))), ("amount", Arg::param("inset"))],
+            &[
+                ("base", Arg::lit(ParamValue::reference("surface.shape"))),
+                ("amount", Arg::param("inset")),
+            ],
         ),
         bind(Role::Composer, Slot::Shape, "surface.shape"),
         bind(Role::Composer, Slot::Material, "surface.material"),
@@ -536,9 +653,18 @@ pub fn starter_patterns() -> Vec<Pattern> {
         "input.elevation == ground".into(),
         "input.shape is an inset of composer.shape".into(),
     ];
-    p.related = vec!["anchored-composer".into(), "related-corners".into(), "continuous-ground".into()];
+    p.related = vec![
+        "anchored-composer".into(),
+        "related-corners".into(),
+        "continuous-ground".into(),
+    ];
     p.alternatives = vec!["flat-functional-surface".into()];
-    p.checks = vec!["focus-visible".into(), "contrast".into(), "clipping".into(), "no-obstructed-editor".into()];
+    p.checks = vec![
+        "focus-visible".into(),
+        "contrast".into(),
+        "clipping".into(),
+        "no-obstructed-editor".into(),
+    ];
     out.push(p);
 
     let mut p = pattern(
@@ -551,12 +677,23 @@ pub fn starter_patterns() -> Vec<Pattern> {
     );
     p = with_param(p, "radius", ParamValue::px(8.0), "corner extent");
     p.steps = vec![
-        node_step("surface.shape", "shape.rounded_rect", &[("radius", Arg::param("radius"))]),
-        node_step("surface.material", "material.pigment", &[("role", Arg::lit(ParamValue::text("panel")))]),
+        node_step(
+            "surface.shape",
+            "shape.rounded_rect",
+            &[("radius", Arg::param("radius"))],
+        ),
+        node_step(
+            "surface.material",
+            "material.pigment",
+            &[("role", Arg::lit(ParamValue::text("panel")))],
+        ),
         node_step(
             "surface.elevation",
             "elevation",
-            &[("level", Arg::lit(ParamValue::text("recessed"))), ("lighting", Arg::lit(ParamValue::reference("light")))],
+            &[
+                ("level", Arg::lit(ParamValue::text("recessed"))),
+                ("lighting", Arg::lit(ParamValue::reference("light"))),
+            ],
         ),
         bind(Role::Composer, Slot::Shape, "surface.shape"),
         bind(Role::Composer, Slot::Material, "surface.material"),
@@ -574,12 +711,20 @@ pub fn starter_patterns() -> Vec<Pattern> {
         "Bind the workspace ground and navigation to one ground material; texture it only with seeded, low-amplitude grain.",
         &[Role::WorkspaceGround, Role::Navigation],
     );
-    p = with_param(p, "grain", ParamValue::number(0.0), "paper grain amplitude (0 = pigment)");
+    p = with_param(
+        p,
+        "grain",
+        ParamValue::number(0.0),
+        "paper grain amplitude (0 = pigment)",
+    );
     p.steps = vec![
         node_step(
             "ground.material",
             "material.paper",
-            &[("role", Arg::lit(ParamValue::text("canvas"))), ("grain", Arg::param("grain"))],
+            &[
+                ("role", Arg::lit(ParamValue::text("canvas"))),
+                ("grain", Arg::param("grain")),
+            ],
         ),
         node_step("ground.shape", "shape.rect", &[]),
         bind(Role::WorkspaceGround, Slot::Material, "ground.material"),
@@ -598,12 +743,30 @@ pub fn starter_patterns() -> Vec<Pattern> {
         "Derive control corners from the shortest side with a shared ratio, capped by an extent; nested shapes inset the parent outline instead of subtracting radii.",
         &[Role::Toolbar, Role::Row, Role::TerminalHost, Role::BrowserHost],
     );
-    p = with_param(p, "ratio", ParamValue::number(0.25), "corner extent as a fraction of the shortest side");
-    p = with_param(p, "cap", ParamValue::number(10.0), "maximum corner extent in logical pixels");
+    p = with_param(
+        p,
+        "ratio",
+        ParamValue::number(0.25),
+        "corner extent as a fraction of the shortest side",
+    );
+    p = with_param(
+        p,
+        "cap",
+        ParamValue::number(10.0),
+        "maximum corner extent in logical pixels",
+    );
     p = with_param(p, "smoothing", ParamValue::number(0.6), "corner continuity");
     p.steps = vec![
-        node_step("corner.ratio", "scalar.const", &[("value", Arg::param("ratio"))]),
-        node_step("corner.cap", "scalar.const", &[("value", Arg::param("cap"))]),
+        node_step(
+            "corner.ratio",
+            "scalar.const",
+            &[("value", Arg::param("ratio"))],
+        ),
+        node_step(
+            "corner.cap",
+            "scalar.const",
+            &[("value", Arg::param("cap"))],
+        ),
         node_step(
             "control.shape",
             "shape.continuous_rect",
@@ -613,10 +776,16 @@ pub fn starter_patterns() -> Vec<Pattern> {
                     Arg::lit(ParamValue::Expr {
                         expr: Expr::Min {
                             a: Box::new(Expr::Mul {
-                                a: Box::new(Expr::Var { name: "min_side".into() }),
-                                b: Box::new(Expr::Port { node: "corner.ratio".into() }),
+                                a: Box::new(Expr::Var {
+                                    name: "min_side".into(),
+                                }),
+                                b: Box::new(Expr::Port {
+                                    node: "corner.ratio".into(),
+                                }),
                             }),
-                            b: Box::new(Expr::Port { node: "corner.cap".into() }),
+                            b: Box::new(Expr::Port {
+                                node: "corner.cap".into(),
+                            }),
                         },
                         unit: Some(crate::graph::Unit::Px),
                     }),
@@ -641,13 +810,21 @@ pub fn starter_patterns() -> Vec<Pattern> {
         "Keep the composer's motion a critically damped spring so it settles without overshoot when content arrives, and reserve clearance below content.",
         &[Role::Composer],
     );
-    p = with_param(p, "stiffness", ParamValue::number(400.0), "spring stiffness");
+    p = with_param(
+        p,
+        "stiffness",
+        ParamValue::number(400.0),
+        "spring stiffness",
+    );
     p = with_param(p, "damping", ParamValue::number(40.0), "spring damping");
     p.steps = vec![
         node_step(
             "composer.motion",
             "motion.spring",
-            &[("stiffness", Arg::param("stiffness")), ("damping", Arg::param("damping"))],
+            &[
+                ("stiffness", Arg::param("stiffness")),
+                ("damping", Arg::param("damping")),
+            ],
         ),
         bind(Role::Composer, Slot::Motion, "composer.motion"),
     ];
@@ -664,7 +841,11 @@ pub fn starter_patterns() -> Vec<Pattern> {
         &[Role::TerminalHost, Role::BrowserHost, Role::Toolbar],
     );
     p.steps = vec![
-        node_step("panel.material", "material.pigment", &[("role", Arg::lit(ParamValue::text("panel")))]),
+        node_step(
+            "panel.material",
+            "material.pigment",
+            &[("role", Arg::lit(ParamValue::text("panel")))],
+        ),
         bind(Role::TerminalHost, Slot::Material, "panel.material"),
         bind(Role::BrowserHost, Slot::Material, "panel.material"),
     ];
@@ -680,7 +861,11 @@ pub fn starter_patterns() -> Vec<Pattern> {
         &[Role::Row, Role::Status],
     );
     p.steps = vec![
-        node_step("ground.material", "material.pigment", &[("role", Arg::lit(ParamValue::text("canvas")))]),
+        node_step(
+            "ground.material",
+            "material.pigment",
+            &[("role", Arg::lit(ParamValue::text("canvas")))],
+        ),
         bind(Role::Row, Slot::Material, "ground.material"),
         bind(Role::Status, Slot::Material, "ground.material"),
     ];
@@ -696,11 +881,19 @@ pub fn starter_patterns() -> Vec<Pattern> {
         &[Role::Navigation, Role::Presence],
     );
     p = with_param(p, "accent", ParamValue::text("#7b3a2c"), "accent color");
-    p = with_param(p, "icon_mode", ParamValue::text("harmonized"), "unified | harmonized | independent");
+    p = with_param(
+        p,
+        "icon_mode",
+        ParamValue::text("harmonized"),
+        "unified | harmonized | independent",
+    );
     p.steps = vec![node_step(
         "palette",
         "palette.oklch",
-        &[("accent", Arg::param("accent")), ("icon_mode", Arg::param("icon_mode"))],
+        &[
+            ("accent", Arg::param("accent")),
+            ("icon_mode", Arg::param("icon_mode")),
+        ],
     )];
     p.checks = vec!["contrast".into(), "status-cues".into()];
     out.push(p);
@@ -718,7 +911,10 @@ pub fn starter_patterns() -> Vec<Pattern> {
         node_step(
             "presence.motion",
             "motion.spring",
-            &[("stiffness", Arg::lit(ParamValue::number(180.0))), ("damping", Arg::lit(ParamValue::number(18.0)))],
+            &[
+                ("stiffness", Arg::lit(ParamValue::number(180.0))),
+                ("damping", Arg::lit(ParamValue::number(18.0))),
+            ],
         ),
         bind(Role::Presence, Slot::Shape, "presence.shape"),
         bind(Role::Presence, Slot::Motion, "presence.motion"),
@@ -735,18 +931,29 @@ pub fn starter_patterns() -> Vec<Pattern> {
         &[Role::Popover],
     );
     p.steps = vec![
-        node_step("approval.material", "material.pigment", &[("role", Arg::lit(ParamValue::text("elevated")))]),
+        node_step(
+            "approval.material",
+            "material.pigment",
+            &[("role", Arg::lit(ParamValue::text("elevated")))],
+        ),
         node_step(
             "popover.elevation",
             "elevation",
-            &[("level", Arg::lit(ParamValue::text("floating"))), ("lighting", Arg::lit(ParamValue::reference("light")))],
+            &[
+                ("level", Arg::lit(ParamValue::text("floating"))),
+                ("lighting", Arg::lit(ParamValue::reference("light"))),
+            ],
         ),
         bind(Role::Popover, Slot::Material, "approval.material"),
         bind(Role::Popover, Slot::Elevation, "popover.elevation"),
     ];
     p.invariants = vec!["popover.material is opaque".into()];
     p.alternatives = vec!["glass-overlay".into()];
-    p.checks = vec!["contrast".into(), "status-cues".into(), "focus-visible".into()];
+    p.checks = vec![
+        "contrast".into(),
+        "status-cues".into(),
+        "focus-visible".into(),
+    ];
     out.push(p);
 
     let mut p = pattern(
@@ -757,8 +964,18 @@ pub fn starter_patterns() -> Vec<Pattern> {
         "Bind the overlay to refractive glass with a readable tint; requires backdrop capability and falls back to frost, or to pigment under reduced transparency.",
         &[Role::Popover],
     );
-    p = with_param(p, "tint_opacity", ParamValue::number(0.55), "tint opacity over the backdrop");
-    p = with_param(p, "refraction", ParamValue::px(10.0), "refractive edge displacement");
+    p = with_param(
+        p,
+        "tint_opacity",
+        ParamValue::number(0.55),
+        "tint opacity over the backdrop",
+    );
+    p = with_param(
+        p,
+        "refraction",
+        ParamValue::px(10.0),
+        "refractive edge displacement",
+    );
     p.steps = vec![
         node_step(
             "overlay.glass",
@@ -806,11 +1023,27 @@ mod tests {
         let limits = Limits::default();
         let raised = starter("raised-functional-surface").unwrap();
         let flat = starter("flat-functional-surface").unwrap();
-        let u = unfold(&Recipe::calm(), &[(&raised, BTreeMap::new()), (&flat, BTreeMap::new())], &limits).unwrap();
+        let u = unfold(
+            &Recipe::calm(),
+            &[(&raised, BTreeMap::new()), (&flat, BTreeMap::new())],
+            &limits,
+        )
+        .unwrap();
         let targets: Vec<_> = u.conflicts().map(|c| c.target.clone()).collect();
-        assert!(targets.iter().any(|t| t == "node:surface.shape.op"), "{targets:?}");
-        assert!(targets.iter().any(|t| t.starts_with("node:surface.elevation")), "{targets:?}");
-        assert!(u.diagnostics.iter().any(|d| matches!(d, CompositionDiagnostic::Replaced { .. })));
+        assert!(
+            targets.iter().any(|t| t == "node:surface.shape.op"),
+            "{targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.starts_with("node:surface.elevation")),
+            "{targets:?}"
+        );
+        assert!(u
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d, CompositionDiagnostic::Replaced { .. })));
     }
 
     #[test]
@@ -836,14 +1069,27 @@ mod tests {
         let limits = Limits::default();
         let a = starter("raised-functional-surface").unwrap();
         let b = starter("anchored-composer").unwrap();
-        let c = Pattern::compose("calm-composer", "Calm composer", "The composer of a calm workspace.", &[&a, &b], &limits).unwrap();
+        let c = Pattern::compose(
+            "calm-composer",
+            "Calm composer",
+            "The composer of a calm workspace.",
+            &[&a, &b],
+            &limits,
+        )
+        .unwrap();
         assert_eq!(c.depends_on.len(), 2);
         assert_eq!(c.depends_on[0].1, a.content_id().unwrap());
         assert!(c.params.contains_key("raised-functional-surface.radius"));
         let mut bound = BTreeMap::new();
-        bound.insert("raised-functional-surface.radius".to_string(), ParamValue::px(22.0));
+        bound.insert(
+            "raised-functional-surface.radius".to_string(),
+            ParamValue::px(22.0),
+        );
         let (r, _) = apply_patterns(&Recipe::calm(), &[(&c, bound)], &limits).unwrap();
-        assert_eq!(r.graph["surface.shape"].params["radius"], ParamValue::px(22.0));
+        assert_eq!(
+            r.graph["surface.shape"].params["radius"],
+            ParamValue::px(22.0)
+        );
     }
 
     #[test]

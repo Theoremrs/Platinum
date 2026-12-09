@@ -154,14 +154,25 @@ pub fn measure(img: &Image, scale: f64) -> DesignResult<Features> {
     let mut counts: BTreeMap<(u8, u8, u8), usize> = BTreeMap::new();
     for x in 0..img.width {
         *counts.entry(quantize(img.get(x, 0))).or_default() += 1;
-        *counts.entry(quantize(img.get(x, img.height - 1))).or_default() += 1;
+        *counts
+            .entry(quantize(img.get(x, img.height - 1)))
+            .or_default() += 1;
     }
     for y in 0..img.height {
         *counts.entry(quantize(img.get(0, y))).or_default() += 1;
-        *counts.entry(quantize(img.get(img.width - 1, y))).or_default() += 1;
+        *counts
+            .entry(quantize(img.get(img.width - 1, y)))
+            .or_default() += 1;
     }
-    let (g, _) = counts.iter().max_by_key(|(k, v)| (**v, std::cmp::Reverse(**k))).expect("border pixels");
-    let ground = Srgb::new(f64::from(g.0) / 255.0, f64::from(g.1) / 255.0, f64::from(g.2) / 255.0);
+    let (g, _) = counts
+        .iter()
+        .max_by_key(|(k, v)| (**v, std::cmp::Reverse(**k)))
+        .expect("border pixels");
+    let ground = Srgb::new(
+        f64::from(g.0) / 255.0,
+        f64::from(g.1) / 255.0,
+        f64::from(g.2) / 255.0,
+    );
 
     // Candidate surface: bounding box of pixels lighter-or-different from ground
     // that are not darker (shadows are darker than ground).
@@ -201,10 +212,13 @@ pub fn measure(img: &Image, scale: f64) -> DesignResult<Features> {
     let fill = median_color(&mut inner.clone());
     let lums: Vec<f64> = inner.iter().map(|c| c.relative_luminance()).collect();
     let mean = lums.iter().sum::<f64>() / lums.len() as f64;
-    let fill_std = (lums.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / lums.len() as f64).sqrt();
+    let fill_std =
+        (lums.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / lums.len() as f64).sqrt();
     // Vertical slope: mean luminance of the inner top row vs bottom row.
     let row_mean = |y: u32| {
-        let v: Vec<f64> = (ix0..ix1.max(ix0 + 1)).map(|x| img.get(x, y).relative_luminance()).collect();
+        let v: Vec<f64> = (ix0..ix1.max(ix0 + 1))
+            .map(|x| img.get(x, y).relative_luminance())
+            .collect();
         v.iter().sum::<f64>() / v.len() as f64
     };
     let vertical_slope = row_mean(iy1.saturating_sub(1).max(iy0)) - row_mean(iy0);
@@ -216,7 +230,8 @@ pub fn measure(img: &Image, scale: f64) -> DesignResult<Features> {
         if norm < 1e-9 {
             return 0.0;
         }
-        (((c.r - ground.r) * axis.0 + (c.g - ground.g) * axis.1 + (c.b - ground.b) * axis.2) / norm).clamp(-1.0, 2.0)
+        (((c.r - ground.r) * axis.0 + (c.g - ground.g) * axis.1 + (c.b - ground.b) * axis.2) / norm)
+            .clamp(-1.0, 2.0)
     };
     let cy = (y0 + y1) / 2;
     let cx = (x0 + x1) / 2;
@@ -241,7 +256,12 @@ pub fn measure(img: &Image, scale: f64) -> DesignResult<Features> {
     let right = edge(x1 as i64 + 1, cx as i64, -1, &row);
     let top = edge(y0 as i64 - 2, cy as i64, 1, &col);
     let bottom = edge(y1 as i64 + 1, cy as i64, -1, &col);
-    let rect = Rect::new(left / scale, top / scale, ((right - left) / scale).max(1.0), ((bottom - top) / scale).max(1.0));
+    let rect = Rect::new(
+        left / scale,
+        top / scale,
+        ((right - left) / scale).max(1.0),
+        ((bottom - top) / scale).max(1.0),
+    );
 
     // Accent: chromatic pixels outside the surface.
     let mut chromatic = Vec::new();
@@ -276,7 +296,11 @@ struct Fitter<'a> {
 
 impl Fitter<'_> {
     fn residual(&mut self, shape: &Shape) -> DesignResult<f64> {
-        self.design.roles.get_mut(&self.role).expect("role resolved").shape = shape.clone();
+        self.design
+            .roles
+            .get_mut(&self.role)
+            .expect("role resolved")
+            .shape = shape.clone();
         let mut sum = 0.0;
         let mut n = 0usize;
         for w in &self.windows {
@@ -328,8 +352,14 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
         limits,
     )?;
     let pin_scheme = |hex: &str| match options.scheme {
-        Scheme::Light => Pin { light: Some(hex.into()), dark: None },
-        Scheme::Dark => Pin { light: None, dark: Some(hex.into()) },
+        Scheme::Light => Pin {
+            light: Some(hex.into()),
+            dark: None,
+        },
+        Scheme::Dark => Pin {
+            light: None,
+            dark: Some(hex.into()),
+        },
     };
     base = base.apply(
         &Edit::Pin {
@@ -363,12 +393,17 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
         scale,
         scheme: options.scheme,
         backdrop: crate::raster::Backdrop::None,
-        items: vec![Specimen { role: options.role, rect }],
+        items: vec![Specimen {
+            role: options.role,
+            rect,
+        }],
     };
     // Make sure the fitted role draws the observed fill.
     {
         let r = design.roles.get_mut(&options.role).expect("role");
-        r.material = crate::material::Material::Pigment { role: ColorRole::Elevated };
+        r.material = crate::material::Material::Pigment {
+            role: ColorRole::Elevated,
+        };
         r.effective_material = r.material.clone();
     }
 
@@ -380,12 +415,19 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
     let below1 = (below0 + (24.0 * scale) as u32).min(img.height);
     let mut best_h = (f64::INFINITY, 0.0);
     {
-        let probe = [cx.saturating_sub(1), below0.min(img.height - 1), (cx + 2).min(img.width), below1.max(below0 + 1).min(img.height)];
+        let probe = [
+            cx.saturating_sub(1),
+            below0.min(img.height - 1),
+            (cx + 2).min(img.width),
+            below1.max(below0 + 1).min(img.height),
+        ];
         for &h in &elevation_grid {
             let e = resolve_elevation(level_for(h), Some(h), &lighting)?;
             let r = design.roles.get_mut(&options.role).expect("role");
             r.elevation = e;
-            r.shape = Shape::RoundedRect { radius: (half * 0.3).min(12.0) };
+            r.shape = Shape::RoundedRect {
+                radius: (half * 0.3).min(12.0),
+            };
             let out = render_window(&design, &scene, Some(probe))?;
             let mut sum = 0.0;
             let mut n = 0.0;
@@ -404,15 +446,29 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
     }
     let height = best_h.1;
     let level = level_for(height);
-    design.roles.get_mut(&options.role).expect("role").elevation = resolve_elevation(level, Some(height), &lighting)?;
+    design.roles.get_mut(&options.role).expect("role").elevation =
+        resolve_elevation(level, Some(height), &lighting)?;
 
     // Shape: analysis-by-synthesis on the two top corner patches.
     let patch = (half.min(28.0) + 3.0) * scale;
-    let (px0, py0) = ((rect.x * scale - 2.0 * scale).max(0.0), (rect.y * scale - 2.0 * scale).max(0.0));
+    let (px0, py0) = (
+        (rect.x * scale - 2.0 * scale).max(0.0),
+        (rect.y * scale - 2.0 * scale).max(0.0),
+    );
     let px1 = ((rect.x + rect.width) * scale + 2.0 * scale).min(f64::from(img.width));
     let windows = vec![
-        [px0 as u32, py0 as u32, (px0 + patch).min(f64::from(img.width)) as u32, (py0 + patch).min(f64::from(img.height)) as u32],
-        [(px1 - patch).max(0.0) as u32, py0 as u32, px1 as u32, (py0 + patch).min(f64::from(img.height)) as u32],
+        [
+            px0 as u32,
+            py0 as u32,
+            (px0 + patch).min(f64::from(img.width)) as u32,
+            (py0 + patch).min(f64::from(img.height)) as u32,
+        ],
+        [
+            (px1 - patch).max(0.0) as u32,
+            py0 as u32,
+            px1 as u32,
+            (py0 + patch).min(f64::from(img.height)) as u32,
+        ],
     ];
     let mut fitter = Fitter {
         img,
@@ -436,36 +492,62 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
             best_round = (res, r);
         }
     }
-    families.push(("rounded_rect".into(), Shape::RoundedRect { radius: best_round.1 }, best_round.0));
+    families.push((
+        "rounded_rect".into(),
+        Shape::RoundedRect {
+            radius: best_round.1,
+        },
+        best_round.0,
+    ));
     // Continuous: per smoothing, best radius (coarse then refined).
     let mut cont: Vec<(f64, f64, f64)> = Vec::new();
     for &s in &smoothing_grid {
         let mut best = (f64::INFINITY, 0.0);
         for &r in radii.iter().step_by(2) {
-            let res = fitter.residual(&Shape::ContinuousRect { radius: r, smoothing: s })?;
+            let res = fitter.residual(&Shape::ContinuousRect {
+                radius: r,
+                smoothing: s,
+            })?;
             if res < best.0 {
                 best = (res, r);
             }
         }
-        for r in grid((best.1 - 1.0).max(0.5), (best.1 + 1.0).min(half.max(0.5)), 0.25) {
-            let res = fitter.residual(&Shape::ContinuousRect { radius: r, smoothing: s })?;
+        for r in grid(
+            (best.1 - 1.0).max(0.5),
+            (best.1 + 1.0).min(half.max(0.5)),
+            0.25,
+        ) {
+            let res = fitter.residual(&Shape::ContinuousRect {
+                radius: r,
+                smoothing: s,
+            })?;
             if res < best.0 {
                 best = (res, r);
             }
         }
         cont.push((s, best.1, best.0));
     }
-    let best_cont = cont.iter().copied().min_by(|a, b| a.2.total_cmp(&b.2)).expect("smoothing grid");
+    let best_cont = cont
+        .iter()
+        .copied()
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .expect("smoothing grid");
     families.push((
         "continuous_rect".into(),
-        Shape::ContinuousRect { radius: best_cont.1, smoothing: best_cont.0 },
+        Shape::ContinuousRect {
+            radius: best_cont.1,
+            smoothing: best_cont.0,
+        },
         best_cont.2,
     ));
     // Truncated superellipse.
     let mut best_trunc = (f64::INFINITY, 0.0, 4.0);
     for &n in &exponent_grid {
         for &r in radii.iter().step_by(2) {
-            let res = fitter.residual(&Shape::TruncatedSuperellipse { radius: r, exponent: n })?;
+            let res = fitter.residual(&Shape::TruncatedSuperellipse {
+                radius: r,
+                exponent: n,
+            })?;
             if res < best_trunc.0 {
                 best_trunc = (res, r, n);
             }
@@ -473,13 +555,20 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
     }
     families.push((
         "truncated_superellipse".into(),
-        Shape::TruncatedSuperellipse { radius: best_trunc.1, exponent: best_trunc.2 },
+        Shape::TruncatedSuperellipse {
+            radius: best_trunc.1,
+            exponent: best_trunc.2,
+        },
         best_trunc.0,
     ));
     families.sort_by(|a, b| a.2.total_cmp(&b.2));
     let best = families[0].2;
     let keep_under = best * (1.0 + options.ambiguity_margin) + options.noise_floor;
-    let kept: Vec<_> = families.iter().filter(|f| f.2 <= keep_under).cloned().collect();
+    let kept: Vec<_> = families
+        .iter()
+        .filter(|f| f.2 <= keep_under)
+        .cloned()
+        .collect();
 
     // Identifiability within the continuous family.
     let smoothing_fits: Vec<f64> = cont
@@ -488,7 +577,10 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
         .map(|c| c.0)
         .collect();
     let s_lo = smoothing_fits.iter().copied().fold(f64::INFINITY, f64::min);
-    let s_hi = smoothing_fits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let s_hi = smoothing_fits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
     let mut unidentifiable = vec![
         "motion (static image)".to_string(),
         "translucency / backdrop response (single view over a uniform backdrop)".to_string(),
@@ -506,7 +598,16 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
         "the dark scheme".to_string(),
     ];
     if kept.len() > 1 {
-        next_evidence.insert(0, format!("a larger or higher-scale capture of a corner to separate {}", kept.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(" vs ")));
+        next_evidence.insert(
+            0,
+            format!(
+                "a larger or higher-scale capture of a corner to separate {}",
+                kept.iter()
+                    .map(|k| k.0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" vs ")
+            ),
+        );
     }
 
     let material_estimate = if features.fill_std > 0.004 && features.vertical_slope.abs() < 0.01 {
@@ -522,29 +623,58 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
         let label = format!("{} {}", (b'A' + i as u8) as char, family);
         let recipe = candidate_recipe(&base, shape, level, height, options.role, &label, limits)?;
         let mut estimates = vec![
-            Estimate { name: "canvas".into(), value: features.ground.clone(), origin: Origin::Observed, interval: None },
-            Estimate { name: "surface fill".into(), value: features.fill.clone(), origin: Origin::Observed, interval: None },
+            Estimate {
+                name: "canvas".into(),
+                value: features.ground.clone(),
+                origin: Origin::Observed,
+                interval: None,
+            },
+            Estimate {
+                name: "surface fill".into(),
+                value: features.fill.clone(),
+                origin: Origin::Observed,
+                interval: None,
+            },
             Estimate {
                 name: "surface size (logical px)".into(),
                 value: format!("{:.2} x {:.2}", rect.width, rect.height),
                 origin: Origin::Observed,
                 interval: None,
             },
-            Estimate { name: "shape family".into(), value: family.clone(), origin: Origin::Fitted, interval: None },
+            Estimate {
+                name: "shape family".into(),
+                value: family.clone(),
+                origin: Origin::Fitted,
+                interval: None,
+            },
             Estimate {
                 name: "elevation".into(),
                 value: format!("{level:?} ({height}px)").to_lowercase(),
                 origin: Origin::Fitted,
                 interval: None,
             },
-            Estimate { name: "material".into(), value: material_estimate.0.into(), origin: material_estimate.1, interval: None },
+            Estimate {
+                name: "material".into(),
+                value: material_estimate.0.into(),
+                origin: material_estimate.1,
+                interval: None,
+            },
             Estimate {
                 name: "accent".into(),
                 value: features.accent.clone().unwrap_or_else(|| "#7b3a2c".into()),
-                origin: if features.accent.is_some() { Origin::Observed } else { Origin::Prior },
+                origin: if features.accent.is_some() {
+                    Origin::Observed
+                } else {
+                    Origin::Prior
+                },
                 interval: None,
             },
-            Estimate { name: "motion".into(), value: "spring 400/40 (Calm)".into(), origin: Origin::Prior, interval: None },
+            Estimate {
+                name: "motion".into(),
+                value: "spring 400/40 (Calm)".into(),
+                origin: Origin::Prior,
+                interval: None,
+            },
         ];
         match shape {
             Shape::RoundedRect { radius } => estimates.push(Estimate {
@@ -564,7 +694,11 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
                 estimates.push(Estimate {
                     name: "corner smoothing".into(),
                     value: format!("{smoothing}"),
-                    origin: if ident { Origin::Fitted } else { Origin::Unidentifiable },
+                    origin: if ident {
+                        Origin::Fitted
+                    } else {
+                        Origin::Unidentifiable
+                    },
                     interval: Some((s_lo, s_hi)),
                 });
             }
@@ -575,7 +709,12 @@ pub fn infer(img: &Image, options: &InferOptions, limits: &Limits) -> DesignResu
                     origin: Origin::Fitted,
                     interval: Some((radius - 1.0, radius + 1.0)),
                 });
-                estimates.push(Estimate { name: "exponent".into(), value: format!("{exponent}"), origin: Origin::Fitted, interval: None });
+                estimates.push(Estimate {
+                    name: "exponent".into(),
+                    value: format!("{exponent}"),
+                    origin: Origin::Fitted,
+                    interval: None,
+                });
             }
             _ => {}
         }
@@ -633,13 +772,17 @@ fn candidate_recipe(
 ) -> DesignResult<Recipe> {
     let shape_node = match shape {
         Shape::Rect => Node::new("shape.rect"),
-        Shape::RoundedRect { radius } => Node::new("shape.rounded_rect").with("radius", ParamValue::px(*radius)),
+        Shape::RoundedRect { radius } => {
+            Node::new("shape.rounded_rect").with("radius", ParamValue::px(*radius))
+        }
         Shape::ContinuousRect { radius, smoothing } => Node::new("shape.continuous_rect")
             .with("radius", ParamValue::px(*radius))
             .with("smoothing", ParamValue::number(*smoothing)),
-        Shape::TruncatedSuperellipse { radius, exponent } => Node::new("shape.truncated_superellipse")
-            .with("radius", ParamValue::px(*radius))
-            .with("exponent", ParamValue::number(*exponent)),
+        Shape::TruncatedSuperellipse { radius, exponent } => {
+            Node::new("shape.truncated_superellipse")
+                .with("radius", ParamValue::px(*radius))
+                .with("exponent", ParamValue::number(*exponent))
+        }
         other => {
             return Err(DesignError::InvalidParam {
                 node: "infer".into(),
@@ -657,16 +800,36 @@ fn candidate_recipe(
     }
     let mut r = base.clone();
     for edit in [
-        Edit::AddNode { node: "inferred.shape".into(), value: shape_node },
+        Edit::AddNode {
+            node: "inferred.shape".into(),
+            value: shape_node,
+        },
         Edit::AddNode {
             node: "inferred.material".into(),
             value: Node::new("material.pigment").with("role", ParamValue::text("elevated")),
         },
-        Edit::AddNode { node: "inferred.elevation".into(), value: elevation },
-        Edit::Bind { role, slot: Slot::Shape, node: Some("inferred.shape".into()) },
-        Edit::Bind { role, slot: Slot::Material, node: Some("inferred.material".into()) },
-        Edit::Bind { role, slot: Slot::Elevation, node: Some("inferred.elevation".into()) },
-        Edit::Rename { name: format!("Inferred {label}") },
+        Edit::AddNode {
+            node: "inferred.elevation".into(),
+            value: elevation,
+        },
+        Edit::Bind {
+            role,
+            slot: Slot::Shape,
+            node: Some("inferred.shape".into()),
+        },
+        Edit::Bind {
+            role,
+            slot: Slot::Material,
+            node: Some("inferred.material".into()),
+        },
+        Edit::Bind {
+            role,
+            slot: Slot::Elevation,
+            node: Some("inferred.elevation".into()),
+        },
+        Edit::Rename {
+            name: format!("Inferred {label}"),
+        },
     ] {
         r = r.apply(&edit, limits)?;
     }
@@ -687,6 +850,8 @@ pub fn compare_features(a: &Image, b: &Image, scale: f64) -> DesignResult<Featur
     Ok(FeatureComparison {
         ground_delta_e: dist(c(&fa.ground)?, c(&fb.ground)?),
         fill_delta_e: dist(c(&fa.fill)?, c(&fb.fill)?),
-        size_error_px: (fa.rect.width - fb.rect.width).abs().max((fa.rect.height - fb.rect.height).abs()),
+        size_error_px: (fa.rect.width - fb.rect.width)
+            .abs()
+            .max((fa.rect.height - fb.rect.height).abs()),
     })
 }

@@ -91,22 +91,51 @@ pub enum Shape {
     Rect,
     Circle,
     Capsule,
-    RoundedRect { radius: f64 },
+    RoundedRect {
+        radius: f64,
+    },
     /// Continuous (smoothed) corner rectangle; `smoothing` in `0..=1`.
-    ContinuousRect { radius: f64, smoothing: f64 },
+    ContinuousRect {
+        radius: f64,
+        smoothing: f64,
+    },
     /// Global stretched superellipse `|x/a|^n + |y/b|^n = 1`.
-    Superellipse { exponent: f64 },
+    Superellipse {
+        exponent: f64,
+    },
     /// Straight runs with localized superellipse corners of extent `radius`.
-    TruncatedSuperellipse { radius: f64, exponent: f64 },
-    Union { a: Box<Shape>, b: Box<Shape> },
-    Intersect { a: Box<Shape>, b: Box<Shape> },
-    Difference { a: Box<Shape>, b: Box<Shape> },
+    TruncatedSuperellipse {
+        radius: f64,
+        exponent: f64,
+    },
+    Union {
+        a: Box<Shape>,
+        b: Box<Shape>,
+    },
+    Intersect {
+        a: Box<Shape>,
+        b: Box<Shape>,
+    },
+    Difference {
+        a: Box<Shape>,
+        b: Box<Shape>,
+    },
     /// Polynomial smooth union with blend radius `k` (Makepad `gloop`-style).
-    SmoothUnion { a: Box<Shape>, b: Box<Shape>, k: f64 },
+    SmoothUnion {
+        a: Box<Shape>,
+        b: Box<Shape>,
+        k: f64,
+    },
     /// Parallel offset; positive `amount` moves the boundary inward.
-    Inset { base: Box<Shape>, amount: f64 },
+    Inset {
+        base: Box<Shape>,
+        amount: f64,
+    },
     /// Affine map `[a, b, c, d, e, f]`: `x' = a x + c y + e`, `y' = b x + d y + f`.
-    Transform { base: Box<Shape>, affine: [f64; 6] },
+    Transform {
+        base: Box<Shape>,
+        affine: [f64; 6],
+    },
 }
 
 /// How a requested corner was realized; truncation is intentional and visible.
@@ -312,7 +341,11 @@ impl Shape {
         self.validate()?;
         let half = Point::new(size.width / 2.0, size.height / 2.0);
         Ok(match self {
-            Shape::Rect => Field::RoundBox { center: half, half, radius: 0.0 },
+            Shape::Rect => Field::RoundBox {
+                center: half,
+                half,
+                radius: 0.0,
+            },
             Shape::Circle => Field::Circle {
                 center: half,
                 radius: size.min_side() / 2.0,
@@ -331,12 +364,18 @@ impl Shape {
             | Shape::Superellipse { .. }
             | Shape::TruncatedSuperellipse { .. } => {
                 if size.width <= 0.0 || size.height <= 0.0 {
-                    Field::RoundBox { center: half, half, radius: 0.0 }
+                    Field::RoundBox {
+                        center: half,
+                        half,
+                        radius: 0.0,
+                    }
                 } else {
                     Field::Polygon(self.outline(size)?.points)
                 }
             }
-            Shape::Union { a, b } => Field::Union(Box::new(a.field(size)?), Box::new(b.field(size)?)),
+            Shape::Union { a, b } => {
+                Field::Union(Box::new(a.field(size)?), Box::new(b.field(size)?))
+            }
             Shape::Intersect { a, b } => {
                 Field::Intersect(Box::new(a.field(size)?), Box::new(b.field(size)?))
             }
@@ -377,21 +416,43 @@ fn plain(points: Vec<Point>) -> Outline {
 /// A prepared signed distance field.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Field {
-    RoundBox { center: Point, half: Point, radius: f64 },
-    Circle { center: Point, radius: f64 },
+    RoundBox {
+        center: Point,
+        half: Point,
+        radius: f64,
+    },
+    Circle {
+        center: Point,
+        radius: f64,
+    },
     Polygon(Vec<Point>),
     Union(Box<Field>, Box<Field>),
     Intersect(Box<Field>, Box<Field>),
     Difference(Box<Field>, Box<Field>),
-    SmoothUnion { a: Box<Field>, b: Box<Field>, k: f64 },
-    Offset { base: Box<Field>, amount: f64 },
-    Transformed { base: Box<Field>, inverse: [f64; 6], scale: f64 },
+    SmoothUnion {
+        a: Box<Field>,
+        b: Box<Field>,
+        k: f64,
+    },
+    Offset {
+        base: Box<Field>,
+        amount: f64,
+    },
+    Transformed {
+        base: Box<Field>,
+        inverse: [f64; 6],
+        scale: f64,
+    },
 }
 
 impl Field {
     pub fn distance(&self, p: Point) -> f64 {
         match self {
-            Field::RoundBox { center, half, radius } => {
+            Field::RoundBox {
+                center,
+                half,
+                radius,
+            } => {
                 // Inigo Quilez / Makepad `box` SDF with uniform corner radius.
                 let r = radius.min(half.x).min(half.y).max(0.0);
                 let q = Point::new(
@@ -415,9 +476,11 @@ impl Field {
                 db + (da - db) * h - k * h * (1.0 - h)
             }
             Field::Offset { base, amount } => base.distance(p) + amount,
-            Field::Transformed { base, inverse, scale } => {
-                base.distance(apply(inverse, p)) * scale
-            }
+            Field::Transformed {
+                base,
+                inverse,
+                scale,
+            } => base.distance(apply(inverse, p)) * scale,
         }
     }
 
@@ -442,7 +505,10 @@ impl Field {
 }
 
 fn apply(m: &[f64; 6], p: Point) -> Point {
-    Point::new(m[0] * p.x + m[2] * p.y + m[4], m[1] * p.x + m[3] * p.y + m[5])
+    Point::new(
+        m[0] * p.x + m[2] * p.y + m[4],
+        m[1] * p.x + m[3] * p.y + m[5],
+    )
 }
 
 fn invert(m: &[f64; 6]) -> [f64; 6] {
@@ -513,10 +579,26 @@ fn ellipse_points(c: Point, rx: f64, ry: f64) -> Vec<Point> {
 fn corner_frames(size: Size) -> [(Point, Point, Point); 4] {
     let (w, h) = (size.width, size.height);
     [
-        (Point::new(w, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 1.0)),
-        (Point::new(w, h), Point::new(0.0, 1.0), Point::new(-1.0, 0.0)),
-        (Point::new(0.0, h), Point::new(-1.0, 0.0), Point::new(0.0, -1.0)),
-        (Point::new(0.0, 0.0), Point::new(0.0, -1.0), Point::new(1.0, 0.0)),
+        (
+            Point::new(w, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(0.0, 1.0),
+        ),
+        (
+            Point::new(w, h),
+            Point::new(0.0, 1.0),
+            Point::new(-1.0, 0.0),
+        ),
+        (
+            Point::new(0.0, h),
+            Point::new(-1.0, 0.0),
+            Point::new(0.0, -1.0),
+        ),
+        (
+            Point::new(0.0, 0.0),
+            Point::new(0.0, -1.0),
+            Point::new(1.0, 0.0),
+        ),
     ]
 }
 
@@ -526,7 +608,8 @@ fn cubic(p0: Point, p1: Point, p2: Point, p3: Point, out: &mut Vec<Point>) {
     for i in 1..=n {
         let t = i as f64 / n as f64;
         let mt = 1.0 - t;
-        let p = p0.scale(mt * mt * mt)
+        let p = p0
+            .scale(mt * mt * mt)
             .add(p1.scale(3.0 * mt * mt * t))
             .add(p2.scale(3.0 * mt * t * t))
             .add(p3.scale(t * t * t));
@@ -780,7 +863,12 @@ pub mod checks {
                 if i == 0 && j == n - 1 {
                     continue;
                 }
-                if seg_intersect(points[i], points[(i + 1) % n], points[j], points[(j + 1) % n]) {
+                if seg_intersect(
+                    points[i],
+                    points[(i + 1) % n],
+                    points[j],
+                    points[(j + 1) % n],
+                ) {
                     return false;
                 }
             }

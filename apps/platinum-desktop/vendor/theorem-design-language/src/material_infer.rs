@@ -193,7 +193,10 @@ pub struct MaterialInference {
 
 impl MaterialInference {
     pub fn retained(&self) -> Vec<&MaterialHypothesis> {
-        self.hypotheses.iter().filter(|h| h.status == HypothesisStatus::Retained).collect()
+        self.hypotheses
+            .iter()
+            .filter(|h| h.status == HypothesisStatus::Retained)
+            .collect()
     }
     pub fn hypothesis(&self, kind: &str) -> Option<&MaterialHypothesis> {
         self.hypotheses.iter().find(|h| h.kind == kind)
@@ -201,11 +204,19 @@ impl MaterialInference {
 }
 
 fn lin(c: Srgb) -> [f64; 3] {
-    [srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b)]
+    [
+        srgb_to_linear(c.r),
+        srgb_to_linear(c.g),
+        srgb_to_linear(c.b),
+    ]
 }
 
 fn from_lin(v: [f64; 3]) -> Srgb {
-    Srgb::new(linear_to_srgb(v[0].clamp(0.0, 1.0)), linear_to_srgb(v[1].clamp(0.0, 1.0)), linear_to_srgb(v[2].clamp(0.0, 1.0)))
+    Srgb::new(
+        linear_to_srgb(v[0].clamp(0.0, 1.0)),
+        linear_to_srgb(v[1].clamp(0.0, 1.0)),
+        linear_to_srgb(v[2].clamp(0.0, 1.0)),
+    )
 }
 
 /// Tint that, at `alpha` over `ground`, reproduces `fill` (linear light).
@@ -345,15 +356,23 @@ impl Forward<'_> {
         }
         design.role_palettes.insert(self.role, pal);
         let scene = Scene {
-            size: crate::geometry::Size::new(f64::from(self.size.0) / self.scale, f64::from(self.size.1) / self.scale),
+            size: crate::geometry::Size::new(
+                f64::from(self.size.0) / self.scale,
+                f64::from(self.size.1) / self.scale,
+            ),
             scale: self.scale,
             scheme: self.scheme,
             backdrop,
-            items: vec![Specimen { role: self.role, rect: self.rect }],
+            items: vec![Specimen {
+                role: self.role,
+                rect: self.rect,
+            }],
         };
         // Glass samples outside the compared window, so render a margin.
         let margin = match material {
-            Material::Glass { blur, refraction, .. } => ((blur * 0.5 + refraction + 2.0) * self.scale).ceil() as u32,
+            Material::Glass {
+                blur, refraction, ..
+            } => ((blur * 0.5 + refraction + 2.0) * self.scale).ceil() as u32,
             _ => 0,
         };
         let [x0, y0, x1, y1] = self.interior;
@@ -377,17 +396,38 @@ impl Forward<'_> {
     }
 }
 
-fn base_design(features: &Features, scheme: Scheme, limits: &Limits) -> DesignResult<ResolvedDesign> {
+fn base_design(
+    features: &Features,
+    scheme: Scheme,
+    limits: &Limits,
+) -> DesignResult<ResolvedDesign> {
     let pin = |hex: &str| match scheme {
-        Scheme::Light => Pin { light: Some(hex.into()), dark: None },
-        Scheme::Dark => Pin { light: None, dark: Some(hex.into()) },
+        Scheme::Light => Pin {
+            light: Some(hex.into()),
+            dark: None,
+        },
+        Scheme::Dark => Pin {
+            light: None,
+            dark: Some(hex.into()),
+        },
     };
     let base = Recipe::calm()
         .apply(
-            &Edit::SetParam { node: "palette".into(), param: "canvas".into(), value: ParamValue::text(&features.ground) },
+            &Edit::SetParam {
+                node: "palette".into(),
+                param: "canvas".into(),
+                value: ParamValue::text(&features.ground),
+            },
             limits,
         )?
-        .apply(&Edit::Pin { scope: Scope::Global, role: ColorRole::Canvas, pin: Some(pin(&features.ground)) }, limits)?;
+        .apply(
+            &Edit::Pin {
+                scope: Scope::Global,
+                role: ColorRole::Canvas,
+                pin: Some(pin(&features.ground)),
+            },
+            limits,
+        )?;
     let mut options = ResolveOptions::default();
     options.capabilities.insert("backdrop".into());
     base.resolve(&options, limits)
@@ -408,14 +448,23 @@ fn grid(lo: f64, hi: f64, step: f64) -> Vec<f64> {
 }
 
 fn glass(alpha: f64, blur: f64, refraction: f64) -> Material {
-    Material::Glass { tint: ColorRole::Elevated, tint_opacity: alpha, blur, refraction, edge_light: 0.0 }
+    Material::Glass {
+        tint: ColorRole::Elevated,
+        tint_opacity: alpha,
+        blur,
+        refraction,
+        edge_light: 0.0,
+    }
 }
 
 fn reject(h: &mut MaterialHypothesis, by: &str, reason: String) {
     if h.status == HypothesisStatus::Retained {
         h.status = HypothesisStatus::Rejected;
     }
-    h.rejected_by.push(Rejection { by: by.into(), reason });
+    h.rejected_by.push(Rejection {
+        by: by.into(),
+        reason,
+    });
 }
 
 /// Infer material hypotheses for the surface in `primary`, narrowed by
@@ -453,7 +502,14 @@ pub fn infer_material(
     let r = regions(features.rect, options.scale, options.ring_gap, img)?;
     let (primary_m, _) = measure_frame(primary, &r);
     let forward_base = base_design(&features, options.scheme, limits)?;
-    fn forward<'a>(base: &ResolvedDesign, options: &MaterialOptions, r: &Regions, rect: Rect, size: (u32, u32), frame: &'a Image) -> Forward<'a> {
+    fn forward<'a>(
+        base: &ResolvedDesign,
+        options: &MaterialOptions,
+        r: &Regions,
+        rect: Rect,
+        size: (u32, u32),
+        frame: &'a Image,
+    ) -> Forward<'a> {
         Forward {
             base: base.clone(),
             role: options.role,
@@ -473,7 +529,12 @@ pub fn infer_material(
     let textured = features.fill_std > 0.004 && features.vertical_slope.abs() < 0.01;
     let sloped = features.vertical_slope.abs() >= 0.01;
     let mut hyps: Vec<MaterialHypothesis> = Vec::new();
-    let new = |kind: &str, material: Material, tint: Srgb, opacity: f64, interval: (f64, f64), origin: Origin| MaterialHypothesis {
+    let new = |kind: &str,
+               material: Material,
+               tint: Srgb,
+               opacity: f64,
+               interval: (f64, f64),
+               origin: Origin| MaterialHypothesis {
         kind: kind.into(),
         material,
         tint: tint.to_hex(),
@@ -487,34 +548,70 @@ pub fn infer_material(
         rejected_by: Vec::new(),
         equivalent_to: Vec::new(),
     };
-    let mut pigment = new("pigment", Material::Pigment { role: ColorRole::Elevated }, fill, 1.0, (1.0, 1.0), Origin::Observed);
+    let mut pigment = new(
+        "pigment",
+        Material::Pigment {
+            role: ColorRole::Elevated,
+        },
+        fill,
+        1.0,
+        (1.0, 1.0),
+        Origin::Observed,
+    );
     let mid = round3((alpha_lo + alpha_hi) / 2.0);
     let mut frost = new(
         "frost",
-        Material::Frost { role: ColorRole::Elevated, opacity: mid },
+        Material::Frost {
+            role: ColorRole::Elevated,
+            opacity: mid,
+        },
         tint_for(fill, ground, mid),
         mid,
         (alpha_lo, alpha_hi),
         Origin::Unidentifiable,
     );
-    frost.equivalent_to.push("glass with blur below 1px and no refraction".into());
-    let mut glass_h = new("glass", glass(mid, 14.0, 0.0), tint_for(fill, ground, mid), mid, (alpha_lo, alpha_hi), Origin::Unidentifiable);
+    frost
+        .equivalent_to
+        .push("glass with blur below 1px and no refraction".into());
+    let mut glass_h = new(
+        "glass",
+        glass(mid, 14.0, 0.0),
+        tint_for(fill, ground, mid),
+        mid,
+        (alpha_lo, alpha_hi),
+        Origin::Unidentifiable,
+    );
     glass_h.parameters.insert("blur".into(), (0.0, 64.0));
     glass_h.parameters.insert("refraction".into(), (0.0, 32.0));
-    glass_h.equivalent_to.push("frost over a uniform backdrop: blur and refraction have nothing to act on".into());
+    glass_h
+        .equivalent_to
+        .push("frost over a uniform backdrop: blur and refraction have nothing to act on".into());
     if alpha_lo > alpha_hi {
-        let why = format!("no in-gamut tint reproduces fill {} over ground {}", features.fill, features.ground);
+        let why = format!(
+            "no in-gamut tint reproduces fill {} over ground {}",
+            features.fill, features.ground
+        );
         reject(&mut frost, &primary.id, why.clone());
         reject(&mut glass_h, &primary.id, why);
     }
     if textured || sloped {
         let what = if textured {
-            format!("interior luminance varies (std {:.4}) without a slope", features.fill_std)
+            format!(
+                "interior luminance varies (std {:.4}) without a slope",
+                features.fill_std
+            )
         } else {
-            format!("interior luminance has a vertical slope of {:.4}", features.vertical_slope)
+            format!(
+                "interior luminance has a vertical slope of {:.4}",
+                features.vertical_slope
+            )
         };
         for h in [&mut pigment, &mut frost, &mut glass_h] {
-            reject(h, &primary.id, format!("{what}; a flat fill over a uniform backdrop is uniform"));
+            reject(
+                h,
+                &primary.id,
+                format!("{what}; a flat fill over a uniform backdrop is uniform"),
+            );
         }
     }
     let flat_support = format!(
@@ -530,36 +627,56 @@ pub fn infer_material(
     hyps.push(frost);
     hyps.push(glass_h);
     if textured {
-        let grain = (primary_m.interior_activity / (fill.relative_luminance().max(1e-3)) * 4.0 * 3f64.sqrt()).clamp(0.0, 1.0);
+        let grain = (primary_m.interior_activity / (fill.relative_luminance().max(1e-3))
+            * 4.0
+            * 3f64.sqrt())
+        .clamp(0.0, 1.0);
         let mut paper = new(
             "paper",
-            Material::Paper { role: ColorRole::Elevated, grain: round3(grain), seed: 1 },
+            Material::Paper {
+                role: ColorRole::Elevated,
+                grain: round3(grain),
+                seed: 1,
+            },
             fill,
             1.0,
             (1.0, 1.0),
             Origin::Fitted,
         );
-        paper.parameters.insert("grain".into(), (round3(grain * 0.5), round3((grain * 1.5).min(1.0))));
-        paper.support.push(format!("interior texture std {:.4} with no slope", features.fill_std));
+        paper.parameters.insert(
+            "grain".into(),
+            (round3(grain * 0.5), round3((grain * 1.5).min(1.0))),
+        );
+        paper.support.push(format!(
+            "interior texture std {:.4} with no slope",
+            features.fill_std
+        ));
         hyps.push(paper);
     }
     if sloped {
         let mut g = new(
             "gradient",
-            Material::Gradient { from: ColorRole::Elevated, to: ColorRole::Panel },
+            Material::Gradient {
+                from: ColorRole::Elevated,
+                to: ColorRole::Panel,
+            },
             fill,
             1.0,
             (1.0, 1.0),
             Origin::Fitted,
         );
-        g.support.push(format!("vertical slope {:.4}", features.vertical_slope));
+        g.support
+            .push(format!("vertical slope {:.4}", features.vertical_slope));
         hyps.push(g);
     }
 
     // Forward residuals on the primary frame (uniform backdrop) for the flat family.
     {
         let fwd = forward(&forward_base, options, &r, features.rect, size, img);
-        for h in hyps.iter_mut().filter(|h| matches!(h.kind.as_str(), "pigment" | "frost" | "glass")) {
+        for h in hyps
+            .iter_mut()
+            .filter(|h| matches!(h.kind.as_str(), "pigment" | "frost" | "glass"))
+        {
             let tint = Srgb::from_hex(&h.tint)?;
             let res = fwd.residual(Backdrop::None, &h.material, tint)?;
             h.residuals.insert(primary.id.clone(), round3(res));
@@ -576,7 +693,9 @@ pub fn infer_material(
             m.mean_transmission = Some(round3((m.interior_mean - primary_m.interior_mean) / dm));
         }
         if m.ring_activity > 0.01 {
-            let extra = (m.interior_activity.powi(2) - primary_m.interior_activity.powi(2)).max(0.0).sqrt();
+            let extra = (m.interior_activity.powi(2) - primary_m.interior_activity.powi(2))
+                .max(0.0)
+                .sqrt();
             m.detail_transmission = Some(round3(extra / m.ring_activity));
         }
         if let (Some(t), Some(d)) = (m.mean_transmission, m.detail_transmission) {
@@ -592,14 +711,26 @@ pub fn infer_material(
         }
         match frame.backdrop {
             Some(backdrop) => {
-                narrow_forward(&mut hyps, &forward(&forward_base, options, &r, features.rect, size, frame.image), backdrop, frame, fill, ground, options)?;
+                narrow_forward(
+                    &mut hyps,
+                    &forward(&forward_base, options, &r, features.rect, size, frame.image),
+                    backdrop,
+                    frame,
+                    fill,
+                    ground,
+                    options,
+                )?;
             }
             None => narrow_statistical(&mut hyps, &m, &frame.id, options),
         }
         narrowed_by.push(format!(
             "frame {} ({})",
             frame.id,
-            if frame.backdrop.is_some() { "declared backdrop, forward fit" } else { "unknown backdrop, stationary statistics" }
+            if frame.backdrop.is_some() {
+                "declared backdrop, forward fit"
+            } else {
+                "unknown backdrop, stationary statistics"
+            }
         ));
         measurements.push(m);
     }
@@ -608,18 +739,32 @@ pub fn infer_material(
     let mut conflicts = Vec::new();
     for d in declared {
         let Some(idx) = hyps.iter().position(|h| h.kind == d.kind) else {
-            conflicts.push(format!("{} declares material {} which no frame supports as a hypothesis", d.source_id, d.kind));
+            conflicts.push(format!(
+                "{} declares material {} which no frame supports as a hypothesis",
+                d.source_id, d.kind
+            ));
             continue;
         };
         if hyps[idx].status == HypothesisStatus::Rejected {
-            let why = hyps[idx].rejected_by.iter().map(|r| format!("{}: {}", r.by, r.reason)).collect::<Vec<_>>().join("; ");
-            conflicts.push(format!("{} declares {}, but the pixels rule it out ({why})", d.source_id, d.kind));
+            let why = hyps[idx]
+                .rejected_by
+                .iter()
+                .map(|r| format!("{}: {}", r.by, r.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            conflicts.push(format!(
+                "{} declares {}, but the pixels rule it out ({why})",
+                d.source_id, d.kind
+            ));
             continue;
         }
         if let Some(op) = d.opacity {
             let (lo, hi) = hyps[idx].opacity_interval;
             if op < lo - 1e-9 || op > hi + 1e-9 {
-                conflicts.push(format!("{} declares opacity {op}, outside the fitted interval {lo}..{hi}", d.source_id));
+                conflicts.push(format!(
+                    "{} declares opacity {op}, outside the fitted interval {lo}..{hi}",
+                    d.source_id
+                ));
                 continue;
             }
             let h = &mut hyps[idx];
@@ -627,8 +772,17 @@ pub fn infer_material(
             h.opacity_interval = (op, op);
             h.tint = tint_for(fill, ground, op).to_hex();
             h.material = match &h.material {
-                Material::Frost { role, .. } => Material::Frost { role: *role, opacity: op },
-                Material::Glass { tint, blur, refraction, edge_light, .. } => Material::Glass {
+                Material::Frost { role, .. } => Material::Frost {
+                    role: *role,
+                    opacity: op,
+                },
+                Material::Glass {
+                    tint,
+                    blur,
+                    refraction,
+                    edge_light,
+                    ..
+                } => Material::Glass {
                     tint: *tint,
                     tint_opacity: op,
                     blur: *blur,
@@ -638,22 +792,47 @@ pub fn infer_material(
                 other => other.clone(),
             };
         }
-        if let (Some(b), Material::Glass { tint, tint_opacity, refraction, edge_light, .. }) = (d.blur, hyps[idx].material.clone()) {
+        if let (
+            Some(b),
+            Material::Glass {
+                tint,
+                tint_opacity,
+                refraction,
+                edge_light,
+                ..
+            },
+        ) = (d.blur, hyps[idx].material.clone())
+        {
             let h = &mut hyps[idx];
-            h.material = Material::Glass { tint, tint_opacity, blur: b, refraction, edge_light };
+            h.material = Material::Glass {
+                tint,
+                tint_opacity,
+                blur: b,
+                refraction,
+                edge_light,
+            };
             h.parameters.insert("blur".into(), (b, b));
         }
         hyps[idx].origin = Origin::SourceVerified;
-        hyps[idx].support.push(format!("declared by {}", d.source_id));
+        hyps[idx]
+            .support
+            .push(format!("declared by {}", d.source_id));
         for (i, h) in hyps.iter_mut().enumerate() {
             if i != idx {
-                reject(h, &d.source_id, format!("{} declares {}", d.source_id, d.kind));
+                reject(
+                    h,
+                    &d.source_id,
+                    format!("{} declares {}", d.source_id, d.kind),
+                );
             }
         }
         narrowed_by.push(format!("source {}", d.source_id));
     }
 
-    let retained: Vec<&MaterialHypothesis> = hyps.iter().filter(|h| h.status == HypothesisStatus::Retained).collect();
+    let retained: Vec<&MaterialHypothesis> = hyps
+        .iter()
+        .filter(|h| h.status == HypothesisStatus::Retained)
+        .collect();
     let mut distinguishing = Vec::new();
     if retained.len() > 1 {
         let kinds: Vec<&str> = retained.iter().map(|h| h.kind.as_str()).collect();
@@ -661,7 +840,9 @@ pub fn infer_material(
             "the same surface over a registered high-frequency backdrop separates {}: pigment transmits nothing, frost transmits backdrop detail and mean equally, glass blurs detail more than the mean",
             kinds.join(" vs ")
         ));
-        distinguishing.push("an authorized source fact for this surface (declared style, token or code)".into());
+        distinguishing.push(
+            "an authorized source fact for this surface (declared style, token or code)".into(),
+        );
     }
     let mut unidentifiable = vec!["motion (static frames)".to_string()];
     for h in &retained {
@@ -708,7 +889,10 @@ fn narrow_forward(
     options: &MaterialOptions,
 ) -> DesignResult<()> {
     let mut best_by_kind: BTreeMap<String, f64> = BTreeMap::new();
-    for h in hyps.iter_mut().filter(|h| h.status == HypothesisStatus::Retained) {
+    for h in hyps
+        .iter_mut()
+        .filter(|h| h.status == HypothesisStatus::Retained)
+    {
         match h.kind.as_str() {
             "pigment" => {
                 let res = fwd.residual(backdrop, &h.material, Srgb::from_hex(&h.tint)?)?;
@@ -719,19 +903,35 @@ fn narrow_forward(
                 let (lo, hi) = h.opacity_interval;
                 let mut fits = Vec::new();
                 for a in grid(lo, hi, options.opacity_step) {
-                    let m = Material::Frost { role: ColorRole::Elevated, opacity: a };
+                    let m = Material::Frost {
+                        role: ColorRole::Elevated,
+                        opacity: a,
+                    };
                     fits.push((a, fwd.residual(backdrop, &m, tint_for(fill, ground, a))?));
                 }
-                let (a, res) = fits.iter().copied().min_by(|x, y| x.1.total_cmp(&y.1)).expect("frost grid");
+                let (a, res) = fits
+                    .iter()
+                    .copied()
+                    .min_by(|x, y| x.1.total_cmp(&y.1))
+                    .expect("frost grid");
                 let keep = res * (1.0 + options.ambiguity_margin) + options.noise_floor;
                 let within: Vec<f64> = fits.iter().filter(|f| f.1 <= keep).map(|f| f.0).collect();
                 h.opacity = a;
-                h.opacity_interval = (within.iter().copied().fold(f64::INFINITY, f64::min), within.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-                h.material = Material::Frost { role: ColorRole::Elevated, opacity: a };
+                h.opacity_interval = (
+                    within.iter().copied().fold(f64::INFINITY, f64::min),
+                    within.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                );
+                h.material = Material::Frost {
+                    role: ColorRole::Elevated,
+                    opacity: a,
+                };
                 h.tint = tint_for(fill, ground, a).to_hex();
                 h.origin = Origin::Fitted;
                 h.residuals.insert(frame.id.clone(), round3(res));
-                h.support.push(format!("frame {}: forward fit opacity {a} (interval {:?})", frame.id, h.opacity_interval));
+                h.support.push(format!(
+                    "frame {}: forward fit opacity {a} (interval {:?})",
+                    frame.id, h.opacity_interval
+                ));
                 best_by_kind.insert(h.kind.clone(), res);
             }
             "glass" => {
@@ -741,7 +941,11 @@ fn narrow_forward(
                 for &b in &GLASS_BLURS {
                     for &rf in &GLASS_REFRACTIONS {
                         for a in grid(lo, hi, (options.opacity_step * 4.0).max(0.02)) {
-                            let res = fwd.residual(backdrop, &glass(a, b, rf), tint_for(fill, ground, a))?;
+                            let res = fwd.residual(
+                                backdrop,
+                                &glass(a, b, rf),
+                                tint_for(fill, ground, a),
+                            )?;
                             fits.push((a, b, rf, res));
                             if res < best.0 {
                                 best = (res, a, b, rf);
@@ -753,7 +957,10 @@ fn narrow_forward(
                 let keep = res * (1.0 + options.ambiguity_margin) + options.noise_floor;
                 let within: Vec<_> = fits.iter().filter(|f| f.3 <= keep).collect();
                 let span = |pick: fn(&&(f64, f64, f64, f64)) -> f64| {
-                    (within.iter().map(pick).fold(f64::INFINITY, f64::min), within.iter().map(pick).fold(f64::NEG_INFINITY, f64::max))
+                    (
+                        within.iter().map(pick).fold(f64::INFINITY, f64::min),
+                        within.iter().map(pick).fold(f64::NEG_INFINITY, f64::max),
+                    )
                 };
                 h.opacity = a;
                 h.opacity_interval = span(|f| f.0);
@@ -772,7 +979,11 @@ fn narrow_forward(
         return Ok(());
     };
     let keep = best * (1.0 + options.ambiguity_margin) + options.noise_floor;
-    let best_kind = best_by_kind.iter().find(|(_, v)| **v == best).map(|(k, _)| k.clone()).unwrap_or_default();
+    let best_kind = best_by_kind
+        .iter()
+        .find(|(_, v)| **v == best)
+        .map(|(k, _)| k.clone())
+        .unwrap_or_default();
     for h in hyps.iter_mut() {
         if let Some(res) = best_by_kind.get(&h.kind) {
             if *res > keep {
@@ -789,20 +1000,34 @@ fn narrow_forward(
 
 /// Narrow with transmission statistics when the backdrop is unknown. Assumes
 /// the hidden backdrop under the surface has the statistics of the visible ring.
-fn narrow_statistical(hyps: &mut [MaterialHypothesis], m: &FrameMeasurement, frame: &str, options: &MaterialOptions) {
-    let t = m.mean_transmission.unwrap_or(0.0).max(m.detail_transmission.unwrap_or(0.0));
-    for h in hyps.iter_mut().filter(|h| h.status == HypothesisStatus::Retained) {
+fn narrow_statistical(
+    hyps: &mut [MaterialHypothesis],
+    m: &FrameMeasurement,
+    frame: &str,
+    options: &MaterialOptions,
+) {
+    let t = m
+        .mean_transmission
+        .unwrap_or(0.0)
+        .max(m.detail_transmission.unwrap_or(0.0));
+    for h in hyps
+        .iter_mut()
+        .filter(|h| h.status == HypothesisStatus::Retained)
+    {
         match h.kind.as_str() {
             "pigment" | "paper" | "gradient" => {
                 if t > options.transmission_floor {
                     reject(h, frame, format!("the backdrop shows through (transmission {t:.3}); an opaque fill transmits nothing"));
                 } else {
-                    h.support.push(format!("frame {frame}: no backdrop transmitted ({t:.3})"));
+                    h.support
+                        .push(format!("frame {frame}: no backdrop transmitted ({t:.3})"));
                 }
             }
             "frost" | "glass" => {
                 let Some(tm) = m.mean_transmission else {
-                    h.support.push(format!("frame {frame}: backdrop mean unchanged; opacity not narrowed"));
+                    h.support.push(format!(
+                        "frame {frame}: backdrop mean unchanged; opacity not narrowed"
+                    ));
                     continue;
                 };
                 if tm <= options.transmission_floor {
@@ -820,9 +1045,18 @@ fn narrow_statistical(hyps: &mut [MaterialHypothesis], m: &FrameMeasurement, fra
                 }
                 let a = round3(1.0 - tm);
                 let (lo, hi) = h.opacity_interval;
-                let (nlo, nhi) = (round3((a - options.statistical_tolerance).max(lo)), round3((a + options.statistical_tolerance).min(hi)));
+                let (nlo, nhi) = (
+                    round3((a - options.statistical_tolerance).max(lo)),
+                    round3((a + options.statistical_tolerance).min(hi)),
+                );
                 if nlo > nhi {
-                    reject(h, frame, format!("estimated opacity {a} lies outside the feasible interval {lo}..{hi}"));
+                    reject(
+                        h,
+                        frame,
+                        format!(
+                            "estimated opacity {a} lies outside the feasible interval {lo}..{hi}"
+                        ),
+                    );
                     continue;
                 }
                 h.opacity = a.clamp(nlo, nhi);
@@ -837,10 +1071,22 @@ fn narrow_statistical(hyps: &mut [MaterialHypothesis], m: &FrameMeasurement, fra
 
 /// Bind a hypothesis to `role` in `recipe`: a role-scoped tint pin on
 /// [`ColorRole::Elevated`] and an `inferred.material` node.
-pub fn apply_material(recipe: &Recipe, role: Role, hypothesis: &MaterialHypothesis, scheme: Scheme, limits: &Limits) -> DesignResult<Recipe> {
+pub fn apply_material(
+    recipe: &Recipe,
+    role: Role,
+    hypothesis: &MaterialHypothesis,
+    scheme: Scheme,
+    limits: &Limits,
+) -> DesignResult<Recipe> {
     let pin = match scheme {
-        Scheme::Light => Pin { light: Some(hypothesis.tint.clone()), dark: None },
-        Scheme::Dark => Pin { light: None, dark: Some(hypothesis.tint.clone()) },
+        Scheme::Light => Pin {
+            light: Some(hypothesis.tint.clone()),
+            dark: None,
+        },
+        Scheme::Dark => Pin {
+            light: None,
+            dark: Some(hypothesis.tint.clone()),
+        },
     };
     let elevated = ParamValue::text("elevated");
     let node = match &hypothesis.material {
@@ -849,9 +1095,19 @@ pub fn apply_material(recipe: &Recipe, role: Role, hypothesis: &MaterialHypothes
             .with("role", elevated)
             .with("grain", ParamValue::number(*grain))
             .with("seed", ParamValue::number(*seed as f64)),
-        Material::Gradient { .. } => Node::new("material.gradient").with("from", elevated).with("to", ParamValue::text("panel")),
-        Material::Frost { opacity, .. } => Node::new("material.frost").with("role", elevated).with("opacity", ParamValue::number(*opacity)),
-        Material::Glass { tint_opacity, blur, refraction, edge_light, .. } => Node::new("material.glass")
+        Material::Gradient { .. } => Node::new("material.gradient")
+            .with("from", elevated)
+            .with("to", ParamValue::text("panel")),
+        Material::Frost { opacity, .. } => Node::new("material.frost")
+            .with("role", elevated)
+            .with("opacity", ParamValue::number(*opacity)),
+        Material::Glass {
+            tint_opacity,
+            blur,
+            refraction,
+            edge_light,
+            ..
+        } => Node::new("material.glass")
             .with("tint", elevated)
             .with("tint_opacity", ParamValue::number(*tint_opacity))
             .with("blur", ParamValue::px(*blur))
@@ -860,9 +1116,20 @@ pub fn apply_material(recipe: &Recipe, role: Role, hypothesis: &MaterialHypothes
     };
     let mut r = recipe.clone();
     for edit in [
-        Edit::Pin { scope: Scope::Role(role), role: ColorRole::Elevated, pin: Some(pin) },
-        Edit::AddNode { node: "inferred.material".into(), value: node },
-        Edit::Bind { role, slot: Slot::Material, node: Some("inferred.material".into()) },
+        Edit::Pin {
+            scope: Scope::Role(role),
+            role: ColorRole::Elevated,
+            pin: Some(pin),
+        },
+        Edit::AddNode {
+            node: "inferred.material".into(),
+            value: node,
+        },
+        Edit::Bind {
+            role,
+            slot: Slot::Material,
+            node: Some("inferred.material".into()),
+        },
     ] {
         r = r.apply(&edit, limits)?;
     }
