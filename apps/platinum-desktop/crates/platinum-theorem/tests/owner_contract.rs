@@ -1677,6 +1677,29 @@ mod pattern_language_spill {
         (server, PatternLanguageClient::new(client), recipe)
     }
 
+    /// Theorem's api names its envelope `theorem.native.invoke/v1` and promises a new string
+    /// when a field changes meaning. An answer under any other schema is refused, not read as
+    /// if the fields still meant what this client expects.
+    #[tokio::test]
+    async fn an_envelope_under_another_schema_is_refused() {
+        let (server, client, _) = start(None).await;
+        server.answer_with_native_schema("theorem.native.invoke/v2");
+        let err = client
+            .revision_program("rev-1")
+            .await
+            .expect_err("a v2 envelope is not read as v1");
+        assert!(
+            matches!(err, PatternLanguageError::Transport(_)),
+            "the contract mismatch is the server's, not the service's: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("theorem.native.invoke/v2")
+                && message.contains("theorem.native.invoke/v1"),
+            "names both schemas: {message}"
+        );
+    }
+
     #[tokio::test]
     async fn an_answer_within_the_budget_is_not_fetched() {
         let (server, client, recipe) = start(None).await;

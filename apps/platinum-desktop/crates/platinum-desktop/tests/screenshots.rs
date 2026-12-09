@@ -1061,16 +1061,19 @@ fn capture_all(out_dir: &Path) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         scroll_lab(window, 10_000.0, cx);
-        for _ in 0..60 {
+        // Scroll until the first result's commands sit fully in view, so the shot shows its
+        // specimens (now, after Apply, after Replace), what applying changes, and both
+        // commands.
+        let viewport = f32::from(window.viewport_size().height);
+        for _ in 0..80 {
             if window
                 .try_find("design-lab-candidate-0-compose")
-                .is_some_and(|e| e.visible())
+                .is_some_and(|e| e.visible() && f32::from(e.bounds().bottom()) + 24.0 <= viewport)
             {
                 break;
             }
             scroll_lab(window, -120.0, cx);
         }
-        scroll_lab(window, 120.0, cx);
     })
     .unwrap();
     save_shot(

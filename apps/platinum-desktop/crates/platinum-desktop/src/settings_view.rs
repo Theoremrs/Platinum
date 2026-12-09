@@ -1,5 +1,6 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::accordion::Accordion;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1439,11 +1440,6 @@ impl DesignStatus {
     }
 }
 
-fn short_revision(id: &str) -> &str {
-    let id = id.strip_prefix("sha256:").unwrap_or(id);
-    &id[..id.len().min(10)]
-}
-
 /// The Design group: what is active, recovery, and the routes to the Lab and back to the
 /// built-in theme. It uses only the built-in controls, so it stays usable whatever the
 /// active design looks like (`DL-010`).
@@ -1454,7 +1450,9 @@ fn render_design_status(
 ) -> gpui_kit::AnyElement {
     let theme = cx.theme();
     let summary = match &status.showing {
-        Some((name, Some(rev))) => format!("{name} (revision {})", short_revision(rev)),
+        Some((name, Some(rev))) => {
+            format!("{name} (revision {})", crate::design_lab::short_id(rev))
+        }
         Some((name, None)) => name.clone(),
         None => "Built-in theme".to_string(),
     };
@@ -1476,7 +1474,8 @@ fn render_design_status(
                 .id("platinum-design-status")
                 .test_support()
                 .text_sm()
-                .child(summary),
+                .child(summary.clone())
+                .test_text(summary),
         )
         .when_some(status.recovery.clone(), |el, message| {
             el.child(Alert::warning("platinum-design-recovery", message).title("Design recovery"))

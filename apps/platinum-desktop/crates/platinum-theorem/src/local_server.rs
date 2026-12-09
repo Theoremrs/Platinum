@@ -10,10 +10,10 @@
 
 use crate::auth::DeviceCodeChallenge;
 use crate::chat_client::{
-    THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch, WireChatMessage, WireChatMutation,
-    WireChatPage, WireChatProject, WireChatThread, WireLiveRun, WireMutationReceipt,
-    WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
-    WireTurnResponse,
+    NATIVE_INVOKE_SCHEMA, THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch,
+    WireChatMessage, WireChatMutation, WireChatPage, WireChatProject, WireChatThread, WireLiveRun,
+    WireMutationReceipt, WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart,
+    WireThreadView, WireTurnResponse,
 };
 use crate::pattern_language::{ActiveSelection, PATTERN_LANGUAGE_TOOL, TOOL_RESULT_FETCH_TOOL};
 use crate::resources::{
@@ -130,7 +130,8 @@ pub struct LocalServerFaults {
     pub device_auth_mode: LocalDeviceAuthMode,
     /// Delay interactive approval/question command responses in ms (`P4-AT-02`, `P4-AT-03`).
     pub command_delay_ms: Option<u64>,
-    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`).
+    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`), and native tool
+    /// calls such as the Design Lab's Pattern Language calls.
     pub global_delay_ms: Option<u64>,
     /// Reject interactive approval/question commands with `(http_status, code, detail)` (`P4-AT-02`).
     pub reject_commands_with: Option<(u16, String, String)>,
@@ -239,21 +240,35 @@ struct ServerInner {
 }
 
 /// What the local owner answers for Theorem's Pattern Language tool: the revisions it holds,
-/// each scope's selection, and the captures it was sent. Only `inspect` of a scope,
-/// `generate` from a revision and `import_evidence` are scripted; the real service owns
-/// every other operation, so `infer` is refused here.
+/// each scope's selection, and the captures and compositions it was sent. Only `inspect` of
+/// a scope, `generate` from a revision, `import_evidence` and `compose` of starter and inline
+/// parts are scripted; the real service owns every other operation, so `infer` is refused
+/// here.
 #[derive(Debug, Default)]
 struct ScriptedPatternLanguage {
     /// Revision id to its recipe and the program id the service reports for it.
     revisions: BTreeMap<String, (dl::Recipe, String)>,
     selections: BTreeMap<String, ActiveSelection>,
     imports: Vec<ReceivedCapture>,
+    /// Every `compose` request, as it arrived, oldest first.
+    composes: Vec<Value>,
     /// When set, answers over the budget are stored and returned as a truncation notice.
     spill: Option<PatternLanguageSpill>,
     /// Handle to the stored answer's compact JSON.
     stored: BTreeMap<String, String>,
     /// Every `tool_result_fetch` page asked for, as (handle, offset), oldest first.
     fetches: Vec<(String, usize)>,
+    /// When set, the native door labels its envelopes with this schema instead of the one
+    /// Theorem's api writes, so a test can see what the client does with an unknown contract.
+    envelope_schema: Option<String>,
+}
+
+impl ScriptedPatternLanguage {
+    fn envelope_schema(&self) -> String {
+        self.envelope_schema
+            .clone()
+            .unwrap_or_else(|| NATIVE_INVOKE_SCHEMA.to_owned())
+    }
 }
 
 /// How the local owner stores Pattern Language answers too large to return inline, as the
@@ -361,14 +376,93 @@ impl ScriptedPatternLanguage {
                     Vec::new(),
                 ))
             }
+            "compose" => {
+                self.composes.push(request.clone());
+                compose(request)
+            }
             other => Err((
                 "unsupported_operation",
                 format!(
-                    "the local owner scripts inspect, revision generate and evidence import, not {other}"
+                    "the local owner scripts inspect, revision generate, evidence import and compose, not {other}"
                 ),
             )),
         }
     }
+}
+
+/// `compose` as the service answers it: the same checks in the same order, the parts
+/// composed by the design language the service uses, and the node and head it writes.
+fn compose(request: &Value) -> Result<(Value, Vec<String>), (&'static str, String)> {
+    let text = |field: &str| request.get(field).and_then(Value::as_str).unwrap_or("");
+    let id = text("id");
+    let segment_ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if !segment_ok {
+        return Err((
+            "invalid_arguments",
+            format!(
+                "pattern id {id:?} must be 1 to 128 characters of letters, digits, '.', '_', '/' or '-'"
+            ),
+        ));
+    }
+    let parts = request
+        .get("parts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if parts.len() < 2 {
+        return Err((
+            "invalid_arguments",
+            "compose needs at least two parts".to_string(),
+        ));
+    }
+    let (name, context) = (text("name"), text("context"));
+    if name.trim().is_empty() || context.trim().is_empty() {
+        return Err((
+            "invalid_arguments",
+            "compose needs a name and a context".to_string(),
+        ));
+    }
+    let parts = parts
+        .iter()
+        .map(|part| match part.get("kind").and_then(Value::as_str) {
+            Some("starter") => {
+                let id = part.get("id").and_then(Value::as_str).unwrap_or("");
+                dl::pattern::starter(id)
+                    .ok_or(("missing_reference", format!("no starter pattern {id:?}")))
+            }
+            Some("inline") => {
+                serde_json::from_value(part.get("pattern").cloned().unwrap_or(Value::Null))
+                    .map_err(|err| ("invalid_arguments", format!("inline pattern: {err}")))
+            }
+            other => Err((
+                "unsupported_operation",
+                format!("the local owner composes starter and inline parts, not {other:?}"),
+            )),
+        })
+        .collect::<Result<Vec<dl::pattern::Pattern>, _>>()?;
+    let refs: Vec<&dl::pattern::Pattern> = parts.iter().collect();
+    let invalid = |err: dl::DesignError| ("invalid_program", format!("compose: {err}"));
+    let pattern = dl::pattern::Pattern::compose(id, name, context, &refs, &dl::Limits::default())
+        .map_err(invalid)?;
+    let content_id = pattern.content_id().map_err(invalid)?;
+    let node_id = format!("pattern-language:local:pattern:{id}@{content_id}");
+    let head_node_id = format!("pattern-language:local:pattern_head:{id}");
+    Ok((
+        json!({
+            "content_id": content_id,
+            "node_id": node_id,
+            "head_node_id": head_node_id,
+            "depends_on": pattern.depends_on,
+            "params": pattern.params.keys().collect::<Vec<_>>(),
+            "applies_to": pattern.applies_to,
+            "pattern": pattern,
+        }),
+        vec![node_id, head_node_id],
+    ))
 }
 
 impl ServerInner {
@@ -889,6 +983,13 @@ impl LocalTheoremServer {
         guard.pattern_language.spill = Some(spill);
     }
 
+    /// Label the native door's envelopes with `schema` instead of the api's own, as a server
+    /// speaking a later contract would.
+    pub fn answer_with_native_schema(&self, schema: &str) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.envelope_schema = Some(schema.to_owned());
+    }
+
     /// Every `tool_result_fetch` page the owner served, as (handle, offset), oldest first.
     pub fn tool_result_fetches(&self) -> Vec<(String, usize)> {
         let guard = self.inner.lock().expect("server lock poisoned");
@@ -900,6 +1001,12 @@ impl LocalTheoremServer {
     pub fn pattern_language_imports(&self) -> Vec<ReceivedCapture> {
         let guard = self.inner.lock().expect("server lock poisoned");
         guard.pattern_language.imports.clone()
+    }
+
+    /// Every `compose` request Pattern Language received, as it arrived, oldest first.
+    pub fn pattern_language_composes(&self) -> Vec<Value> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        guard.pattern_language.composes.clone()
     }
 
     /// Configure the owner model directory served on `GET /api/chat/v1/models` (`P4-AT-20`).
@@ -2540,6 +2647,7 @@ async fn handle_native_tool_call(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
+    maybe_sleep_delay(&state, false).await;
     let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
@@ -2582,7 +2690,7 @@ async fn handle_native_tool_call(
         ),
     };
     Json(json!({
-        "schema": "theorem.native-invoke/1",
+        "schema": guard.pattern_language.envelope_schema(),
         "capability_id": "harness.design.pattern_language",
         "operation": PATTERN_LANGUAGE_TOOL,
         "ok": ok,
@@ -2640,9 +2748,10 @@ fn tool_result_fetch(script: &mut ScriptedPatternLanguage, request: &Value) -> R
         .and_then(Value::as_u64)
         .unwrap_or(16 * 1024) as usize;
     script.fetches.push((handle.clone(), offset));
+    let schema = script.envelope_schema();
     let envelope = |ok: bool, result: Value, refusal: Value| {
         Json(json!({
-            "schema": "theorem.native-invoke/1",
+            "schema": schema,
             "capability_id": Value::Null,
             "operation": TOOL_RESULT_FETCH_TOOL,
             "ok": ok,

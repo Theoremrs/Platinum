@@ -29,6 +29,11 @@ use tokio::sync::mpsc;
 /// Contract schema identifier checked at the Theorem chat boundary.
 pub const THEOREM_CHAT_SCHEMA: &str = "theorem-chat/1";
 
+/// Wire schema of the native tool door's envelope (`NATIVE_INVOKE_SCHEMA` in Theorem's
+/// `api::native_invoke`). Theorem names a new string when a field changes meaning, so an
+/// envelope under any other schema is refused rather than read as this one.
+pub const NATIVE_INVOKE_SCHEMA: &str = "theorem.native.invoke/v1";
+
 /// Classification reported in transport audits (`PTD-AT-02`).
 pub const TRANSPORT_CLASSIFICATION: &str = "current-typed-theorem";
 
@@ -144,6 +149,10 @@ pub enum TheoremChatError {
     Decode(#[from] serde_json::Error),
     #[error("client must call bootstrap before mutating (missing CSRF token)")]
     MissingCsrfToken,
+    #[error(
+        "theorem server answered under native envelope schema {found:?}; this client reads {NATIVE_INVOKE_SCHEMA}"
+    )]
+    UnsupportedNativeSchema { found: String },
 }
 
 /// Canonical stored part wire format (`ChatStoredPart` in Theorem `origin/main`).
@@ -1499,6 +1508,11 @@ impl TheoremChatClient {
         if let Ok(envelope) = serde_json::from_slice::<WireNativeInvocation>(&bytes)
             && (status.is_success() || envelope.refusal.is_some())
         {
+            if envelope.schema != NATIVE_INVOKE_SCHEMA {
+                return Err(TheoremChatError::UnsupportedNativeSchema {
+                    found: envelope.schema,
+                });
+            }
             return Ok(envelope);
         }
         let problem = serde_json::from_slice::<TheoremProblem>(&bytes);
