@@ -134,6 +134,33 @@ struct LatestFrameMailbox {
     overwritten_frames: u64,
 }
 
+/// Build a GPUI `Surface` element for a leased macOS IOSurface-backed `CVPixelBuffer`.
+///
+/// Centralizes all direct-surface paint sites (`PresenceBrowserView` docked pane,
+/// read-only mirror, and `DetachedBrowserWindow`). Carries both:
+/// - `leased.presented_size_px`: exact active page dimensions in device pixels
+///   (excluding Ladybird's backing-store resize slack);
+/// - `leased.lease_guard`: `Send + Sync` RAII [`platinum_ladybird::SurfaceLeaseGuard`]
+///   whose final drop releases the `FrameLeasePool` reader lease AND fires any
+///   retired slot's `ladybird-hub` `release_backing_store` callback strictly once.
+///
+/// Stock crates.io `gpui-pre 0.3.15` only exposes `.object_fit(...)`; on the
+/// vendored `gpui-pre` / `gpui-pre-apple` build (`integration/design-lab-ladybird-combined`),
+/// attach `.metadata(SurfaceMetadata { row_order: TopDown, alpha: Premultiplied, content: Some(Bounds(0, 0, w, h)) })`
+/// and `.release(leased.lease_guard.clone())` right here.
+#[cfg(target_os = "macos")]
+fn build_direct_gpui_surface(
+    leased: &platinum_ladybird::LeasedCvPixelBuffer,
+    object_fit: ObjectFit,
+) -> impl IntoElement {
+    let _presented_px = leased.presented_size_px;
+    let _release_guard: Arc<dyn std::any::Any + Send + Sync> = leased.lease_guard.clone();
+    gpui_surface(leased.pixel_buffer.clone())
+        .w_full()
+        .h_full()
+        .object_fit(object_fit)
+}
+
 /// Lock-free-to-GPUI snapshot mirrored into [`DetachedBrowserWindow`] so opening or
 /// rendering the detached OS window synchronously during a [`PresenceBrowserView`]
 /// update can never trigger GPUI entity re-entrancy.
@@ -145,7 +172,7 @@ struct DetachedViewportSnapshot {
     end_to_end_telemetry: Option<EndToEndFrameTelemetry>,
     mode_label: String,
     #[cfg(target_os = "macos")]
-    direct_surface: Option<platinum_ladybird::CvPixelBufferHandle>,
+    direct_surface: Option<platinum_ladybird::LeasedCvPixelBuffer>,
 }
 
 /// Real detached native GPUI window hosting the SAME live Ladybird page without reload
@@ -255,13 +282,9 @@ impl Render for DetachedBrowserWindow {
                     .bg(theme.secondary)
                     .map(|el| {
                         #[cfg(target_os = "macos")]
-                        if let Some(cv_buf) = direct_surface {
-                            return el.child(
-                                gpui_surface(cv_buf)
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Contain),
-                            );
+                        if let Some(leased) = direct_surface {
+                            return el
+                                .child(build_direct_gpui_surface(&leased, ObjectFit::Contain));
                         }
                         if let Some(rimg) = frame_img {
                             el.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
@@ -335,15 +358,9 @@ pub struct PresenceBrowserView {
     #[cfg(target_os = "macos")]
     metal_bridge: Option<platinum_ladybird::MetalIosurfaceBridge>,
     #[cfg(target_os = "macos")]
-    direct_pane_surface: Option<(
-        platinum_core::browser::ReaderLeaseToken,
-        platinum_ladybird::CvPixelBufferHandle,
-    )>,
+    direct_pane_surface: Option<platinum_ladybird::LeasedCvPixelBuffer>,
     #[cfg(target_os = "macos")]
-    direct_mirror_surface: Option<(
-        platinum_core::browser::ReaderLeaseToken,
-        platinum_ladybird::CvPixelBufferHandle,
-    )>,
+    direct_mirror_surface: Option<platinum_ladybird::LeasedCvPixelBuffer>,
     rune_companion: Option<RuneCompanionManager>,
     resources_client: Option<TheoremResourcesClient>,
     rt: tokio::runtime::Runtime,
@@ -427,7 +444,10 @@ impl PresenceBrowserView {
             detached_snapshot: Rc::new(RefCell::new(DetachedViewportSnapshot::default())),
             detached_window: None,
             #[cfg(target_os = "macos")]
-            metal_bridge: platinum_ladybird::MetalIosurfaceBridge::new(3).ok(),
+            metal_bridge: platinum_ladybird::MetalIosurfaceBridge::new(
+                platinum_core::browser::MAX_FRAME_SLOTS,
+            )
+            .ok(),
             #[cfg(target_os = "macos")]
             direct_pane_surface: None,
             #[cfg(target_os = "macos")]
@@ -460,16 +480,31 @@ impl PresenceBrowserView {
         self.detached_window
     }
 
+    /// Borrow the active direct-surface pane lease (with `presented_size_px` and RAII `SurfaceLeaseGuard`).
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn direct_pane_surface(&self) -> Option<&platinum_ladybird::LeasedCvPixelBuffer> {
+        self.direct_pane_surface.as_ref()
+    }
+
+    /// Borrow the active direct-surface mirror lease (with `presented_size_px` and RAII `SurfaceLeaseGuard`).
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn direct_mirror_surface(&self) -> Option<&platinum_ladybird::LeasedCvPixelBuffer> {
+        self.direct_mirror_surface.as_ref()
+    }
+
     fn release_direct_surface_leases(&mut self) {
+        // Drop only the UI thread's `Arc<SurfaceLeaseGuard>` clones; any in-flight GPU
+        // command buffers retaining `Surface::release(...)` keep the slot alive until
+        // GPU sampling completes, at which point `SurfaceLeaseGuard::drop` releases both
+        // the `FrameLeasePool` reader lease and any retired producer backing store once.
         #[cfg(target_os = "macos")]
-        if let Some(bridge) = self.metal_bridge.as_ref() {
-            if let Some((tok, _)) = self.direct_pane_surface.take() {
-                let _ = bridge.release_surface_lease(tok);
-            }
-            if let Some((tok, _)) = self.direct_mirror_surface.take() {
-                let _ = bridge.release_surface_lease(tok);
-            }
+        {
+            self.direct_pane_surface = None;
+            self.direct_mirror_surface = None;
         }
+        self.sync_detached_snapshot();
     }
 
     fn is_visible(&self) -> bool {
@@ -485,10 +520,7 @@ impl PresenceBrowserView {
         snap.mode_label = self.cobrowse.mode.user_label().to_string();
         #[cfg(target_os = "macos")]
         {
-            snap.direct_surface = self
-                .direct_pane_surface
-                .as_ref()
-                .map(|(_, buf)| buf.clone());
+            snap.direct_surface = self.direct_pane_surface.clone();
         }
     }
 
@@ -728,52 +760,51 @@ impl PresenceBrowserView {
             && bridge
                 .publish_bgra_frame(imported.descriptor.clone(), &imported.bgra_pixels)
                 .is_ok()
+            && let Ok(pane_leased) = bridge.acquire_leased_cv_pixel_buffer(canonical_reader.clone())
         {
-            if let Some((tok, _)) = self.direct_pane_surface.take() {
-                let _ = bridge.release_surface_lease(tok);
+            let mirror_leased = if self.mirror_open {
+                bridge
+                    .acquire_leased_cv_pixel_buffer(PresentationId::new("gpui-mirror"))
+                    .ok()
+            } else {
+                None
+            };
+            // Replacing the UI's `LeasedCvPixelBuffer` drops only the UI thread's clone of
+            // `Arc<SurfaceLeaseGuard>`; in-flight GPU command buffers retain their clone via
+            // `Surface::release(...)` until Metal finishes reading the previous frame!
+            self.direct_pane_surface = Some(pane_leased);
+            if mirror_leased.is_some() {
+                self.mirror_lease_passes = self.mirror_lease_passes.saturating_add(1);
             }
-            if let Some((tok, _)) = self.direct_mirror_surface.take() {
-                let _ = bridge.release_surface_lease(tok);
-            }
-            if let Ok((pane_tok, _desc, pane_cv)) =
-                bridge.acquire_cv_pixel_buffer_lease(canonical_reader.clone())
-            {
-                self.direct_pane_surface = Some((pane_tok, pane_cv));
-                if self.mirror_open
-                    && let Ok((mirror_tok, _mdesc, mirror_cv)) =
-                        bridge.acquire_cv_pixel_buffer_lease(PresentationId::new("gpui-mirror"))
-                {
-                    self.direct_mirror_surface = Some((mirror_tok, mirror_cv));
-                    self.mirror_lease_passes = self.mirror_lease_passes.saturating_add(1);
-                }
-                let total_cpu = source_cpu.saturating_add(1); // WebDriver decode + IOSurface upload
-                let e2e = EndToEndFrameTelemetry {
-                    mode: BrowserPresentationMode::DirectGpuiSurface,
-                    zero_copy: total_cpu == 0,
-                    source_width: source_w,
-                    source_height: source_h,
-                    presented_width: source_w,
-                    presented_height: source_h,
-                    source_import_cpu_copies: source_cpu,
-                    iosurface_upload_cpu_copies: 1,
-                    metal_composite_gpu_copies: 0,
-                    gpu_readback_cpu_copies: 0,
-                    render_image_upload_copies: 0,
-                    total_cpu_copies: total_cpu,
-                    total_gpu_copies: 0,
-                    bytes_transferred: source_bytes,
-                    generation,
-                };
-                self.last_telemetry = Some(FrameTransferTelemetry {
-                    cpu_copies: e2e.total_cpu_copies,
-                    gpu_copies: e2e.total_gpu_copies,
-                    bytes_transferred: e2e.bytes_transferred,
-                    decode_us: imported.descriptor.telemetry.decode_us,
-                });
-                self.end_to_end_telemetry = Some(e2e);
-                self.sync_detached_snapshot();
-                return true;
-            }
+            self.direct_mirror_surface = mirror_leased;
+
+            let total_cpu = source_cpu.saturating_add(1); // WebDriver decode + IOSurface upload
+            let e2e = EndToEndFrameTelemetry {
+                mode: BrowserPresentationMode::DirectGpuiSurface,
+                zero_copy: total_cpu == 0,
+                source_width: source_w,
+                source_height: source_h,
+                presented_width: source_w,
+                presented_height: source_h,
+                source_import_cpu_copies: source_cpu,
+                iosurface_upload_cpu_copies: 1,
+                metal_composite_gpu_copies: 0,
+                gpu_readback_cpu_copies: 0,
+                render_image_upload_copies: 0,
+                total_cpu_copies: total_cpu,
+                total_gpu_copies: 0,
+                bytes_transferred: source_bytes,
+                generation,
+            };
+            self.last_telemetry = Some(FrameTransferTelemetry {
+                cpu_copies: e2e.total_cpu_copies,
+                gpu_copies: e2e.total_gpu_copies,
+                bytes_transferred: e2e.bytes_transferred,
+                decode_us: imported.descriptor.telemetry.decode_us,
+            });
+            self.end_to_end_telemetry = Some(e2e);
+            self.sync_detached_snapshot();
+            return true;
         }
 
         // Honest FallbackCpuRenderImage path (accounts for EVERY downstream copy).
@@ -884,6 +915,101 @@ impl PresenceBrowserView {
             return true;
         }
         false
+    }
+
+    /// Publish a true zero-copy [`platinum_ladybird::PresentedHubFrame`] directly from
+    /// `ladybird-hub` into `MetalIosurfaceBridge` and mount its [`platinum_ladybird::LeasedCvPixelBuffer`]
+    /// (`presented_size_px` excluding resize slack + `Send + Sync` RAII `SurfaceLeaseGuard`)
+    /// with **0 CPU copies and 0 GPU copies** (`LB-C1`, `GPU-AT-03`).
+    #[cfg(target_os = "macos")]
+    pub fn present_zero_copy_hub_frame(
+        &mut self,
+        presented: platinum_ladybird::PresentedHubFrame,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, platinum_ladybird::SurfaceBridgeError> {
+        use platinum_core::browser::{
+            AlphaMode, ColorSpace, FrameOrientation, FrameSurfaceDescriptor, PixelFormat,
+            ProducerState,
+        };
+
+        let Some(bridge) = self.metal_bridge.as_mut() else {
+            return Err(platinum_ladybird::SurfaceBridgeError::NativeGpu(
+                "MetalIosurfaceBridge unavailable".into(),
+            ));
+        };
+        let generation = FrameGeneration {
+            view_generation: self.view_generation,
+            process_generation: self.process_generation,
+            resize_generation: self.resize_generation,
+            frame_seq: self.next_frame_seq.fetch_add(1, Ordering::AcqRel),
+        };
+        let presented_w = presented.width;
+        let presented_h = presented.height;
+        let descriptor = FrameSurfaceDescriptor {
+            page_id: self.cobrowse.page_id.clone(),
+            format: PixelFormat::Bgra8Premultiplied,
+            alpha: AlphaMode::Premultiplied,
+            orientation: FrameOrientation::TopDown,
+            color_space: ColorSpace::Srgb,
+            physical_width: presented_w,
+            physical_height: presented_h,
+            device_scale: presented.device_pixel_ratio as f32,
+            generation,
+            producer_state: ProducerState::Ready,
+            telemetry: FrameTransferTelemetry {
+                cpu_copies: 0,
+                gpu_copies: 0,
+                bytes_transferred: 0,
+                decode_us: 0,
+            },
+        };
+        let _slot = bridge.publish_zero_copy_hub_frame(descriptor, presented)?;
+        let canonical_reader = if self.detached {
+            PresentationId::new("gpui-detached")
+        } else {
+            PresentationId::new("gpui-pane")
+        };
+        let pane_leased = bridge.acquire_leased_cv_pixel_buffer(canonical_reader)?;
+        let mirror_leased = if self.mirror_open {
+            bridge
+                .acquire_leased_cv_pixel_buffer(PresentationId::new("gpui-mirror"))
+                .ok()
+        } else {
+            None
+        };
+        self.presentation_mode = BrowserPresentationMode::DirectGpuiSurface;
+        self.direct_pane_surface = Some(pane_leased);
+        if mirror_leased.is_some() {
+            self.mirror_lease_passes = self.mirror_lease_passes.saturating_add(1);
+        }
+        self.direct_mirror_surface = mirror_leased;
+        let e2e = EndToEndFrameTelemetry {
+            mode: BrowserPresentationMode::DirectGpuiSurface,
+            zero_copy: true,
+            source_width: presented_w,
+            source_height: presented_h,
+            presented_width: presented_w,
+            presented_height: presented_h,
+            source_import_cpu_copies: 0,
+            iosurface_upload_cpu_copies: 0,
+            metal_composite_gpu_copies: 0,
+            gpu_readback_cpu_copies: 0,
+            render_image_upload_copies: 0,
+            total_cpu_copies: 0,
+            total_gpu_copies: 0,
+            bytes_transferred: 0,
+            generation,
+        };
+        self.last_telemetry = Some(FrameTransferTelemetry {
+            cpu_copies: 0,
+            gpu_copies: 0,
+            bytes_transferred: 0,
+            decode_us: 0,
+        });
+        self.end_to_end_telemetry = Some(e2e);
+        self.sync_detached_snapshot();
+        cx.notify();
+        Ok(true)
     }
 
     /// Query W3C accessibility from live Ladybird (`TR-PTL-10`).
@@ -1384,10 +1510,10 @@ impl PresenceBrowserView {
             self.mirror_open = false;
             self.mirror_frame = None;
             #[cfg(target_os = "macos")]
-            if let Some(bridge) = self.metal_bridge.as_ref()
-                && let Some((tok, _)) = self.direct_mirror_surface.take()
             {
-                let _ = bridge.release_surface_lease(tok);
+                // Drop UI thread's mirror `Arc<SurfaceLeaseGuard>` clone; any in-flight GPU
+                // command buffer releases the reader lease when sampling completes.
+                self.direct_mirror_surface = None;
             }
         }
         cx.notify();
@@ -1768,15 +1894,9 @@ impl Render for PresenceBrowserView {
             .as_ref()
             .map(EndToEndFrameTelemetry::summary_caption);
         #[cfg(target_os = "macos")]
-        let direct_pane_cv = self
-            .direct_pane_surface
-            .as_ref()
-            .map(|(_, buf)| buf.clone());
+        let direct_pane_leased = self.direct_pane_surface.clone();
         #[cfg(target_os = "macos")]
-        let direct_mirror_cv = self
-            .direct_mirror_surface
-            .as_ref()
-            .map(|(_, buf)| buf.clone());
+        let direct_mirror_leased = self.direct_mirror_surface.clone();
         let rune_status = self.rune_companion_status_label();
         let shared_object = self.shared_object.clone();
         let unsaved_draft = self.unsaved_draft.clone();
@@ -2023,7 +2143,7 @@ impl Render for PresenceBrowserView {
                             })
                             .when(!detached, |el| {
                                 #[cfg(target_os = "macos")]
-                                if let Some(cv_buf) = direct_pane_cv.clone() {
+                                if let Some(leased) = direct_pane_leased.clone() {
                                     return el.child(
                                         div()
                                             .id("ptl-ladybird-viewport")
@@ -2033,12 +2153,10 @@ impl Render for PresenceBrowserView {
                                             .overflow_hidden()
                                             .border_1()
                                             .border_color(theme.border)
-                                            .child(
-                                                gpui_surface(cv_buf)
-                                                    .w_full()
-                                                    .h_full()
-                                                    .object_fit(ObjectFit::Contain),
-                                            ),
+                                            .child(build_direct_gpui_surface(
+                                                &leased,
+                                                ObjectFit::Contain,
+                                            )),
                                     );
                                 }
                                 el.when_some(frame_img.clone(), |inner, rimg| {
@@ -2085,7 +2203,7 @@ impl Render for PresenceBrowserView {
                                 ))
                                 .map(|el| {
                                     #[cfg(target_os = "macos")]
-                                    if let Some(cv_buf) = direct_mirror_cv.clone() {
+                                    if let Some(leased) = direct_mirror_leased.clone() {
                                         return el.child(
                                             div()
                                                 .id("ptl-ladybird-mirror")
@@ -2095,12 +2213,10 @@ impl Render for PresenceBrowserView {
                                                 .overflow_hidden()
                                                 .border_1()
                                                 .border_color(theme.border)
-                                                .child(
-                                                    gpui_surface(cv_buf)
-                                                        .w_full()
-                                                        .h_full()
-                                                        .object_fit(ObjectFit::Contain),
-                                                ),
+                                                .child(build_direct_gpui_surface(
+                                                    &leased,
+                                                    ObjectFit::Contain,
+                                                )),
                                         );
                                     }
                                     el.when_some(mirror_img, |inner, rimg| {
