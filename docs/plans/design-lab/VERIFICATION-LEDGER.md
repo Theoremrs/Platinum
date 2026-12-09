@@ -914,3 +914,24 @@ for PTL-AT-18, the driver for PTL-AT-04/05/11/14 and the hub for PTL-AT-02 and P
 `/Applications/Ladybird.app` is absent on this machine. The SCM index-lock flake recorded on
 `feat/design-lab-1.0` did not recur in either full `--test ui` run here; Neon's `ffa7bb9`
 (optional locks off for read-only SCM queries) is in this head.
+
+### Re-pinned at `a74a461`
+
+Neon's branch is still at `ffa7bb9`. `a74a461` merges the 15 Design Lab commits `169d15d` to
+`1aa6a0f` (check, compare, preview and publish from the Lab; the comparison without measured
+features; the re-vendored `theorem-design-language` at `7d061825fe`; the ledger splits; the rem and
+theme tokens; the whole-window frames; the live Lab record) into `174ae82`, without conflicts.
+`tests/ui.rs` and `Cargo.lock` were merged automatically; `acceptance.json`, `gpu.rs` and
+`design_lab.rs` are identical to `feat/design-lab-1.0`.
+
+| Suite | Command (`--offline --locked`, `CARGO_BUILD_JOBS=4`) | Result at `a74a461` |
+| --- | --- | --- |
+| Core and Theorem client | `cargo test -p platinum-core -p platinum-theorem` | core 83 lib, 8 `design_store`, 4 `properties`; theorem 27 lib, 1 `canonical_owners`, `live_pattern_language` 2 ignored, `live_theorem_main` 1 passed and 1 ignored, 39 `owner_contract` |
+| Desktop, default features | `cargo test -p platinum-desktop --lib --test ui` | lib 20; `--test ui` 74 passed, 4 ignored (the Pass 4 smoke test and the three live Lab tests) |
+| Presence feature | `cargo test --no-fail-fast -p platinum-desktop -p platinum-ladybird -p platinum-theo --features platinum-desktop/ladybird-presence --lib --tests` | desktop lib 20; `--test ui` 74 passed, 4 ignored; `ladybird_presence_ui` 0 passed, 1 failed; ladybird lib 4; `ladybird_live_and_metal` 2 passed, 3 failed; theo lib 2; `programmable_forms` 4 |
+| Lints | `cargo clippy --tests` on desktop, theorem and core; and with the presence feature on desktop, ladybird and theo | exit 0 |
+
+The four failures are the missing Ladybird binaries again: `BinaryMissing(".../ladybird-driver")`
+for PTL-AT-18, the driver for PTL-AT-04/05/11/14 and the hub for PTL-AT-02 and PTL-AT-03.
+`/Applications/Ladybird.app` is absent. The Metal suite (`--test gpu`) was not run on this head;
+it passed on `feat/design-lab-1.0` at P-WINDOW (19 of 20, `GPU-AT-03-ladybird` blocked).
