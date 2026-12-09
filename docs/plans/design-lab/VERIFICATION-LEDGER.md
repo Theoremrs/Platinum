@@ -41,6 +41,8 @@ Each row stands for what its test actually exercised, and nothing more.
 | P-FMT | Platinum, `feat/design-lab-1.0`: the vendored copy and its pin moved to T-FMT | `fe08ffd` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 | W-E2E | Theorem UI, `feat/design-lab-web-consumer`: the Settings, Appearance route mounted under Vite in Chromium, checked by computed color and painted pixel (closeout step 7) | `e0913c6a` |
+| P-TOKENS | Platinum, `feat/design-lab-1.0`: the Lab's chrome geometry from theme and rem tokens (closeout step 7) | `67a209a` |
+| P-WINDOW | Platinum, `feat/design-lab-1.0`: whole Lab windows, light and dark, wide and narrow, on Metal, and the GPU harness opening a Lab window in the app's appearance (closeout step 7), the commit that adds this key | see `git log --grep "whole Lab window"` |
 
 Commands for P run from `apps/platinum-desktop`, on macOS 27 (Darwin 27.0.0), Apple silicon,
 Rust 1.100.0. Each one sets `CARGO_TARGET_DIR` to a dedicated target directory.
@@ -61,6 +63,7 @@ Rust 1.100.0. Each one sets `CARGO_TARGET_DIR` to a dedicated target directory.
 | T-IR | `cargo test --offline --locked -p theorem-design-language`, rerun at `50ef07de97` (the crate is unchanged since `732db3ee30`) | 59 lib, 4 `inference`, 7 `material` and 13 `properties` tests passed, 0 failed |
 | P at P-CMP | `cargo test --offline --locked -p platinum-desktop -p platinum-theorem`; clippy `--all-targets` on both | `platinum-desktop` 20 lib; `--test ui` 72 passed, 1 failed, 4 ignored (the Pass 4 smoke test and the three live Lab tests). The failure is the known SCM race (`multi_repo_git_selected_hunk_commit_and_stale_head_refusal`, `index.lock` exists), which passed 3 of 3 run alone. `platinum-theorem` 26 lib, 39 `owner_contract`, 2 ignored (live). Clippy reported nothing. |
 | T-CMP | `cargo test --locked -p theorem-pattern-language` (pooled slot-1, shared with another live checkout) | 4 lib and 29 integration passed, 0 failed, 0 doctests. Built in 57 min 54 s. |
+| P at P-TOKENS and P-WINDOW | from `apps/platinum-desktop`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=4`: `cargo test --offline --locked -p platinum-desktop --lib`, `--test ui`, `PLATINUM_GPU_EVIDENCE=1 ... --test gpu`, `cargo check ... --example design_lab_profile`, `cargo clippy ... -p platinum-desktop --lib --tests --examples` | At P-TOKENS: 20 lib; `--test ui` 74 passed, 0 failed, 4 ignored; the example checks; clippy reported nothing. At P-WINDOW: `--test gpu` 20 cases, 19 passed, 0 failed, 1 blocked (`GPU-AT-03-ladybird`); clippy reported nothing. |
 
 The Metal evidence (`evidence/gpu/acceptance.json` and the collages) was written from the tree
 committed as `b0130bb`. At `1298909`, a second evidence run reproduced all four workbench collages and
@@ -71,6 +74,18 @@ At P-GLASS the record was rewritten by a full evidence run of the `f87029c` tree
 `DL-GLASS-lab` and `DL-GLASS-workbench` and five collages. Every collage committed before is
 byte-identical. In `GPU-AT-02-lab` the stage sits 36 pt lower (y 291.5, under the new "Behind the
 composer" row) and the second particle count is 378,536.
+
+At P-WINDOW the record was rewritten by a full evidence run. It adds `DL-LAB-window` and its four
+whole-window frames. The five Lab collages changed; every workbench and GPU collage is
+byte-identical. Two changes moved them. P-TOKENS puts 1 rem (14 pt) instead of 16 pt around the
+stage, so the composer specimen sits at x 263.5 instead of 264.5. And the GPU harness now opens a
+Lab window in the app's appearance, as `WorkbenchView::new` does in the app: before, a Lab opened on
+its own drew in the kit's default theme at 16 px text. With the rem-based panes that hid the library
+in `GPU-AT-02-lab`'s 1280-wide window (the stage moved to x 16 in a run without the fix); with it,
+the stage is at x 245 (the 231 pt library and the 14 pt pad), and the GPU mode's skin draws in the
+app's dark appearance. The three glass collages are byte-identical between the runs with and
+without the harness change, so the token change alone moved them. Each was viewed again
+(`FIDELITY-SEAL.md`).
 
 Mutation controls, each run against a copy and then restored:
 
@@ -369,6 +384,7 @@ String goldens and drift-locks are never used to discharge a visual claim.
 | DL-AT-15 (active run) | DL-011 | P | none | none | Not run. | not run | The fixture has no live model run, so there is no active run ID to keep across preview, activation and restore. It needs a test that starts a run (a scripted model) before the preview. |
 | DL-AT-15 (Ladybird page and lease) | DL-011 | P | none | none | Not run. | blocked | P's head has no Ladybird crate. The combined branch (`integration/design-lab-ladybird-combined`, Integration below) has one, but its Ladybird tests need the hub and driver binaries in `/Applications/Ladybird.app`, which this Mac lacks; the presence lane runs them on the Mac mini. |
 | DL-AT-16 | DL-012 | P, W, W-E2E | `cargo test --locked -p platinum-desktop --test ui dl_at_16`; `... --test design_store dl_at_16`; in W: `bun test src/lib/design-projection.test.ts src/routes/settings/appearance.test.tsx` and `bun run e2e:design-projection` | mounted native, filesystem, real web, real browser | The bundle round-trips pins, patterns and opaque fields without executing them. The web export equals the projector's output. W applies it through its Settings route with an explicit unsupported-effect report. Fixture sha256 `e9a843fdbd630dde3b8c62bae1a34bdd68d9ee468f9d3f6140d2552edf6ae86d`. | pass | happy-dom proves attributes, not pixels. At W-E2E the browser check closes that for the route: in light and dark, all 36 tokens resolve through `palettes.css` to the design's colors, the ground's screenshot pixel is within 1 per channel of `surface-neutral`, and the liquid popover gets its backdrop blur. A contrast-refused design shows its message and changes no color. Failing before: at `90b21a3b`, before the import, it exits 1. Two stylesheet mutations, each restored, fail it while the 9 bun tests still pass: light `surface-neutral` read from `surface-composer` (11 of 13) and dark `redwood-ink` read from `redwood` (12 of 13). A first light mutation to `surface-sidebar` survived because the fixture gives both the same color, so it was equivalent. The check covers the route, not the whole app shell, and Chrome only. Refraction parity is reported unsupported, never claimed. |
+| Presentation tokens and whole windows (closeout step 7) | DL-008 | P-TOKENS, P-WINDOW | `cargo test --locked -p platinum-desktop --test ui design_lab_panes_scale_with_the_text_size`; Metal case `DL-LAB-window` (`PLATINUM_GPU_CASES=DL-LAB-window`) | mounted native, native GPU | Mounted at 1800 x 1200, the library and inspector are 1.5 times as wide at 21 px text as at 14 px, and at 21 px a 1440-wide window hides the library. Failing before: with `design_lab.rs` as at `bc8ad16` (last changed at P-CMP, `5bf0827`) swapped in and restored in one command, "the library does not follow the text size: 232 wide at 14 px, 232 at 21 px". On Metal, the Lab in light and dark at 1440 x 900 and 1024 x 700: every pane starts inside the window, library, stage, panel and inspector do not overlap, the library shows only in the wide window, the mode panel is beside the stage when wide and below it when narrow, and 57 to 65% of each frame is its appearance's background (white in light, 17, 18, 20 in dark). Frames `evidence/collages/lab/window-{wide,narrow}-{light,dark}.png` (hashes in `FIDELITY-SEAL.md`). Controls, each on a copy of `design_lab.rs` restored by hash: W1, the compact width at 200 rem, fails "wide light: the library is hidden in a 1440 x 900 window"; W2, the Lab's root on black instead of the theme background, fails "wide light: 1.3% of the window is the light background [255, 255, 255]". | pass | The panes' bounds and the background are measured; the rest of each frame is for a person to look at, and no frame is sealed. Offscreen windows at backing scale 2. The narrow window leaves an empty strip of about 160 pt between the stage and the inspector (Known gaps). |
 
 ## GPU
 
@@ -570,22 +586,20 @@ person running the sequence against a Theorem server with session keys, capturin
   three packages' libraries, tests and examples reports no warnings. The evidence run that followed
   changed only `acceptance.json`'s measurements, the blocked case's message, and the particle
   collage, which is not reproducible (below).
-- Hardcoded presentation tokens in the Lab (closeout step 7) are not fixed. At `78963dd` the Lab's
-  colors all come from the theme or the design, but its chrome geometry is literal in
-  `design_lab.rs`, where the other views read the density and theme tokens
-  (`d.radius_lg_px`, `theme.radius`, `theme.radius_lg`, set in `theme_bridge.rs`). The literals are:
-  - corner radii: the stage `12.0`; chips, rows and swatch frames `6.0`, `4.0` and `3.0`;
-  - padding and spacers: `16.0`, `6.0` and `8.0`;
-  - label columns: `72.0`, `96.0`, `110.0`, `120.0`, `140.0`, `160.0` and `200.0`, plus a `64.0`
-    minimum;
-  - panel widths: the library at `232.0` and the inspector at `312.0`;
-  - the specimen's send button `30.0` and row height `28.0`;
-  - the compact breakpoint: `1180.0`.
-
-  The specimen's own geometry from the design (the surfaces' sizes and radii, the stage width)
-  and the named handle, dial and puck targets are not part of this list. The change needs a
-  compile, the mounted suite and the whole-window screenshots to show nothing else moved. None of
-  these can run while the SSD that holds the build targets is full (539 MiB free on 2026-12-08).
+- Presentation tokens in the Lab (closeout step 7) are fixed at P-TOKENS (`67a209a`). Radii come
+  from `theme.radius` and `theme.radius_lg`; a status chip takes the design's status corner when the
+  design shapes that role. The panes and the compact width are in rems (library 16.5, inspector
+  22.25, mode panel at least 20.5, compact below 84.25: 231, 311.5, 287 and 1179.5 pt at 14 px
+  text). Padding, spacers, label columns, the send button, specimen rows and the result specimen's
+  pad use the kit's rem scale. The result specimen's frame is 76 x 44 pt at 14 px, not 78 x 46:
+  `step_6_result_cards_draw_the_role_now_and_after_each_command` now derives it from the rem. Still
+  literal, deliberately: the design's own geometry (surfaces, their radii, the stage width), the
+  named handle, dial, track and puck targets, and the motion puck's 4 pt inset.
+- The whole-window frames (P-WINDOW) show one layout gap no check covers. In a 1024-wide window the
+  stage keeps the design's width and the mode panel wraps below it, so an empty strip of about
+  160 pt sits between the stage and the inspector, and the Make controls are a scroll away. The
+  mounted layout test asks only that the panel wrap below the stage and stay inside the window. It
+  is not changed here (no restyle).
 
 ## Integration (closeout step 4)
 
