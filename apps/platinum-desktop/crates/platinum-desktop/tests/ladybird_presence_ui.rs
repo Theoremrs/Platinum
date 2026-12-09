@@ -161,7 +161,14 @@ fn ptl_at_18_integrated_product_witness_mounted_gpui_ladybird_theo_and_theorem(
     let presence = workbench.read_with(cx, |wb, _| wb.presence_browser());
 
     // Bind real canonical Theorem owner + open REAL multi-process Ladybird page!
+    // A new view presents through the direct surface on macOS; this witness selects
+    // the metered fallback explicitly so the readback path stays covered.
     presence.update(cx, |view, cx| {
+        assert_eq!(
+            view.presentation_mode,
+            BrowserPresentationMode::DirectGpuiSurface
+        );
+        view.set_presentation_mode(BrowserPresentationMode::FallbackCpuRenderImage, cx);
         view.bind_theorem_owner(server_url.clone(), "tok-witness", cx);
         view.open_live_ladybird_page(&fixture.url, cx)
             .expect("open real Ladybird page");

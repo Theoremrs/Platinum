@@ -124,10 +124,20 @@ impl Element for Surface {
         match &self.source {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             SurfaceSource::Surface(surface) => {
-                let size = crate::size(
-                    CVPixelBufferGetWidth(surface).into(),
-                    CVPixelBufferGetHeight(surface).into(),
-                );
+                // THEOREM PATCH: fit the frame, not its buffer. A producer that
+                // paints into part of a larger buffer (a browser engine's backing
+                // store with resize slack) states that region, and only it is drawn,
+                // so its shape decides the fit. An empty region keeps the buffer's
+                // size here; the renderer refuses it when it draws.
+                let size = match self.metadata.content {
+                    Some(content) if content.size.width.0 > 0 && content.size.height.0 > 0 => {
+                        content.size
+                    }
+                    _ => crate::size(
+                        CVPixelBufferGetWidth(surface).into(),
+                        CVPixelBufferGetHeight(surface).into(),
+                    ),
+                };
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // THEOREM PATCH: the style's corner radii round the surface,
                 // as an image's do.

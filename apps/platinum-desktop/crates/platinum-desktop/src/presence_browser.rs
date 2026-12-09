@@ -29,6 +29,8 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowBounds,
     WindowOptions, div, img, prelude::FluentBuilder as _, px, rems, size,
 };
+#[cfg(target_os = "macos")]
+use gpui_kit::{DevicePixels, SurfaceAlpha, SurfaceMetadata, SurfaceRelease, SurfaceRowOrder};
 use platinum_core::browser::{
     ActionReceipt, BrowserContinuityError, BrowserContinuityRegistry, CoBrowseCoordinator,
     CoBrowseMode, DispatchRefusal, FrameGeneration, FrameTransferTelemetry, PagePresentationRole,
@@ -74,7 +76,9 @@ pub enum BrowserPresentationMode {
     /// Apple Metal, reads back BGRA to CPU, and uploads a GPUI `RenderImage` (NOT zero-copy).
     FallbackCpuRenderImage,
     /// Direct GPUI `surface(CVPixelBuffer)` → `PaintSurface` scene primitive (0 CPU readback;
-    /// requires Opus's vendored `gpui-pre-apple` `32BGRA` surface patch + `plan_backdrops`).
+    /// requires the vendored `gpui-pre-apple` `32BGRA` surface patch + `plan_backdrops`).
+    /// A new view starts here on macOS when its Metal bridge is available; the readback
+    /// above stays the fallback.
     DirectGpuiSurface,
 }
 
@@ -144,18 +148,30 @@ struct LatestFrameMailbox {
 ///   whose final drop releases the `FrameLeasePool` reader lease AND fires any
 ///   retired slot's `ladybird-hub` `release_backing_store` callback strictly once.
 ///
-/// Stock crates.io `gpui-pre 0.3.15` only exposes `.object_fit(...)`; on the
-/// vendored `gpui-pre` / `gpui-pre-apple` build (`integration/design-lab-ladybird-combined`),
-/// attach `.metadata(SurfaceMetadata { row_order: TopDown, alpha: Premultiplied, content: Some(Bounds(0, 0, w, h)) })`
-/// and `.release(leased.lease_guard.clone())` right here.
+/// The vendored surface (`apps/platinum-desktop/vendor/gpui-pre`, LB-01) draws only
+/// the content region, top-down and premultiplied as the hub presents it, and fits
+/// that region's shape, so the slack is never drawn and `Contain` keeps the page's
+/// aspect ratio. The guard is the surface's release value: every scene that paints
+/// this buffer holds a clone, and the renderer keeps one until the GPU finishes the
+/// frame that read it, so replacing the UI's lease never frees a buffer still drawn.
 #[cfg(target_os = "macos")]
 fn build_direct_gpui_surface(
     leased: &platinum_ladybird::LeasedCvPixelBuffer,
     object_fit: ObjectFit,
 ) -> impl IntoElement {
-    let _presented_px = leased.presented_size_px;
-    let _release_guard: Arc<dyn std::any::Any + Send + Sync> = leased.lease_guard.clone();
+    let (width, height) = leased.presented_size_px;
+    let content = Bounds::new(
+        gpui_kit::point(DevicePixels(0), DevicePixels(0)),
+        size(DevicePixels(width as i32), DevicePixels(height as i32)),
+    );
+    let release: SurfaceRelease = leased.lease_guard.clone();
     gpui_surface(leased.pixel_buffer.clone())
+        .metadata(SurfaceMetadata {
+            row_order: SurfaceRowOrder::TopDown,
+            alpha: SurfaceAlpha::Premultiplied,
+            content: Some(content),
+        })
+        .release(release)
         .w_full()
         .h_full()
         .object_fit(object_fit)
@@ -400,6 +416,21 @@ impl PresenceBrowserView {
             19,
         );
 
+        // The direct surface draws buffers leased through the Metal bridge; without it,
+        // or off macOS, the view starts on the metered readback.
+        #[cfg(target_os = "macos")]
+        let metal_bridge =
+            platinum_ladybird::MetalIosurfaceBridge::new(platinum_core::browser::MAX_FRAME_SLOTS)
+                .ok();
+        #[cfg(target_os = "macos")]
+        let presentation_mode = if metal_bridge.is_some() {
+            BrowserPresentationMode::DirectGpuiSurface
+        } else {
+            BrowserPresentationMode::FallbackCpuRenderImage
+        };
+        #[cfg(not(target_os = "macos"))]
+        let presentation_mode = BrowserPresentationMode::FallbackCpuRenderImage;
+
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -412,7 +443,7 @@ impl PresenceBrowserView {
             open: false,
             detached: false,
             mirror_open: false,
-            presentation_mode: BrowserPresentationMode::FallbackCpuRenderImage,
+            presentation_mode,
             page_url: String::new(),
             page_title: "No page open".into(),
             a11y_snapshot: None,
@@ -444,10 +475,7 @@ impl PresenceBrowserView {
             detached_snapshot: Rc::new(RefCell::new(DetachedViewportSnapshot::default())),
             detached_window: None,
             #[cfg(target_os = "macos")]
-            metal_bridge: platinum_ladybird::MetalIosurfaceBridge::new(
-                platinum_core::browser::MAX_FRAME_SLOTS,
-            )
-            .ok(),
+            metal_bridge,
             #[cfg(target_os = "macos")]
             direct_pane_surface: None,
             #[cfg(target_os = "macos")]
@@ -458,8 +486,8 @@ impl PresenceBrowserView {
         }
     }
 
-    /// Select the mounted presentation mode (`FallbackCpuRenderImage` on unvendored
-    /// `gpui-pre-apple 0.3.15` vs `DirectGpuiSurface` on Opus's vendored `32BGRA` patch).
+    /// Select the mounted presentation mode: `DirectGpuiSurface` (the default on macOS
+    /// with a Metal bridge) or the metered `FallbackCpuRenderImage` readback.
     pub fn set_presentation_mode(&mut self, mode: BrowserPresentationMode, cx: &mut Context<Self>) {
         if self.presentation_mode != mode {
             self.release_direct_surface_leases();
