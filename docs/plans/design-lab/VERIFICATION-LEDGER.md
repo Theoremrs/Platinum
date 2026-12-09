@@ -570,6 +570,22 @@ person running the sequence against a Theorem server with session keys, capturin
   three packages' libraries, tests and examples reports no warnings. The evidence run that followed
   changed only `acceptance.json`'s measurements, the blocked case's message, and the particle
   collage, which is not reproducible (below).
+- Hardcoded presentation tokens in the Lab (closeout step 7) are not fixed. At `78963dd` the Lab's
+  colors all come from the theme or the design, but its chrome geometry is literal in
+  `design_lab.rs`, where the other views read the density and theme tokens
+  (`d.radius_lg_px`, `theme.radius`, `theme.radius_lg`, set in `theme_bridge.rs`). The literals are:
+  - corner radii: the stage `12.0`; chips, rows and swatch frames `6.0`, `4.0` and `3.0`;
+  - padding and spacers: `16.0`, `6.0` and `8.0`;
+  - label columns: `72.0`, `96.0`, `110.0`, `120.0`, `140.0`, `160.0` and `200.0`, plus a `64.0`
+    minimum;
+  - panel widths: the library at `232.0` and the inspector at `312.0`;
+  - the specimen's send button `30.0` and row height `28.0`;
+  - the compact breakpoint: `1180.0`.
+
+  The specimen's own geometry from the design (the surfaces' sizes and radii, the stage width)
+  and the named handle, dial and puck targets are not part of this list. The change needs a
+  compile, the mounted suite and the whole-window screenshots to show nothing else moved. None of
+  these can run while the SSD that holds the build targets is full (539 MiB free on 2026-12-08).
 
 ## Integration (closeout step 4)
 
