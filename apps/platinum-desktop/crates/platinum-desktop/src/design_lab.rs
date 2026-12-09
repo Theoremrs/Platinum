@@ -27,6 +27,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -39,7 +40,7 @@ use gpui_kit::{
     IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div, img,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rems, size,
 };
 use platinum_core::appearance::DensityTier;
 use platinum_core::design::{
@@ -55,8 +56,10 @@ use platinum_core::design_editor::{
 };
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
-    CallReceipt, Capture, ComposedPattern, DesignRun, ImportedEvidence, Outcome,
-    PatternLanguageClient, PatternLanguageError, PatternRef, WORKBENCH_SCOPE,
+    CallReceipt, Capture, ClaimCounts, ClaimStatus, Comparison, ComposedPattern, DesignRun,
+    ImportedEvidence, Outcome, PatternLanguageClient, PatternLanguageError, PatternRef,
+    PreviewStatus, ProgramTarget, PublishedRevision, ReceiptReading, StagedPreview,
+    ValidationReport, WORKBENCH_SCOPE,
 };
 
 use dl::graph::{Node, ParamKind, ParamValue, Unit, operator};
@@ -111,10 +114,16 @@ pub const COMPOSER_NARROW: (f32, f32) = (296.0, 132.0);
 /// Stage width at the wide and narrow conditions.
 pub const STAGE_WIDE: f32 = 540.0;
 pub const STAGE_NARROW: f32 = 344.0;
-/// Narrowest the mode's panel gets beside the stage; below it, the panel wraps under the
-/// stage. Chosen so a 1440-wide window with the library and inspector open keeps the
-/// panel beside the wide stage.
-pub const MODE_PANEL_MIN: f32 = 288.0;
+/// Narrowest the mode's panel gets beside the stage, in rems; below it, the panel wraps
+/// under the stage. Chosen so a 1440-wide window at the default 14 px text, with the
+/// library and inspector open, keeps the panel (287 px) beside the wide stage.
+pub const MODE_PANEL_MIN_REMS: f32 = 20.5;
+/// The library and inspector widths and the window width below which the library hides,
+/// in rems, so the panes keep their proportion to the interface text (the window's rem is
+/// the theme's font size): 231, 311.5 and 1179.5 px at the default 14 px.
+const LIBRARY_WIDTH_REMS: f32 = 16.5;
+const INSPECTOR_WIDTH_REMS: f32 = 22.25;
+const COMPACT_BELOW_REMS: f32 = 84.25;
 /// A result card's role specimens (`DL-011`), small enough that three fit across a card in
 /// the narrowest mode panel.
 pub const RESULT_SPECIMEN: (f32, f32) = (64.0, 32.0);
@@ -434,6 +443,19 @@ pub struct ComposedResult {
     pub destination: PatternLanguageDestination,
 }
 
+/// What Theorem answered for something the Lab sent: the answer, its receipt, where it was
+/// sent, and the draft's program when it was sent (`None` when no draft was sent).
+#[derive(Debug, Clone)]
+pub struct Sent<T> {
+    pub result: T,
+    pub receipt: CallReceipt,
+    pub destination: PatternLanguageDestination,
+    pub program_id: Option<String>,
+}
+
+/// One slot of the Lab's state that holds what Theorem answered for one operation.
+type SentSlot<T> = fn(&mut DesignLabView) -> &mut Option<Job<Sent<T>>>;
+
 /// One size a composed pattern's program is resolved at.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReuseSize {
@@ -672,6 +694,24 @@ async fn read_shared(client: &PatternLanguageClient) -> Result<AuthorizedDesign,
     })
 }
 
+/// The workbench revision a draft is compared or previewed against: `seen`, the one the
+/// person last read, or else Theorem's selection now. `None`: no revision is selected.
+async fn workbench_revision(
+    client: &PatternLanguageClient,
+    seen: Option<String>,
+) -> Result<Option<String>, String> {
+    if seen.is_some() {
+        return Ok(seen);
+    }
+    Ok(client
+        .scope_state(WORKBENCH_SCOPE)
+        .await
+        .map_err(describe_service_error)?
+        .result
+        .selection
+        .and_then(|selection| selection.revision_id))
+}
+
 fn describe_service_error(err: PatternLanguageError) -> String {
     match err {
         PatternLanguageError::Refused {
@@ -697,7 +737,7 @@ enum Notice {
     },
 }
 
-/// Kit theme colors the Lab chrome uses, copied once per frame.
+/// Kit theme colors and radius tiers the Lab chrome uses, copied once per frame.
 #[derive(Clone, Copy)]
 struct Chrome {
     foreground: Hsla,
@@ -707,6 +747,10 @@ struct Chrome {
     secondary: Hsla,
     primary: Hsla,
     ring: Hsla,
+    /// Controls, rows and cards.
+    radius: Pixels,
+    /// The specimen stage, the Lab's largest container.
+    radius_lg: Pixels,
 }
 
 /// The Design Lab surface.
@@ -757,6 +801,19 @@ pub struct DesignLabView {
     shared: Option<Job<SharedDesign>>,
     /// The last apply of that design: its receipt, or why the store refused it.
     shared_applied: Option<Result<ApplyReceipt, String>>,
+    /// That design's activation receipt as last read back from Theorem.
+    shared_receipt: Option<Job<Sent<ReceiptReading>>>,
+    /// The draft as Theorem last checked it (`validate`).
+    checked: Option<Job<Sent<ValidationReport>>>,
+    /// The draft against the workbench's revision (`compare`).
+    compared: Option<Job<Sent<Comparison>>>,
+    /// The draft's last preview in Theorem, open or closed (`preview`, `cancel_preview`).
+    staged: Option<Job<Sent<StagedPreview>>>,
+    /// Whether the next preview asks for the whole workbench. The specimen is the default;
+    /// the workbench is never implied.
+    stage_workbench: bool,
+    /// The draft as last published to Theorem (`publish`).
+    published: Option<Job<Sent<PublishedRevision>>>,
     /// The patterns chosen for a new composition, in the order they apply (`PL-006`).
     compose_parts: Vec<Pattern>,
     compose_name: Entity<InputState>,
@@ -905,6 +962,12 @@ impl DesignLabView {
             capture_serial: 0,
             shared: None,
             shared_applied: None,
+            shared_receipt: None,
+            checked: None,
+            compared: None,
+            staged: None,
+            stage_workbench: false,
+            published: None,
             compose_parts: Vec::new(),
             compose_name,
             composed: None,
@@ -1065,6 +1128,36 @@ impl DesignLabView {
     /// The last apply of the shared design.
     pub fn shared_applied(&self) -> Option<&Result<ApplyReceipt, String>> {
         self.shared_applied.as_ref()
+    }
+
+    /// The shared design's activation receipt as last read back.
+    pub fn shared_receipt(&self) -> Option<&Job<Sent<ReceiptReading>>> {
+        self.shared_receipt.as_ref()
+    }
+
+    /// The draft as Theorem last checked it.
+    pub fn checked(&self) -> Option<&Job<Sent<ValidationReport>>> {
+        self.checked.as_ref()
+    }
+
+    /// The draft as last compared with the workbench's revision.
+    pub fn compared(&self) -> Option<&Job<Sent<Comparison>>> {
+        self.compared.as_ref()
+    }
+
+    /// The draft's last preview in Theorem.
+    pub fn staged(&self) -> Option<&Job<Sent<StagedPreview>>> {
+        self.staged.as_ref()
+    }
+
+    /// Whether the next preview asks for the whole workbench.
+    pub fn stage_workbench(&self) -> bool {
+        self.stage_workbench
+    }
+
+    /// The draft as last published.
+    pub fn published(&self) -> Option<&Job<Sent<PublishedRevision>>> {
+        self.published.as_ref()
     }
 
     // ---- Store following ----
@@ -2113,6 +2206,7 @@ impl DesignLabView {
         };
         self.shared = Some(Job::Running);
         self.shared_applied = None;
+        self.shared_receipt = None;
         cx.notify();
         let call = spawn_io(&runtime, async move { read_shared(&client).await });
         cx.spawn(async move |this, cx| {
@@ -2207,6 +2301,280 @@ impl DesignLabView {
             Err(refusal) => Err(refusal.to_string()),
         });
         cx.notify();
+    }
+
+    /// Read back the shared design's activation receipt and whether it is still Theorem's
+    /// selection (`read_receipt`). Reads only.
+    pub fn read_shared_receipt(&mut self, cx: &mut Context<Self>) {
+        let Some(Job::Done(Ok(shared))) = &self.shared else {
+            return;
+        };
+        if let Some(changed) = self.shared_source_changed(shared, cx) {
+            self.shared_receipt = Some(Job::Done(Err(changed)));
+            cx.notify();
+            return;
+        }
+        let receipt_id = shared.desired.receipt_id.clone();
+        self.send_to_theorem(
+            |this| &mut this.shared_receipt,
+            None,
+            "reading the receipt",
+            |_| String::new(),
+            move |client| async move {
+                client
+                    .read_receipt(&receipt_id)
+                    .await
+                    .map_err(describe_service_error)
+            },
+            cx,
+        );
+    }
+
+    /// Ask Theorem to check the draft, claim by claim (`validate`). Reads only.
+    pub fn validate_draft(&mut self, cx: &mut Context<Self>) {
+        let (recipe, program_id) = self.draft();
+        self.send_to_theorem(
+            |this| &mut this.checked,
+            program_id,
+            "the check",
+            |_| String::new(),
+            move |client| async move {
+                client
+                    .validate(&ProgramTarget::Inline {
+                        recipe: Box::new(recipe),
+                    })
+                    .await
+                    .map_err(describe_service_error)
+            },
+            cx,
+        );
+    }
+
+    /// Ask Theorem how the draft differs from the workbench's revision (`compare`): the one
+    /// the person last read here, or else Theorem's selection now. Reads only.
+    pub fn compare_draft(&mut self, cx: &mut Context<Self>) {
+        let (recipe, program_id) = self.draft();
+        let seen = self.seen_workbench(cx);
+        self.send_to_theorem(
+            |this| &mut this.compared,
+            program_id,
+            "the comparison",
+            |_| String::new(),
+            move |client| async move {
+                let revision_id = workbench_revision(&client, seen).await?.ok_or_else(|| {
+                    "Theorem selects no design for the workbench, so there is nothing to compare the draft with."
+                        .to_string()
+                })?;
+                client
+                    .compare(
+                        &ProgramTarget::Revision { revision_id },
+                        &ProgramTarget::Inline {
+                            recipe: Box::new(recipe),
+                        },
+                    )
+                    .await
+                    .map_err(describe_service_error)
+            },
+            cx,
+        );
+    }
+
+    /// Ask for the next preview on the whole workbench (`true`) or on the specimen.
+    pub fn set_stage_workbench(&mut self, workbench: bool, cx: &mut Context<Self>) {
+        self.stage_workbench = workbench;
+        cx.notify();
+    }
+
+    /// Stage the draft as a preview of the workbench scope (`preview`), against the revision
+    /// the person last read here or else Theorem's selection now: the specimen, or the whole
+    /// workbench when asked. It selects nothing. One preview is open at a time.
+    pub fn stage_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_open() {
+            return;
+        }
+        let (recipe, program_id) = self.draft();
+        let seen = self.seen_workbench(cx);
+        let workbench = self.stage_workbench;
+        self.send_to_theorem(
+            |this| &mut this.staged,
+            program_id,
+            "the preview",
+            |staged| {
+                format!(
+                    " Preview {} stays open there.",
+                    short_id(&staged.preview_id)
+                )
+            },
+            move |client| async move {
+                let base = workbench_revision(&client, seen).await?;
+                client
+                    .preview(
+                        WORKBENCH_SCOPE,
+                        &ProgramTarget::Inline {
+                            recipe: Box::new(recipe),
+                        },
+                        base.as_deref(),
+                        workbench,
+                    )
+                    .await
+                    .map_err(describe_service_error)
+            },
+            cx,
+        );
+    }
+
+    /// Close the draft's open preview (`cancel_preview`), in the environment it was staged
+    /// in. Theorem's selection is not touched.
+    pub fn close_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(Job::Done(Ok(staged))) = &self.staged else {
+            return;
+        };
+        if staged.result.status != PreviewStatus::Open {
+            return;
+        }
+        let now = self.controller.read(cx).pattern_language_destination();
+        if now.as_ref() != Some(&staged.destination) {
+            self.notice = Some(Notice::Refused(format!(
+                "Preview {} is open in \"{}\", but {}, so it is not closed from here.",
+                short_id(&staged.result.preview_id),
+                staged.destination.label,
+                destination_change(&staged.destination, now.as_ref())
+            )));
+            cx.notify();
+            return;
+        }
+        let preview_id = staged.result.preview_id.clone();
+        let program_id = staged.program_id.clone();
+        self.send_to_theorem(
+            |this| &mut this.staged,
+            program_id,
+            "closing the preview",
+            |staged| format!(" Preview {} is closed there.", short_id(&staged.preview_id)),
+            move |client| async move {
+                client
+                    .cancel_preview(&preview_id)
+                    .await
+                    .map_err(describe_service_error)
+            },
+            cx,
+        );
+    }
+
+    /// Publish the draft to Theorem under its name as an immutable revision (`publish`). It
+    /// is not activated.
+    pub fn publish_draft(&mut self, cx: &mut Context<Self>) {
+        let name = self.editor.name().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let (recipe, program_id) = self.draft();
+        self.send_to_theorem(
+            |this| &mut this.published,
+            program_id,
+            "the publish",
+            |published| {
+                format!(
+                    " It stays published there as revision {}.",
+                    short_id(&published.revision_id)
+                )
+            },
+            move |client| async move {
+                client
+                    .publish(&name, &recipe, None)
+                    .await
+                    .map_err(describe_service_error)
+            },
+            cx,
+        );
+    }
+
+    /// The draft as the Lab holds it now, and its program.
+    fn draft(&self) -> (Recipe, Option<String>) {
+        (self.editor.recipe().clone(), self.program_id.clone())
+    }
+
+    /// Whether the draft's last preview is still open.
+    fn preview_open(&self) -> bool {
+        matches!(&self.staged, Some(Job::Done(Ok(staged))) if staged.result.status == PreviewStatus::Open)
+    }
+
+    /// The workbench revision the person last read here, while the Lab still sends to the
+    /// environment it was read from. `None`: it was not read there.
+    fn seen_workbench(&self, cx: &App) -> Option<String> {
+        let now = self.controller.read(cx).pattern_language_destination();
+        match &self.shared {
+            Some(Job::Done(Ok(shared))) if now.as_ref() == Some(&shared.source) => {
+                Some(shared.desired.revision_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Send one Pattern Language call and keep its answer in `slot`. An answer from an
+    /// environment the Lab no longer sends to is not shown, and `kept` names what the call
+    /// left there.
+    fn send_to_theorem<T, Fut>(
+        &mut self,
+        slot: SentSlot<T>,
+        program_id: Option<String>,
+        what: &'static str,
+        kept: fn(&T) -> String,
+        work: impl FnOnce(PatternLanguageClient) -> Fut,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        Fut: Future<Output = Result<Outcome<T>, String>> + Send + 'static,
+    {
+        if matches!(slot(self), Some(Job::Running)) {
+            return;
+        }
+        let (client, runtime) = {
+            let controller = self.controller.read(cx);
+            (
+                controller.pattern_language_client(),
+                controller.runtime_handle(),
+            )
+        };
+        let (client, destination) = match client {
+            Ok(client) => client,
+            Err(err) => {
+                *slot(self) = Some(Job::Done(Err(format!(
+                    "Pattern Language is unavailable: {err}."
+                ))));
+                cx.notify();
+                return;
+            }
+        };
+        *slot(self) = Some(Job::Running);
+        cx.notify();
+        let call = spawn_io(&runtime, work(client));
+        cx.spawn(async move |this, cx| {
+            let result = call.answer(cx).await;
+            let _ = this.update(cx, |this, cx| {
+                let now = this.controller.read(cx).pattern_language_destination();
+                let result = if now.as_ref() == Some(&destination) {
+                    result.map(|outcome| Sent {
+                        result: outcome.result,
+                        receipt: outcome.receipt,
+                        destination,
+                        program_id,
+                    })
+                } else {
+                    let kept = result
+                        .as_ref()
+                        .map(|outcome| kept(&outcome.result))
+                        .unwrap_or_default();
+                    Err(format!(
+                        "Theorem's answer to {what} came from \"{}\", but {}, so it is not shown.{kept} Send it again.",
+                        destination.label,
+                        destination_change(&destination, now.as_ref())
+                    ))
+                };
+                *slot(this) = Some(Job::Done(result));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_palette_text(
@@ -2746,6 +3114,8 @@ impl DesignLabView {
             secondary: theme.secondary,
             primary: theme.primary,
             ring: theme.ring,
+            radius: theme.radius,
+            radius_lg: theme.radius_lg,
         }
     }
 
@@ -2769,11 +3139,7 @@ impl DesignLabView {
             .py_2()
             .border_b_1()
             .border_color(chrome.border)
-            .child(
-                div()
-                    .w(px(200.0))
-                    .child(Input::new(&self.name_input).small()),
-            )
+            .child(div().w_56().child(Input::new(&self.name_input).small()))
             .child(
                 h_flex()
                     .gap_1()
@@ -2938,14 +3304,14 @@ impl DesignLabView {
             .child(toggle("design-lab-scheme-dark", "Dark", c.dark, |c| {
                 c.dark = true
             }))
-            .child(div().w(px(8.0)))
+            .child(div().w_2())
             .child(toggle("design-lab-width-wide", "Wide", !c.narrow, |c| {
                 c.narrow = false
             }))
             .child(toggle("design-lab-width-narrow", "Narrow", c.narrow, |c| {
                 c.narrow = true
             }))
-            .child(div().w(px(8.0)))
+            .child(div().w_2())
             .child(toggle(
                 "design-lab-reduced-motion",
                 "Reduce motion",
@@ -3049,7 +3415,7 @@ impl DesignLabView {
             .flex_shrink_0()
             .gap_4()
             .p_5()
-            .rounded(px(12.0))
+            .rounded(chrome.radius_lg)
             .border_1()
             .border_color(chrome.border)
             .bg(ground_fill)
@@ -3079,7 +3445,7 @@ impl DesignLabView {
                     .child(self.render_rows(design, cx))
                     .child(self.render_popover(design, secondary, cx)),
             )
-            .child(self.render_status(&palette))
+            .child(self.render_status(design, &palette, chrome))
             .child(self.render_search(design, secondary, cx))
             .child(self.render_terminal(design, cx))
             .child(self.render_type(design, cx))
@@ -3163,7 +3529,7 @@ impl DesignLabView {
                 v_flex()
                     .absolute()
                     .inset_0()
-                    .p(px(16.0))
+                    .p_4()
                     .gap_2()
                     .child(
                         div()
@@ -3196,7 +3562,7 @@ impl DesignLabView {
         let icon = palette.hex(ColorRole::IconSend).to_string();
         div()
             .id("design-lab-specimen-send")
-            .size(px(30.0))
+            .size_8()
             .rounded_full()
             .flex()
             .items_center()
@@ -3454,7 +3820,7 @@ impl DesignLabView {
             list = list.child(
                 h_flex()
                     .id(SharedString::from(format!("design-lab-specimen-row-{i}")))
-                    .h(px(28.0))
+                    .h_8()
                     .px_2()
                     .gap_2()
                     .rounded(px(row_radius))
@@ -3525,7 +3891,20 @@ impl DesignLabView {
         .into_any_element()
     }
 
-    fn render_status(&self, palette: &ResolvedScheme) -> AnyElement {
+    fn render_status(
+        &self,
+        design: &ResolvedDesign,
+        palette: &ResolvedScheme,
+        chrome: Chrome,
+    ) -> AnyElement {
+        // The design's status corner when it shapes the status role; the theme's otherwise.
+        let radius = design
+            .roles
+            .get(&Role::Status)
+            .filter(|r| !matches!(r.shape_origin, SlotOrigin::Default))
+            .map_or(chrome.radius, |r| {
+                px(corner_radius(&r.shape).unwrap_or(0.0) as f32)
+            });
         let chips = [
             (
                 "warning",
@@ -3570,7 +3949,7 @@ impl DesignLabView {
                     .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded(px(6.0))
+                    .rounded(radius)
                     .bg(design_paint::role_color(palette, bg))
                     .text_color(fg_color)
                     .text_xs()
@@ -3770,7 +4149,7 @@ impl DesignLabView {
             h_flex()
                 .gap_2()
                 .min_w_0()
-                .child(div().w(px(96.0)).text_sm().child(label))
+                .child(div().w_24().text_sm().child(label))
                 .child(
                     Button::new(SharedString::from(format!("design-lab-step-{key}-down")))
                         .xsmall()
@@ -3784,7 +4163,7 @@ impl DesignLabView {
                 .child(
                     div()
                         .id(SharedString::from(format!("design-lab-value-{key}")))
-                        .min_w(px(64.0))
+                        .min_w_16()
                         .text_sm()
                         .text_center()
                         .role(AxRole::Label)
@@ -3936,22 +4315,14 @@ impl DesignLabView {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(96.0)).text_sm().child("Canvas"))
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .child(Input::new(&self.canvas_input).small()),
-                        ),
+                        .child(div().w_24().text_sm().child("Canvas"))
+                        .child(div().w_40().child(Input::new(&self.canvas_input).small())),
                 )
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(96.0)).text_sm().child("Accent"))
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .child(Input::new(&self.accent_input).small()),
-                        )
+                        .child(div().w_24().text_sm().child("Accent"))
+                        .child(div().w_40().child(Input::new(&self.accent_input).small()))
                         .child(
                             div()
                                 .text_xs()
@@ -3962,7 +4333,7 @@ impl DesignLabView {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(96.0)).text_sm().child("Icons"))
+                        .child(div().w_24().text_sm().child("Icons"))
                         .child(modes),
                 ),
         );
@@ -4289,11 +4660,7 @@ impl DesignLabView {
                                         this.step_selected_param(-1.0, window, cx);
                                     })),
                             )
-                            .child(
-                                div()
-                                    .w(px(160.0))
-                                    .child(Input::new(&self.value_input).small()),
-                            )
+                            .child(div().w_48().child(Input::new(&self.value_input).small()))
                             .child(
                                 Button::new("design-lab-graph-increment")
                                     .xsmall()
@@ -4374,7 +4741,7 @@ impl DesignLabView {
                             .gap_2()
                             .px_2()
                             .py_0p5()
-                            .rounded(px(4.0))
+                            .rounded(chrome.radius)
                             .text_xs()
                             .cursor_pointer()
                             .when(selected, |el| el.bg(chrome.secondary))
@@ -4385,7 +4752,7 @@ impl DesignLabView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.select_param(node_id.clone(), name.clone(), window, cx);
                             }))
-                            .child(div().w(px(96.0)).child(param.name))
+                            .child(div().w_24().child(param.name))
                             .child(
                                 div()
                                     .flex_1()
@@ -4432,7 +4799,7 @@ impl DesignLabView {
             let mut row = h_flex()
                 .gap_1()
                 .flex_wrap()
-                .child(div().w(px(72.0)).text_xs().child(slot_label(slot)));
+                .child(div().w_20().text_xs().child(slot_label(slot)));
             let compatible: Vec<String> = recipe
                 .graph
                 .iter()
@@ -4525,7 +4892,7 @@ impl DesignLabView {
                                 .label("Infer from image…")
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.prompt_infer(window, cx))),
                         )
-                        .child(div().w(px(8.0)))
+                        .child(div().w_2())
                         .child(
                             Button::new("design-lab-infer-scale-1")
                                 .xsmall()
@@ -4703,7 +5070,7 @@ impl DesignLabView {
         h_flex()
             .gap_2()
             .text_xs()
-            .child(div().w(px(110.0)).child(name.to_string()))
+            .child(div().w_32().child(name.to_string()))
             .child(div().flex_1().min_w_0().child(value.to_string()))
             .child(Tag::secondary().xsmall().child(origin_label(origin)))
             .when_some(interval, |el, (lo, hi)| {
@@ -4836,7 +5203,7 @@ impl DesignLabView {
             .id(id.clone())
             .gap_1()
             .p_2()
-            .rounded(px(6.0))
+            .rounded(chrome.radius)
             .border_1()
             .border_color(chrome.border)
             .child(
@@ -5314,6 +5681,7 @@ impl DesignLabView {
                         )))
                         .test_support(),
                 );
+                section = section.child(self.render_shared_receipt(chrome, cx));
                 match self
                     .controller
                     .read(cx)
@@ -5461,6 +5829,444 @@ impl DesignLabView {
         section.test_support().into_any_element()
     }
 
+    /// The shared design's activation receipt, read back on request.
+    fn render_shared_receipt(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let reading = is_running(&self.shared_receipt);
+        let mut block = v_flex()
+            .id("design-lab-shared-receipt-state")
+            .gap_0p5()
+            .child(
+                h_flex().child(
+                    Button::new("design-lab-shared-receipt-read")
+                        .small()
+                        .ghost()
+                        .label(if reading {
+                            "Reading receipt…"
+                        } else {
+                            "Read receipt"
+                        })
+                        .tooltip("Read the activation receipt and whether it is still current")
+                        .loading(reading)
+                        .disabled(reading)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.read_shared_receipt(cx)),
+                        ),
+                ),
+            );
+        match &self.shared_receipt {
+            Some(Job::Done(Ok(sent))) => {
+                let reading = &sent.result;
+                let receipt = &reading.receipt;
+                let now = if reading.current_is_this_receipt {
+                    "It is still Theorem's workbench selection.".to_string()
+                } else {
+                    match &reading.current {
+                        Some(current) => format!(
+                            "Theorem has since selected {} (receipt {}).",
+                            current
+                                .revision_id
+                                .as_deref()
+                                .map(|r| format!("revision {}", short_id(r)))
+                                .unwrap_or_else(|| "no revision".into()),
+                            short_id(&current.receipt_id)
+                        ),
+                        None => "Theorem's workbench selects nothing now.".to_string(),
+                    }
+                };
+                block = block
+                    .child(muted_text(
+                        chrome,
+                        format!(
+                            "Receipt {}: {}, approved by {}, requested by {}.",
+                            short_id(&receipt.receipt_id),
+                            receipt
+                                .revision_id
+                                .as_deref()
+                                .map(|r| format!("revision {}", short_id(r)))
+                                .unwrap_or_else(|| "the scope cleared".into()),
+                            receipt.approved_by,
+                            receipt.requested_by
+                        ),
+                    ))
+                    .child(muted_text(chrome, now));
+            }
+            Some(Job::Done(Err(err))) => {
+                block = block.child(failure(
+                    "design-lab-shared-receipt-error",
+                    "Could not read the receipt",
+                    err,
+                ));
+            }
+            Some(Job::Running) | None => {}
+        }
+        block.test_support().into_any_element()
+    }
+
+    /// Send the draft to Theorem: check it, compare it with the workbench's design, stage a
+    /// preview, publish it. None of these selects or activates anything.
+    fn render_send_to_theorem(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let muted = |text: String| muted_text(chrome, text);
+        let destination = self.controller.read(cx).pattern_language_destination();
+        let connected = destination.is_some();
+        let current = self.program_id.as_deref();
+        let changed = |sent_program: &Option<String>, since: &str| -> Option<AnyElement> {
+            (sent_program.as_deref() != current).then(|| {
+                muted(format!("The draft has changed since it was {since}.")).into_any_element()
+            })
+        };
+        let (checking, comparing, staging, publishing) = (
+            is_running(&self.checked),
+            is_running(&self.compared),
+            is_running(&self.staged),
+            is_running(&self.published),
+        );
+        let open = self.preview_open();
+        let name = self.editor.name().trim().to_string();
+
+        let mut section = v_flex()
+            .id("design-lab-send")
+            .gap_1p5()
+            .child(div().text_sm().font_semibold().child("Send to Theorem"))
+            .child(muted(match &destination {
+                Some(destination) => format!(
+                    "The draft goes to \"{}\". Checking, comparing and previewing select nothing; publishing saves a revision that is not active.",
+                    destination.label
+                ),
+                None => {
+                    "No Theorem environment is connected, so there is nowhere to send the draft."
+                        .into()
+                }
+            }))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("design-lab-send-validate")
+                            .small()
+                            .outline()
+                            .label(if checking { "Checking…" } else { "Check" })
+                            .tooltip("Ask Theorem to check the draft, claim by claim")
+                            .loading(checking)
+                            .disabled(checking || !connected)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.validate_draft(cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("design-lab-send-compare")
+                            .small()
+                            .outline()
+                            .label(if comparing { "Comparing…" } else { "Compare" })
+                            .tooltip("Ask Theorem how the draft differs from the workbench's design")
+                            .loading(comparing)
+                            .disabled(comparing || !connected)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.compare_draft(cx)),
+                            ),
+                    ),
+            );
+
+        match &self.checked {
+            Some(Job::Done(Ok(sent))) => {
+                let report = &sent.result;
+                let mut block = v_flex()
+                    .id("design-lab-send-check")
+                    .gap_0p5()
+                    .child(muted(format!(
+                        "Theorem checked program {} in \"{}\".",
+                        short_id(&report.program_id),
+                        sent.destination.label
+                    )))
+                    .children(changed(&sent.program_id, "checked"));
+                for (kind, counts) in &report.summary {
+                    block = block.child(muted(format!("{kind:?}: {}.", claim_counts(counts))));
+                }
+                for claim in report
+                    .claims
+                    .iter()
+                    .filter(|c| c.status == ClaimStatus::Failed)
+                {
+                    block = block.child(muted(format!(
+                        "Failed: {}{}: {}",
+                        claim.check,
+                        claim
+                            .subject
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default(),
+                        claim.detail
+                    )));
+                }
+                section = section.child(block.child(muted(report.note.clone())).test_support());
+            }
+            Some(Job::Done(Err(err))) => {
+                section = section.child(failure(
+                    "design-lab-send-check-error",
+                    "The draft was not checked",
+                    err,
+                ));
+            }
+            Some(Job::Running) | None => {}
+        }
+
+        match &self.compared {
+            Some(Job::Done(Ok(sent))) => {
+                let comparison = &sent.result;
+                let mut block = v_flex()
+                    .id("design-lab-send-comparison")
+                    .gap_0p5()
+                    .child(muted(format!(
+                        "Compared with {} in \"{}\".",
+                        comparison
+                            .a
+                            .revision_id
+                            .as_deref()
+                            .map(|r| format!("revision {}", short_id(r)))
+                            .unwrap_or_else(|| comparison.a.kind.clone()),
+                        sent.destination.label
+                    )))
+                    .children(changed(&sent.program_id, "compared"));
+                if comparison.same_program {
+                    block = block.child(muted("The draft is that revision's program.".into()));
+                }
+                for node in &comparison.nodes {
+                    block = block.child(muted(format!(
+                        "Node {}: {} → {}.",
+                        node.node,
+                        node.a_op.as_deref().unwrap_or("absent"),
+                        node.b_op.as_deref().unwrap_or("absent")
+                    )));
+                }
+                for param in &comparison.params {
+                    let affects: Vec<String> =
+                        param.affects.iter().map(|r| role_label(*r)).collect();
+                    block = block.child(muted(format!(
+                        "{}.{}: {} → {}{}.",
+                        param.node,
+                        param.param,
+                        param
+                            .a
+                            .as_ref()
+                            .map_or_else(|| "unset".into(), format_value),
+                        param
+                            .b
+                            .as_ref()
+                            .map_or_else(|| "unset".into(), format_value),
+                        if affects.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", affects.join(", "))
+                        }
+                    )));
+                }
+                if !comparison.pins_only_in_a.is_empty() || !comparison.pins_only_in_b.is_empty() {
+                    block = block.child(muted(format!(
+                        "Pins only in Theorem's design: {}; only in the draft: {}.",
+                        comparison.pins_only_in_a.len(),
+                        comparison.pins_only_in_b.len()
+                    )));
+                }
+                for color in &comparison.colors {
+                    block = block.child(muted(format!(
+                        "{}, {}: {} → {}.",
+                        color_label(color.role),
+                        scheme_label(color.scheme),
+                        color.a,
+                        color.b
+                    )));
+                }
+                for role in &comparison.roles {
+                    block = block.child(muted(format!(
+                        "{} {}: {} → {}.",
+                        role_label(role.role),
+                        role.field,
+                        json_text(&role.a),
+                        json_text(&role.b)
+                    )));
+                }
+                let visual = &comparison.visual;
+                let pixels = format!(
+                    "Rendered by {}: {}% of pixels differ by more than {} (largest {})",
+                    visual.renderer,
+                    format_number(visual.pixels.over_threshold * 100.0),
+                    visual.pixels.threshold,
+                    visual.pixels.max_channel,
+                );
+                block = block.child(muted(match &visual.features {
+                    Some(features) => format!(
+                        "{pixels}; ground ΔE {}, fill ΔE {}, size off by {} px.",
+                        format_number(features.ground_delta_e),
+                        format_number(features.fill_delta_e),
+                        format_number(features.size_error_px)
+                    ),
+                    None => format!("{pixels}."),
+                }));
+                for limitation in &visual.limitations {
+                    block = block.child(muted(format!("{}.", capitalize(limitation))));
+                }
+                block = block.child(muted(comparison.note.clone()));
+                section = section.child(block.test_support());
+            }
+            Some(Job::Done(Err(err))) => {
+                section = section.child(failure(
+                    "design-lab-send-compare-error",
+                    "The draft was not compared",
+                    err,
+                ));
+            }
+            Some(Job::Running) | None => {}
+        }
+
+        section = section
+            .child(
+                Checkbox::new("design-lab-send-workbench")
+                    .xsmall()
+                    .checked(self.stage_workbench)
+                    .label("Whole workbench")
+                    .tooltip("Stage the preview on the whole workbench instead of the specimen")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_stage_workbench(*checked, cx)
+                    })),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("design-lab-send-preview")
+                            .small()
+                            .outline()
+                            .label(if staging {
+                                "Waiting for Theorem…"
+                            } else {
+                                "Stage preview"
+                            })
+                            .tooltip(if open {
+                                "Close the open preview first"
+                            } else {
+                                "Stage the draft as a preview in Theorem; it selects nothing"
+                            })
+                            .loading(staging)
+                            .disabled(staging || open || !connected)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.stage_preview(cx)),
+                            ),
+                    )
+                    .when(open, |row| {
+                        row.child(
+                            Button::new("design-lab-send-close-preview")
+                                .small()
+                                .ghost()
+                                .label("Close preview")
+                                .tooltip("Close the preview in Theorem")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.close_preview(cx)
+                                })),
+                        )
+                    }),
+            );
+        match &self.staged {
+            Some(Job::Done(Ok(sent))) => {
+                let staged = &sent.result;
+                let block = v_flex().id("design-lab-send-preview-state").gap_0p5();
+                let block = match staged.status {
+                    PreviewStatus::Open => block
+                        .child(muted(format!(
+                            "Preview {} is open in \"{}\" on the {}, against {}. It selects nothing.",
+                            short_id(&staged.preview_id),
+                            sent.destination.label,
+                            if staged.workbench {
+                                "whole workbench"
+                            } else {
+                                "specimen"
+                            },
+                            staged
+                                .base_revision_id
+                                .as_deref()
+                                .map(|r| format!("revision {}", short_id(r)))
+                                .unwrap_or_else(|| "no active revision".into())
+                        )))
+                        .children(changed(&sent.program_id, "staged"))
+                        .child(muted(staged.presentation.clone())),
+                    PreviewStatus::Cancelled => block.child(muted(format!(
+                        "Preview {} is closed. Theorem's selection did not change.",
+                        short_id(&staged.preview_id)
+                    ))),
+                };
+                section = section.child(block.test_support());
+            }
+            Some(Job::Done(Err(err))) => {
+                section = section.child(failure(
+                    "design-lab-send-preview-error",
+                    "The preview did not change",
+                    err,
+                ));
+            }
+            Some(Job::Running) | None => {}
+        }
+
+        section = section.child(
+            h_flex().child(
+                Button::new("design-lab-send-publish")
+                    .small()
+                    .outline()
+                    .label(if publishing {
+                        "Publishing…"
+                    } else {
+                        "Publish"
+                    })
+                    .tooltip(if name.is_empty() {
+                        "Name the design to publish it".to_string()
+                    } else {
+                        format!("Publish \"{name}\" to Theorem as a revision; it is not activated")
+                    })
+                    .loading(publishing)
+                    .disabled(publishing || !connected || name.is_empty())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.publish_draft(cx))),
+            ),
+        );
+        match &self.published {
+            Some(Job::Done(Ok(sent))) => {
+                let published = &sent.result;
+                let mut block = v_flex()
+                    .id("design-lab-send-published")
+                    .gap_0p5()
+                    .child(muted(if published.already_present {
+                        format!(
+                            "\"{}\" already holds this program as revision {}; nothing was written.",
+                            sent.destination.label,
+                            short_id(&published.revision_id)
+                        )
+                    } else {
+                        format!(
+                            "Published \"{}\" as revision {} (program {}) in \"{}\".",
+                            published.name,
+                            short_id(&published.revision_id),
+                            short_id(&published.program_id),
+                            sent.destination.label
+                        )
+                    }))
+                    .children(changed(&sent.program_id, "published"));
+                block = block.child(muted(if published.active {
+                    "Theorem reports it as the active revision.".into()
+                } else {
+                    "It is not active. Activating it is not available from the Lab yet.".into()
+                }));
+                section = section.child(block.test_support());
+            }
+            Some(Job::Done(Err(err))) => {
+                section = section.child(failure(
+                    "design-lab-send-publish-error",
+                    "The draft was not published",
+                    err,
+                ));
+            }
+            Some(Job::Running) | None => {}
+        }
+        section.test_support().into_any_element()
+    }
+
     fn render_library(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.controller.read(cx).appearance;
         let selection = store.design_selection().clone();
@@ -5487,7 +6293,7 @@ impl DesignLabView {
                     .gap_1()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.0))
+                    .rounded(chrome.radius)
                     .cursor_pointer()
                     .when(open, |el| el.bg(chrome.secondary))
                     .role(AxRole::ListItem)
@@ -5576,7 +6382,7 @@ impl DesignLabView {
         v_flex()
             .id("design-lab-library")
             .test_support()
-            .w(px(232.0))
+            .w(rems(LIBRARY_WIDTH_REMS))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -5600,6 +6406,7 @@ impl DesignLabView {
                 },
             )
             .child(self.render_shared_design(chrome, cx))
+            .child(self.render_send_to_theorem(chrome, cx))
             .child(div().text_sm().font_semibold().child("Starters"))
             .child(
                 h_flex().child(
@@ -5779,7 +6586,7 @@ impl DesignLabView {
             .id("design-lab-composed")
             .gap_1()
             .p_2()
-            .rounded(px(6.0))
+            .rounded(chrome.radius)
             .border_1()
             .border_color(chrome.border)
             .child(div().text_sm().font_semibold().child(pattern.name.clone()))
@@ -5887,7 +6694,7 @@ impl DesignLabView {
                             .text_xs()
                             .aria_label(slot_label(slot))
                             .aria_value(slot_origin_text(origin))
-                            .child(div().w(px(72.0)).child(slot_label(slot)))
+                            .child(div().w_20().child(slot_label(slot)))
                             .child(
                                 div()
                                     .flex_1()
@@ -5913,7 +6720,7 @@ impl DesignLabView {
                             )))
                             .gap_2()
                             .px_1()
-                            .rounded(px(4.0))
+                            .rounded(chrome.radius)
                             .text_xs()
                             .cursor_pointer()
                             .role(AxRole::Button)
@@ -5924,7 +6731,7 @@ impl DesignLabView {
                             }))
                             .child(
                                 div()
-                                    .w(px(96.0))
+                                    .w_24()
                                     .truncate()
                                     .child(format!("{}.{}", p.node, p.param)),
                             )
@@ -5993,13 +6800,13 @@ impl DesignLabView {
                                 .aria_value(hex.clone())
                                 .child(
                                     div()
-                                        .size(px(14.0))
-                                        .rounded(px(3.0))
+                                        .size_3p5()
+                                        .rounded_sm()
                                         .border_1()
                                         .border_color(chrome.border)
                                         .bg(design_paint::color(&hex)),
                                 )
-                                .child(div().w(px(120.0)).truncate().child(label.clone()))
+                                .child(div().w_32().truncate().child(label.clone()))
                                 .child(
                                     div()
                                         .flex_1()
@@ -6061,7 +6868,7 @@ impl DesignLabView {
         }
         v_flex()
             .id("design-lab-inspector")
-            .w(px(312.0))
+            .w(rems(INSPECTOR_WIDTH_REMS))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -6211,7 +7018,7 @@ impl Render for DesignLabView {
         self.advance_backdrop(window);
         self.glass_environment = Some(crate::gpu::glass::GlassEnvironment::current(window));
         let chrome = Self::chrome(cx);
-        let compact = window.viewport_size().width < px(1180.0);
+        let compact = window.viewport_size().width < window.rem_size() * COMPACT_BELOW_REMS;
         let show_library = !compact || self.library_open;
         let header = self.render_header(chrome, cx);
         let notice = self.render_notice(cx);
@@ -6318,7 +7125,7 @@ impl Render for DesignLabView {
                                         div()
                                             .id("design-lab-mode-panel")
                                             .flex_1()
-                                            .min_w(px(MODE_PANEL_MIN))
+                                            .min_w(rems(MODE_PANEL_MIN_REMS))
                                             .child(panel)
                                             .test_support(),
                                     ),
@@ -6480,6 +7287,53 @@ fn format_value(value: &ParamValue) -> String {
         ParamValue::Expr { .. } => "expression".to_string(),
         ParamValue::Ref { node } => format!("→ {node}"),
     }
+}
+
+/// A resolved field's value from Theorem, as text: strings bare, everything else as JSON.
+fn json_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "none".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One claim kind's counts: what passed, then what failed, is pending or is not supported.
+fn claim_counts(counts: &ClaimCounts) -> String {
+    let mut parts = vec![format!("{} passed", counts.passed)];
+    for (n, what) in [
+        (counts.failed, "failed"),
+        (counts.pending, "pending"),
+        (counts.unsupported, "not supported"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
+    }
+    parts.join(", ")
+}
+
+fn is_running<T>(job: &Option<Job<T>>) -> bool {
+    matches!(job, Some(Job::Running))
+}
+
+/// A line of secondary text, recorded for mounted tests as it paints.
+fn muted_text(chrome: Chrome, text: String) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(chrome.muted)
+        .child(text.clone())
+        .test_text(text)
+        .into_any_element()
+}
+
+/// Why a Theorem call did not do what was asked, as a warning.
+fn failure(id: &'static str, title: &'static str, reason: &str) -> AnyElement {
+    div()
+        .w_full()
+        .child(Alert::warning(id, reason.to_string()).title(title).small())
+        .test_text(reason.to_string())
+        .into_any_element()
 }
 
 /// A parameter's value as the graph editor's text field shows it.
@@ -6749,25 +7603,23 @@ fn result_specimen(
                 .shadow(surface.shadows.clone())
                 .child(surface.layer());
             (
-                div()
-                    .p(px(6.0))
-                    .bg(ground_fill(design, scheme))
-                    .child(swatch),
+                div().p_1p5().bg(ground_fill(design, scheme)).child(swatch),
                 description,
             )
         }
         (Ok(_), None) => (
-            div().w(px(w + 12.0)).h(px(h + 12.0)),
+            div().p_1p5().child(div().w(px(w)).h(px(h))),
             format!("{caption}: this design does not style the {role_name}."),
         ),
         (Err(refusal), _) => (
-            div()
-                .w(px(w + 12.0))
-                .h(px(h + 12.0))
-                .p_1()
-                .text_xs()
-                .text_color(chrome.muted)
-                .child("Not drawable"),
+            div().p_1p5().child(
+                div()
+                    .w(px(w))
+                    .h(px(h))
+                    .text_xs()
+                    .text_color(chrome.muted)
+                    .child("Not drawable"),
+            ),
             format!("{caption}: the design would not resolve, because {refusal}."),
         ),
     };
@@ -6777,7 +7629,7 @@ fn result_specimen(
         .child(
             pad.id(id)
                 .flex_shrink_0()
-                .rounded(px(6.0))
+                .rounded(chrome.radius)
                 .border_1()
                 .border_color(chrome.border)
                 .role(AxRole::Image)

@@ -16,7 +16,10 @@ use crate::canonical::{content_id, u64_string};
 use crate::error::{DesignError, DesignResult};
 use crate::expr::EvalContext;
 use crate::geometry::Shape;
-use crate::graph::{dependencies, evaluate, output_type, validate_graph, Graph, Node, NodeId, ParamValue, PortType, Value};
+use crate::graph::{
+    dependencies, evaluate, output_type, validate_graph, Graph, Node, NodeId, ParamValue, PortType,
+    Value,
+};
 use crate::limits::Limits;
 use crate::material::{resolve_elevation, ElevationLevel, Lighting, Material, ResolvedElevation};
 use crate::motion::SpringSpec;
@@ -187,25 +190,57 @@ pub struct Recipe {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case")]
 pub enum Edit {
-    SetParam { node: NodeId, param: String, value: ParamValue },
-    ClearParam { node: NodeId, param: String },
-    AddNode { node: NodeId, value: Node },
-    RemoveNode { node: NodeId },
-    Bind { role: Role, slot: Slot, node: Option<NodeId> },
-    Pin { scope: Scope, role: ColorRole, pin: Option<Pin> },
-    Rename { name: String },
+    SetParam {
+        node: NodeId,
+        param: String,
+        value: ParamValue,
+    },
+    ClearParam {
+        node: NodeId,
+        param: String,
+    },
+    AddNode {
+        node: NodeId,
+        value: Node,
+    },
+    RemoveNode {
+        node: NodeId,
+    },
+    Bind {
+        role: Role,
+        slot: Slot,
+        node: Option<NodeId>,
+    },
+    Pin {
+        scope: Scope,
+        role: ColorRole,
+        pin: Option<Pin>,
+    },
+    Rename {
+        name: String,
+    },
 }
 
 /// Where a role's slot value came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SlotOrigin {
-    Bound { node: NodeId, pattern: Option<String> },
-    Inherited { from: Role, node: NodeId, pattern: Option<String> },
+    Bound {
+        node: NodeId,
+        pattern: Option<String>,
+    },
+    Inherited {
+        from: Role,
+        node: NodeId,
+        pattern: Option<String>,
+    },
     Default,
     /// The bound material needs a capability that is unavailable, or reduced
     /// transparency is on; `node` is the requested material.
-    Fallback { node: Option<NodeId>, reason: String },
+    Fallback {
+        node: Option<NodeId>,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,9 +320,12 @@ impl Recipe {
     /// Canonical normal form: drop empty pins and bindings, sort pins.
     pub fn normalized(&self) -> Recipe {
         let mut r = self.clone();
-        r.pins.retain(|p| p.pin.light.is_some() || p.pin.dark.is_some());
-        r.pins.sort_by(|a, b| (&a.scope, a.role).cmp(&(&b.scope, b.role)));
-        r.pins.dedup_by(|a, b| a.scope == b.scope && a.role == b.role);
+        r.pins
+            .retain(|p| p.pin.light.is_some() || p.pin.dark.is_some());
+        r.pins
+            .sort_by(|a, b| (&a.scope, a.role).cmp(&(&b.scope, b.role)));
+        r.pins
+            .dedup_by(|a, b| a.scope == b.scope && a.role == b.role);
         r.roles.retain(|_, b| !b.slots.is_empty());
         for node in r.graph.values_mut() {
             for v in node.params.values_mut() {
@@ -311,7 +349,11 @@ impl Recipe {
         }
         limits.check("recipe name length", self.name.len(), limits.max_text_len)?;
         limits.check("patterns", self.patterns.len(), limits.max_patterns)?;
-        limits.check("unsupported entries", self.unsupported.len(), limits.max_unsupported_entries)?;
+        limits.check(
+            "unsupported entries",
+            self.unsupported.len(),
+            limits.max_unsupported_entries,
+        )?;
         validate_graph(&self.graph, limits)?;
         match output_type(&self.graph, &self.palette) {
             Some(PortType::Palette) => {}
@@ -367,10 +409,13 @@ impl Recipe {
         let mut next = self.clone();
         match edit {
             Edit::SetParam { node, param, value } => {
-                let n = next.graph.get_mut(node).ok_or_else(|| DesignError::MissingNode {
-                    from: "edit".into(),
-                    target: node.clone(),
-                })?;
+                let n = next
+                    .graph
+                    .get_mut(node)
+                    .ok_or_else(|| DesignError::MissingNode {
+                        from: "edit".into(),
+                        target: node.clone(),
+                    })?;
                 n.params.insert(param.clone(), value.clone());
             }
             Edit::ClearParam { node, param } => {
@@ -399,7 +444,8 @@ impl Recipe {
                 }
             }
             Edit::Pin { scope, role, pin } => {
-                next.pins.retain(|p| !(p.scope == *scope && p.role == *role));
+                next.pins
+                    .retain(|p| !(p.scope == *scope && p.role == *role));
                 if let Some(pin) = pin {
                     next.pins.push(PinRecord {
                         scope: scope.clone(),
@@ -444,7 +490,11 @@ impl Recipe {
     }
 
     /// Resolve every role. The recipe must validate.
-    pub fn resolve(&self, options: &ResolveOptions, limits: &Limits) -> DesignResult<ResolvedDesign> {
+    pub fn resolve(
+        &self,
+        options: &ResolveOptions,
+        limits: &Limits,
+    ) -> DesignResult<ResolvedDesign> {
         self.validate(limits)?;
         let program_id = self.program_id()?;
         let base_values = evaluate(&self.graph, &options.default_context)?;
@@ -469,7 +519,10 @@ impl Recipe {
             .collect();
         for role in scoped {
             let scope = Scope::Role(role);
-            role_palettes.insert(role, resolve_palette(&seed, &self.pins_for(&scope), &scope.label())?);
+            role_palettes.insert(
+                role,
+                resolve_palette(&seed, &self.pins_for(&scope), &scope.label())?,
+            );
         }
         let default_lighting = match self.lighting.as_ref().and_then(|l| base_values.get(l)) {
             Some(Value::Lighting { lighting }) => *lighting,
@@ -478,7 +531,11 @@ impl Recipe {
 
         let mut roles = BTreeMap::new();
         for role in Role::ALL {
-            let ctx = options.contexts.get(&role).copied().unwrap_or(options.default_context);
+            let ctx = options
+                .contexts
+                .get(&role)
+                .copied()
+                .unwrap_or(options.default_context);
             let values = if ctx == options.default_context {
                 base_values.clone()
             } else {
@@ -492,7 +549,14 @@ impl Recipe {
                     }
                     Some((node, Some(from))) => {
                         let pattern = self.graph.get(&node).and_then(|n| n.pattern.clone());
-                        (Some(node.clone()), SlotOrigin::Inherited { from, node, pattern })
+                        (
+                            Some(node.clone()),
+                            SlotOrigin::Inherited {
+                                from,
+                                node,
+                                pattern,
+                            },
+                        )
                     }
                     None => (None, SlotOrigin::Default),
                 }
@@ -506,7 +570,11 @@ impl Recipe {
             let material = match material_node.as_ref().and_then(|n| values.get(n).cloned()) {
                 Some(Value::Material { material }) => material,
                 _ => Material::Pigment {
-                    role: if role == Role::WorkspaceGround { ColorRole::Canvas } else { ColorRole::Panel },
+                    role: if role == Role::WorkspaceGround {
+                        ColorRole::Canvas
+                    } else {
+                        ColorRole::Panel
+                    },
                 },
             };
             let mut effective_material = material.clone();
@@ -594,10 +662,15 @@ impl Recipe {
     }
 
     pub fn inspect(&self, design: &ResolvedDesign, role: Role) -> DesignResult<RoleInspection> {
-        let resolved = design.roles.get(&role).cloned().ok_or_else(|| DesignError::MissingNode {
-            from: "inspect".into(),
-            target: role.as_str().into(),
-        })?;
+        let resolved =
+            design
+                .roles
+                .get(&role)
+                .cloned()
+                .ok_or_else(|| DesignError::MissingNode {
+                    from: "inspect".into(),
+                    target: role.as_str().into(),
+                })?;
         let mut parameters = Vec::new();
         let mut shared_with = BTreeSet::new();
         for slot in [Slot::Shape, Slot::Material, Slot::Elevation, Slot::Motion] {
@@ -669,28 +742,47 @@ impl Recipe {
         );
         add("light", Node::new("lighting"));
         add("ground.shape", Node::new("shape.rect"));
-        add("ground.material", Node::new("material.pigment").with("role", text("canvas")));
+        add(
+            "ground.material",
+            Node::new("material.pigment").with("role", text("canvas")),
+        );
         add(
             "surface.shape",
-            Node::new("shape.continuous_rect").with("radius", px(14.0)).with("smoothing", ParamValue::number(0.6)),
+            Node::new("shape.continuous_rect")
+                .with("radius", px(14.0))
+                .with("smoothing", ParamValue::number(0.6)),
         );
-        add("surface.material", Node::new("material.pigment").with("role", text("elevated")));
+        add(
+            "surface.material",
+            Node::new("material.pigment").with("role", text("elevated")),
+        );
         add(
             "surface.elevation",
-            Node::new("elevation").with("level", text("raised")).with("lighting", ParamValue::reference("light")),
+            Node::new("elevation")
+                .with("level", text("raised"))
+                .with("lighting", ParamValue::reference("light")),
         );
         add(
             "control.shape",
-            Node::new("shape.continuous_rect").with("radius", px(8.0)).with("smoothing", ParamValue::number(0.6)),
+            Node::new("shape.continuous_rect")
+                .with("radius", px(8.0))
+                .with("smoothing", ParamValue::number(0.6)),
         );
         add(
             "inner.shape",
-            Node::new("shape.inset").with("base", ParamValue::reference("surface.shape")).with("amount", px(6.0)),
+            Node::new("shape.inset")
+                .with("base", ParamValue::reference("surface.shape"))
+                .with("amount", px(6.0)),
         );
-        add("panel.material", Node::new("material.pigment").with("role", text("panel")));
+        add(
+            "panel.material",
+            Node::new("material.pigment").with("role", text("panel")),
+        );
         add(
             "popover.elevation",
-            Node::new("elevation").with("level", text("floating")).with("lighting", ParamValue::reference("light")),
+            Node::new("elevation")
+                .with("level", text("floating"))
+                .with("lighting", ParamValue::reference("light")),
         );
         add("motion", Node::new("motion.spring"));
         let mut roles = BTreeMap::new();
@@ -704,11 +796,19 @@ impl Recipe {
         };
         bind(
             Role::WorkspaceGround,
-            &[(Slot::Shape, "ground.shape"), (Slot::Material, "ground.material"), (Slot::Motion, "motion")],
+            &[
+                (Slot::Shape, "ground.shape"),
+                (Slot::Material, "ground.material"),
+                (Slot::Motion, "motion"),
+            ],
         );
         bind(
             Role::Composer,
-            &[(Slot::Shape, "surface.shape"), (Slot::Material, "surface.material"), (Slot::Elevation, "surface.elevation")],
+            &[
+                (Slot::Shape, "surface.shape"),
+                (Slot::Material, "surface.material"),
+                (Slot::Elevation, "surface.elevation"),
+            ],
         );
         bind(Role::Input, &[(Slot::Shape, "inner.shape")]);
         bind(Role::Toolbar, &[(Slot::Shape, "control.shape")]);
@@ -716,10 +816,26 @@ impl Recipe {
         bind(Role::Navigation, &[(Slot::Material, "ground.material")]);
         bind(
             Role::Popover,
-            &[(Slot::Shape, "surface.shape"), (Slot::Material, "surface.material"), (Slot::Elevation, "popover.elevation")],
+            &[
+                (Slot::Shape, "surface.shape"),
+                (Slot::Material, "surface.material"),
+                (Slot::Elevation, "popover.elevation"),
+            ],
         );
-        bind(Role::TerminalHost, &[(Slot::Shape, "control.shape"), (Slot::Material, "panel.material")]);
-        bind(Role::BrowserHost, &[(Slot::Shape, "control.shape"), (Slot::Material, "panel.material")]);
+        bind(
+            Role::TerminalHost,
+            &[
+                (Slot::Shape, "control.shape"),
+                (Slot::Material, "panel.material"),
+            ],
+        );
+        bind(
+            Role::BrowserHost,
+            &[
+                (Slot::Shape, "control.shape"),
+                (Slot::Material, "panel.material"),
+            ],
+        );
         Recipe {
             schema: RECIPE_SCHEMA.into(),
             name: "Calm".into(),
@@ -743,14 +859,25 @@ mod tests {
     #[test]
     fn calm_resolves_with_origins() {
         let r = Recipe::calm();
-        let d = r.resolve(&ResolveOptions::default(), &Limits::default()).unwrap();
+        let d = r
+            .resolve(&ResolveOptions::default(), &Limits::default())
+            .unwrap();
         let input = &d.roles[&Role::Input];
         assert!(matches!(input.shape, Shape::Inset { .. }));
-        assert!(matches!(&input.material_origin, SlotOrigin::Inherited { from: Role::Composer, .. }));
+        assert!(matches!(
+            &input.material_origin,
+            SlotOrigin::Inherited {
+                from: Role::Composer,
+                ..
+            }
+        ));
         // Elevation is not inherited: the input inside the raised composer stays flat.
         assert_eq!(input.elevation.level, ElevationLevel::Ground);
         assert!(input.elevation.contact.is_none());
-        assert_eq!(d.roles[&Role::Composer].elevation.level, ElevationLevel::Raised);
+        assert_eq!(
+            d.roles[&Role::Composer].elevation.level,
+            ElevationLevel::Raised
+        );
     }
 
     #[test]
@@ -760,7 +887,14 @@ mod tests {
         b.name = "Renamed".into();
         assert_eq!(a.program_id().unwrap(), b.program_id().unwrap());
         let c = a
-            .apply(&Edit::SetParam { node: "surface.shape".into(), param: "radius".into(), value: ParamValue::px(20.0) }, &Limits::default())
+            .apply(
+                &Edit::SetParam {
+                    node: "surface.shape".into(),
+                    param: "radius".into(),
+                    value: ParamValue::px(20.0),
+                },
+                &Limits::default(),
+            )
             .unwrap();
         assert_ne!(a.program_id().unwrap(), c.program_id().unwrap());
     }
@@ -769,7 +903,11 @@ mod tests {
     fn dependents_follow_references() {
         let r = Recipe::calm();
         let deps = r.dependents("surface.shape");
-        assert!(deps.contains(&Role::Composer) && deps.contains(&Role::Input) && deps.contains(&Role::Popover));
+        assert!(
+            deps.contains(&Role::Composer)
+                && deps.contains(&Role::Input)
+                && deps.contains(&Role::Popover)
+        );
         assert!(!deps.contains(&Role::Row));
     }
 
@@ -784,27 +922,67 @@ mod tests {
                 &Limits::default(),
             )
             .unwrap()
-            .apply(&Edit::Bind { role: Role::Composer, slot: Slot::Material, node: Some("glass".into()) }, &Limits::default())
+            .apply(
+                &Edit::Bind {
+                    role: Role::Composer,
+                    slot: Slot::Material,
+                    node: Some("glass".into()),
+                },
+                &Limits::default(),
+            )
             .unwrap();
-        let d = r.resolve(&ResolveOptions::default(), &Limits::default()).unwrap();
+        let d = r
+            .resolve(&ResolveOptions::default(), &Limits::default())
+            .unwrap();
         let c = &d.roles[&Role::Composer];
         assert!(matches!(c.effective_material, Material::Frost { .. }));
-        assert!(matches!(&c.material_origin, SlotOrigin::Fallback { reason, .. } if reason.contains("backdrop")));
-        let with_cap = ResolveOptions { capabilities: BTreeSet::from(["backdrop".to_string()]), ..Default::default() };
+        assert!(
+            matches!(&c.material_origin, SlotOrigin::Fallback { reason, .. } if reason.contains("backdrop"))
+        );
+        let with_cap = ResolveOptions {
+            capabilities: BTreeSet::from(["backdrop".to_string()]),
+            ..Default::default()
+        };
         let d2 = r.resolve(&with_cap, &Limits::default()).unwrap();
-        assert!(matches!(d2.roles[&Role::Composer].effective_material, Material::Glass { .. }));
-        let reduced = ResolveOptions { reduced_transparency: true, ..with_cap };
+        assert!(matches!(
+            d2.roles[&Role::Composer].effective_material,
+            Material::Glass { .. }
+        ));
+        let reduced = ResolveOptions {
+            reduced_transparency: true,
+            ..with_cap
+        };
         let d3 = r.resolve(&reduced, &Limits::default()).unwrap();
-        assert!(matches!(d3.roles[&Role::Composer].effective_material, Material::Pigment { .. }));
+        assert!(matches!(
+            d3.roles[&Role::Composer].effective_material,
+            Material::Pigment { .. }
+        ));
     }
 
     #[test]
     fn role_scoped_pin_stays_in_scope() {
         let r = Recipe::calm()
-            .apply(&Edit::Pin { scope: Scope::Role(Role::Composer), role: ColorRole::ActionAccent, pin: Some(Pin::both("#226688")) }, &Limits::default())
+            .apply(
+                &Edit::Pin {
+                    scope: Scope::Role(Role::Composer),
+                    role: ColorRole::ActionAccent,
+                    pin: Some(Pin::both("#226688")),
+                },
+                &Limits::default(),
+            )
             .unwrap();
-        let d = r.resolve(&ResolveOptions::default(), &Limits::default()).unwrap();
-        assert_eq!(d.palette_for(Role::Composer).light.hex(ColorRole::ActionAccent), "#226688");
-        assert_ne!(d.palette_for(Role::Row).light.hex(ColorRole::ActionAccent), "#226688");
+        let d = r
+            .resolve(&ResolveOptions::default(), &Limits::default())
+            .unwrap();
+        assert_eq!(
+            d.palette_for(Role::Composer)
+                .light
+                .hex(ColorRole::ActionAccent),
+            "#226688"
+        );
+        assert_ne!(
+            d.palette_for(Role::Row).light.hex(ColorRole::ActionAccent),
+            "#226688"
+        );
     }
 }

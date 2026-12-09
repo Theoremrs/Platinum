@@ -16,7 +16,9 @@ use theorem_design_language::geometry::{checks, Point, Shape, Size};
 use theorem_design_language::graph::{evaluate, validate_graph, Node, ParamValue, Unit};
 use theorem_design_language::material::{resolve_elevation, ElevationLevel, Lighting};
 use theorem_design_language::motion::{Drag, MotionPreference, Spring, SpringSpec};
-use theorem_design_language::palette::{contrast_report, resolve_palette, ColorRole, IconMode, PaletteSeed, Pin, Scheme};
+use theorem_design_language::palette::{
+    contrast_report, resolve_palette, ColorRole, IconMode, PaletteSeed, Pin, Scheme,
+};
 use theorem_design_language::pattern::{starter, unfold};
 use theorem_design_language::recipe::{Edit, Recipe, ResolveOptions, Role, Scope};
 use theorem_design_language::{DesignError, Limits};
@@ -33,17 +35,29 @@ fn calm_with(radius: f64, smoothing: f64, accent: &str, seed: u64) -> Recipe {
     let limits = Limits::default();
     let mut r = Recipe::calm()
         .apply(
-            &Edit::SetParam { node: "surface.shape".into(), param: "radius".into(), value: ParamValue::px(radius) },
+            &Edit::SetParam {
+                node: "surface.shape".into(),
+                param: "radius".into(),
+                value: ParamValue::px(radius),
+            },
             &limits,
         )
         .unwrap()
         .apply(
-            &Edit::SetParam { node: "surface.shape".into(), param: "smoothing".into(), value: ParamValue::number(smoothing) },
+            &Edit::SetParam {
+                node: "surface.shape".into(),
+                param: "smoothing".into(),
+                value: ParamValue::number(smoothing),
+            },
             &limits,
         )
         .unwrap()
         .apply(
-            &Edit::SetParam { node: "palette".into(), param: "accent".into(), value: ParamValue::text(accent) },
+            &Edit::SetParam {
+                node: "palette".into(),
+                param: "accent".into(),
+                value: ParamValue::text(accent),
+            },
             &limits,
         )
         .unwrap();
@@ -232,21 +246,39 @@ fn malformed_and_oversize_graphs_refused() {
     for i in 0..(limits.max_nodes + 1) {
         g.insert(format!("n{i}"), Node::new("shape.rect"));
     }
-    assert!(matches!(validate_graph(&g, &limits), Err(DesignError::Limit { .. })));
+    assert!(matches!(
+        validate_graph(&g, &limits),
+        Err(DesignError::Limit { .. })
+    ));
     // Deep expression.
     let mut e = Expr::Const { value: 1.0 };
     for _ in 0..(limits.max_expr_depth + 2) {
-        e = Expr::Add { a: Box::new(e), b: Box::new(Expr::Const { value: 1.0 }) };
+        e = Expr::Add {
+            a: Box::new(e),
+            b: Box::new(Expr::Const { value: 1.0 }),
+        };
     }
     let mut g = BTreeMap::new();
-    g.insert("x".to_string(), Node::new("scalar.expr").with("value", ParamValue::Expr { expr: e, unit: None }));
+    g.insert(
+        "x".to_string(),
+        Node::new("scalar.expr").with(
+            "value",
+            ParamValue::Expr {
+                expr: e,
+                unit: None,
+            },
+        ),
+    );
     assert!(validate_graph(&g, &limits).is_err());
     // Unit mismatch (degrees where pixels are declared).
     let r = Recipe::calm().apply(
         &Edit::SetParam {
             node: "surface.shape".into(),
             param: "radius".into(),
-            value: ParamValue::Number { value: 4.0, unit: Some(Unit::Degrees) },
+            value: ParamValue::Number {
+                value: 4.0,
+                unit: Some(Unit::Degrees),
+            },
         },
         &limits,
     );
@@ -256,7 +288,9 @@ fn malformed_and_oversize_graphs_refused() {
         .apply(
             &Edit::AddNode {
                 node: "a".into(),
-                value: Node::new("shape.inset").with("base", ParamValue::reference("b")).with("amount", ParamValue::px(1.0)),
+                value: Node::new("shape.inset")
+                    .with("base", ParamValue::reference("b"))
+                    .with("amount", ParamValue::px(1.0)),
             },
             &limits,
         )
@@ -264,12 +298,17 @@ fn malformed_and_oversize_graphs_refused() {
             r.apply(
                 &Edit::AddNode {
                     node: "b".into(),
-                    value: Node::new("shape.inset").with("base", ParamValue::reference("a")).with("amount", ParamValue::px(1.0)),
+                    value: Node::new("shape.inset")
+                        .with("base", ParamValue::reference("a"))
+                        .with("amount", ParamValue::px(1.0)),
                 },
                 &limits,
             )
         });
-    assert!(matches!(r, Err(DesignError::Cycle(_)) | Err(DesignError::MissingNode { .. })));
+    assert!(matches!(
+        r,
+        Err(DesignError::Cycle(_)) | Err(DesignError::MissingNode { .. })
+    ));
 }
 
 #[test]
@@ -277,12 +316,20 @@ fn conflicting_patterns_produce_diagnostics() {
     let limits = Limits::default();
     let raised = starter("raised-functional-surface").unwrap();
     let flat = starter("flat-functional-surface").unwrap();
-    let u = unfold(&Recipe::calm(), &[(&raised, BTreeMap::new()), (&flat, BTreeMap::new())], &limits).unwrap();
+    let u = unfold(
+        &Recipe::calm(),
+        &[(&raised, BTreeMap::new()), (&flat, BTreeMap::new())],
+        &limits,
+    )
+    .unwrap();
     assert!(u.conflicts().count() >= 2);
     // Order is deterministic: the later pattern's value is the result, and the
     // conflict names both.
     let c = u.conflicts().next().unwrap();
-    assert_eq!((c.earlier.as_str(), c.later.as_str()), ("raised-functional-surface", "flat-functional-surface"));
+    assert_eq!(
+        (c.earlier.as_str(), c.later.as_str()),
+        ("raised-functional-surface", "flat-functional-surface")
+    );
     assert_eq!(u.result().graph["surface.shape"].op, "shape.rounded_rect");
 }
 
@@ -307,10 +354,16 @@ fn impossible_pin_is_diagnosed_not_hidden() {
 
 #[test]
 fn hit_targets_extend_beyond_ink() {
-    let shape = Shape::ContinuousRect { radius: 8.0, smoothing: 0.6 };
+    let shape = Shape::ContinuousRect {
+        radius: 8.0,
+        smoothing: 0.6,
+    };
     let f = shape.field(Size::new(20.0, 20.0)).unwrap();
     let outside = Point::new(-3.0, 10.0);
     assert!(!f.contains(outside, 0.0));
     assert!(f.contains(outside, 4.0));
-    assert_eq!(content_id(&shape).unwrap(), content_id(&shape.clone()).unwrap());
+    assert_eq!(
+        content_id(&shape).unwrap(),
+        content_id(&shape.clone()).unwrap()
+    );
 }

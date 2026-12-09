@@ -127,7 +127,11 @@ impl Srgb {
         let mix = |top: f64, bottom: f64| {
             linear_to_srgb(srgb_to_linear(top) * a + srgb_to_linear(bottom) * (1.0 - a))
         };
-        Srgb::new(mix(self.r, under.r), mix(self.g, under.g), mix(self.b, under.b))
+        Srgb::new(
+            mix(self.r, under.r),
+            mix(self.g, under.g),
+            mix(self.b, under.b),
+        )
     }
 }
 
@@ -188,7 +192,11 @@ impl Oklch {
     /// Reduce chroma (keeping lightness and hue) until the color fits in sRGB.
     /// Lightness is first clamped into `0..=1`.
     pub fn gamut_map(self) -> Oklch {
-        let base = Oklch::new(self.l.clamp(0.0, 1.0), self.c.max(0.0), self.h.rem_euclid(360.0));
+        let base = Oklch::new(
+            self.l.clamp(0.0, 1.0),
+            self.c.max(0.0),
+            self.h.rem_euclid(360.0),
+        );
         if base.in_gamut() {
             return base;
         }
@@ -277,7 +285,11 @@ pub fn solve_contrast(fg: Oklch, bg: Srgb, target: f64) -> Option<Oklch> {
     // Try both directions, prefer the one on the side fg already sits on.
     let prefer_dark = fg.l <= bg_l;
     for dark in [prefer_dark, !prefer_dark] {
-        let (mut lo, mut hi) = if dark { (0.0, fg.l.min(bg_l)) } else { (fg.l.max(bg_l), 1.0) };
+        let (mut lo, mut hi) = if dark {
+            (0.0, fg.l.min(bg_l))
+        } else {
+            (fg.l.max(bg_l), 1.0)
+        };
         let extreme = Oklch::new(if dark { 0.0 } else { 1.0 }, fg.c, fg.h).gamut_map();
         if contrast_ratio(stored(extreme.to_srgb()), bg) < target {
             continue;
@@ -285,9 +297,14 @@ pub fn solve_contrast(fg: Oklch, bg: Srgb, target: f64) -> Option<Oklch> {
         // Binary search for the lightness closest to the original that passes.
         for _ in 0..40 {
             let mid = (lo + hi) / 2.0;
-            let passes = contrast_ratio(stored(Oklch::new(mid, fg.c, fg.h).to_srgb()), bg) >= target;
+            let passes =
+                contrast_ratio(stored(Oklch::new(mid, fg.c, fg.h).to_srgb()), bg) >= target;
             if dark {
-                if passes { lo = mid } else { hi = mid }
+                if passes {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
             } else if passes {
                 hi = mid
             } else {

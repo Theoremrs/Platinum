@@ -118,6 +118,11 @@ mod macos {
         run.case("DL-GLASS-workbench", "a workbench preview paints the candidate's glass composer; edge light isolated; Cancel restores", dl_workbench_role_glass);
         run.case("DL-GLASS-lab", "the Lab's composer paints the design's glass: blur and refraction isolated, a moving backdrop, fallbacks, two windows, two scales", dl_lab_role_glass);
         run.case(
+            "DL-LAB-window",
+            "the whole Lab window, light and dark, wide and narrow: panes inside, no overlap, the appearance's background",
+            dl_lab_window,
+        );
+        run.case(
             "GPU-AT-03",
             "two windows, close and reopen",
             at03_two_windows,
@@ -1082,6 +1087,17 @@ mod macos {
     /// passes beside ordinary controls. Nothing is encoded before the GPU
     /// mode opens or after it is left (GPU-008), and pausing stops the work.
     fn at02_lab_gpu_mode(driver: &mut Driver) -> Outcome {
+        // The Lab draws in the app's appearance, put on the kit theme, a global the later
+        // cases share; it is restored before this case returns.
+        let kit_theme = driver
+            .cx
+            .update(|cx| gpui_kit::component::Theme::global(cx).clone());
+        let outcome = lab_gpu_mode_frames(driver);
+        driver.cx.update(|cx| cx.set_global(kit_theme));
+        outcome
+    }
+
+    fn lab_gpu_mode_frames(driver: &mut Driver) -> Outcome {
         use gpui_apple::custom_pass;
         use platinum_desktop::design_lab::{DesignLabView, GpuSpecimen, LabMode};
         use platinum_desktop::{DesktopController, DesktopLaunchConfig};
@@ -1102,6 +1118,7 @@ mod macos {
                 .expect("load platinum controller")
             })
         });
+        apply_active_appearance(driver, &controller);
         // An ordinary laptop window: the mode's specimen and its controls fit
         // without scrolling.
         let fixture = Fixture::new(1280.0, 800.0);
@@ -1739,19 +1756,42 @@ mod macos {
         }
     }
 
-    /// One Lab window on a fresh controller that knows what the renderer provides, as the
-    /// launcher tells it.
-    fn open_lab(
-        driver: &mut Driver,
-        fixture: &Fixture,
-    ) -> Result<
+    type OpenLab = Result<
         (
             AnyWindowHandle,
             gpui_kit::Entity<platinum_desktop::design_lab::DesignLabView>,
             tempfile::TempDir,
         ),
         String,
-    > {
+    >;
+
+    /// In the app the Lab opens inside the workbench, which first puts the controller's
+    /// appearance on the kit theme (`WorkbenchView::new`). A Lab window opened on its own
+    /// does the same, so it draws at the app's text size and palette, not the kit's
+    /// defaults. The theme is a global: each case that calls this restores it.
+    fn apply_active_appearance(
+        driver: &mut Driver,
+        controller: &gpui_kit::Entity<platinum_desktop::DesktopController>,
+    ) {
+        driver.cx.update(|cx| {
+            let active = controller.read(cx).appearance.active().clone();
+            platinum_desktop::theme_bridge::apply_appearance_to_theme(&active, None, cx);
+        });
+    }
+
+    /// One Lab window on a fresh controller that knows what the renderer provides, as the
+    /// launcher tells it.
+    fn open_lab(driver: &mut Driver, fixture: &Fixture) -> OpenLab {
+        open_lab_in(driver, fixture, None)
+    }
+
+    /// As `open_lab`, with the app's appearance chosen first when `mode` names one, so the
+    /// Lab opens in it as it does after the person picks it in Settings.
+    fn open_lab_in(
+        driver: &mut Driver,
+        fixture: &Fixture,
+        mode: Option<platinum_core::appearance::AppearanceMode>,
+    ) -> OpenLab {
         use platinum_desktop::design_lab::DesignLabView;
         use platinum_desktop::{DesktopController, DesktopLaunchConfig};
         use platinum_theorem::auth::MemoryCredentialStore;
@@ -1776,6 +1816,13 @@ mod macos {
                 ctrl.set_design_environment(host.capabilities, host.reduced_transparency, None, cx)
             })
         });
+        match mode {
+            Some(mode) => driver
+                .cx
+                .update(|cx| controller.update(cx, |ctrl, cx| ctrl.set_theme_mode(mode, None, cx)))
+                .map_err(|e| e.to_string())?,
+            None => apply_active_appearance(driver, &controller),
+        }
         let (handle, view) = driver.open(fixture, move |_, window, cx| {
             cx.new(|cx| DesignLabView::new(controller, window, cx))
                 .into()
@@ -1784,6 +1831,111 @@ mod macos {
             .downcast::<DesignLabView>()
             .map_err(|_| "not a DesignLabView")?;
         Ok((handle, lab, profile))
+    }
+
+    /// The whole Lab window, light and dark, at 1440 x 900 and 1024 x 700 (closeout step 7):
+    /// every pane starts inside the window and the panes do not overlap, the library hides
+    /// only in the narrow window, and the window is painted on its appearance's own
+    /// background. With `PLATINUM_GPU_EVIDENCE` set the four frames are written out.
+    fn dl_lab_window(driver: &mut Driver) -> Outcome {
+        // The appearance is the kit theme, a global the later cases share.
+        let kit_theme = driver
+            .cx
+            .update(|cx| gpui_kit::component::Theme::global(cx).clone());
+        let outcome = lab_window_frames(driver);
+        driver.cx.update(|cx| cx.set_global(kit_theme));
+        outcome
+    }
+
+    fn lab_window_frames(driver: &mut Driver) -> Outcome {
+        use platinum_core::appearance::AppearanceMode;
+        let near = |p: &Rgba<u8>, c: [u8; 3]| (0..3).all(|i| p[i].abs_diff(c[i]) <= 2);
+        let mut frames = Vec::new();
+        let mut grounds = Vec::new();
+        for (mode, side) in [
+            (AppearanceMode::Light, "light"),
+            (AppearanceMode::Dark, "dark"),
+        ] {
+            let (handle, _lab, _profile) =
+                open_lab_in(driver, &Fixture::new(1440.0, 900.0), Some(mode))?;
+            let ground = driver.theme_color(|t| t.background);
+            grounds.push(ground);
+            for (name, width, height) in [("wide", 1440.0, 900.0), ("narrow", 1024.0, 700.0)] {
+                driver.resize(handle, width, height);
+                let image = driver.shot(handle);
+                let (stage, inspector, panel, library) = driver.with_window(handle, |window, _| {
+                    (
+                        window.find("design-lab-stage").bounds(),
+                        window.find("design-lab-inspector").bounds(),
+                        window.find("design-lab-mode-panel").bounds(),
+                        window.try_find("design-lab-library").map(|n| n.bounds()),
+                    )
+                });
+                let label = format!("{name} {side}");
+                ensure!(
+                    library.is_some() == (name == "wide"),
+                    "{label}: the library is {} in a {width} x {height} window",
+                    if library.is_some() { "shown" } else { "hidden" }
+                );
+                // The mode panel sits beside the stage in the wide window and wraps below it,
+                // further down the scrolled column, in the narrow one (the mounted layout
+                // test's promise); there only its sides are held to the window.
+                let wide = name == "wide";
+                ensure!(
+                    if wide {
+                        panel.left() >= stage.right()
+                    } else {
+                        panel.top() >= stage.bottom()
+                    },
+                    "{label}: the panel is not {} the stage: panel {panel:?}, stage {stage:?}",
+                    if wide { "beside" } else { "below" }
+                );
+                for (pane, b) in [("stage", stage), ("inspector", inspector), ("panel", panel)]
+                    .into_iter()
+                    .chain(library.map(|b| ("library", b)))
+                {
+                    let wraps = pane == "panel" && !wide;
+                    ensure!(
+                        f32::from(b.left()) >= 0.0
+                            && f32::from(b.right()) <= width + 0.5
+                            && f32::from(b.top()) >= 0.0
+                            && (wraps || f32::from(b.top()) < height),
+                        "{label}: the {pane} does not start inside the window: {b:?}"
+                    );
+                }
+                ensure!(
+                    library.is_none_or(|l| l.right() <= stage.left())
+                        && stage.right() <= inspector.left()
+                        && panel.right() <= inspector.left(),
+                    "{label}: panes overlap: library {library:?}, stage {stage:?}, panel {panel:?}, inspector {inspector:?}"
+                );
+                let on_ground = image.pixels().filter(|p| near(p, ground)).count();
+                let share = on_ground as f64 / (image.width() * image.height()) as f64;
+                ensure!(
+                    share >= 0.1,
+                    "{label}: {:.1}% of the window is the {side} background {ground:?}",
+                    share * 100.0
+                );
+                let evidence = save_collage(&format!("lab/window-{name}-{side}"), &image);
+                frames.push(json!({
+                    "frame": label,
+                    "size": [width, height],
+                    "background": ground,
+                    "background_share": (share * 1000.0).round() / 1000.0,
+                    "library": library.map(|b| format!("{b:?}")),
+                    "evidence": evidence,
+                }));
+            }
+            driver.close(handle);
+        }
+        let lum = |c: [u8; 3]| luminance8(&Rgba([c[0], c[1], c[2], 255]));
+        ensure!(
+            lum(grounds[0]) > lum(grounds[1]) + 0.3,
+            "the light background {:?} is not clearly lighter than the dark one {:?}",
+            grounds[0],
+            grounds[1]
+        );
+        Ok(json!({ "frames": frames }))
     }
 
     /// DL-004, DL-006 and GPU-005 in the real Lab: the composer specimen paints the

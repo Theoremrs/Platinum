@@ -234,12 +234,25 @@ impl Pin {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ColorOrigin {
-    Seed { field: String },
-    Derived { from: ColorRole, rule: String },
-    Status { hue: f64 },
-    Pinned { scope: String },
+    Seed {
+        field: String,
+    },
+    Derived {
+        from: ColorRole,
+        rule: String,
+    },
+    Status {
+        hue: f64,
+    },
+    Pinned {
+        scope: String,
+    },
     /// Derivation was adjusted to reach contrast against `against`.
-    ContrastSolved { from: ColorRole, against: ColorRole, target: f64 },
+    ContrastSolved {
+        from: ColorRole,
+        against: ColorRole,
+        target: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,8 +281,14 @@ pub enum PaletteDiagnostic {
         target: f64,
     },
     /// The accent sits close to a status hue; status relies on its cue glyph.
-    AccentNearStatus { status: ColorRole, hue_distance: f64 },
-    InvalidPin { role: ColorRole, value: String },
+    AccentNearStatus {
+        status: ColorRole,
+        hue_distance: f64,
+    },
+    InvalidPin {
+        role: ColorRole,
+        value: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -335,8 +354,26 @@ pub fn resolve_palette(
         None => None,
     };
     let mut diagnostics = Vec::new();
-    let light = resolve_scheme(Scheme::Light, canvas, dark_canvas, accent, seed, pins, pin_scope, &mut diagnostics);
-    let dark = resolve_scheme(Scheme::Dark, canvas, dark_canvas, accent, seed, pins, pin_scope, &mut diagnostics);
+    let light = resolve_scheme(
+        Scheme::Light,
+        canvas,
+        dark_canvas,
+        accent,
+        seed,
+        pins,
+        pin_scope,
+        &mut diagnostics,
+    );
+    let dark = resolve_scheme(
+        Scheme::Dark,
+        canvas,
+        dark_canvas,
+        accent,
+        seed,
+        pins,
+        pin_scope,
+        &mut diagnostics,
+    );
     let accent_lch = accent.to_oklch();
     if accent_lch.c > 0.03 {
         for (fg, _, hue) in STATUS_HUES {
@@ -386,7 +423,9 @@ fn resolve_scheme(
             }
         }
     }
-    let put = |role: ColorRole, derived: (Srgb, ColorOrigin), colors: &mut BTreeMap<ColorRole, ResolvedColor>| {
+    let put = |role: ColorRole,
+               derived: (Srgb, ColorOrigin),
+               colors: &mut BTreeMap<ColorRole, ResolvedColor>| {
         let (c, origin) = match pinned.get(&role) {
             Some(p) => (
                 *p,
@@ -396,13 +435,24 @@ fn resolve_scheme(
             ),
             None => derived,
         };
-        colors.insert(role, ResolvedColor { hex: c.to_hex(), origin });
+        colors.insert(
+            role,
+            ResolvedColor {
+                hex: c.to_hex(),
+                origin,
+            },
+        );
     };
 
     // Canvas.
     let canvas = if dark {
         match seed_dark_canvas {
-            Some(c) => (c, ColorOrigin::Seed { field: "dark_canvas".into() }),
+            Some(c) => (
+                c,
+                ColorOrigin::Seed {
+                    field: "dark_canvas".into(),
+                },
+            ),
             None => (
                 Oklch::new(0.205, canvas_lch.c.min(0.02), canvas_lch.h).to_srgb(),
                 ColorOrigin::Derived {
@@ -412,7 +462,12 @@ fn resolve_scheme(
             ),
         }
     } else {
-        (seed_canvas, ColorOrigin::Seed { field: "canvas".into() })
+        (
+            seed_canvas,
+            ColorOrigin::Seed {
+                field: "canvas".into(),
+            },
+        )
     };
     put(ColorRole::Canvas, canvas, &mut colors);
     let canvas_c = Srgb::from_hex(&colors[&ColorRole::Canvas].hex).unwrap();
@@ -427,9 +482,21 @@ fn resolve_scheme(
         )
     };
     let lift = if dark { 0.045 } else { -0.025 };
-    put(ColorRole::Panel, step(lift, "canvas lightness step"), &mut colors);
-    put(ColorRole::Elevated, step(if dark { 0.085 } else { 0.012 }, "canvas raised step"), &mut colors);
-    put(ColorRole::Separator, step(if dark { 0.12 } else { -0.09 }, "canvas separator step"), &mut colors);
+    put(
+        ColorRole::Panel,
+        step(lift, "canvas lightness step"),
+        &mut colors,
+    );
+    put(
+        ColorRole::Elevated,
+        step(if dark { 0.085 } else { 0.012 }, "canvas raised step"),
+        &mut colors,
+    );
+    put(
+        ColorRole::Separator,
+        step(if dark { 0.12 } else { -0.09 }, "canvas separator step"),
+        &mut colors,
+    );
 
     // Accent.
     let accent_seed = seed_accent.to_oklch();
@@ -440,13 +507,23 @@ fn resolve_scheme(
     };
     put(
         ColorRole::ActionAccent,
-        (accent.to_srgb(), ColorOrigin::Seed { field: "accent".into() }),
+        (
+            accent.to_srgb(),
+            ColorOrigin::Seed {
+                field: "accent".into(),
+            },
+        ),
         &mut colors,
     );
     let accent_c = Srgb::from_hex(&colors[&ColorRole::ActionAccent].hex).unwrap();
 
     // Contrast-constrained foregrounds on the actual (possibly pinned) backgrounds.
-    let solve = |role: ColorRole, start: Oklch, bg_role: ColorRole, bg: Srgb, target: f64, diagnostics: &mut Vec<PaletteDiagnostic>| {
+    let solve = |role: ColorRole,
+                 start: Oklch,
+                 bg_role: ColorRole,
+                 bg: Srgb,
+                 target: f64,
+                 diagnostics: &mut Vec<PaletteDiagnostic>| {
         match solve_contrast(start, bg, target) {
             Some(c) => (
                 c.to_srgb(),
@@ -464,38 +541,116 @@ fn resolve_scheme(
                 },
             ),
             None => {
-                let extreme = Oklch::new(if bg.to_oklch().l > 0.5 { 0.0 } else { 1.0 }, 0.0, 0.0).to_srgb();
+                let extreme =
+                    Oklch::new(if bg.to_oklch().l > 0.5 { 0.0 } else { 1.0 }, 0.0, 0.0).to_srgb();
                 diagnostics.push(PaletteDiagnostic::ContrastUnreachable {
                     role,
                     scheme,
                     ratio: contrast_ratio(extreme, bg),
                     target,
                 });
-                (extreme, ColorOrigin::Derived { from: bg_role, rule: "best achievable".into() })
+                (
+                    extreme,
+                    ColorOrigin::Derived {
+                        from: bg_role,
+                        rule: "best achievable".into(),
+                    },
+                )
             }
         }
     };
     let text_l = if dark { 0.93 } else { 0.24 };
-    let t = solve(ColorRole::TextPrimary, Oklch::new(text_l, cl.c.min(0.015), cl.h), ColorRole::Canvas, canvas_c, 7.0, diagnostics);
+    let t = solve(
+        ColorRole::TextPrimary,
+        Oklch::new(text_l, cl.c.min(0.015), cl.h),
+        ColorRole::Canvas,
+        canvas_c,
+        7.0,
+        diagnostics,
+    );
     put(ColorRole::TextPrimary, t, &mut colors);
-    let t2 = solve(ColorRole::TextSecondary, Oklch::new(if dark { 0.74 } else { 0.48 }, cl.c.min(0.02), cl.h), ColorRole::Canvas, canvas_c, 4.5, diagnostics);
+    let t2 = solve(
+        ColorRole::TextSecondary,
+        Oklch::new(if dark { 0.74 } else { 0.48 }, cl.c.min(0.02), cl.h),
+        ColorRole::Canvas,
+        canvas_c,
+        4.5,
+        diagnostics,
+    );
     put(ColorRole::TextSecondary, t2, &mut colors);
-    let border = solve(ColorRole::ControlBorder, Oklch::new(if dark { 0.5 } else { 0.62 }, cl.c.min(0.02), cl.h), ColorRole::Canvas, canvas_c, 3.0, diagnostics);
+    let border = solve(
+        ColorRole::ControlBorder,
+        Oklch::new(if dark { 0.5 } else { 0.62 }, cl.c.min(0.02), cl.h),
+        ColorRole::Canvas,
+        canvas_c,
+        3.0,
+        diagnostics,
+    );
     put(ColorRole::ControlBorder, border, &mut colors);
-    let afg_start = if accent_c.to_oklch().l > 0.6 { Oklch::new(0.18, 0.02, accent.h) } else { Oklch::new(0.985, 0.01, accent.h) };
-    let afg = solve(ColorRole::ActionAccentFg, afg_start, ColorRole::ActionAccent, accent_c, 4.5, diagnostics);
+    let afg_start = if accent_c.to_oklch().l > 0.6 {
+        Oklch::new(0.18, 0.02, accent.h)
+    } else {
+        Oklch::new(0.985, 0.01, accent.h)
+    };
+    let afg = solve(
+        ColorRole::ActionAccentFg,
+        afg_start,
+        ColorRole::ActionAccent,
+        accent_c,
+        4.5,
+        diagnostics,
+    );
     put(ColorRole::ActionAccentFg, afg, &mut colors);
-    let focus = solve(ColorRole::Focus, accent, ColorRole::Canvas, canvas_c, 3.0, diagnostics);
-    put(ColorRole::Focus, (focus.0, ColorOrigin::Derived { from: ColorRole::ActionAccent, rule: "accent, contrast >= 3:1 on canvas".into() }), &mut colors);
-    let selection = Oklch::new(if dark { 0.34 } else { 0.9 }, (accent.c * 0.35).min(0.08), accent.h).to_srgb();
-    put(ColorRole::Selection, (selection, ColorOrigin::Derived { from: ColorRole::ActionAccent, rule: "accent tint".into() }), &mut colors);
+    let focus = solve(
+        ColorRole::Focus,
+        accent,
+        ColorRole::Canvas,
+        canvas_c,
+        3.0,
+        diagnostics,
+    );
+    put(
+        ColorRole::Focus,
+        (
+            focus.0,
+            ColorOrigin::Derived {
+                from: ColorRole::ActionAccent,
+                rule: "accent, contrast >= 3:1 on canvas".into(),
+            },
+        ),
+        &mut colors,
+    );
+    let selection = Oklch::new(
+        if dark { 0.34 } else { 0.9 },
+        (accent.c * 0.35).min(0.08),
+        accent.h,
+    )
+    .to_srgb();
+    put(
+        ColorRole::Selection,
+        (
+            selection,
+            ColorOrigin::Derived {
+                from: ColorRole::ActionAccent,
+                rule: "accent tint".into(),
+            },
+        ),
+        &mut colors,
+    );
 
     // Status families with fixed hues.
     for (fg_role, bg_role, hue) in STATUS_HUES {
         let bg = Oklch::new(if dark { 0.3 } else { 0.94 }, 0.05, hue).to_srgb();
         put(bg_role, (bg, ColorOrigin::Status { hue }), &mut colors);
         let bg_c = Srgb::from_hex(&colors[&bg_role].hex).unwrap();
-        let fg = solve(fg_role, Oklch::new(if dark { 0.85 } else { 0.42 }, 0.13, hue), bg_role, bg_c, 4.5, diagnostics);
+        let fg = solve(
+            fg_role,
+            Oklch::new(if dark { 0.85 } else { 0.42 }, 0.13, hue),
+            bg_role,
+            bg_c,
+            4.5,
+            diagnostics,
+        );
         put(fg_role, (fg.0, ColorOrigin::Status { hue }), &mut colors);
     }
 
@@ -506,13 +661,26 @@ fn resolve_scheme(
             IconMode::Unified => (accent_now.h, "unified with accent".to_string()),
             IconMode::Harmonized => {
                 let offset = (i as f64 - 2.0) * seed.harmonic_step;
-                ((accent_now.h + offset).rem_euclid(360.0), format!("accent hue {offset:+}deg"))
+                (
+                    (accent_now.h + offset).rem_euclid(360.0),
+                    format!("accent hue {offset:+}deg"),
+                )
             }
             IconMode::Independent => (INDEPENDENT_ICON_HUES[i], "independent hue".to_string()),
         };
         let start = Oklch::new(accent_now.l, accent_now.c.max(0.08), hue);
         let (c, _) = solve(*role, start, ColorRole::Canvas, canvas_c, 3.0, diagnostics);
-        put(*role, (c, ColorOrigin::Derived { from: ColorRole::ActionAccent, rule }), &mut colors);
+        put(
+            *role,
+            (
+                c,
+                ColorOrigin::Derived {
+                    from: ColorRole::ActionAccent,
+                    rule,
+                },
+            ),
+            &mut colors,
+        );
     }
 
     // Pinned foregrounds that fail their pair are reported, not altered.
@@ -524,7 +692,9 @@ fn resolve_scheme(
             if ratio < target {
                 let suggestion = solve_contrast(fg.to_oklch(), bg, target)
                     .map(|c| format!("nearest passing lightness gives {}", c.to_hex()))
-                    .unwrap_or_else(|| "no lightness at this hue passes; change hue or background".into());
+                    .unwrap_or_else(|| {
+                        "no lightness at this hue passes; change hue or background".into()
+                    });
                 diagnostics.push(PaletteDiagnostic::UnsatisfiablePin {
                     role: *role,
                     scheme,
@@ -546,7 +716,12 @@ pub fn contrast_report(scheme: &ResolvedScheme) -> Vec<(ColorRole, ColorRole, f6
         .iter()
         .filter_map(|role| {
             role.contrast_pair().map(|(bg, target)| {
-                (*role, bg, contrast_ratio(scheme.srgb(*role), scheme.srgb(bg)), target)
+                (
+                    *role,
+                    bg,
+                    contrast_ratio(scheme.srgb(*role), scheme.srgb(bg)),
+                    target,
+                )
             })
         })
         .collect()
@@ -571,7 +746,10 @@ mod tests {
         let set = resolve_palette(&seed("#7a3b2e"), &BTreeMap::new(), "global").unwrap();
         for scheme in [&set.light, &set.dark] {
             for (fg, bg, ratio, target) in contrast_report(scheme) {
-                assert!(ratio >= target - 1e-6, "{fg:?} on {bg:?}: {ratio} < {target}");
+                assert!(
+                    ratio >= target - 1e-6,
+                    "{fg:?} on {bg:?}: {ratio} < {target}"
+                );
             }
         }
     }
@@ -584,12 +762,18 @@ mod tests {
         let b = resolve_palette(&seed("#8e3fbf"), &pins, "global").unwrap();
         assert_eq!(a.light.hex(ColorRole::IconFolder), "#c08a1e");
         assert_eq!(b.light.hex(ColorRole::IconFolder), "#c08a1e");
-        assert_ne!(a.light.hex(ColorRole::IconSend), b.light.hex(ColorRole::IconSend));
+        assert_ne!(
+            a.light.hex(ColorRole::IconSend),
+            b.light.hex(ColorRole::IconSend)
+        );
         let unpinned = resolve_palette(&seed("#8e3fbf"), &BTreeMap::new(), "global").unwrap();
         assert_ne!(unpinned.light.hex(ColorRole::IconFolder), "#c08a1e");
         assert!(matches!(
             unpinned.light.colors[&ColorRole::IconFolder].origin,
-            ColorOrigin::Derived { from: ColorRole::ActionAccent, .. }
+            ColorOrigin::Derived {
+                from: ColorRole::ActionAccent,
+                ..
+            }
         ));
     }
 
@@ -600,7 +784,11 @@ mod tests {
         let set = resolve_palette(&seed("#2f6fdb"), &pins, "global").unwrap();
         assert!(set.diagnostics.iter().any(|d| matches!(
             d,
-            PaletteDiagnostic::UnsatisfiablePin { role: ColorRole::TextPrimary, scheme: Scheme::Light, .. }
+            PaletteDiagnostic::UnsatisfiablePin {
+                role: ColorRole::TextPrimary,
+                scheme: Scheme::Light,
+                ..
+            }
         )));
         assert_eq!(set.light.hex(ColorRole::TextPrimary), "#eeeeee");
     }
@@ -609,10 +797,16 @@ mod tests {
     fn status_hues_ignore_accent() {
         let a = resolve_palette(&seed("#2f6fdb"), &BTreeMap::new(), "g").unwrap();
         let b = resolve_palette(&seed("#1f9e4a"), &BTreeMap::new(), "g").unwrap();
-        assert_eq!(a.light.hex(ColorRole::SuccessFg), b.light.hex(ColorRole::SuccessFg));
+        assert_eq!(
+            a.light.hex(ColorRole::SuccessFg),
+            b.light.hex(ColorRole::SuccessFg)
+        );
         assert!(b.diagnostics.iter().any(|d| matches!(
             d,
-            PaletteDiagnostic::AccentNearStatus { status: ColorRole::SuccessFg, .. }
+            PaletteDiagnostic::AccentNearStatus {
+                status: ColorRole::SuccessFg,
+                ..
+            }
         )));
     }
 }

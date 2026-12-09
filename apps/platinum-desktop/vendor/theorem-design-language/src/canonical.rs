@@ -61,8 +61,7 @@ fn write_value(v: &Value, out: &mut Vec<u8>) -> DesignResult<()> {
             }
         }
         Value::String(s) => {
-            let quoted =
-                serde_json::to_string(s).map_err(|e| DesignError::Parse(e.to_string()))?;
+            let quoted = serde_json::to_string(s).map_err(|e| DesignError::Parse(e.to_string()))?;
             out.extend_from_slice(quoted.as_bytes());
         }
         Value::Array(items) => {

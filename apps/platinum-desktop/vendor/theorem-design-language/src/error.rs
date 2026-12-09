@@ -37,7 +37,9 @@ pub enum DesignError {
     NonFinite(String),
     #[error("reference to missing node `{target}` from `{from}`")]
     MissingNode { from: String, target: String },
-    #[error("cycle through nodes {0:?} is not permitted (only temporal.previous may close a cycle)")]
+    #[error(
+        "cycle through nodes {0:?} is not permitted (only temporal.previous may close a cycle)"
+    )]
     Cycle(Vec<String>),
     #[error("limit exceeded: {what} = {actual} > {limit}")]
     Limit {

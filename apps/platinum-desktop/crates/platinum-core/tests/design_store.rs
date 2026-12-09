@@ -529,7 +529,10 @@ fn step_3_an_authorized_design_previews_then_commits_and_reads_back() {
         reopened.committed_design().unwrap().resolved.program_id,
         desired.program_id
     );
-    assert_eq!(reopened.design_receipts(), std::slice::from_ref(&applied.local));
+    assert_eq!(
+        reopened.design_receipts(),
+        std::slice::from_ref(&applied.local)
+    );
 }
 
 #[test]

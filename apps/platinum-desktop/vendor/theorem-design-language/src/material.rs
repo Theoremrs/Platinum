@@ -116,14 +116,18 @@ impl Material {
     /// The color role whose value forms the material's base fill.
     pub fn base_role(&self) -> ColorRole {
         match self {
-            Material::Pigment { role } | Material::Paper { role, .. } | Material::Frost { role, .. } => *role,
+            Material::Pigment { role }
+            | Material::Paper { role, .. }
+            | Material::Frost { role, .. } => *role,
             Material::Gradient { from, .. } => *from,
             Material::Glass { tint, .. } => *tint,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ElevationLevel {
     #[default]
@@ -301,7 +305,10 @@ mod tests {
 
     #[test]
     fn lighting_direction_moves_shadows() {
-        let left = Lighting { angle: 45.0, ..Default::default() };
+        let left = Lighting {
+            angle: 45.0,
+            ..Default::default()
+        };
         let r = resolve_elevation(ElevationLevel::Floating, None, &left).unwrap();
         assert!(r.ambient.unwrap().offset_x < 0.0);
     }
@@ -317,7 +324,17 @@ mod tests {
         };
         assert_eq!(g.required_capability(), Some("backdrop"));
         assert!(matches!(g.fallback(), Material::Frost { .. }));
-        assert!(matches!(g.reduced_transparency(), Material::Pigment { role: ColorRole::Panel }));
-        assert!(Material::Frost { role: ColorRole::Panel, opacity: 1.5 }.validate().is_err());
+        assert!(matches!(
+            g.reduced_transparency(),
+            Material::Pigment {
+                role: ColorRole::Panel
+            }
+        ));
+        assert!(Material::Frost {
+            role: ColorRole::Panel,
+            opacity: 1.5
+        }
+        .validate()
+        .is_err());
     }
 }
