@@ -1,4 +1,4 @@
-//! PL-AT-01, PL-AT-07 and PL-AT-09 over HTTP through Platinum's own client: the Lab's
+//! PL-AT-01, PL-AT-07, PL-AT-08 and PL-AT-09 over HTTP through Platinum's own client: the Lab's
 //! Pattern Language calls, against a running Theorem server rather than the local stand-in.
 //!
 //! Ignored by default. Run it against a server you started, for example the step 5
@@ -25,7 +25,8 @@ use platinum_core::design_capture::{CaptureRect, crop_png};
 use platinum_core::ids::EnvironmentId;
 use platinum_theorem::chat_client::{TheoremChatClient, TheoremChatConfig};
 use platinum_theorem::pattern_language::{
-    ActivationTarget, Approval, Capture, PatternLanguageClient, PatternRef,
+    ActivationTarget, Approval, Capture, ClaimStatus, PatternLanguageClient, PatternLanguageError,
+    PatternRef, PreviewStatus, ProgramTarget,
 };
 use serde_json::json;
 
@@ -317,5 +318,184 @@ async fn pl_at_01_07_09_the_labs_calls_reach_a_running_theorem_over_http() {
     println!(
         "activate: receipt {} approved by {}; the workbench selects {}",
         activation.receipt.receipt_id, activation.receipt.approved_by, published.revision_id
+    );
+}
+
+/// The refusal code of a call the service refused.
+fn refusal_code(err: PatternLanguageError) -> String {
+    match err {
+        PatternLanguageError::Refused { code, .. } => code,
+        other => panic!("expected a refusal, got {other}"),
+    }
+}
+
+/// PL-AT-08 and PL-AT-09 over HTTP: the Lab's checks, comparisons and previews against a
+/// running Theorem, with the service's own answers (the local stand-in only replays answers
+/// a test supplies). Needs only `PLATINUM_PL_LIVE_URL` and `PLATINUM_PL_LIVE_TOKEN_FILE`.
+/// It writes one preview, closes it, and selects nothing.
+#[tokio::test]
+#[ignore = "needs a running Theorem server; see the file header"]
+async fn pl_at_08_09_check_compare_and_preview_reach_a_running_theorem_over_http() {
+    let chat = TheoremChatClient::new(TheoremChatConfig::new(
+        EnvironmentId::new("pl-live"),
+        env("PLATINUM_PL_LIVE_URL"),
+        read_secret("PLATINUM_PL_LIVE_TOKEN_FILE"),
+    ))
+    .expect("client");
+    let client = PatternLanguageClient::new(chat);
+    let before = client
+        .scope_state("workbench")
+        .await
+        .expect("inspect the workbench scope")
+        .result;
+    let base = before
+        .selection
+        .as_ref()
+        .and_then(|s| s.revision_id.clone());
+
+    // The draft: Calm with a different accent.
+    let mut draft = dl::Recipe::calm();
+    draft.name = "Platinum live draft".into();
+    let palette = draft.palette.clone();
+    draft
+        .graph
+        .get_mut(&palette)
+        .expect("the palette node")
+        .params
+        .insert("accent".into(), dl::graph::ParamValue::text("#2e8b57"));
+    let program = draft.program_id().expect("the draft hashes");
+    let inline = ProgramTarget::Inline {
+        recipe: Box::new(draft.clone()),
+    };
+
+    // Check: every claim has its own status, and the counts by kind are those claims.
+    let report = client.validate(&inline).await.expect("validate").result;
+    assert_eq!(report.program_id, program);
+    assert!(!report.claims.is_empty(), "a check names its claims");
+    for (kind, counts) in &report.summary {
+        let of = |status: ClaimStatus| {
+            report
+                .claims
+                .iter()
+                .filter(|c| c.kind == *kind && c.status == status)
+                .count()
+        };
+        assert_eq!(
+            (
+                counts.passed,
+                counts.failed,
+                counts.pending,
+                counts.unsupported
+            ),
+            (
+                of(ClaimStatus::Passed),
+                of(ClaimStatus::Failed),
+                of(ClaimStatus::Pending),
+                of(ClaimStatus::Unsupported)
+            ),
+            "{kind:?} counts are its claims"
+        );
+        println!("validate {kind:?}: {counts:?}");
+    }
+    println!("validate note: {}", report.note);
+
+    // Compare: Calm and the draft differ in the accent; the draft against itself does not.
+    let comparison = client
+        .compare(&ProgramTarget::Calm, &inline)
+        .await
+        .expect("compare")
+        .result;
+    assert!(!comparison.same_program);
+    assert_eq!(comparison.b.program_id, program);
+    assert!(
+        comparison
+            .params
+            .iter()
+            .any(|p| p.node == palette && p.param == "accent"),
+        "the accent is named among the differences: {:?}",
+        comparison.params
+    );
+    println!(
+        "compare calm/draft: {} params, {} colors, {} roles; {} renders {:.3} of pixels over {}",
+        comparison.params.len(),
+        comparison.colors.len(),
+        comparison.roles.len(),
+        comparison.visual.renderer,
+        comparison.visual.pixels.over_threshold,
+        comparison.visual.pixels.threshold
+    );
+    let same = client
+        .compare(&inline, &inline)
+        .await
+        .expect("compare with itself")
+        .result;
+    assert!(same.same_program && same.params.is_empty() && same.colors.is_empty());
+
+    // Preview: refused against a base the scope is not at; staged against its own; read
+    // back as a target; closed; and then refused as a target.
+    let err = client
+        .preview(
+            "workbench",
+            &inline,
+            Some("platinum-live-no-such-revision"),
+            false,
+        )
+        .await
+        .expect_err("a stale base is refused");
+    assert_eq!(refusal_code(err), "stale_base");
+    let staged = client
+        .preview("workbench", &inline, base.as_deref(), false)
+        .await
+        .expect("preview");
+    let preview = &staged.result;
+    assert_eq!(preview.status, PreviewStatus::Open);
+    assert!(
+        !preview.workbench,
+        "the specimen unless the workbench is asked for"
+    );
+    assert_eq!(preview.base_revision_id, base);
+    assert_eq!(preview.program_id, program);
+    assert!(staged.receipt.writes.contains(&preview.node_id));
+    let target = ProgramTarget::Preview {
+        preview_id: preview.preview_id.clone(),
+    };
+    let through = client
+        .validate(&target)
+        .await
+        .expect("validate the open preview")
+        .result;
+    assert_eq!(through.program_id, program);
+    let closed = client
+        .cancel_preview(&preview.preview_id)
+        .await
+        .expect("cancel_preview");
+    assert_eq!(closed.result.status, PreviewStatus::Cancelled);
+    let again = client
+        .cancel_preview(&preview.preview_id)
+        .await
+        .expect("cancel_preview again");
+    assert_eq!(again.result.status, PreviewStatus::Cancelled);
+    assert!(
+        again.receipt.writes.is_empty(),
+        "closing a closed preview writes nothing"
+    );
+    let err = client
+        .validate(&target)
+        .await
+        .expect_err("a closed preview is not a target");
+    assert_eq!(refusal_code(err), "preview_closed");
+    println!(
+        "preview {} staged against {:?} and closed",
+        preview.preview_id, preview.base_revision_id
+    );
+
+    let after = client
+        .scope_state("workbench")
+        .await
+        .expect("inspect after")
+        .result;
+    assert_eq!(
+        after, before,
+        "checking, comparing and previewing select nothing"
     );
 }
