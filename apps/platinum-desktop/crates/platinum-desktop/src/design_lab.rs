@@ -19,7 +19,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::ContentMask;
 use gpui_kit::TestSupportExt as _;
@@ -34,10 +34,10 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Background, Bounds, ClickEvent, Context, DismissEvent,
-    Entity, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
+    AnyElement, App, AppContext as _, AsyncApp, Background, Bounds, ClickEvent, Context,
+    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
@@ -423,6 +423,41 @@ pub struct SharedDesign {
     pub base: Option<String>,
     /// The Theorem environment it was read from.
     pub source: PatternLanguageDestination,
+}
+
+/// A Theorem call running on the IO runtime, whose answer the Lab collects on the UI thread.
+struct IoCall<T>(std::sync::mpsc::Receiver<Result<T, String>>);
+
+/// Start `work` on the IO runtime now.
+fn spawn_io<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    work: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> IoCall<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let _ = tx.send(work.await);
+    });
+    IoCall(rx)
+}
+
+impl<T> IoCall<T> {
+    /// Wait for the answer the way the controller waits for its calls: a UI timer polls the
+    /// channel, so the IO thread never wakes a UI task itself.
+    async fn answer(self, cx: &AsyncApp) -> Result<T, String> {
+        loop {
+            match self.0.try_recv() {
+                Ok(answer) => return answer,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("The Pattern Language call stopped before it answered.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 /// How the Lab's destination differs from `then`, for a refusal: the destination is the
@@ -1683,11 +1718,11 @@ impl DesignLabView {
         self.service = Some(Job::Running);
         cx.notify();
         let sent_to = destination.clone();
-        let call = runtime.spawn(async move { ask_service(&client, destination, &capture).await });
+        let call = spawn_io(&runtime, async move {
+            ask_service(&client, destination, &capture).await
+        });
         cx.spawn(async move |this, cx| {
-            let result = call
-                .await
-                .unwrap_or_else(|err| Err(format!("The Pattern Language call stopped: {err}")));
+            let result = call.answer(cx).await;
             let _ = this.update(cx, |this, cx| {
                 if this.capture_serial != serial {
                     return;
@@ -1744,11 +1779,9 @@ impl DesignLabView {
         self.shared = Some(Job::Running);
         self.shared_applied = None;
         cx.notify();
-        let call = runtime.spawn(async move { read_shared(&client).await });
+        let call = spawn_io(&runtime, async move { read_shared(&client).await });
         cx.spawn(async move |this, cx| {
-            let result = call
-                .await
-                .unwrap_or_else(|err| Err(format!("The Pattern Language call stopped: {err}")));
+            let result = call.answer(cx).await;
             let _ = this.update(cx, |this, cx| {
                 let controller = this.controller.read(cx);
                 let now = controller.pattern_language_destination();

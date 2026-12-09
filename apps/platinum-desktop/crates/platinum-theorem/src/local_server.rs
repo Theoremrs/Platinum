@@ -124,7 +124,8 @@ pub struct LocalServerFaults {
     pub device_auth_mode: LocalDeviceAuthMode,
     /// Delay interactive approval/question command responses in ms (`P4-AT-02`, `P4-AT-03`).
     pub command_delay_ms: Option<u64>,
-    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`).
+    /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`), and native tool
+    /// calls such as the Design Lab's Pattern Language calls.
     pub global_delay_ms: Option<u64>,
     /// Reject interactive approval/question commands with `(http_status, code, detail)` (`P4-AT-02`).
     pub reject_commands_with: Option<(u16, String, String)>,
@@ -2516,6 +2517,7 @@ async fn handle_native_tool_call(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
+    maybe_sleep_delay(&state, false).await;
     let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;

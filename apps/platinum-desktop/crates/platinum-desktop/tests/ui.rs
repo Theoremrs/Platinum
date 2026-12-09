@@ -9590,6 +9590,10 @@ mod design_lab_acceptance {
                 "the first environment connected is the active one"
             );
         });
+        // Theorem answers late, so each answer arrives while the Lab is already waiting for
+        // it. The Lab collects it on the UI thread; were the IO thread to wake a UI task,
+        // the test scheduler would fail this test at its end.
+        server.update_faults(|faults| faults.global_delay_ms = Some(150));
         let select_in = |cx: &mut App, id: &EnvironmentId| {
             controller
                 .update(cx, |ctrl, cx| ctrl.select_environment(id.clone(), cx))
@@ -10057,10 +10061,6 @@ mod design_lab_acceptance {
             .map(|p| p.trim().parse().expect("selection is x,y,width,height"))
             .collect();
 
-        // Real network I/O wakes tasks from the `platinum-io` thread, which the deterministic
-        // scheduler otherwise records as non-determinism and fails at teardown. This is the
-        // scheduler's documented allowance for a test that mixes real I/O into a GPUI test.
-        cx.executor().allow_parking();
         let tmp = TempDir::new().expect("temp dir");
         let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
         cx.update(|cx| {
