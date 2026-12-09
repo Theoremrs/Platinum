@@ -5861,9 +5861,10 @@ fn list_is_empty(
     selection.active.is_none() && selection.last_good.is_none()
 }
 
-/// The first 12 characters of a content id, for display.
-fn short_id(id: &str) -> &str {
-    let id = id.strip_prefix("sha256:").unwrap_or(id);
+/// The first 12 digits of a content id's digest (`dl1-sha256:…` or `sha256:…`), for display
+/// and element ids; any other id's first 12 characters.
+pub(crate) fn short_id(id: &str) -> &str {
+    let id = id.split_once("sha256:").map_or(id, |(_, digest)| digest);
     &id[..id.len().min(12)]
 }
 
@@ -6328,5 +6329,12 @@ mod tests {
         assert_eq!(slug("Calm composer"), "calm-composer");
         assert_eq!(slug("  "), "design");
         assert_eq!(short_id("sha256:0123456789abcdef"), "0123456789ab");
+        // The design language's ids: every one shared "dl1-sha256:" plus one digit, so two
+        // revisions could share a list element id.
+        assert_eq!(
+            short_id(&dl::canonical::content_id_of_bytes(b"x")),
+            &dl::canonical::content_id_of_bytes(b"x")["dl1-sha256:".len()..][..12]
+        );
+        assert_eq!(short_id("evidence-1"), "evidence-1");
     }
 }

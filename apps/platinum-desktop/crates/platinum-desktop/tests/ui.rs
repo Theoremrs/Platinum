@@ -8032,6 +8032,71 @@ mod design_lab_acceptance {
         .unwrap();
     }
 
+    /// The Lab and Settings name a revision by its digest. Every design-language id begins
+    /// "dl1-sha256:", so cutting the whole id named no revision: the Lab's rows showed, and
+    /// took their element ids from, "dl1-sha256:" and one digit, and Settings showed
+    /// "dl1-sha256" and none. The row's text is not registered with the test observer, so the
+    /// Lab is checked by its row's element id.
+    #[gpui_kit::test]
+    fn design_revisions_are_named_by_their_digest_in_the_lab_and_settings(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        let id = cx
+            .update_window(win, |_, window, cx| {
+                let id = controller.update(cx, |ctrl, cx| {
+                    let revision = ctrl
+                        .appearance
+                        .publish_design("Short ids", calm_with_accent("#2e8b57"), None)
+                        .expect("publish");
+                    ctrl.activate_design(
+                        &revision.id,
+                        None,
+                        ActivationAuthority::User {
+                            control: "design-lab-activate".into(),
+                        },
+                        Some(window),
+                        cx,
+                    )
+                    .expect("activate");
+                    revision.id
+                });
+                open_lab_by_key(window, cx);
+                window.render_frame(cx);
+                id
+            })
+            .unwrap();
+        let digest = id
+            .strip_prefix("dl1-sha256:")
+            .expect("a design-language content id")[..12]
+            .to_string();
+        cx.update_window(win, |_, window, _| {
+            assert_eq!(
+                window
+                    .find_all(gpui_kit::SharedString::from(format!(
+                        "design-lab-revision-{digest}"
+                    )))
+                    .len(),
+                1,
+                "the Lab's revision row is named by its digest"
+            );
+        })
+        .unwrap();
+        press_flushed(cx, win, "escape");
+        press_flushed(cx, win, "cmd-,");
+        cx.update_window(win, |_, window, cx| {
+            // Settings > Appearance > Design.
+            window.within("0-1").click("sidebar-item", cx);
+            window.render_frame(cx);
+            let expected = format!("Short ids (revision {digest})");
+            assert!(
+                painted_contains(window, &expected),
+                "Settings shows {expected:?}; it painted {:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn dl_at_16_export_and_import_controls_round_trip_pins_and_opaque_fields(
         cx: &mut TestAppContext,
