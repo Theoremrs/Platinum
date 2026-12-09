@@ -8916,11 +8916,14 @@ mod design_lab_acceptance {
                 assert!(node.visible(), "{id} is drawn");
                 assert_eq!(node.role(), Some(AxRole::Image), "{id} is an image");
                 let b = node.bounds();
-                // 64 x 32 on a 6 px pad, inside a 1 px border.
+                // 64 x 32 on the kit's 1.5 spacing step (0.375 rem), inside a 1 px border.
+                // Layout rounds to whole pixels.
+                let pad = f32::from(window.rem_size()) * 0.375;
+                let (want_w, want_h) = (64.0 + 2.0 * pad + 2.0, 32.0 + 2.0 * pad + 2.0);
                 assert!(
-                    (f32::from(b.size.width) - 78.0).abs() < 0.5
-                        && (f32::from(b.size.height) - 46.0).abs() < 0.5,
-                    "{id} is the specimen's size: {b:?}"
+                    (f32::from(b.size.width) - want_w).abs() < 1.0
+                        && (f32::from(b.size.height) - want_h).abs() < 1.0,
+                    "{id} is the specimen's size, {want_w} x {want_h}: {b:?}"
                 );
                 assert!(
                     b.left() >= outer.left()
@@ -10384,6 +10387,54 @@ mod design_lab_acceptance {
                 f32::from(panel.right()) <= width,
                 "the panel is cut off at the right edge: {panel:?} in {width}"
             );
+        })
+        .unwrap();
+    }
+
+    /// The Lab's chrome is measured in the text size, not in fixed pixels: at 21 px text
+    /// the library and inspector are half again as wide as at 14 px, and the window width
+    /// below which the library hides grows with them, so larger text never squeezes the
+    /// panes into the stage.
+    #[gpui_kit::test]
+    fn design_lab_panes_scale_with_the_text_size(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, _lab) = mount_lab(cx, tmp.path());
+        cx.simulate_window_resize(win, size(px(1800.0), px(1200.0)));
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let pane_widths = |font_size: f32, cx: &mut TestAppContext| {
+            cx.update_window(win, |_, window, cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.set_font_size(font_size, Some(window), cx)
+                        .expect("font size")
+                });
+                window.render_frame(cx);
+                ["design-lab-library", "design-lab-inspector"]
+                    .map(|id| f32::from(window.find(id).bounds().size.width))
+            })
+            .unwrap()
+        };
+        let at_14 = pane_widths(14.0, cx);
+        let at_21 = pane_widths(21.0, cx);
+        for (name, small, large) in [
+            ("library", at_14[0], at_21[0]),
+            ("inspector", at_14[1], at_21[1]),
+        ] {
+            assert!(
+                (large / small - 1.5).abs() < 0.02,
+                "the {name} does not follow the text size: {small} wide at 14 px, {large} at 21 px"
+            );
+        }
+
+        // 1440 wide holds the library at 14 px text but not at 21 px; the inspector stays.
+        cx.simulate_window_resize(win, size(px(1440.0), px(1200.0)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("design-lab-library").is_none(),
+                "at 21 px text a 1440-wide window still holds the library"
+            );
+            assert!(window.try_find("design-lab-inspector").is_some());
         })
         .unwrap();
     }

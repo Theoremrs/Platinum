@@ -40,7 +40,7 @@ use gpui_kit::{
     IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, PathPromptOptions, Pixels, Point, Render, Role as AxRole, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div, img,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rems, size,
 };
 use platinum_core::appearance::DensityTier;
 use platinum_core::design::{
@@ -114,10 +114,16 @@ pub const COMPOSER_NARROW: (f32, f32) = (296.0, 132.0);
 /// Stage width at the wide and narrow conditions.
 pub const STAGE_WIDE: f32 = 540.0;
 pub const STAGE_NARROW: f32 = 344.0;
-/// Narrowest the mode's panel gets beside the stage; below it, the panel wraps under the
-/// stage. Chosen so a 1440-wide window with the library and inspector open keeps the
-/// panel beside the wide stage.
-pub const MODE_PANEL_MIN: f32 = 288.0;
+/// Narrowest the mode's panel gets beside the stage, in rems; below it, the panel wraps
+/// under the stage. Chosen so a 1440-wide window at the default 14 px text, with the
+/// library and inspector open, keeps the panel (287 px) beside the wide stage.
+pub const MODE_PANEL_MIN_REMS: f32 = 20.5;
+/// The library and inspector widths and the window width below which the library hides,
+/// in rems, so the panes keep their proportion to the interface text (the window's rem is
+/// the theme's font size): 231, 311.5 and 1179.5 px at the default 14 px.
+const LIBRARY_WIDTH_REMS: f32 = 16.5;
+const INSPECTOR_WIDTH_REMS: f32 = 22.25;
+const COMPACT_BELOW_REMS: f32 = 84.25;
 /// A result card's role specimens (`DL-011`), small enough that three fit across a card in
 /// the narrowest mode panel.
 pub const RESULT_SPECIMEN: (f32, f32) = (64.0, 32.0);
@@ -731,7 +737,7 @@ enum Notice {
     },
 }
 
-/// Kit theme colors the Lab chrome uses, copied once per frame.
+/// Kit theme colors and radius tiers the Lab chrome uses, copied once per frame.
 #[derive(Clone, Copy)]
 struct Chrome {
     foreground: Hsla,
@@ -741,6 +747,10 @@ struct Chrome {
     secondary: Hsla,
     primary: Hsla,
     ring: Hsla,
+    /// Controls, rows and cards.
+    radius: Pixels,
+    /// The specimen stage, the Lab's largest container.
+    radius_lg: Pixels,
 }
 
 /// The Design Lab surface.
@@ -3104,6 +3114,8 @@ impl DesignLabView {
             secondary: theme.secondary,
             primary: theme.primary,
             ring: theme.ring,
+            radius: theme.radius,
+            radius_lg: theme.radius_lg,
         }
     }
 
@@ -3127,11 +3139,7 @@ impl DesignLabView {
             .py_2()
             .border_b_1()
             .border_color(chrome.border)
-            .child(
-                div()
-                    .w(px(200.0))
-                    .child(Input::new(&self.name_input).small()),
-            )
+            .child(div().w_56().child(Input::new(&self.name_input).small()))
             .child(
                 h_flex()
                     .gap_1()
@@ -3296,14 +3304,14 @@ impl DesignLabView {
             .child(toggle("design-lab-scheme-dark", "Dark", c.dark, |c| {
                 c.dark = true
             }))
-            .child(div().w(px(8.0)))
+            .child(div().w_2())
             .child(toggle("design-lab-width-wide", "Wide", !c.narrow, |c| {
                 c.narrow = false
             }))
             .child(toggle("design-lab-width-narrow", "Narrow", c.narrow, |c| {
                 c.narrow = true
             }))
-            .child(div().w(px(8.0)))
+            .child(div().w_2())
             .child(toggle(
                 "design-lab-reduced-motion",
                 "Reduce motion",
@@ -3407,7 +3415,7 @@ impl DesignLabView {
             .flex_shrink_0()
             .gap_4()
             .p_5()
-            .rounded(px(12.0))
+            .rounded(chrome.radius_lg)
             .border_1()
             .border_color(chrome.border)
             .bg(ground_fill)
@@ -3437,7 +3445,7 @@ impl DesignLabView {
                     .child(self.render_rows(design, cx))
                     .child(self.render_popover(design, secondary, cx)),
             )
-            .child(self.render_status(&palette))
+            .child(self.render_status(design, &palette, chrome))
             .child(self.render_search(design, secondary, cx))
             .child(self.render_terminal(design, cx))
             .child(self.render_type(design, cx))
@@ -3521,7 +3529,7 @@ impl DesignLabView {
                 v_flex()
                     .absolute()
                     .inset_0()
-                    .p(px(16.0))
+                    .p_4()
                     .gap_2()
                     .child(
                         div()
@@ -3554,7 +3562,7 @@ impl DesignLabView {
         let icon = palette.hex(ColorRole::IconSend).to_string();
         div()
             .id("design-lab-specimen-send")
-            .size(px(30.0))
+            .size_8()
             .rounded_full()
             .flex()
             .items_center()
@@ -3812,7 +3820,7 @@ impl DesignLabView {
             list = list.child(
                 h_flex()
                     .id(SharedString::from(format!("design-lab-specimen-row-{i}")))
-                    .h(px(28.0))
+                    .h_8()
                     .px_2()
                     .gap_2()
                     .rounded(px(row_radius))
@@ -3883,7 +3891,20 @@ impl DesignLabView {
         .into_any_element()
     }
 
-    fn render_status(&self, palette: &ResolvedScheme) -> AnyElement {
+    fn render_status(
+        &self,
+        design: &ResolvedDesign,
+        palette: &ResolvedScheme,
+        chrome: Chrome,
+    ) -> AnyElement {
+        // The design's status corner when it shapes the status role; the theme's otherwise.
+        let radius = design
+            .roles
+            .get(&Role::Status)
+            .filter(|r| !matches!(r.shape_origin, SlotOrigin::Default))
+            .map_or(chrome.radius, |r| {
+                px(corner_radius(&r.shape).unwrap_or(0.0) as f32)
+            });
         let chips = [
             (
                 "warning",
@@ -3928,7 +3949,7 @@ impl DesignLabView {
                     .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded(px(6.0))
+                    .rounded(radius)
                     .bg(design_paint::role_color(palette, bg))
                     .text_color(fg_color)
                     .text_xs()
@@ -4128,7 +4149,7 @@ impl DesignLabView {
             h_flex()
                 .gap_2()
                 .min_w_0()
-                .child(div().w(px(96.0)).text_sm().child(label))
+                .child(div().w_24().text_sm().child(label))
                 .child(
                     Button::new(SharedString::from(format!("design-lab-step-{key}-down")))
                         .xsmall()
@@ -4142,7 +4163,7 @@ impl DesignLabView {
                 .child(
                     div()
                         .id(SharedString::from(format!("design-lab-value-{key}")))
-                        .min_w(px(64.0))
+                        .min_w_16()
                         .text_sm()
                         .text_center()
                         .role(AxRole::Label)
@@ -4294,22 +4315,14 @@ impl DesignLabView {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(96.0)).text_sm().child("Canvas"))
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .child(Input::new(&self.canvas_input).small()),
-                        ),
+                        .child(div().w_24().text_sm().child("Canvas"))
+                        .child(div().w_40().child(Input::new(&self.canvas_input).small())),
                 )
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(96.0)).text_sm().child("Accent"))
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .child(Input::new(&self.accent_input).small()),
-                        )
+                        .child(div().w_24().text_sm().child("Accent"))
+                        .child(div().w_40().child(Input::new(&self.accent_input).small()))
                         .child(
                             div()
                                 .text_xs()
@@ -4320,7 +4333,7 @@ impl DesignLabView {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(96.0)).text_sm().child("Icons"))
+                        .child(div().w_24().text_sm().child("Icons"))
                         .child(modes),
                 ),
         );
@@ -4647,11 +4660,7 @@ impl DesignLabView {
                                         this.step_selected_param(-1.0, window, cx);
                                     })),
                             )
-                            .child(
-                                div()
-                                    .w(px(160.0))
-                                    .child(Input::new(&self.value_input).small()),
-                            )
+                            .child(div().w_48().child(Input::new(&self.value_input).small()))
                             .child(
                                 Button::new("design-lab-graph-increment")
                                     .xsmall()
@@ -4732,7 +4741,7 @@ impl DesignLabView {
                             .gap_2()
                             .px_2()
                             .py_0p5()
-                            .rounded(px(4.0))
+                            .rounded(chrome.radius)
                             .text_xs()
                             .cursor_pointer()
                             .when(selected, |el| el.bg(chrome.secondary))
@@ -4743,7 +4752,7 @@ impl DesignLabView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.select_param(node_id.clone(), name.clone(), window, cx);
                             }))
-                            .child(div().w(px(96.0)).child(param.name))
+                            .child(div().w_24().child(param.name))
                             .child(
                                 div()
                                     .flex_1()
@@ -4790,7 +4799,7 @@ impl DesignLabView {
             let mut row = h_flex()
                 .gap_1()
                 .flex_wrap()
-                .child(div().w(px(72.0)).text_xs().child(slot_label(slot)));
+                .child(div().w_20().text_xs().child(slot_label(slot)));
             let compatible: Vec<String> = recipe
                 .graph
                 .iter()
@@ -4883,7 +4892,7 @@ impl DesignLabView {
                                 .label("Infer from image…")
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.prompt_infer(window, cx))),
                         )
-                        .child(div().w(px(8.0)))
+                        .child(div().w_2())
                         .child(
                             Button::new("design-lab-infer-scale-1")
                                 .xsmall()
@@ -5061,7 +5070,7 @@ impl DesignLabView {
         h_flex()
             .gap_2()
             .text_xs()
-            .child(div().w(px(110.0)).child(name.to_string()))
+            .child(div().w_32().child(name.to_string()))
             .child(div().flex_1().min_w_0().child(value.to_string()))
             .child(Tag::secondary().xsmall().child(origin_label(origin)))
             .when_some(interval, |el, (lo, hi)| {
@@ -5194,7 +5203,7 @@ impl DesignLabView {
             .id(id.clone())
             .gap_1()
             .p_2()
-            .rounded(px(6.0))
+            .rounded(chrome.radius)
             .border_1()
             .border_color(chrome.border)
             .child(
@@ -6284,7 +6293,7 @@ impl DesignLabView {
                     .gap_1()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.0))
+                    .rounded(chrome.radius)
                     .cursor_pointer()
                     .when(open, |el| el.bg(chrome.secondary))
                     .role(AxRole::ListItem)
@@ -6373,7 +6382,7 @@ impl DesignLabView {
         v_flex()
             .id("design-lab-library")
             .test_support()
-            .w(px(232.0))
+            .w(rems(LIBRARY_WIDTH_REMS))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -6577,7 +6586,7 @@ impl DesignLabView {
             .id("design-lab-composed")
             .gap_1()
             .p_2()
-            .rounded(px(6.0))
+            .rounded(chrome.radius)
             .border_1()
             .border_color(chrome.border)
             .child(div().text_sm().font_semibold().child(pattern.name.clone()))
@@ -6685,7 +6694,7 @@ impl DesignLabView {
                             .text_xs()
                             .aria_label(slot_label(slot))
                             .aria_value(slot_origin_text(origin))
-                            .child(div().w(px(72.0)).child(slot_label(slot)))
+                            .child(div().w_20().child(slot_label(slot)))
                             .child(
                                 div()
                                     .flex_1()
@@ -6711,7 +6720,7 @@ impl DesignLabView {
                             )))
                             .gap_2()
                             .px_1()
-                            .rounded(px(4.0))
+                            .rounded(chrome.radius)
                             .text_xs()
                             .cursor_pointer()
                             .role(AxRole::Button)
@@ -6722,7 +6731,7 @@ impl DesignLabView {
                             }))
                             .child(
                                 div()
-                                    .w(px(96.0))
+                                    .w_24()
                                     .truncate()
                                     .child(format!("{}.{}", p.node, p.param)),
                             )
@@ -6791,13 +6800,13 @@ impl DesignLabView {
                                 .aria_value(hex.clone())
                                 .child(
                                     div()
-                                        .size(px(14.0))
-                                        .rounded(px(3.0))
+                                        .size_3p5()
+                                        .rounded_sm()
                                         .border_1()
                                         .border_color(chrome.border)
                                         .bg(design_paint::color(&hex)),
                                 )
-                                .child(div().w(px(120.0)).truncate().child(label.clone()))
+                                .child(div().w_32().truncate().child(label.clone()))
                                 .child(
                                     div()
                                         .flex_1()
@@ -6859,7 +6868,7 @@ impl DesignLabView {
         }
         v_flex()
             .id("design-lab-inspector")
-            .w(px(312.0))
+            .w(rems(INSPECTOR_WIDTH_REMS))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -7009,7 +7018,7 @@ impl Render for DesignLabView {
         self.advance_backdrop(window);
         self.glass_environment = Some(crate::gpu::glass::GlassEnvironment::current(window));
         let chrome = Self::chrome(cx);
-        let compact = window.viewport_size().width < px(1180.0);
+        let compact = window.viewport_size().width < window.rem_size() * COMPACT_BELOW_REMS;
         let show_library = !compact || self.library_open;
         let header = self.render_header(chrome, cx);
         let notice = self.render_notice(cx);
@@ -7116,7 +7125,7 @@ impl Render for DesignLabView {
                                         div()
                                             .id("design-lab-mode-panel")
                                             .flex_1()
-                                            .min_w(px(MODE_PANEL_MIN))
+                                            .min_w(rems(MODE_PANEL_MIN_REMS))
                                             .child(panel)
                                             .test_support(),
                                     ),
@@ -7594,25 +7603,23 @@ fn result_specimen(
                 .shadow(surface.shadows.clone())
                 .child(surface.layer());
             (
-                div()
-                    .p(px(6.0))
-                    .bg(ground_fill(design, scheme))
-                    .child(swatch),
+                div().p_1p5().bg(ground_fill(design, scheme)).child(swatch),
                 description,
             )
         }
         (Ok(_), None) => (
-            div().w(px(w + 12.0)).h(px(h + 12.0)),
+            div().p_1p5().child(div().w(px(w)).h(px(h))),
             format!("{caption}: this design does not style the {role_name}."),
         ),
         (Err(refusal), _) => (
-            div()
-                .w(px(w + 12.0))
-                .h(px(h + 12.0))
-                .p_1()
-                .text_xs()
-                .text_color(chrome.muted)
-                .child("Not drawable"),
+            div().p_1p5().child(
+                div()
+                    .w(px(w))
+                    .h(px(h))
+                    .text_xs()
+                    .text_color(chrome.muted)
+                    .child("Not drawable"),
+            ),
             format!("{caption}: the design would not resolve, because {refusal}."),
         ),
     };
@@ -7622,7 +7629,7 @@ fn result_specimen(
         .child(
             pad.id(id)
                 .flex_shrink_0()
-                .rounded(px(6.0))
+                .rounded(chrome.radius)
                 .border_1()
                 .border_color(chrome.border)
                 .role(AxRole::Image)
