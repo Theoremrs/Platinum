@@ -9886,6 +9886,347 @@ mod design_lab_acceptance {
         server.shutdown();
     }
 
+    /// PL-AT-07 through the mounted Lab and the native tool route: related-corners and
+    /// raised-functional-surface, picked in that order, are composed in Theorem into a new
+    /// named pattern. The Lab shows its order, the exact versions it was built from and its
+    /// namespaced parameters, and resolves the one program it makes at three densities and
+    /// two other aspects: the corners follow each size with nothing rebuilt. Apply uses it
+    /// and Undo takes it off. A composition answered after the Lab changed environments is
+    /// not used, and names where it stays saved.
+    #[gpui_kit::test]
+    fn pl_at_07_the_lab_composes_patterns_in_theorem_and_reuses_them(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+        let mut server = start_local_server(&rt, "tok", LocalProviderMode::default());
+        let (local, other) = (EnvironmentId::new("local"), EnvironmentId::new("other"));
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                for (id, label) in [(&local, "Local Theorem"), (&other, "Other Theorem")] {
+                    ctrl.connect_environment(
+                        id.clone(),
+                        label,
+                        server.base_url(),
+                        Some("tok".to_string()),
+                        cx,
+                    )
+                    .expect("bootstrap local theorem");
+                }
+            });
+        });
+        // Each answer arrives while the Lab waits for it.
+        server.update_faults(|faults| faults.global_delay_ms = Some(150));
+        let painted = |cx: &mut TestAppContext, needle: &str| -> bool {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                painted_contains(window, needle)
+            })
+            .unwrap()
+        };
+        let click = |cx: &mut TestAppContext, id: &str| {
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let name_it = |cx: &mut TestAppContext, name: &str| {
+            cx.update_window(win, |_, window, cx| {
+                let input = lab.read(cx).compose_name_input();
+                input.update(cx, |state, cx| {
+                    state.set_value(name.to_string(), window, cx)
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let composed = |cx: &mut TestAppContext| {
+            pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+                cx.update(|cx| matches!(lab.read(cx).composed(), Some(Job::Done(_))))
+            });
+            cx.update(|cx| match lab.read(cx).composed() {
+                Some(Job::Done(result)) => result.clone(),
+                other => panic!("expected a finished composition, got {other:?}"),
+            })
+        };
+        let recipe =
+            |cx: &mut TestAppContext| cx.update(|cx| lab.read(cx).editor().recipe().clone());
+
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let before = recipe(cx);
+        let corners = dl::pattern::starter("related-corners").unwrap();
+        let raised = dl::pattern::starter("raised-functional-surface").unwrap();
+
+        // One part composes nothing, from the button or from Enter in the name field (which
+        // calls `compose_patterns` itself): the call is never made.
+        click(cx, "design-lab-pattern-add-related-corners");
+        name_it(cx, "Calm rows and composer");
+        click(cx, "design-lab-compose-send");
+        cx.update(|cx| assert!(lab.read(cx).composed().is_none()));
+        cx.update(|cx| lab.update(cx, |lab, cx| lab.compose_patterns(cx)));
+        cx.update(|cx| assert!(lab.read(cx).composed().is_none()));
+        assert!(server.pattern_language_composes().is_empty());
+
+        // The second part, in order; adding the first again changes nothing.
+        click(cx, "design-lab-pattern-add-raised-functional-surface");
+        click(cx, "design-lab-pattern-add-related-corners");
+        cx.update(|cx| {
+            let ids: Vec<&str> = lab
+                .read(cx)
+                .compose_parts()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect();
+            assert_eq!(ids, ["related-corners", "raised-functional-surface"]);
+        });
+        assert!(painted(cx, "1. Related corners"));
+        assert!(painted(cx, "2. Raised functional surface"));
+        assert!(painted(cx, "Saves to \"Local Theorem\"."));
+
+        click(cx, "design-lab-compose-send");
+        let result = match composed(cx) {
+            Ok(result) => result,
+            Err(reason) => panic!("the composition was refused: {reason}"),
+        };
+
+        // What Theorem was asked: the starters by id, in the order picked.
+        let context = format!("{} {}", corners.context, raised.context);
+        let requests = server.pattern_language_composes();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0],
+            serde_json::json!({
+                "operation": "compose",
+                "id": "calm-rows-and-composer",
+                "name": "Calm rows and composer",
+                "context": context,
+                "parts": [
+                    {"kind": "starter", "id": "related-corners"},
+                    {"kind": "starter", "id": "raised-functional-surface"},
+                ],
+            })
+        );
+
+        // The pattern the design language composes from those versions, and its lineage.
+        let expected = dl::pattern::Pattern::compose(
+            "calm-rows-and-composer",
+            "Calm rows and composer",
+            &context,
+            &[&corners, &raised],
+            &dl::Limits::default(),
+        )
+        .unwrap();
+        let content_id = expected.content_id().unwrap();
+        assert_eq!(result.destination.label, "Local Theorem");
+        assert_eq!(result.composed.pattern, expected);
+        assert_eq!(result.composed.content_id, content_id);
+        assert_eq!(
+            result.composed.depends_on,
+            vec![
+                (corners.id.clone(), corners.content_id().unwrap()),
+                (raised.id.clone(), raised.content_id().unwrap()),
+            ]
+        );
+        let mut params: Vec<String> = corners
+            .params
+            .keys()
+            .map(|k| format!("related-corners.{k}"))
+            .chain(
+                raised
+                    .params
+                    .keys()
+                    .map(|k| format!("raised-functional-surface.{k}")),
+            )
+            .collect();
+        params.sort();
+        assert_eq!(result.composed.params, params);
+        assert_eq!(params.len(), 8);
+        assert_eq!(recipe(cx), before, "composing changes nothing here");
+
+        let short = |id: &str| id["dl1-sha256:".len()..][..12].to_string();
+        assert!(painted(
+            cx,
+            &format!(
+                "Saved in \"Local Theorem\" as calm-rows-and-composer@{}.",
+                short(&content_id)
+            )
+        ));
+        assert!(painted(
+            cx,
+            "Apply in order: Related corners, then Raised functional surface."
+        ));
+        assert!(painted(
+            cx,
+            &format!(
+                "Built from related-corners {}, raised-functional-surface {}.",
+                short(&corners.content_id().unwrap()),
+                short(&raised.content_id().unwrap())
+            )
+        ));
+        assert!(painted(
+            cx,
+            "8 parameters, each named for the part it came from:"
+        ));
+        assert!(painted(cx, "related-corners.ratio = 0.25"));
+        assert!(painted(cx, "raised-functional-surface.radius = 14 px"));
+
+        // One program at five sizes: rows at the three density heights, a small control and
+        // a square tile. The rule is the starter's own: a quarter of the shortest side, at
+        // most 10 px. The composer keeps its 14 px and the input its 6 px inset of it.
+        let reuse = cx
+            .update(|cx| lab.read(cx).drawn_reuse())
+            .expect("the card resolved its reuse")
+            .expect("the composed pattern resolves on this design");
+        let sizes: Vec<(f64, f64)> = reuse.sizes.iter().map(|s| (s.width, s.height)).collect();
+        assert_eq!(
+            sizes,
+            [
+                (320.0, 28.0),
+                (320.0, 32.0),
+                (320.0, 36.0),
+                (64.0, 24.0),
+                (48.0, 48.0)
+            ]
+        );
+        let rule: Vec<Option<f64>> = sizes
+            .iter()
+            .map(|(w, h)| Some((w.min(*h) * 0.25).min(10.0)))
+            .collect();
+        assert_eq!(
+            rule,
+            [Some(7.0), Some(8.0), Some(9.0), Some(6.0), Some(10.0)]
+        );
+        let corners_of = |role: dl::Role| {
+            reuse
+                .corners
+                .iter()
+                .find(|(r, _)| *r == role)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no reuse for {role:?}"))
+        };
+        for role in [
+            dl::Role::Toolbar,
+            dl::Role::Row,
+            dl::Role::TerminalHost,
+            dl::Role::BrowserHost,
+        ] {
+            assert_eq!(corners_of(role), rule, "{role:?}");
+        }
+        assert_eq!(corners_of(dl::Role::Composer), vec![Some(14.0); 5]);
+        assert_eq!(corners_of(dl::Role::Input), vec![Some(8.0); 5]);
+        assert!(painted(
+            cx,
+            "Rows 28, 32 and 36 px high (Compact, Standard, Comfortable), a 64 × 24 control and a 48 × 48 tile:"
+        ));
+        assert!(painted(cx, "Composer: 14 px corners at every size."));
+        assert!(painted(
+            cx,
+            "Row, Terminal host, Browser host: 7, 8, 9, 6 and 10 px corners."
+        ));
+        assert!(painted(cx, "Input: 8 px corners at every size."));
+
+        // Apply makes the candidate exactly that program; Undo puts the design back. The
+        // card ends the library panel, which scrolls to it as a person would.
+        cx.update_window(win, |_, window, cx| {
+            window.scroll(
+                "design-lab-library",
+                ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+                cx,
+            );
+        })
+        .unwrap();
+        click(cx, "design-lab-composed-apply");
+        let applied = recipe(cx);
+        assert_eq!(
+            applied
+                .patterns
+                .last()
+                .map(|a| (a.pattern.as_str(), a.content_id.as_str())),
+            Some(("calm-rows-and-composer", content_id.as_str()))
+        );
+        assert_eq!(
+            applied.program_id().unwrap(),
+            reuse.program_id,
+            "the program resolved at each size is the one applied"
+        );
+        let (by_hand, _) = dl::pattern::apply_patterns(
+            &before,
+            &[(&expected, BTreeMap::new())],
+            &dl::Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(applied.program_id().unwrap(), by_hand.program_id().unwrap());
+        // Applied, the card reads the candidate as it is rather than applying it twice.
+        let after = cx
+            .update(|cx| lab.read(cx).drawn_reuse())
+            .expect("the card resolved its reuse again")
+            .expect("it resolves");
+        assert_eq!(after.program_id, reuse.program_id);
+        assert_eq!(after.corners, reuse.corners);
+        click(cx, "design-lab-undo");
+        assert_eq!(recipe(cx), before);
+
+        // Theorem answers after the Lab changed environments: not used, and named.
+        name_it(cx, "Calm pair");
+        let pair = dl::pattern::Pattern::compose(
+            "calm-pair",
+            "Calm pair",
+            &context,
+            &[&corners, &raised],
+            &dl::Limits::default(),
+        )
+        .unwrap()
+        .content_id()
+        .unwrap();
+        cx.update(|cx| {
+            lab.update(cx, |lab, cx| lab.compose_patterns(cx));
+            controller
+                .update(cx, |ctrl, cx| ctrl.select_environment(other.clone(), cx))
+                .unwrap();
+        });
+        let stale = format!(
+            "Theorem composed the pattern in \"Local Theorem\", but the Lab now sends to \
+             \"Other Theorem\", so it is not used here. It stays saved there as calm-pair@{}. \
+             Compose again to save it in the current environment.",
+            short(&pair)
+        );
+        match composed(cx) {
+            Err(reason) => assert_eq!(reason, stale),
+            Ok(result) => panic!(
+                "a composition saved in \"{}\" was used after the Lab switched environments",
+                result.destination.label
+            ),
+        }
+        assert_eq!(server.pattern_language_composes().len(), 2);
+        assert!(painted(cx, "so it is not used here."));
+        assert!(!painted(cx, "Saved in \"Local Theorem\" as calm-pair"));
+
+        // Composed again with nothing changing, it is saved in the current environment.
+        click(cx, "design-lab-compose-send");
+        match composed(cx) {
+            Ok(result) => {
+                assert_eq!(result.destination.label, "Other Theorem");
+                assert_eq!(result.composed.content_id, pair);
+            }
+            Err(reason) => panic!("the current environment's composition was refused: {reason}"),
+        }
+        assert!(painted(
+            cx,
+            &format!("Saved in \"Other Theorem\" as calm-pair@{}.", short(&pair))
+        ));
+        server.shutdown();
+    }
+
     /// Closeout step 6, through the mounted Lab and the native tool route: a shared design
     /// too large for the tool's inline budget comes back as a fetch handle, and the Lab reads
     /// it back with `tool_result_fetch` in pages instead of failing. A stored answer whose
@@ -10268,6 +10609,132 @@ mod design_lab_acceptance {
             }
             other => panic!("expected the workbench scope's design, got {other:?}"),
         });
+    }
+    /// PL-AT-07 through the mounted Lab against a running Theorem server: the Lab composes
+    /// related-corners and raised-functional-surface there, shows the saved pattern and its
+    /// lineage, and applies the one program it resolves at each size. Set
+    /// `PLATINUM_PL_LIVE_URL` and `PLATINUM_PL_LIVE_TOKEN_FILE` as for
+    /// `pl_at_01_live_the_lab_asks_a_running_theorem`. The token is never printed.
+    #[gpui_kit::test]
+    #[ignore = "needs a running Theorem server; see the doc comment"]
+    fn pl_at_07_live_the_lab_composes_in_a_running_theorem(cx: &mut TestAppContext) {
+        use platinum_core::design::dl;
+        use platinum_desktop::design_lab::Job;
+
+        let var = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} (see the doc comment)"))
+        };
+        let base_url = var("PLATINUM_PL_LIVE_URL");
+        let token = std::fs::read_to_string(var("PLATINUM_PL_LIVE_TOKEN_FILE"))
+            .expect("read the token file")
+            .trim()
+            .to_owned();
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, _view, controller, lab) = mount_lab(cx, tmp.path());
+        cx.update(|cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.connect_environment(
+                    EnvironmentId::new("pl-live"),
+                    "Live Theorem",
+                    base_url.clone(),
+                    Some(token),
+                    cx,
+                )
+                .expect("bootstrap the running theorem");
+            });
+        });
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let name = format!("Lab live pair {stamp}");
+        let id = format!("lab-live-pair-{stamp}");
+        cx.update_window(win, |_, window, cx| {
+            open_lab_by_key(window, cx);
+            window.click("design-lab-library-toggle", cx);
+            window.render_frame(cx);
+            window.click("design-lab-pattern-add-related-corners", cx);
+            window.render_frame(cx);
+            window.click("design-lab-pattern-add-raised-functional-surface", cx);
+            let input = lab.read(cx).compose_name_input();
+            input.update(cx, |state, cx| state.set_value(name.clone(), window, cx));
+            window.render_frame(cx);
+            window.click("design-lab-compose-send", cx);
+        })
+        .unwrap();
+        pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+            cx.update(|cx| matches!(lab.read(cx).composed(), Some(Job::Done(_))))
+        });
+        let result = cx.update(|cx| match lab.read(cx).composed() {
+            Some(Job::Done(Ok(result))) => result.clone(),
+            other => panic!("expected Theorem's composition, got {other:?}"),
+        });
+        let corners = dl::pattern::starter("related-corners").unwrap();
+        let raised = dl::pattern::starter("raised-functional-surface").unwrap();
+        let expected = dl::pattern::Pattern::compose(
+            &id,
+            &name,
+            &format!("{} {}", corners.context, raised.context),
+            &[&corners, &raised],
+            &dl::Limits::default(),
+        )
+        .unwrap();
+        let content_id = expected.content_id().unwrap();
+        assert_eq!(result.destination.label, "Live Theorem");
+        assert_eq!(result.composed.pattern, expected);
+        assert_eq!(result.composed.content_id, content_id);
+        assert_eq!(
+            result.composed.depends_on,
+            vec![
+                (corners.id.clone(), corners.content_id().unwrap()),
+                (raised.id.clone(), raised.content_id().unwrap()),
+            ]
+        );
+        assert!(
+            result
+                .composed
+                .node_id
+                .ends_with(&format!("{id}@{content_id}")),
+            "{}",
+            result.composed.node_id
+        );
+        let short = &content_id["dl1-sha256:".len()..][..12];
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted_contains(
+                window,
+                &format!("Saved in \"Live Theorem\" as {id}@{short}.")
+            ));
+            assert!(painted_contains(
+                window,
+                "Row, Terminal host, Browser host: 7, 8, 9, 6 and 10 px corners."
+            ));
+            window.scroll(
+                "design-lab-library",
+                ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let reuse = cx
+            .update(|cx| lab.read(cx).drawn_reuse())
+            .expect("the card resolved its reuse")
+            .expect("it resolves");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-composed-apply", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let applied = cx.update(|cx| lab.read(cx).editor().recipe().clone());
+        assert_eq!(applied.program_id().unwrap(), reuse.program_id);
+        println!(
+            "compose through the Lab: {} saved {} (built from {:?}); applied program {}",
+            result.destination.label,
+            result.composed.node_id,
+            result.composed.depends_on,
+            reuse.program_id
+        );
     }
 
     fn lab_name(lab: &Entity<DesignLabView>, cx: &mut TestAppContext) -> String {

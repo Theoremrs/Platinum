@@ -281,6 +281,29 @@ pub struct ReceiptReading {
     pub current_is_this_receipt: bool,
 }
 
+/// A part of a composition: a starter the service knows by id, or a pattern the Lab
+/// holds, sent whole.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PatternRef {
+    Starter { id: String },
+    Inline { pattern: Box<dl::pattern::Pattern> },
+}
+
+/// A pattern the service composed and saved (`compose`): its exact version, the versions
+/// it was built from, and its namespaced parameters. Saving it activates nothing.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ComposedPattern {
+    pub pattern: dl::pattern::Pattern,
+    pub content_id: String,
+    pub node_id: String,
+    pub head_node_id: String,
+    /// Each part's id and content id, in application order.
+    pub depends_on: Vec<(String, String)>,
+    pub params: Vec<String>,
+    pub applies_to: std::collections::BTreeSet<dl::Role>,
+}
+
 /// `inspect` for a scope; only the scope's state is decoded.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct ScopeInspection {
@@ -512,6 +535,17 @@ impl PatternLanguageClient {
         self.call(&json!({"operation": "read_receipt", "receipt_id": receipt_id}))
             .await
     }
+
+    /// Compose `parts`, in order, into a new named pattern and save it (`compose`).
+    pub async fn compose(
+        &self,
+        id: &str,
+        name: &str,
+        context: &str,
+        parts: &[PatternRef],
+    ) -> Result<Outcome<ComposedPattern>, PatternLanguageError> {
+        self.call(&compose_request(id, name, context, parts)).await
+    }
 }
 
 /// The `inspect` request for a scope's selection.
@@ -582,6 +616,17 @@ pub fn activate_request(
     let mut request = activation_fields("activate", scope, target, expected_base);
     request["approval"] = json!(approval);
     request
+}
+
+/// The `compose` request.
+pub fn compose_request(id: &str, name: &str, context: &str, parts: &[PatternRef]) -> Value {
+    json!({
+        "operation": "compose",
+        "id": id,
+        "name": name,
+        "context": context,
+        "parts": parts,
+    })
 }
 
 /// The `import_evidence` request for a capture.
@@ -900,6 +945,30 @@ mod tests {
                 "operation": "activate", "scope": "workbench", "revision_id": "rev1",
                 "expected_base": "rev0",
                 "approval": {"approval_receipt_id": "agency-approval:a", "nonce": "n1", "expires_at_ms": 9},
+            })
+        );
+        let raised = dl::pattern::starter("raised-functional-surface").unwrap();
+        assert_eq!(
+            compose_request(
+                "lab-pair",
+                "Lab pair",
+                "Rows and the composer.",
+                &[
+                    PatternRef::Starter {
+                        id: "related-corners".into()
+                    },
+                    PatternRef::Inline {
+                        pattern: Box::new(raised.clone())
+                    },
+                ],
+            ),
+            json!({
+                "operation": "compose", "id": "lab-pair", "name": "Lab pair",
+                "context": "Rows and the composer.",
+                "parts": [
+                    {"kind": "starter", "id": "related-corners"},
+                    {"kind": "inline", "pattern": serde_json::to_value(&raised).unwrap()},
+                ],
             })
         );
     }

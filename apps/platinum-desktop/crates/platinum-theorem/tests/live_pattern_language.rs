@@ -1,5 +1,5 @@
-//! PL-AT-01 and PL-AT-09 over HTTP through Platinum's own client: the Lab's Pattern
-//! Language calls, against a running Theorem server rather than the local stand-in.
+//! PL-AT-01, PL-AT-07 and PL-AT-09 over HTTP through Platinum's own client: the Lab's
+//! Pattern Language calls, against a running Theorem server rather than the local stand-in.
 //!
 //! Ignored by default. Run it against a server you started, for example the step 5
 //! witness server, with:
@@ -25,7 +25,7 @@ use platinum_core::design_capture::{CaptureRect, crop_png};
 use platinum_core::ids::EnvironmentId;
 use platinum_theorem::chat_client::{TheoremChatClient, TheoremChatConfig};
 use platinum_theorem::pattern_language::{
-    ActivationTarget, Approval, Capture, PatternLanguageClient,
+    ActivationTarget, Approval, Capture, PatternLanguageClient, PatternRef,
 };
 use serde_json::json;
 
@@ -50,7 +50,7 @@ fn now_ms() -> i64 {
 
 #[tokio::test]
 #[ignore = "needs a running Theorem server; see the file header"]
-async fn pl_at_01_09_the_labs_calls_reach_a_running_theorem_over_http() {
+async fn pl_at_01_07_09_the_labs_calls_reach_a_running_theorem_over_http() {
     let base_url = env("PLATINUM_PL_LIVE_URL");
     let token = read_secret("PLATINUM_PL_LIVE_TOKEN_FILE");
     let chat = TheoremChatClient::new(TheoremChatConfig::new(
@@ -164,6 +164,70 @@ async fn pl_at_01_09_the_labs_calls_reach_a_running_theorem_over_http() {
     println!(
         "publish: {} reads back program {}",
         published.revision_id, program.program_id
+    );
+
+    // PL-AT-07: a starter by id and a pattern the Lab holds, sent whole, composed in order.
+    let corners = dl::pattern::starter("related-corners").expect("starter");
+    let raised = dl::pattern::starter("raised-functional-surface").expect("starter");
+    let pattern_id = format!("platinum-live-{}", now_ms());
+    let composed = client
+        .compose(
+            &pattern_id,
+            "Platinum live pair",
+            "Rows and the composer of one workspace.",
+            &[
+                PatternRef::Starter {
+                    id: corners.id.clone(),
+                },
+                PatternRef::Inline {
+                    pattern: Box::new(raised.clone()),
+                },
+            ],
+        )
+        .await
+        .expect("compose");
+    let expected = dl::pattern::Pattern::compose(
+        &pattern_id,
+        "Platinum live pair",
+        "Rows and the composer of one workspace.",
+        &[&corners, &raised],
+        &dl::Limits::default(),
+    )
+    .expect("compose here");
+    let result = &composed.result;
+    assert_eq!(
+        result.pattern, expected,
+        "the service composes what the design language composes"
+    );
+    assert_eq!(result.content_id, expected.content_id().expect("hash"));
+    assert_eq!(
+        result.depends_on,
+        vec![
+            (corners.id.clone(), corners.content_id().expect("hash")),
+            (raised.id.clone(), raised.content_id().expect("hash")),
+        ],
+        "the exact versions composed, in order"
+    );
+    assert_eq!(
+        result.params,
+        expected.params.keys().cloned().collect::<Vec<_>>()
+    );
+    assert!(
+        result
+            .node_id
+            .ends_with(&format!("{pattern_id}@{}", result.content_id)),
+        "{}",
+        result.node_id
+    );
+    assert!(
+        composed.receipt.writes.contains(&result.node_id)
+            && composed.receipt.writes.contains(&result.head_node_id),
+        "the receipt names the pattern and its head: {:?}",
+        composed.receipt.writes
+    );
+    println!(
+        "compose: {} as {} from {:?}; params {:?}",
+        result.node_id, result.content_id, result.depends_on, result.params
     );
 
     let target = ActivationTarget::Revision(published.revision_id.clone());

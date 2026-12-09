@@ -41,6 +41,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Subscription, Window, actions, canvas, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
+use platinum_core::appearance::DensityTier;
 use platinum_core::design::{
     ActivationAuthority, ApplyReceipt, AuthorizedDesign, DesignRefusal, PreviewScope,
     corner_radius, dl, resolve_recipe,
@@ -54,8 +55,8 @@ use platinum_core::design_editor::{
 };
 use platinum_core::design_infer::{LocalInference, infer_capture};
 use platinum_theorem::pattern_language::{
-    CallReceipt, Capture, DesignRun, ImportedEvidence, Outcome, PatternLanguageClient,
-    PatternLanguageError, WORKBENCH_SCOPE,
+    CallReceipt, Capture, ComposedPattern, DesignRun, ImportedEvidence, Outcome,
+    PatternLanguageClient, PatternLanguageError, PatternRef, WORKBENCH_SCOPE,
 };
 
 use dl::graph::{Node, ParamKind, ParamValue, Unit, operator};
@@ -425,6 +426,170 @@ pub struct SharedDesign {
     pub source: PatternLanguageDestination,
 }
 
+/// A pattern Theorem composed from the Lab's parts and where it is saved (`PL-AT-07`).
+#[derive(Debug, Clone)]
+pub struct ComposedResult {
+    pub composed: ComposedPattern,
+    /// The Theorem environment it was saved in.
+    pub destination: PatternLanguageDestination,
+}
+
+/// One size a composed pattern's program is resolved at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReuseSize {
+    pub width: f64,
+    pub height: f64,
+    /// The density tier whose row this is, if it is one.
+    pub density: Option<DensityTier>,
+}
+
+/// A composed pattern applied to the candidate once and resolved at several sizes: one
+/// program, whose corners follow each size's shortest side (`PL-AT-07`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reuse {
+    /// The candidate's program with the pattern applied.
+    pub program_id: String,
+    pub sizes: Vec<ReuseSize>,
+    /// Each role the pattern binds, with its corner extent at each size (`None` where its
+    /// shape has no corner).
+    pub corners: Vec<(Role, Vec<Option<f64>>)>,
+}
+
+/// Rows at each density tier's height, then a small control and a square tile: other
+/// densities and other aspects.
+fn reuse_sizes(row_width: f64) -> Vec<ReuseSize> {
+    [
+        DensityTier::Compact,
+        DensityTier::Standard,
+        DensityTier::Comfortable,
+    ]
+    .into_iter()
+    .map(|tier| ReuseSize {
+        width: row_width,
+        height: f64::from(tier.resolved_density().row_height_px),
+        density: Some(tier),
+    })
+    .chain(
+        [(64.0, 24.0), (48.0, 48.0)].map(|(width, height)| ReuseSize {
+            width,
+            height,
+            density: None,
+        }),
+    )
+    .collect()
+}
+
+/// Apply `pattern` to `recipe` once and resolve that one program at each size. A recipe
+/// that already holds this exact pattern is resolved as it is.
+fn reuse_of(recipe: &Recipe, pattern: &Pattern, options: &ResolveOptions) -> Result<Reuse, String> {
+    let content_id = pattern.content_id().map_err(|err| err.to_string())?;
+    let held = recipe
+        .patterns
+        .iter()
+        .any(|a| a.pattern == pattern.id && a.content_id == content_id);
+    let applied = if held {
+        recipe.clone()
+    } else {
+        dl::pattern::apply_patterns(recipe, &[(pattern, BTreeMap::new())], &Limits::default())
+            .map_err(|err| err.to_string())?
+            .0
+    };
+    let program_id = applied.program_id().map_err(|err| err.to_string())?;
+    let sizes = reuse_sizes(options.default_context.width);
+    let mut corners: Vec<(Role, Vec<Option<f64>>)> = pattern
+        .applies_to
+        .iter()
+        .map(|role| (*role, Vec::new()))
+        .collect();
+    for size in &sizes {
+        let mut options = options.clone();
+        options.contexts.clear();
+        options.default_context.width = size.width;
+        options.default_context.height = size.height;
+        let design = resolve_recipe(&applied, &options).map_err(|err| err.to_string())?;
+        for (role, values) in &mut corners {
+            values.push(
+                design
+                    .roles
+                    .get(role)
+                    .and_then(|resolved| corner_radius(&resolved.shape)),
+            );
+        }
+    }
+    Ok(Reuse {
+        program_id,
+        sizes,
+        corners,
+    })
+}
+
+/// `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// The reuse readout: which sizes, then each group of roles that resolve alike.
+fn reuse_lines(reuse: &Reuse) -> Vec<String> {
+    let rows: Vec<&ReuseSize> = reuse.sizes.iter().filter(|s| s.density.is_some()).collect();
+    let mut sizes = Vec::new();
+    if !rows.is_empty() {
+        sizes.push(format!(
+            "rows {} px high ({})",
+            and_list(
+                &rows
+                    .iter()
+                    .map(|s| format_number(s.height))
+                    .collect::<Vec<_>>()
+            ),
+            rows.iter()
+                .filter_map(|s| s.density)
+                .map(|tier| format!("{tier:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for size in reuse.sizes.iter().filter(|s| s.density.is_none()) {
+        sizes.push(format!(
+            "a {} × {} {}",
+            format_number(size.width),
+            format_number(size.height),
+            if size.width == size.height {
+                "tile"
+            } else {
+                "control"
+            }
+        ));
+    }
+    let mut lines = vec![format!("{}:", capitalize(&and_list(&sizes)))];
+    let mut groups: Vec<(Vec<String>, &Vec<Option<f64>>)> = Vec::new();
+    for (role, values) in &reuse.corners {
+        match groups.iter_mut().find(|(_, v)| *v == values) {
+            Some((roles, _)) => roles.push(role_label(*role)),
+            None => groups.push((vec![role_label(*role)], values)),
+        }
+    }
+    for (roles, values) in groups {
+        let text: Vec<String> = values
+            .iter()
+            .map(|v| v.map_or_else(|| "no".to_string(), format_number))
+            .collect();
+        let corners = if text.windows(2).all(|w| w[0] == w[1]) {
+            match values.first().copied().flatten() {
+                Some(_) => format!("{} px corners at every size", text[0]),
+                None => "no corners".to_string(),
+            }
+        } else {
+            format!("{} px corners", and_list(&text))
+        };
+        lines.push(format!("{}: {corners}.", roles.join(", ")));
+    }
+    lines
+}
+
 /// A Theorem call running on the IO runtime, whose answer the Lab collects on the UI thread.
 struct IoCall<T>(std::sync::mpsc::Receiver<Result<T, String>>);
 
@@ -592,6 +757,14 @@ pub struct DesignLabView {
     shared: Option<Job<SharedDesign>>,
     /// The last apply of that design: its receipt, or why the store refused it.
     shared_applied: Option<Result<ApplyReceipt, String>>,
+    /// The patterns chosen for a new composition, in the order they apply (`PL-006`).
+    compose_parts: Vec<Pattern>,
+    compose_name: Entity<InputState>,
+    /// The last composition Theorem saved, or why it did not (`PL-AT-07`).
+    composed: Option<Job<ComposedResult>>,
+    /// That composition applied to the candidate and resolved at each reuse size. Cleared
+    /// with the previews, and when a new composition starts.
+    composed_reuse: RefCell<Option<Rc<Result<Reuse, String>>>>,
     /// Each result card's resolved previews, by card id (`DL-011`). Cleared whenever the
     /// design or the conditions change (`refresh`), so a moving backdrop, which renders
     /// every frame, does not resolve them again.
@@ -629,6 +802,7 @@ impl DesignLabView {
         let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
         let composer_input = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let compose_name = cx.new(|cx| InputState::new(window, cx).placeholder("New pattern name"));
 
         let subscriptions = vec![
             cx.observe_in(&controller, window, |this, _, window, cx| {
@@ -671,6 +845,15 @@ impl DesignLabView {
                     if matches!(event, InputEvent::PressEnter { .. }) {
                         this.apply_value_input(window, cx);
                     }
+                },
+            ),
+            cx.subscribe_in(
+                &compose_name,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.compose_patterns(cx),
+                    _ => {}
                 },
             ),
         ];
@@ -722,6 +905,10 @@ impl DesignLabView {
             capture_serial: 0,
             shared: None,
             shared_applied: None,
+            compose_parts: Vec::new(),
+            compose_name,
+            composed: None,
+            composed_reuse: RefCell::new(None),
             previews: RefCell::new(HashMap::new()),
             name_input,
             canvas_input,
@@ -742,6 +929,27 @@ impl DesignLabView {
     }
 
     // ---- Read access (mounted tests and agents read the same state the UI shows) ----
+
+    /// The patterns chosen for a new composition, in order.
+    pub fn compose_parts(&self) -> &[Pattern] {
+        &self.compose_parts
+    }
+
+    /// The new pattern's name field.
+    pub fn compose_name_input(&self) -> Entity<InputState> {
+        self.compose_name.clone()
+    }
+
+    /// The last composition, or why it was not made.
+    pub fn composed(&self) -> Option<&Job<ComposedResult>> {
+        self.composed.as_ref()
+    }
+
+    /// The reuse readout the composition card drew at its last render; `None` until it is
+    /// drawn after the design or the conditions change.
+    pub fn drawn_reuse(&self) -> Option<Result<Reuse, String>> {
+        self.composed_reuse.borrow().as_deref().cloned()
+    }
 
     /// The candidate being edited.
     pub fn editor(&self) -> &DesignEditor {
@@ -901,6 +1109,7 @@ impl DesignLabView {
         self.resolved = resolve_recipe(self.editor.recipe(), &options);
         self.program_id = self.editor.recipe().program_id().ok();
         self.previews.get_mut().clear();
+        self.composed_reuse.get_mut().take();
     }
 
     /// The store's options plus the Lab's conditions. Reduced transparency here is the
@@ -1423,6 +1632,132 @@ impl DesignLabView {
             }
             Err(refusal) => self.refuse(refusal, cx),
         }
+    }
+
+    /// Add `pattern` to the end of the new composition. A pattern is a part once.
+    fn add_compose_part(&mut self, pattern: Pattern, cx: &mut Context<Self>) {
+        if !self.compose_parts.iter().any(|p| p.id == pattern.id) {
+            self.compose_parts.push(pattern);
+        }
+        cx.notify();
+    }
+
+    fn remove_compose_part(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.compose_parts.len() {
+            self.compose_parts.remove(index);
+        }
+        cx.notify();
+    }
+
+    /// Ask Theorem to compose the chosen patterns, in order, into a new named pattern and
+    /// save it (`PL-006`). Nothing here changes until the person applies the result.
+    pub fn compose_patterns(&mut self, cx: &mut Context<Self>) {
+        let name = self.compose_name.read(cx).value().trim().to_string();
+        if matches!(self.composed, Some(Job::Running))
+            || self.compose_parts.len() < 2
+            || name.is_empty()
+        {
+            return;
+        }
+        let id = slug(&name);
+        let context = self
+            .compose_parts
+            .iter()
+            .map(|p| p.context.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        // A starter goes by its id, as the service knows it; anything else is sent whole.
+        let parts: Vec<PatternRef> = self
+            .compose_parts
+            .iter()
+            .map(|p| {
+                if dl::pattern::starter(&p.id).as_ref() == Some(p) {
+                    PatternRef::Starter { id: p.id.clone() }
+                } else {
+                    PatternRef::Inline {
+                        pattern: Box::new(p.clone()),
+                    }
+                }
+            })
+            .collect();
+        let (client, runtime) = {
+            let controller = self.controller.read(cx);
+            (
+                controller.pattern_language_client(),
+                controller.runtime_handle(),
+            )
+        };
+        let (client, destination) = match client {
+            Ok(client) => client,
+            Err(err) => {
+                self.composed = Some(Job::Done(Err(format!(
+                    "Pattern Language is unavailable: {err}."
+                ))));
+                cx.notify();
+                return;
+            }
+        };
+        self.composed = Some(Job::Running);
+        self.composed_reuse.get_mut().take();
+        cx.notify();
+        let call = spawn_io(&runtime, async move {
+            client
+                .compose(&id, &name, &context, &parts)
+                .await
+                .map(|outcome| outcome.result)
+                .map_err(describe_service_error)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = call.answer(cx).await;
+            let _ = this.update(cx, |this, cx| {
+                // A pattern saved in an environment the Lab no longer uses is not offered as
+                // this one's; it stays saved there, so it is named.
+                let now = this.controller.read(cx).pattern_language_destination();
+                let result = if now.as_ref() == Some(&destination) {
+                    result.map(|composed| ComposedResult {
+                        composed,
+                        destination,
+                    })
+                } else {
+                    let kept = match &result {
+                        Ok(composed) => format!(
+                            " It stays saved there as {}@{}.",
+                            composed.pattern.id,
+                            short_id(&composed.content_id)
+                        ),
+                        Err(_) => String::new(),
+                    };
+                    Err(format!(
+                        "Theorem composed the pattern in \"{}\", but {}, so it is not used here.{kept} Compose again to save it in the current environment.",
+                        destination.label,
+                        destination_change(&destination, now.as_ref())
+                    ))
+                };
+                this.composed = Some(Job::Done(result));
+                this.composed_reuse.get_mut().take();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Apply the composed pattern to the candidate. Undo takes it off again.
+    fn apply_composed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Job::Done(Ok(result))) = &self.composed else {
+            return;
+        };
+        self.apply_pattern(result.composed.pattern.clone(), window, cx);
+    }
+
+    /// The composition's reuse readout, resolved once per design or conditions change.
+    fn composed_reuse(&self, pattern: &Pattern, cx: &App) -> Rc<Result<Reuse, String>> {
+        if let Some(reuse) = self.composed_reuse.borrow().as_ref() {
+            return reuse.clone();
+        }
+        let options = self.controller.read(cx).appearance.design_options();
+        let reuse = Rc::new(reuse_of(self.editor.recipe(), pattern, options));
+        *self.composed_reuse.borrow_mut() = Some(reuse.clone());
+        reuse
     }
 
     /// Import a design bundle as a new revision and open it. The import is not active.
@@ -5187,10 +5522,13 @@ impl DesignLabView {
             .into_iter()
             .chain(saved_patterns)
             .collect();
+        let composing = matches!(self.composed, Some(Job::Running));
         for pattern in all_patterns {
             let id = pattern.id.clone();
             let name = pattern.name.clone();
             let applies: Vec<String> = pattern.applies_to.iter().map(|r| role_label(*r)).collect();
+            let chosen = self.compose_parts.iter().any(|p| p.id == id);
+            let part = pattern.clone();
             patterns = patterns.child(
                 h_flex()
                     .gap_1()
@@ -5206,6 +5544,22 @@ impl DesignLabView {
                                     .truncate()
                                     .child(applies.join(", ")),
                             ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("design-lab-pattern-add-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .accessibility_label(format!("Add \"{name}\" to a new pattern"))
+                            .tooltip(if chosen {
+                                format!("\"{name}\" is already part of the new pattern")
+                            } else {
+                                format!("Add \"{name}\" to a new pattern, after the parts chosen")
+                            })
+                            .disabled(chosen || composing)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.add_compose_part(part.clone(), cx);
+                            })),
                     )
                     .child(
                         Button::new(SharedString::from(format!("design-lab-pattern-{id}")))
@@ -5261,6 +5615,7 @@ impl DesignLabView {
             )
             .child(div().text_sm().font_semibold().child("Patterns"))
             .child(patterns)
+            .child(self.render_compose(chrome, cx))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -5298,6 +5653,181 @@ impl DesignLabView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Compose: the chosen patterns in order, the new pattern's name, where it is saved, and
+    /// the last composition (`PL-006`, `PL-AT-07`).
+    fn render_compose(&self, chrome: Chrome, cx: &mut Context<Self>) -> AnyElement {
+        let running = matches!(self.composed, Some(Job::Running));
+        let muted = |text: String| {
+            div()
+                .text_xs()
+                .text_color(chrome.muted)
+                .child(text.clone())
+                .test_text(text)
+        };
+        let destination = self.controller.read(cx).pattern_language_destination();
+        let named = !self.compose_name.read(cx).value().trim().is_empty();
+        let ready = self.compose_parts.len() >= 2 && named;
+        let mut parts = v_flex().id("design-lab-compose-parts").gap_0p5();
+        for (i, pattern) in self.compose_parts.iter().enumerate() {
+            let text = format!("{}. {}", i + 1, pattern.name);
+            parts = parts.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(text.clone())
+                            .test_text(text),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("design-lab-compose-remove-{i}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::X)
+                            .accessibility_label(format!("Remove \"{}\"", pattern.name))
+                            .tooltip(format!("Remove \"{}\" from the new pattern", pattern.name))
+                            .disabled(running)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.remove_compose_part(i, cx)
+                            })),
+                    ),
+            );
+        }
+        let mut section = v_flex()
+            .id("design-lab-compose")
+            .gap_1p5()
+            .child(div().text_sm().font_semibold().child("Compose"))
+            .child(muted(if self.compose_parts.is_empty() {
+                "Add patterns with + in the order they apply, then name the new pattern.".into()
+            } else {
+                "Applied in this order. Theorem saves the new pattern; nothing changes here until you apply it.".into()
+            }))
+            .child(parts.test_support())
+            .child(Input::new(&self.compose_name).small())
+            .child(muted(match &destination {
+                Some(destination) => format!("Saves to \"{}\".", destination.label),
+                None => "No Theorem environment is connected, so there is nowhere to save it."
+                    .into(),
+            }))
+            .child(
+                h_flex().child(
+                    Button::new("design-lab-compose-send")
+                        .small()
+                        .primary()
+                        .label(if running {
+                            "Composing…"
+                        } else {
+                            "Compose in Theorem"
+                        })
+                        .loading(running)
+                        .disabled(running || !ready || destination.is_none())
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.compose_patterns(cx)),
+                        ),
+                ),
+            );
+        match &self.composed {
+            Some(Job::Done(Err(err))) => {
+                section = section.child(
+                    div()
+                        .w_full()
+                        .child(
+                            Alert::warning("design-lab-compose-error", err.clone())
+                                .title("The pattern was not composed")
+                                .small(),
+                        )
+                        .test_text(err.clone()),
+                );
+            }
+            Some(Job::Done(Ok(result))) => {
+                section = section.child(self.render_composed(result, chrome, cx));
+            }
+            Some(Job::Running) | None => {}
+        }
+        section.test_support().into_any_element()
+    }
+
+    /// The pattern Theorem composed: its order, the exact versions it was built from, its
+    /// parameters, and its corners at other sizes from one program, with Apply.
+    fn render_composed(
+        &self,
+        result: &ComposedResult,
+        chrome: Chrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = |text: String| {
+            div()
+                .text_xs()
+                .text_color(chrome.muted)
+                .child(text.clone())
+                .test_text(text)
+        };
+        let composed = &result.composed;
+        let pattern = &composed.pattern;
+        let built_from = composed
+            .depends_on
+            .iter()
+            .map(|(id, content)| format!("{id} {}", short_id(content)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut card = v_flex()
+            .id("design-lab-composed")
+            .gap_1()
+            .p_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(chrome.border)
+            .child(div().text_sm().font_semibold().child(pattern.name.clone()))
+            .child(muted(format!(
+                "Saved in \"{}\" as {}@{}.",
+                result.destination.label,
+                pattern.id,
+                short_id(&composed.content_id)
+            )))
+            .child(muted(format!("{}.", pattern.construction)))
+            .child(muted(format!("Built from {built_from}.")))
+            .child(muted(format!(
+                "{} parameters, each named for the part it came from:",
+                pattern.params.len()
+            )));
+        for (name, param) in &pattern.params {
+            card = card.child(muted(format!("{name} = {}", format_value(&param.default))));
+        }
+        match self.composed_reuse(&composed.pattern, cx).as_ref() {
+            Ok(reuse) => {
+                card = card.child(muted(format!(
+                    "One program, {}, at each size; nothing is rebuilt:",
+                    short_id(&reuse.program_id)
+                )));
+                for line in reuse_lines(reuse) {
+                    card = card.child(muted(line));
+                }
+            }
+            Err(err) => {
+                card = card.child(muted(format!(
+                    "Applying it to this design does not resolve: {err}"
+                )));
+            }
+        }
+        card.child(
+            h_flex().child(
+                Button::new("design-lab-composed-apply")
+                    .small()
+                    .outline()
+                    .label("Apply")
+                    .tooltip(format!("Apply \"{}\" to the candidate", pattern.name))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.apply_composed(window, cx)
+                    })),
+            ),
+        )
+        .test_support()
+        .into_any_element()
     }
 
     fn render_inspector(
