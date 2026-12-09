@@ -2925,18 +2925,546 @@ mod macos {
         }))
     }
 
+    /// Default packaging is browser-free (GPU-AT-09), so the Ladybird crate is
+    /// compiled only with the `ladybird-presence` feature.
+    #[cfg(not(feature = "ladybird-presence"))]
     fn at03_ladybird(_: &mut Driver) -> Outcome {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
-        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
-        let present = manifest.to_lowercase().contains("ladybird")
-            || lock.to_lowercase().contains("ladybird");
-        if present {
-            return Err("a Ladybird crate is present: run its frame lease tests".into());
+        Ok(json!({
+            "blocked": "blocked: built without the ladybird-presence feature; run `cargo test -p platinum-desktop --features ladybird-presence --test gpu`"
+        }))
+    }
+
+    #[cfg(feature = "ladybird-presence")]
+    use ladybird_lease::at03_ladybird;
+
+    /// GPU-AT-03 with Ladybird's own frames: the hub's zero-copy `IOSurface`
+    /// backing stores, leased from the presence lane's `MetalIosurfaceBridge`
+    /// and drawn by this renderer as `surface(CVPixelBuffer)` in two windows,
+    /// with the Lab's glass over one frame.
+    #[cfg(feature = "ladybird-presence")]
+    mod ladybird_lease {
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use gpui_kit::{
+            DevicePixels, Entity, ObjectFit, SurfaceAlpha, SurfaceMetadata, SurfaceRowOrder, canvas,
+        };
+        use platinum_core::browser::{
+            AlphaMode, ColorSpace, FrameGeneration, FrameLeasePool, FrameOrientation,
+            FrameSurfaceDescriptor, FrameTransferTelemetry, PixelFormat, ProducerState,
+            ReaderLeaseToken,
+        };
+        use platinum_core::identity::{
+            BrowserPageId, PresentationId, ProcessGeneration, ResizeGeneration, ViewGeneration,
+        };
+        use platinum_ladybird::{
+            CvPixelBufferHandle, GpuCompositeRequest, LadybirdHubClient, MetalIosurfaceBridge,
+        };
+
+        use super::*;
+
+        /// The hub view, in CSS pixels at two device pixels per pixel.
+        const VIEW: (u32, u32) = (320, 200);
+        /// Where each window draws the frame (logical pixels).
+        const FRAME: (f32, f32, f32, f32) = (16.0, 16.0, 240.0, 150.0);
+        /// Glass over the frame: it would sample Ladybird's pixels.
+        const OVER: (f32, f32, f32, f32) = (100.0, 60.0, 80.0, 60.0);
+        /// Glass over GPUI content only, far beyond its sample margin from the frame.
+        const AWAY: (f32, f32, f32, f32) = (380.0, 220.0, 100.0, 70.0);
+        /// Points on the frame that no glass covers, near its two lower corners.
+        /// Ladybird pads its backing stores with resize slack and presents the page
+        /// in the top-left part, so both points would read the slack if the whole
+        /// buffer were drawn instead of the presented rect.
+        const PROBES: [(f32, f32); 2] = [(40.0, 140.0), (244.0, 154.0)];
+        const EMERALD: ([u8; 3], &str) = ([0x12, 0x99, 0x44], "#129944");
+        const CRIMSON: ([u8; 3], &str) = ([0xc0, 0x18, 0x2b], "#c0182b");
+
+        /// One GPUI reader lease on one Ladybird frame. It is the surface's release
+        /// value, so the renderer keeps a clone until the GPU has finished every frame
+        /// that read the buffer; the last clone returns the lease to the pool.
+        struct ReaderLease {
+            pool: Arc<StdMutex<FrameLeasePool>>,
+            token: ReaderLeaseToken,
+            returned: Arc<AtomicUsize>,
         }
-        Ok(
-            json!({"blocked": "blocked: no Ladybird crate on this head to run its frame lease tests"}),
-        )
+
+        impl Drop for ReaderLease {
+            fn drop(&mut self) {
+                if let Ok(mut pool) = self.pool.lock() {
+                    let _ = pool.release_reader_lease(self.token);
+                }
+                self.returned.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct LeasedFrame {
+            buffer: CvPixelBufferHandle,
+            /// The presented rect within the backing store, in device pixels.
+            content: Bounds<DevicePixels>,
+            release: Arc<dyn std::any::Any + Send + Sync>,
+        }
+
+        struct LeasedView {
+            frame: Option<LeasedFrame>,
+            glass: bool,
+        }
+
+        fn at(rect: (f32, f32, f32, f32)) -> gpui_kit::Div {
+            div()
+                .absolute()
+                .left(px(rect.0))
+                .top(px(rect.1))
+                .w(px(rect.2))
+                .h(px(rect.3))
+        }
+
+        fn glass(rect: (f32, f32, f32, f32), tint: Hsla) -> gpui_kit::Div {
+            at(rect).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        window.paint_backdrop(
+                            bounds,
+                            GlassMaterial::REFRACTIVE_GLASS.backdrop(12.0, tint),
+                        );
+                    },
+                )
+                .size_full(),
+            )
+        }
+
+        impl Render for LeasedView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let mut root = div()
+                    .size_full()
+                    .bg(theme.background)
+                    // GPUI content for the control glass to sample.
+                    .child(at(AWAY).bg(theme.primary));
+                if let Some(frame) = &self.frame {
+                    root = root.child(
+                        at(FRAME).child(
+                            gpui_kit::surface(frame.buffer.clone())
+                                .metadata(SurfaceMetadata {
+                                    row_order: SurfaceRowOrder::TopDown,
+                                    alpha: SurfaceAlpha::Premultiplied,
+                                    content: Some(frame.content),
+                                })
+                                // The presented rect has the frame's aspect ratio.
+                                .object_fit(ObjectFit::Fill)
+                                .release(frame.release.clone())
+                                .size_full(),
+                        ),
+                    );
+                }
+                if self.glass {
+                    let tint = theme.background.alpha(0.3);
+                    root = root.child(glass(OVER, tint)).child(glass(AWAY, tint));
+                }
+                root
+            }
+        }
+
+        struct Rig {
+            hub: LadybirdHubClient,
+            view_id: u64,
+            bridge: MetalIosurfaceBridge,
+            returned: Arc<AtomicUsize>,
+            seq: u64,
+            /// Each published slot's presented size, in device pixels.
+            presented: HashMap<usize, (u32, u32)>,
+        }
+
+        impl Rig {
+            /// Loads a solid page and publishes, zero-copy, the first backing store
+            /// the hub presents that shows it. Returns its slot.
+            ///
+            /// The hub can hand back a frame it presented before the page painted
+            /// (when the paint lands ahead of the load-finish message), so each frame
+            /// is checked through the bridge's own Metal composite, a path separate
+            /// from the GPUI renderer under test, and a stale one is superseded.
+            fn publish(&mut self, (rgb, color): ([u8; 3], &str)) -> Result<usize, String> {
+                self.hub
+                    .load_html(
+                        self.view_id,
+                        &format!(
+                            "<!doctype html><html><body style=\"margin:0;width:100vw;height:100vh;background:{color}\"></body></html>"
+                        ),
+                    )
+                    .map_err(|e| format!("load {color}: {e}"))?;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut wait_for_load_finish = true;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ensure!(
+                        !remaining.is_zero(),
+                        "Ladybird never presented a frame showing the {color} page"
+                    );
+                    let presented = self
+                        .hub
+                        .recv_next_presented_frame(self.view_id, wait_for_load_finish, remaining)
+                        .map_err(|e| format!("Ladybird frame for {color}: {e}"))?;
+                    wait_for_load_finish = false;
+                    ensure!(
+                        presented.backing.zero_copy_imported && presented.backing.iosurface_backed,
+                        "the hub's frame was not a zero-copy IOSurface"
+                    );
+                    self.seq += 1;
+                    let descriptor = FrameSurfaceDescriptor {
+                        page_id: BrowserPageId::new(format!("ladybird-hub-view-{}", self.view_id)),
+                        format: PixelFormat::Bgra8Premultiplied,
+                        alpha: AlphaMode::Premultiplied,
+                        orientation: FrameOrientation::TopDown,
+                        color_space: ColorSpace::Srgb,
+                        physical_width: presented.width,
+                        physical_height: presented.height,
+                        device_scale: presented.device_pixel_ratio as f32,
+                        generation: FrameGeneration {
+                            view_generation: ViewGeneration(1),
+                            process_generation: ProcessGeneration(1),
+                            resize_generation: ResizeGeneration(1),
+                            frame_seq: self.seq,
+                        },
+                        producer_state: ProducerState::Ready,
+                        telemetry: FrameTransferTelemetry {
+                            cpu_copies: 0,
+                            gpu_copies: 0,
+                            bytes_transferred: 0,
+                            decode_us: 0,
+                        },
+                    };
+                    let presented_size = (presented.width, presented.height);
+                    let slot = self
+                        .bridge
+                        .publish_zero_copy_hub_frame(descriptor, presented)
+                        .map_err(|e| format!("publish {color}: {e}"))?;
+                    let check = self
+                        .bridge
+                        .composite_leased_frame_on_gpu(
+                            PresentationId::new("gpu-at-03-page-check"),
+                            GpuCompositeRequest {
+                                target_width: 8,
+                                target_height: 8,
+                                corner_radius_px: 0.0,
+                                background_rgba: [0.0, 0.0, 0.0, 1.0],
+                            },
+                        )
+                        .map_err(|e| format!("check the {color} frame: {e}"))?;
+                    // The check releases its lease in the GPU completion handler,
+                    // which may run after the composite returns.
+                    self.await_readers(slot, 0)?;
+                    let i = ((4 * check.width + 4) * 4) as usize;
+                    let bgra = &check.readback_bgra[i..i + 4];
+                    if near_rgb([bgra[2], bgra[1], bgra[0]], rgb) {
+                        self.presented.insert(slot, presented_size);
+                        return Ok(slot);
+                    }
+                }
+            }
+
+            /// A reader lease on the latest frame, for one window.
+            fn lease(&self, reader: &str) -> Result<(usize, LeasedFrame), String> {
+                let (token, _, buffer) = self
+                    .bridge
+                    .acquire_cv_pixel_buffer_lease(PresentationId::new(reader))
+                    .map_err(|e| format!("lease for {reader}: {e}"))?;
+                let release = Arc::new(ReaderLease {
+                    pool: self.bridge.lease_pool(),
+                    token,
+                    returned: self.returned.clone(),
+                });
+                let (width, height) = *self
+                    .presented
+                    .get(&token.slot_id)
+                    .ok_or_else(|| format!("leased slot {} was never published", token.slot_id))?;
+                let content = Bounds::new(
+                    point(DevicePixels(0), DevicePixels(0)),
+                    size(DevicePixels(width as i32), DevicePixels(height as i32)),
+                );
+                Ok((
+                    token.slot_id,
+                    LeasedFrame {
+                        buffer,
+                        content,
+                        release,
+                    },
+                ))
+            }
+
+            fn readers(&self, slot: usize) -> usize {
+                self.bridge
+                    .lease_pool()
+                    .lock()
+                    .unwrap()
+                    .slot_reader_count(slot)
+            }
+
+            fn releases(&self) -> (u64, u64) {
+                let stats = self.hub.release_stats();
+                (stats.releases_sent, stats.duplicate_releases_suppressed)
+            }
+
+            /// Waits for the renderers' completion handlers to drop their clones.
+            fn await_readers(&self, slot: usize, expected: usize) -> Result<(), String> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self.readers(slot) != expected {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "slot {slot} kept {} readers, expected {expected}",
+                        self.readers(slot)
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }
+        }
+
+        fn near_rgb(pixel: [u8; 3], expected: [u8; 3]) -> bool {
+            (0..3).all(|i| pixel[i].abs_diff(expected[i]) <= 24)
+        }
+
+        fn near(pixels: [Rgba<u8>; 2], expected: [u8; 3]) -> bool {
+            pixels
+                .iter()
+                .all(|pixel| near_rgb([pixel[0], pixel[1], pixel[2]], expected))
+        }
+
+        fn probe(image: &RgbaImage, scale: f32) -> [Rgba<u8>; 2] {
+            PROBES.map(|(x, y)| *image.get_pixel((x * scale) as u32, (y * scale) as u32))
+        }
+
+        fn open(
+            driver: &mut Driver,
+            fixture: &Fixture,
+            frame: LeasedFrame,
+            glass: bool,
+        ) -> (AnyWindowHandle, Entity<LeasedView>) {
+            let (handle, view) = driver.open(fixture, move |fixture, window, cx| {
+                platinum_desktop::stories::gpu::apply_appearance(fixture, window, cx);
+                cx.new(|_| LeasedView {
+                    frame: Some(frame),
+                    glass,
+                })
+                .into()
+            });
+            let view = view
+                .downcast::<LeasedView>()
+                .unwrap_or_else(|_| panic!("the window shows a leased view"));
+            (handle, view)
+        }
+
+        fn show(driver: &mut Driver, view: &Entity<LeasedView>, frame: LeasedFrame) {
+            driver.cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.frame = Some(frame);
+                    cx.notify();
+                })
+            });
+        }
+
+        /// Draws twice, so no scene of the window still holds the previous frame.
+        fn settle(driver: &mut Driver, handle: AnyWindowHandle) {
+            driver.frame(handle);
+            driver.frame(handle);
+        }
+
+        fn external_surface_refusals() -> Result<usize, String> {
+            let diagnostics = gpui_apple::custom_pass::take_diagnostics();
+            let mut refused = 0;
+            for d in &diagnostics {
+                match d.kind {
+                    gpui_apple::custom_pass::RenderDiagnosticKind::BackdropOverExternalSurface => {
+                        refused += 1;
+                    }
+                    ref other => return Err(format!("unexpected diagnostic {other:?}")),
+                }
+            }
+            Ok(refused)
+        }
+
+        pub(super) fn at03_ladybird(driver: &mut Driver) -> Outcome {
+            let hub_path = LadybirdHubClient::default_hub_path();
+            if !hub_path.exists() {
+                return Ok(json!({
+                    "blocked": format!("blocked: no Ladybird hub at {}", hub_path.display())
+                }));
+            }
+            let mut hub = LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10))
+                .map_err(|e| format!("spawn the Ladybird hub: {e}"))?;
+            let view_id = hub
+                .create_view(VIEW.0, VIEW.1, 2.0, Duration::from_secs(10))
+                .map_err(|e| format!("create a hub view: {e}"))?;
+            let mut rig = Rig {
+                hub,
+                view_id,
+                bridge: MetalIosurfaceBridge::new(3).map_err(|e| format!("Metal bridge: {e}"))?,
+                returned: Arc::new(AtomicUsize::new(0)),
+                seq: 0,
+                presented: HashMap::new(),
+            };
+            let fixture = sdf_fixture(0).with_size(520.0, 320.0);
+            let scale = fixture.scale;
+            let _ = gpui_apple::custom_pass::take_diagnostics();
+
+            // Frame 1, emerald, drawn in two windows with independent reader leases.
+            let first = rig.publish(EMERALD)?;
+            let (slot_a, frame_a) = rig.lease("gpu-at-03-a")?;
+            let (slot_b, frame_b) = rig.lease("gpu-at-03-b")?;
+            ensure!(
+                slot_a == first && slot_b == first,
+                "leases on slots {slot_a}/{slot_b}, published {first}"
+            );
+            let (a, view_a) = open(driver, &fixture, frame_a, true);
+            let (b, view_b) = open(driver, &fixture, frame_b, false);
+            let renderer_before = gpui_apple::custom_pass::stats();
+            let shot_a1 = driver.shot(a);
+            let renderer_a1 = gpui_apple::custom_pass::stats().since(&renderer_before);
+            let refused_a1 = external_surface_refusals()?;
+            let shot_b1 = driver.shot(b);
+            let (pa1, pb1) = (probe(&shot_a1, scale), probe(&shot_b1, scale));
+            ensure!(
+                near(pa1, EMERALD.0) && near(pb1, EMERALD.0),
+                "Ladybird's emerald frame is not what both windows show: {pa1:?} / {pb1:?}"
+            );
+            ensure!(
+                renderer_a1.image_buffer_surfaces >= 1,
+                "window A drew no CoreVideo surface: {renderer_a1:?}"
+            );
+            ensure!(
+                refused_a1 >= 1 && renderer_a1.backdrop_fallbacks >= 1,
+                "the glass over Ladybird's frame was not refused: {refused_a1} refusals, {renderer_a1:?}"
+            );
+            ensure!(
+                renderer_a1.backdrop_captures >= 1,
+                "the control glass over GPUI content did not sample: {renderer_a1:?}"
+            );
+            ensure!(
+                rig.readers(first) == 2,
+                "frame 1 readers {}",
+                rig.readers(first)
+            );
+
+            // Frame 2, crimson, supersedes frame 1 while both windows still draw it.
+            // Receiving it may release frames the hub presented in between, so the
+            // release count is compared only across steps that receive nothing. A
+            // backing store is released once at most, so had frame 1's gone back
+            // early, its expected release below would never be counted.
+            let second = rig.publish(CRIMSON)?;
+            ensure!(second != first, "frame 2 reused frame 1's slot {first}");
+            ensure!(
+                rig.readers(first) == 2,
+                "frame 1 readers {}",
+                rig.readers(first)
+            );
+            let base = rig.releases();
+
+            // Window A moves to frame 2; window B still shows frame 1.
+            let (_, frame_a2) = rig.lease("gpu-at-03-a")?;
+            show(driver, &view_a, frame_a2);
+            let shot_a2 = driver.shot(a);
+            settle(driver, a);
+            rig.await_readers(first, 1)?;
+            let shot_b2 = driver.shot(b);
+            let (pa2, pb2) = (probe(&shot_a2, scale), probe(&shot_b2, scale));
+            ensure!(
+                near(pa2, CRIMSON.0),
+                "window A shows a stale frame after moving to frame 2: {pa2:?}"
+            );
+            ensure!(
+                near(pb2, EMERALD.0),
+                "window B lost frame 1 while it still holds its lease: {pb2:?}"
+            );
+            rig.bridge.retire_slot_when_unleased(first);
+            ensure!(
+                rig.releases() == base,
+                "frame 1's backing store was released while window B reads it"
+            );
+
+            // Window B moves too: the last reader of frame 1 is gone, and Ladybird
+            // gets its backing store back exactly once.
+            let (_, frame_b2) = rig.lease("gpu-at-03-b")?;
+            show(driver, &view_b, frame_b2);
+            let shot_b3 = driver.shot(b);
+            settle(driver, b);
+            rig.await_readers(first, 0)?;
+            ensure!(
+                near(probe(&shot_b3, scale), CRIMSON.0),
+                "window B shows a stale frame after moving to frame 2"
+            );
+            rig.bridge.retire_slot_when_unleased(first);
+            let after_first = rig.releases();
+            ensure!(
+                after_first == (base.0 + 1, base.1),
+                "frame 1's backing store: {base:?} -> {after_first:?}, expected exactly one release"
+            );
+            rig.bridge.retire_slot_when_unleased(first);
+            ensure!(
+                rig.releases() == after_first,
+                "a second retire released frame 1 again"
+            );
+
+            // Close A: its lease returns, B keeps drawing frame 2 on its own lease.
+            // The window owns its view; this test's handle must not outlive it.
+            drop(view_a);
+            driver.close(a);
+            rig.await_readers(second, 1)?;
+            let shot_b4 = driver.shot(b);
+            ensure!(
+                near(probe(&shot_b4, scale), CRIMSON.0),
+                "window B's frame changed when window A closed"
+            );
+
+            // Reopen: a new renderer and lease, correct first frame.
+            let (_, frame_c) = rig.lease("gpu-at-03-c")?;
+            let (c, view_c) = open(driver, &fixture, frame_c, true);
+            let shot_c = driver.shot(c);
+            let refused_c = external_surface_refusals()?;
+            ensure!(
+                near(probe(&shot_c, scale), CRIMSON.0),
+                "the reopened window's first frame is not frame 2"
+            );
+            ensure!(
+                refused_c >= 1,
+                "the reopened window's glass sampled the frame"
+            );
+
+            drop(view_c);
+            driver.close(c);
+            drop(view_b);
+            driver.close(b);
+            rig.await_readers(second, 0)?;
+            rig.bridge.retire_slot_when_unleased(second);
+            let end = rig.releases();
+            let returned = rig.returned.load(Ordering::SeqCst);
+            rig.hub.close_view(rig.view_id);
+            ensure!(
+                end == (after_first.0 + 1, base.1),
+                "frame 2's backing store: {after_first:?} -> {end:?}, expected exactly one release"
+            );
+            ensure!(
+                returned == 5,
+                "{returned} reader leases returned, expected 5"
+            );
+            Ok(json!({
+                "ladybird_hub": hub_path.display().to_string(),
+                "slots": {"frame_1": first, "frame_2": second},
+                "probe_rgba": {
+                    "frame_1_windows_a_b": [pa1.map(|p| p.0), pb1.map(|p| p.0)],
+                    "a_on_frame_2_b_on_frame_1": [pa2.map(|p| p.0), pb2.map(|p| p.0)],
+                },
+                "window_a_frame_1": {
+                    "image_buffer_surfaces": renderer_a1.image_buffer_surfaces,
+                    "glass_refused_over_ladybird": refused_a1,
+                    "backdrop_fallbacks": renderer_a1.backdrop_fallbacks,
+                    "control_glass_captures": renderer_a1.backdrop_captures,
+                },
+                "backing_store_releases": end.0 - base.0,
+                "duplicate_releases_suppressed": end.1 - base.1,
+                "reader_leases_returned": returned,
+                "release_rule": "each window's reader lease is its surface's release value; the renderer drops its clone when the GPU has finished the frame, and the backing store returns to Ladybird once its last reader is gone",
+            }))
+        }
     }
 
     // ------------------------------------------------------------ GPU-AT-05
