@@ -3987,7 +3987,6 @@ mod macos {
                         "status text {status:?}"
                     );
                     let story_view = view
-                        .clone()
                         .downcast::<FallbackStory>()
                         .map_err(|_| "not a FallbackStory")?;
                     let focus = driver
