@@ -7745,6 +7745,242 @@ mod design_lab_acceptance {
         server.shutdown();
     }
 
+    /// A page served on loopback that counts how often it is fetched, so a reload or a
+    /// second navigation shows up as another request.
+    #[cfg(feature = "ladybird-presence")]
+    struct LoopbackPage {
+        url: String,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    #[cfg(feature = "ladybird-presence")]
+    impl LoopbackPage {
+        const PATH: &'static str = "/design-continuity";
+
+        fn serve(html: &'static str) -> Self {
+            use std::io::{Read as _, Write as _};
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback page");
+            let port = listener.local_addr().expect("page address").port();
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (requests_bg, stop_bg) = (requests.clone(), stop.clone());
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut request = [0u8; 2048];
+                            let read = stream.read(&mut request).unwrap_or(0);
+                            let line = String::from_utf8_lossy(&request[..read]);
+                            if line.starts_with(&format!("GET {} ", Self::PATH)) {
+                                requests_bg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                                html.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}{}", Self::PATH),
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(feature = "ladybird-presence")]
+    impl Drop for LoopbackPage {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// DL-AT-15, the Ladybird page and its leases: a live Ladybird page in the workbench
+    /// survives a workbench preview and its cancel, the Lab's save and activation, and a
+    /// restore. Its page, session, partition, navigation and process keep their
+    /// identities, the human keeps the same input lease, new frames keep the page's view
+    /// and process generations (no respawn), and the page is never fetched again and keeps
+    /// its script state (no reload).
+    #[cfg(feature = "ladybird-presence")]
+    #[gpui_kit::test]
+    fn dl_at_15_ladybird_page_and_lease_survive_design_preview_activation_and_restore(
+        cx: &mut TestAppContext,
+    ) {
+        const PAGE: &str = "<!doctype html><html><head><title>Design continuity</title></head><body style=\"margin:0;background:#1d4ed8;color:#fff\"><p id=\"note\">continuity</p></body></html>";
+        let tmp = TempDir::new().expect("temp dir");
+        let (win, view, controller, lab) = mount_lab(cx, tmp.path());
+        let page = LoopbackPage::serve(PAGE);
+        let presence = cx.update(|cx| view.read(cx).presence_browser());
+        presence.update(cx, |p, cx| {
+            p.open_live_ladybird_page(&page.url, cx)
+                .expect("open a live Ladybird page")
+        });
+        let origin = presence.update(cx, |p, _| {
+            p.eval_live_page_js(
+                "window.__designContinuity = String(performance.timeOrigin); return window.__designContinuity;",
+            )
+            .expect("mark the page's script state")
+        });
+        let fetched = page.requests();
+        assert_eq!(fetched, 1, "the page was fetched once");
+
+        let observe = {
+            let presence = presence.clone();
+            move |cx: &mut TestAppContext| {
+                presence.update(cx, |p, cx| {
+                    p.refresh_live_frame(cx)
+                        .expect("capture a frame of the same page");
+                    let frame = p
+                        .end_to_end_telemetry
+                        .as_ref()
+                        .expect("frame telemetry")
+                        .generation;
+                    (
+                        p.continuity
+                            .get(&p.cobrowse.page_id)
+                            .cloned()
+                            .expect("the page is registered"),
+                        p.cobrowse.lease.clone(),
+                        (p.cobrowse.current_nav_gen, p.cobrowse.current_process_gen),
+                        (frame.view_generation, frame.process_generation),
+                        (p.page_url.clone(), p.page_title.clone(), p.browser_crashed),
+                    )
+                })
+            }
+        };
+        let baseline = observe(cx);
+        assert_eq!(baseline.4.1, "Design continuity");
+        let check = |cx: &mut TestAppContext, when: &str| {
+            let now = observe(cx);
+            assert_eq!(
+                now.0, baseline.0,
+                "{when}: same page, session, partition, navigation and process record"
+            );
+            assert_eq!(
+                now.1, baseline.1,
+                "{when}: same input lease (owner, control generation, epoch)"
+            );
+            assert_eq!(
+                now.2, baseline.2,
+                "{when}: no navigation and no respawned browser process"
+            );
+            assert_eq!(
+                now.3, baseline.3,
+                "{when}: new frames keep the page's view and process generations"
+            );
+            assert_eq!(now.4, baseline.4, "{when}: same URL and title, not crashed");
+            let script = presence.update(cx, |p, _| {
+                p.eval_live_page_js(
+                    "return String(window.__designContinuity) + '|' + String(performance.timeOrigin);",
+                )
+                .expect("read the page's script state")
+            });
+            assert_eq!(
+                script,
+                format!("{origin}|{origin}"),
+                "{when}: the page was not reloaded"
+            );
+            assert_eq!(
+                page.requests(),
+                fetched,
+                "{when}: the page was not fetched again"
+            );
+        };
+
+        // A workbench preview, then its cancel.
+        cx.update_window(win, |_, window, cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.stage_design(
+                    "Continuity",
+                    calm_with_accent("#2e8b57"),
+                    PreviewScope::Workbench,
+                    Some(window),
+                    cx,
+                )
+                .expect("stage a workbench preview")
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        check(cx, "during a workbench preview");
+        cx.update_window(win, |_, window, cx| {
+            controller.update(cx, |ctrl, cx| ctrl.cancel_design_preview(Some(window), cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        check(cx, "after cancel");
+
+        // The Lab: edit, save and activate, then back to the workbench.
+        cx.update_window(win, |_, window, cx| open_lab_by_key(window, cx))
+            .unwrap();
+        let accent = cx.update(|cx| lab.read(cx).accent_input());
+        submit_text(cx, win, &accent, "#1f6feb");
+        cx.update_window(win, |_, window, cx| {
+            window.click("design-lab-save", cx);
+            window.render_frame(cx);
+            window.click("design-lab-activate", cx);
+            window.render_frame(cx);
+            assert!(
+                controller
+                    .read(cx)
+                    .appearance
+                    .design_selection()
+                    .active
+                    .is_some(),
+                "the saved revision is active"
+            );
+        })
+        .unwrap();
+        press_flushed(cx, win, "escape");
+        check(cx, "after activation");
+
+        // Restore the built-in design.
+        cx.update_window(win, |_, window, cx| {
+            let active = controller
+                .read(cx)
+                .appearance
+                .design_selection()
+                .active
+                .clone();
+            controller.update(cx, |ctrl, cx| {
+                ctrl.restore_design(
+                    None,
+                    active.as_deref(),
+                    ActivationAuthority::user("test.restore"),
+                    Some(window),
+                    cx,
+                )
+                .expect("restore built-in")
+            });
+            window.render_frame(cx);
+            assert!(controller.read(cx).appearance.effective_design().is_none());
+        })
+        .unwrap();
+        check(cx, "after restore");
+    }
+
     fn calm_with_accent(hex: &str) -> platinum_core::design::dl::Recipe {
         let mut recipe = platinum_core::design::dl::Recipe::calm();
         recipe
