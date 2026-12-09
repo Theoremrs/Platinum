@@ -430,9 +430,20 @@ The Lab rows come from P-PL, from `apps/platinum-desktop` as in the Design Lab s
 
 Other T-PL checks:
 
-- **Fails, unresolved:** `planning_pack_content_hashes_match_canonical_payloads` shows hash drift on
-  all five planning packs. T-PL does not touch those payloads, but the test was not run at the base
-  revision, so it is not known to predate the lane.
+- **Fails, predates the lane by source (not run at base):**
+  `planning_pack_content_hashes_match_canonical_payloads` shows hash drift on all five planning
+  packs. Diagnosed from source at the lane's base `ce442e7081` (merge base with `main`) and head
+  T-FMT: the test hashes payloads built by `planning_pack_payload` from string literals in
+  `theorem-harness-runtime/src/planning_packs.rs`, with `json!` and `format!` only, through
+  `theorem_harness_core::stable_value_hash` (sorted keys, so no `preserve_order` effect). Between
+  base and head, `planning_packs.rs` changed only `fresh_lazy_bring_up_lists_nine_active_packs`;
+  `state_hash.rs` is unchanged (`theorem-harness-core` gained only a CRATE.md section and the
+  `mint_agency_approval` example); `Cargo.lock` has no change to `serde_json` or `sha2`. The test
+  computes the same values at both revisions, so it fails at base too. On `main`,
+  `planning_packs.rs` last changed in `ddd3969f76` (#1120, 2026-11-23) and `state_hash.rs` in
+  `de0052de98` (#1210, 2026-11-30, which made the hash stream its encoding); which of the two
+  began the drift is not established. Running the test at base, and at `de0052de98^`, needs a
+  build the disk did not allow.
 - **Changed expectation:** `fresh_lazy_bring_up_lists_eight_active_packs` became
   `...nine...` and asserts 9. With the new pattern-language pack there are nine active packs, four
   engineering and five planning, by the lane's count.
