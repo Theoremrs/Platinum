@@ -780,3 +780,22 @@ the presence lane and `TOOL_RESULT_FETCH_TOOL` from P-SPILL). Both import sets a
 
 The four failures are the same missing Ladybird binaries as at `6b4f3d8`: `BinaryMissing(".../ladybird-driver")`
 for PTL-AT-18, the driver for PTL-AT-04/05/11/14 and the hub for PTL-AT-02 and PTL-AT-03.
+
+### Re-pinned at `0255fec`
+
+Neon's branch is still at `ffa7bb9`, so nothing new comes from the presence lane. `0255fec`
+merges the Design Lab commits `ee27c93`, `a7eae52`, `a3314bc`, `2090694`, `e6f5c31` and
+`451aac8` into `4a9c12b`, without conflicts.
+
+| Suite | Command (`--offline --locked`, `CARGO_BUILD_JOBS=4`) | Result at `0255fec` |
+| --- | --- | --- |
+| Core and Theorem client | `cargo test -p platinum-core -p platinum-theorem` | core 83 lib, 8 `design_store`, 4 `properties`; theorem 27 lib, 1 `canonical_owners`, `live_pattern_language` 1 ignored, `live_theorem_main` 1 passed and 1 ignored, 34 `owner_contract` (the compose stand-in test added) |
+| Desktop, default features | `cargo test -p platinum-desktop` | lib 20; `--test ui` 72 passed, 3 ignored (the two live Lab tests are ignored by design) |
+| Presence feature | `cargo test --no-fail-fast -p platinum-desktop -p platinum-ladybird -p platinum-theo --features platinum-desktop/ladybird-presence` | desktop lib 20; `--test ui` 72 passed, 3 ignored; `ladybird_presence_ui` 0 passed, 1 failed; ladybird lib 4; `ladybird_live_and_metal` 2 passed, 3 failed; theo lib 2; `programmable_forms` 4 |
+| Lints | `cargo clippy --tests` on desktop, theorem and core; and with the presence feature on desktop, ladybird and theo | exit 0 |
+
+The four failures are the same missing Ladybird binaries as at `4a9c12b`: `BinaryMissing(".../ladybird-driver")`
+for PTL-AT-18, the driver for PTL-AT-04/05/11/14 and the hub for PTL-AT-02 and PTL-AT-03.
+`/Applications/Ladybird.app` is absent on this machine. The SCM index-lock flake recorded on
+`feat/design-lab-1.0` did not recur in either full `--test ui` run here; Neon's `ffa7bb9`
+(optional locks off for read-only SCM queries) is in this head.
