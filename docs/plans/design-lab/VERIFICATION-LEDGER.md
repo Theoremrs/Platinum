@@ -382,7 +382,7 @@ String goldens and drift-locks are never used to discharge a visual claim.
 | DL-AT-14 | DL-010 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_14`; `... --test design_store dl_at_14` | mounted native, filesystem | Compile failure, failed durable write, stale base and an invalid import each keep last-good, write no receipt, and leave recovery reachable. | pass | none |
 | DL-AT-15 (conversation, terminal, draft, focus) | DL-011 | P | `cargo test --locked -p platinum-desktop --test ui dl_at_10_15` | mounted native | Across preview, activation and restore: same conversation, no duplicate thread, same terminal ID, PTY process alive, draft and focus kept. | pass | Covers these four of the row's six preserved things. The active run and the Ladybird page are the next two rows. |
 | DL-AT-15 (active run) | DL-011 | P | none | none | Not run. | not run | The fixture has no live model run, so there is no active run ID to keep across preview, activation and restore. It needs a test that starts a run (a scripted model) before the preview. |
-| DL-AT-15 (Ladybird page and lease) | DL-011 | P | none | none | Not run. | blocked | P's head has no Ladybird crate. The combined branch (`integration/design-lab-ladybird-combined`, Integration below) has one, but its Ladybird tests need the hub and driver binaries in `/Applications/Ladybird.app`, which this Mac lacks; the presence lane runs them on the Mac mini. |
+| DL-AT-15 (Ladybird page and lease) | DL-011 | combined (`34f9557`) | `cargo test --locked -p platinum-desktop --features ladybird-presence --test ui dl_at_15_ladybird` | mounted native, live Ladybird | The mounted presence browser opens a page served from a loopback listener and marks its script state. A workbench preview, its cancel, a Lab activation and a restore each leave the same continuity record, co-browse lease, navigation and process generations, frame generation, URL and title, with no crash, the script state intact and no second request to the server. Mutations: reopening the page after activation, and a script-driven reload, each fail the check after activation. | pass | On the combined branch only: P's head has no Ladybird crate. Ladybird 2026.49.1 from `/Applications/Ladybird.app` (see "Ladybird on this Mac" below). The presence browser draws through its default fallback (`img(RenderImage)`), so this row says nothing about the direct-surface path. |
 | DL-AT-16 | DL-012 | P, W, W-E2E | `cargo test --locked -p platinum-desktop --test ui dl_at_16`; `... --test design_store dl_at_16`; in W: `bun test src/lib/design-projection.test.ts src/routes/settings/appearance.test.tsx` and `bun run e2e:design-projection` | mounted native, filesystem, real web, real browser | The bundle round-trips pins, patterns and opaque fields without executing them. The web export equals the projector's output. W applies it through its Settings route with an explicit unsupported-effect report. Fixture sha256 `e9a843fdbd630dde3b8c62bae1a34bdd68d9ee468f9d3f6140d2552edf6ae86d`. | pass | happy-dom proves attributes, not pixels. At W-E2E the browser check closes that for the route: in light and dark, all 36 tokens resolve through `palettes.css` to the design's colors, the ground's screenshot pixel is within 1 per channel of `surface-neutral`, and the liquid popover gets its backdrop blur. A contrast-refused design shows its message and changes no color. Failing before: at `90b21a3b`, before the import, it exits 1. Two stylesheet mutations, each restored, fail it while the 9 bun tests still pass: light `surface-neutral` read from `surface-composer` (11 of 13) and dark `redwood-ink` read from `redwood` (12 of 13). A first light mutation to `surface-sidebar` survived because the fixture gives both the same color, so it was equivalent. The check covers the route, not the whole app shell, and Chrome only. Refraction parity is reported unsupported, never claimed. |
 | Presentation tokens and whole windows (closeout step 7) | DL-008 | P-TOKENS, P-WINDOW | `cargo test --locked -p platinum-desktop --test ui design_lab_panes_scale_with_the_text_size`; Metal case `DL-LAB-window` (`PLATINUM_GPU_CASES=DL-LAB-window`) | mounted native, native GPU | Mounted at 1800 x 1200, the library and inspector are 1.5 times as wide at 21 px text as at 14 px, and at 21 px a 1440-wide window hides the library. Failing before: with `design_lab.rs` as at `bc8ad16` (last changed at P-CMP, `5bf0827`) swapped in and restored in one command, "the library does not follow the text size: 232 wide at 14 px, 232 at 21 px". On Metal, the Lab in light and dark at 1440 x 900 and 1024 x 700: every pane starts inside the window, library, stage, panel and inspector do not overlap, the library shows only in the wide window, the mode panel is beside the stage when wide and below it when narrow, and 57 to 65% of each frame is its appearance's background (white in light, 17, 18, 20 in dark). Frames `evidence/collages/lab/window-{wide,narrow}-{light,dark}.png` (hashes in `FIDELITY-SEAL.md`). Controls, each on a copy of `design_lab.rs` restored by hash: W1, the compact width at 200 rem, fails "wide light: the library is hidden in a 1440 x 900 window"; W2, the Lab's root on black instead of the theme background, fails "wide light: 1.3% of the window is the light background [255, 255, 255]". | pass | The panes' bounds and the background are measured; the rest of each frame is for a person to look at, and no frame is sealed. Offscreen windows at backing scale 2. The narrow window leaves an empty strip of about 160 pt between the stage and the inspector (Known gaps). |
 
@@ -398,7 +398,7 @@ Native GPU rows come from one run of
 | GPU-AT-01 | GPU-001, GPU-002 | P | `GPU-AT-01` | native GPU | The custom surface is drawn on GPUI's own device and queue, oriented correctly, with no CPU readback beyond the counted capture. | pass | Offscreen. The on-screen present path is GPU-AT-08 live. |
 | GPU-AT-02 | GPU-002, GPU-003 | P | `GPU-AT-02a`, `02b`, `02c`, `02-lab` | native GPU, mounted native | Story: particles animate beside working controls; bounds, clipping, edges and z-order hold; resize and scale changes work.<br>Native Lab (`02-lab`, 1280 x 800 window, stage at 248, 291.5, 480 x 240 pt at P-GLASS): frames 400 ms apart differ in 406,765 and 378,536 pixels; 3 command buffers in 3 frames; 0 differing pixels and 0 command buffers while paused, still composited; the static skin re-encodes 0 in 4 frames with 220 distinct colors, and its button works; 0 custom work before the mode opens and after it is left.<br>Mounted (`gpu_003_...`): every control is driven, and at the 880 x 560 minimum window the stage and controls stay inside the window. The controls wrap below the stage, scroll into view, and still pause the field.<br>Collages `evidence/collages/lab/gpu-particles.png`, `lab/gpu-skin.png` (hashes in `FIDELITY-SEAL.md`). | pass | Sequence frames, not video. The on-screen window is not exercised (see GPU-AT-08). |
 | GPU-AT-03 (two windows) | GPU-002, GPU-007 | P | `GPU-AT-03` | native GPU | Two windows, then close and reopen: no wrong-context textures, no stale frames, no premature release. | pass | Offscreen windows. |
-| GPU-AT-03 (Ladybird frame lease) | GPU-007 | P | `GPU-AT-03-ladybird` | native GPU | Not run. | blocked | The external Ladybird frame-lease regression needs a Ladybird crate, and this head has none ("blocked: no Ladybird crate on this head to run its frame lease tests"). Integration (closeout step 4) brings LB-01's committed surface path, which is only the renderer's sample clamp; the LB-01 lane's uncommitted work and a Ladybird build remain prerequisites. |
+| GPU-AT-03 (Ladybird frame lease) | GPU-007 | combined (`116a06e`) | `PLATINUM_GPU_CASES=GPU-AT-03-ladybird cargo test --locked -p platinum-desktop --features ladybird-presence --test gpu` | native GPU, live Ladybird | The hub's zero-copy IOSurface backing stores, published into the presence lane's `MetalIosurfaceBridge` and drawn by this renderer as `surface(CVPixelBuffer)` in two windows, each window's reader lease being its surface's release value. Frame 1 stays drawn in window B after window A moves to frame 2; its backing store returns to Ladybird exactly once after the last reader is gone, and a second retire releases nothing; closing a window returns its lease; a reopened window's first frame is current; 5 of 5 reader leases return. Glass over the frame is refused (`BackdropOverExternalSurface`, counted in `backdrop_fallbacks`) while control glass over GPUI content samples. Mutations: dropping the surface's content region draws the slack instead of the page; retiring a slot regardless of its readers releases frame 1 while window B reads it. Both fail the case. | pass | Offscreen windows; the capture waits for the GPU, so the hold until GPU completion is proven by the renderer's `surface_release_waits_for_the_gpu_to_finish_the_frame`, not here. The test's lease guard models what the product path should do; the mounted presence browser does not yet (see "Ladybird on this Mac"). Built without the feature, the case reports itself blocked and names the feature. 3 of 3 runs passed. |
 | GPU-AT-04 | GPU-004 | P | `GPU-AT-04a`, `04b`, `04c` | unit/property, native GPU | The CPU Sdf2d translation matches independent analytic distances. The GPU material matches the committed CPU references within 3 per 8-bit channel. A live recipe edit replaces only the program buffer, with no rebuild. | pass | Translated from Makepad `15cf31c` (MIT). Arbitrary Makepad DSL is unsupported. |
 | GPU-AT-05 | GPU-005 | P | `GPU-AT-05` | native GPU | A moving grid behind glass bends only inside the material. Only the earlier scene prefix is sampled, with no self-feedback or overlay sampling, and text stays as sharp as on the opaque fallback. | pass | Offscreen compositor capture. |
 | GPU-AT-06 | GPU-006 | P | `GPU-AT-06`, `GPU-HOST`; ui `design_host_backdrop_capability_reaches_the_lab` | native GPU, mounted native | Reduced transparency, an unsupported renderer and a device error each activate a named fallback that keeps focus, input, status and contrast.<br>`gpu::design_host()` reports `backdrop` only while glass can sample. The appearance owner and the Lab re-resolve when it changes (mutation-checked). | pass | Contrast is tested on the committed worst-case backdrops. |
@@ -408,7 +408,7 @@ Native GPU rows come from one run of
 | GPU-AT-08 (offscreen) | GPU-008 | P | `GPU-AT-08-offscreen` | native GPU | Offscreen: per-state p50, p95 and p99 for CPU, encode, UI and GPU. No custom-pass or backdrop work in the disabled and native-only states, and real work in the other three. | pass | Thresholds are not owner-approved. |
 | GPU-AT-08 (live) | GPU-008 | P | `cargo run --locked -p platinum-desktop --example design_lab_profile` | native GPU | Not measured: present intervals and dropped frames on screen. | blocked | The session was locked and the display asleep (`evidence/gpu/profile.md`). Closeout runs it only when the machine is unlocked and free; it never unlocks the machine or deletes caches to force it. |
 | GPU-AT-09 (production dependencies) | GPU-001, GPU-008 | P | `cargo tree --locked -p platinum-desktop --edges normal`, the guard pattern from `scripts/bundle-macos.sh` | filesystem | 1297-line production tree, with 0 matches for servo, gstreamer, ladybird, t3-server, gpui-fast, theoremweb, platinum-t3-bridge or axum. | pass | The default production tree only. |
-| GPU-AT-09 (Ladybird feature and frame lease) | GPU-001, GPU-008 | P | none on this head | native GPU | Not run. | blocked | The Ladybird branch is absent on this head (see GPU-AT-03). |
+| GPU-AT-09 (Ladybird feature and frame lease) | GPU-001, GPU-008 | combined (`116a06e`) | the presence-feature suite (see "Ladybird on this Mac"); `GPU-AT-03-ladybird` | native GPU, live Ladybird | With this lane's renderer patches: the presence-feature build and its tests, PTL-AT-02, PTL-AT-03, PTL-AT-04/05/11/14 and PTL-AT-18 included, and the Ladybird frame-lease regression. | flaky | PTL-AT-02's direct-hub case failed in 3 of 19 runs of `ladybird_live_and_metal` (the two failures whose names were captured were both it), reading white where the page is emerald. The hub can return a frame it presented before the page painted. That case composites through the bridge's own Metal pipeline, not this renderer, so the flake is in the presence lane's frame selection, not a regression from the patch. Reported to that lane. |
 | GPU-AT-09 (legacy GPUI and bundle) | GPU-001, GPU-008 | P | none | filesystem | Not run. | not run | No legacy GPUI 0.3.9 regression run exists on this head. The bundle script was not run (it signs). |
 
 ## Pattern Language (PL)
@@ -487,7 +487,8 @@ Other T-PL checks:
 
 1. A real thread, unsent draft, live terminal, active run and Ladybird page. DL-AT-15 and the Metal
    workbench case cover a real thread on a loopback Theorem, the draft, focus and the terminal.
-   There is no active run ID, and no Ladybird page (the branch is absent).
+   On the combined branch, DL-AT-15 (Ladybird) keeps a live Ladybird page and its lease across
+   preview, activation and restore. There is no active run ID yet.
 2. The Lab by its command, colors, inherited roles, a pinned icon role, the composer's shape and
    shadow: DL-AT-07, 11, 12 and 13, mounted and Metal.
 3. Particles, moving-grid refraction, reduced transparency, profiling: GPU-AT-02, 05 and 06
@@ -505,9 +506,12 @@ Other T-PL checks:
    restore path is covered mounted (DL-AT-13, 14, 15).
 6. A bad revision, restore, reopen, export and import, the web consumer: DL-AT-14 and DL-AT-16.
 
-Still needed for the witness: a decision on who approves the Lab's activations, then its propose and
-activation controls; a live Lab run against a server built at T-CMP; a Ladybird page; and a
-person running the sequence against a Theorem server with session keys, capturing each step.
+Still needed for the witness: the Lab's propose and activation controls, approved by the owner
+through Theorem's agency authority (decided: Platinum shows the approval flow and reads the bound
+receipt); a live Lab run against a server built at T-CMP; the active-run row of DL-AT-15; and a
+person running the sequence against a Theorem server with session keys, capturing each step. The
+owner will run it once Ladybird is integrated into the product's presence path (see "Ladybird on
+this Mac": the direct surface, its content region and its lease release).
 
 ## Known gaps carried forward
 
@@ -935,3 +939,47 @@ The four failures are the missing Ladybird binaries again: `BinaryMissing(".../l
 for PTL-AT-18, the driver for PTL-AT-04/05/11/14 and the hub for PTL-AT-02 and PTL-AT-03.
 `/Applications/Ladybird.app` is absent. The Metal suite (`--test gpu`) was not run on this head;
 it passed on `feat/design-lab-1.0` at P-WINDOW (19 of 20, `GPU-AT-03-ladybird` blocked).
+
+### Ladybird on this Mac (at `6052baa`)
+
+Ladybird 2026.49.1 is installed in `/Applications/Ladybird.app` from the release's
+`ladybird-2026.49.1-macOS-arm64.dmg`; `ladybird-driver --version` reports `Version 2026.49.1`.
+On `1f813db` this head adds DL-AT-15 (Ladybird) (`34f9557`), GPU-AT-03-ladybird (`116a06e`) and a
+clippy fix in the GPU-AT-06 case (`6052baa`). Neon's branch is still at `ffa7bb9`. Commands run
+from `apps/platinum-desktop` with `--offline --locked`, `CARGO_BUILD_JOBS=4` and
+`CARGO_INCREMENTAL=0`. PTL-AT-18 needs `PLATINUM_THEO_RUNE_BIN` set to a `theo-rune` build
+(`cargo build --locked --bin theo-rune` in `apps/theo-rune`); without it, PTL-AT-18 fails.
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| Presence feature | `PLATINUM_THEO_RUNE_BIN=... cargo test --no-fail-fast -p platinum-desktop -p platinum-ladybird -p platinum-theo --features platinum-desktop/ladybird-presence --lib --tests` | At `116a06e`: desktop lib 20; `ladybird_presence_ui` 1 passed (PTL-AT-18); `--test ui` 75 passed, 4 ignored; ladybird lib 4; `ladybird_live_and_metal` 4 passed, 1 failed (PTL-AT-02 direct hub, below); theo lib 2; `programmable_forms` 4. |
+| Ladybird live, repeated | `cargo test -p platinum-ladybird --test ladybird_live_and_metal`, 18 more runs | 16 passed all five cases. 2 failed one case each; one failure was captured by name, PTL-AT-02 direct hub. |
+| Metal, presence feature | `cargo test -p platinum-desktop --features ladybird-presence --test gpu` | At `116a06e`: 20 cases, 20 passed. `GPU-AT-03-ladybird` alone: 3 of 3 runs passed. |
+| Metal, default features | `cargo test -p platinum-desktop --test gpu` | At `116a06e`: 20 cases, 19 passed, 0 failed, 1 blocked (`GPU-AT-03-ladybird`, which names the missing feature). |
+| Metal evidence | `PLATINUM_GPU_EVIDENCE=1 cargo test -p platinum-desktop --features ladybird-presence --test gpu` | At `6052baa`: 20 cases, 20 passed. `evidence/gpu/acceptance.json` now records `GPU-AT-03-ladybird` as passed, with its measurements. Two workbench collages were rewritten for this head's chrome (hashes in `FIDELITY-SEAL.md`); every other collage is byte-identical. |
+| Lints | `cargo clippy -p platinum-desktop --test gpu`, with and without `--features ladybird-presence` | At `116a06e`: exit 101 on one denied `redundant_clone` in `at06_fallbacks` (from `14bcbf3`; the function is identical at `1f813db`, so the base fails the same way). At `6052baa`: exit 0. Nothing is reported on the lines these commits add. |
+
+**Found and not fixed (presence lane).** These are in Neon's files and are reported to that lane:
+
+- **The hub can return a frame from before the page painted.** `recv_next_presented_frame`, after
+  load-finish, returns the pending pre-load frame when no newer frame arrives within its 100 ms
+  receive. PTL-AT-02's direct-hub case then reads white (`[255, 255, 255, 255]`) where the page is
+  emerald: 3 failed runs of 19 (two of them captured by name). GPU-AT-03-ladybird does not depend on it: it checks each
+  frame through the bridge's own composite and supersedes a stale one.
+- **The direct surface draws Ladybird's resize slack.** Ladybird pads its backing stores and
+  presents the page in the top-left part. The bridge's composite crops to the presented rect, but
+  `presence_browser.rs` calls `surface(cv_buf)` with no content region, so in
+  `DirectGpuiSurface` mode the page is drawn shrunk inside the padded buffer. GPU-AT-03-ladybird
+  shows the fix: `SurfaceMetadata { content: Some(<presented rect>), .. }` with a fill fit.
+- **The direct surface's lease is not its release value.** In `DirectGpuiSurface` mode the reader
+  lease is returned on the UI thread at the next frame, not through `Surface::release`, so it is
+  not held until the GPU has finished the frame that read it. GPU-AT-03-ladybird's `ReaderLease`
+  is the shape: a guard holding the pool, whose drop returns the lease and fires a retired slot's
+  producer release.
+
+**Open row: glass over a mounted browser frame.** Still open. The renderer side is proven with
+Ladybird's own frames: glass over a buffer-backed Ladybird surface is refused and counted, and
+glass elsewhere samples (GPU-AT-03-ladybird). At `ffa7bb9` the mounted presence browser still
+defaults to `FallbackCpuRenderImage` (`img(RenderImage)`), which the exclusion does not see. The
+row closes when the default is the direct surface with the content region and the release value
+above, the readback kept only as a metered fallback.
