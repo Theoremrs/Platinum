@@ -39,6 +39,8 @@ Each row stands for what its test actually exercised, and nothing more.
 | T-CMP | Theorem, `feat/pattern-language-1.0`: `compare` reports unmeasured features with the reason instead of refusing the call | `cca338f987` |
 | T-FMT | Theorem, `feat/pattern-language-1.0`: `theorem-design-language` formatted with rustfmt (closeout step 7) | `7d061825fe` |
 | P-FMT | Platinum, `feat/design-lab-1.0`: the vendored copy and its pin moved to T-FMT | `fe08ffd` |
+| T-CLIP | Theorem, `feat/pattern-language-1.0`: the lane's three clippy findings fixed; the files the lane adds formatted, and its own hunks in three existing files (closeout step 7) | `97d4a9d8d9` |
+| T-CLI | Theorem, `feat/pattern-language-1.0`: `cli-surface.generated.json` regenerated (closeout step 7) | `1afef3de29` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 | W-E2E | Theorem UI, `feat/design-lab-web-consumer`: the Settings, Appearance route mounted under Vite in Chromium, checked by computed color and painted pixel (closeout step 7) | `e0913c6a` |
 | P-TOKENS | Platinum, `feat/design-lab-1.0`: the Lab's chrome geometry from theme and rem tokens (closeout step 7) | `67a209a` |
@@ -483,9 +485,37 @@ Other T-PL checks:
   build of 75 min. A first attempt in slot-1 failed to build, not to test: two other sessions were
   building in that slot, and `api`'s unit directory was removed under this build ("failed to write
   .../build/api/.../invoked.timestamp").
-- **Not run:** regenerating `cli-surface.generated.json`, which is probably stale after the registry
-  change, and clippy on the lane's crates. Both need builds (theorem-cli and a check build) that did
-  not fit: on 2026-12-09 the SSD container that holds the build slots had 5.3 GiB free.
+- **Clippy on the lane's crates (fixed at T-CLIP):** `cargo clippy --offline --locked --keep-going
+  --no-deps --all-targets` on the eight crates the lane changes (`theorem-pattern-language`,
+  `theorem-design-language`, `reconstruction-engine`, `theorem-harness-runtime`,
+  `theorem-harness-core`, `theorem-mcp-auth`, `api`, `rustyred-thg-server`), pooled slot-2, all
+  eight linted. Findings were matched to the lines the lane adds (`git diff -U0 ce442e7081`). At
+  T-FMT: 1233 distinct findings, 3 on lane lines, all warnings in lane tests (`type_complexity` in
+  `tests/it/lifecycle.rs`, `needless_lifetimes` in `tests/it/validation.rs`,
+  `needless_option_as_deref` in `api/src/pattern_language_tools_tests.rs`). At T-CLIP: 1230, none on lane
+  lines. The run still exits 101: 24 `disallowed_methods` errors in
+  `api/tests/it/resolve_tools_acceptance.rs`, a file the lane does not touch. Without `--no-deps`
+  the run stops earlier, at denied lints in three dependencies the lane does not touch
+  (`agpui-shell-protocol`, `agpui-contract`, `graph-linter-rules`), before seven of the eight
+  crates are linted. The repository's clippy baseline is not clean, so only the lane's lines are
+  held to it.
+- **Format (T-CLIP):** every Rust file the lane adds now equals its own rustfmt output (edition
+  2021, stdin, so no `mod` is followed); eight were not. In the three existing files the lane
+  changes and that were not formatted at the base (`capability_registry_store.rs`, `api/src/lib.rs`,
+  `router/native_tools.rs`), only the four rustfmt hunks that overlap the lane's lines were applied;
+  each file is back to its base drift (95, 2646 and 48 lines). After T-CLIP:
+  `theorem-pattern-language` and `reconstruction-engine` 70 passed; `api --lib` filtered to
+  `pattern_language` 10 passed.
+- **CLI surface (regenerated at T-CLI):** `cargo nextest run --offline --locked -p theorem --test
+  mcp_parity -E 'test(cli_surface_artifact_is_current)'` from `apps/theorem-cli`, pooled slot-2
+  (cold build 49 min). It failed at T-CLIP ("cli-surface.generated.json is stale"), then wrote the
+  file under `UPDATE_CLI_SURFACE=1`, then passed (1 passed). The regenerated surface has 307 tools
+  instead of 304, including `pattern_language` (`harness.design.pattern_language`, family
+  `design`). Not all of the change is the lane's: the artifact was last regenerated at #1188, and the
+  base `ce442e7081` already defines tools it lacks (`class_operation` in
+  `api/src/class_operations.rs`, `compute`), along with later description and effect changes. The
+  digest and counts cover the whole registry, so the file cannot be regenerated for the lane's entry
+  alone.
 
 ## Integrated witness (PL-AT-10)
 
@@ -580,8 +610,10 @@ person running the sequence against a Theorem server with session keys, capturin
   after (whitespace and commas ignored) found only 9 brace pairs added or removed around a match
   arm or closure body, in 7 files; changing one literal in a copy made it report the change.
   `check-design-language-vendor.sh` failed at the old pin and passes at T-FMT (25 files). The crate
-  and its dependents were not compiled or tested after the format: the SSD that holds every
-  build target had 812 MiB free and its APFS container none unallocated.
+  was not compiled or tested right after the format (the SSD that holds every build target had
+  812 MiB free). It has been since: at T-CLI, `cargo nextest run --offline --locked -p
+  theorem-design-language` passed 83 of 83 in pooled slot-2, clippy linted it, and its dependents
+  passed (Other T-PL checks: format).
 - Formatting elsewhere is closed. Every Rust file this branch adds or changes in Platinum
   (`tests/gpu.rs`, `src/gpu/*.rs`, `stories.rs`, `appearance.rs`, `tests/design_store.rs`, the
   profile example, and the vendored `gpui-pre`/`gpui-pre-apple` files, which were clean at their
