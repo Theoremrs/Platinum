@@ -457,29 +457,35 @@ The Lab rows come from P-PL, from `apps/platinum-desktop` as in the Design Lab s
 
 Other T-PL checks:
 
-- **Fails, predates the lane by source (not run at base):**
-  `planning_pack_content_hashes_match_canonical_payloads` shows hash drift on all five planning
-  packs. Diagnosed from source at the lane's base `ce442e7081` (merge base with `main`) and head
-  T-FMT: the test hashes payloads built by `planning_pack_payload` from string literals in
-  `theorem-harness-runtime/src/planning_packs.rs`, with `json!` and `format!` only, through
-  `theorem_harness_core::stable_value_hash` (sorted keys, so no `preserve_order` effect). Between
-  base and head, `planning_packs.rs` changed only `fresh_lazy_bring_up_lists_nine_active_packs`;
-  `state_hash.rs` is unchanged (`theorem-harness-core` gained only a CRATE.md section and the
-  `mint_agency_approval` example); `Cargo.lock` has no change to `serde_json` or `sha2`. The test
-  computes the same values at both revisions, so it fails at base too. On `main`,
-  `planning_packs.rs` last changed in `ddd3969f76` (#1120, 2026-11-23) and `state_hash.rs` in
-  `de0052de98` (#1210, 2026-11-30, which made the hash stream its encoding); which of the two
-  began the drift is not established. Running the test at base, and at `de0052de98^`, needs a
-  build the disk did not allow.
+- **Fails, predates the lane (run at head, at base and before #1210):**
+  `planning_pack_content_hashes_match_canonical_payloads` compares the `pack_content_hash`
+  constant written into each of the five planning packs with `stable_value_hash` of the pack's
+  payload without its hash fields. Run with `cargo test --offline --locked -p
+  theorem-harness-runtime --lib planning_packs` in pooled slot-2, it fails at head T-FMT, at the
+  lane's base `ce442e7081` and at `de0052de98^` (`651074463b`, 2026-11-29), and passes its other
+  six tests at each. The `left` (stored) and `right` (recomputed) hash lists it prints are
+  byte-identical at all three revisions. So the lane did not cause the drift, and neither did
+  `de0052de98` (#1210, which made the hash stream its encoding): the recomputed values are the
+  same before and after it. This clone is shallow at `ddd3969f76` (#1120, 2026-11-23), the merge
+  that brings in both `planning_packs.rs` and `state_hash.rs`; neither file, nor the `serde`,
+  `serde_json` or `sha2` lock entries, changes between it and `de0052de98^`. A run at `ddd3969f76`
+  itself was cut off when the checkout was removed during the build (outside this session), so
+  whether the test failed on the day it merged is not established. The stored constants would
+  need regenerating; that is outside the lane and was not done.
 - **Changed expectation:** `fresh_lazy_bring_up_lists_eight_active_packs` became
   `...nine...` and asserts 9. With the new pattern-language pack there are nine active packs, four
   engineering and five planning, by the lane's count.
 - **Catalog:** the checked-in catalog had 74 records while the source produced 116, because 42
   reviewed-tool descriptors were added on 2026-11-29 without a regeneration. The lane regenerated
   it; the count assertions are now 117 records (63 routed, 54 provider-only).
+- **`skill_corpus`:** `cargo test --offline --locked -p api --test it skill_corpus` at T-FMT,
+  pooled slot-2: 1 passed (`skill_corpus_publish_apply_and_rank_end_to_end`), 66 filtered out; a cold
+  build of 75 min. A first attempt in slot-1 failed to build, not to test: two other sessions were
+  building in that slot, and `api`'s unit directory was removed under this build ("failed to write
+  .../build/api/.../invoked.timestamp").
 - **Not run:** regenerating `cli-surface.generated.json`, which is probably stale after the registry
-  change (the theorem-cli build does not fit on the disk); the api `skill_corpus` integration test;
-  clippy.
+  change, and clippy on the lane's crates. Both need builds (theorem-cli and a check build) that did
+  not fit: on 2026-12-09 the SSD container that holds the build slots had 5.3 GiB free.
 
 ## Integrated witness (PL-AT-10)
 
