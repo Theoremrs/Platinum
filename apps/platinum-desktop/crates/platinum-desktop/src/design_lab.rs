@@ -6077,18 +6077,26 @@ impl DesignLabView {
                     )));
                 }
                 let visual = &comparison.visual;
-                block = block
-                    .child(muted(format!(
-                        "Rendered by {}: {}% of pixels differ by more than {} (largest {}); ground ΔE {}, fill ΔE {}, size off by {} px.",
-                        visual.renderer,
-                        format_number(visual.pixels.over_threshold * 100.0),
-                        visual.pixels.threshold,
-                        visual.pixels.max_channel,
-                        format_number(visual.features.ground_delta_e),
-                        format_number(visual.features.fill_delta_e),
-                        format_number(visual.features.size_error_px)
-                    )))
-                    .child(muted(comparison.note.clone()));
+                let pixels = format!(
+                    "Rendered by {}: {}% of pixels differ by more than {} (largest {})",
+                    visual.renderer,
+                    format_number(visual.pixels.over_threshold * 100.0),
+                    visual.pixels.threshold,
+                    visual.pixels.max_channel,
+                );
+                block = block.child(muted(match &visual.features {
+                    Some(features) => format!(
+                        "{pixels}; ground ΔE {}, fill ΔE {}, size off by {} px.",
+                        format_number(features.ground_delta_e),
+                        format_number(features.fill_delta_e),
+                        format_number(features.size_error_px)
+                    ),
+                    None => format!("{pixels}."),
+                }));
+                for limitation in &visual.limitations {
+                    block = block.child(muted(format!("{}.", capitalize(limitation))));
+                }
+                block = block.child(muted(comparison.note.clone()));
                 section = section.child(block.test_support());
             }
             Some(Job::Done(Err(err))) => {

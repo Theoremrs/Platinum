@@ -10835,6 +10835,38 @@ mod design_lab_acceptance {
             "Rendered by raster: 4% of pixels differ by more than 8 (largest 90); ground ΔE 0, fill ΔE 3.1, size off by 0 px."
         ));
 
+        // A side whose render shows no surface: the service reports the features as not
+        // measured and why, and keeps the rest of the comparison.
+        server.supply_pattern_language_answer(
+            "compare",
+            json!({
+                "a": {"kind": "revision", "node_id": "n", "revision_id": "rev-1", "program_id": shared_program},
+                "b": {"kind": "inline", "program_id": draft_program},
+                "same_program": false,
+                "nodes": [], "params": [], "pins_only_in_a": [], "pins_only_in_b": [],
+                "roles": [], "colors": [],
+                "visual": {"renderer": "raster", "a_content_id": "a", "b_content_id": "b",
+                           "pixels": {"max_channel": 90, "mean_abs": 1.5, "over_threshold": 0.04, "threshold": 8},
+                           "limitations": ["features not measured for a: node `evidence` parameter `surface`: no surface distinct from the ground was found"]},
+                "note": "nothing here ranks one side above the other",
+            }),
+        );
+        click(cx, "design-lab-send-compare");
+        settle(cx, |lab| matches!(lab.compared(), Some(Job::Done(_))));
+        cx.update(|cx| match lab.read(cx).compared() {
+            Some(Job::Done(Ok(sent))) => assert_eq!(sent.result.visual.features, None),
+            other => panic!("expected the unmeasured comparison, got {other:?}"),
+        });
+        assert!(painted(
+            cx,
+            "Rendered by raster: 4% of pixels differ by more than 8 (largest 90)."
+        ));
+        assert!(painted(
+            cx,
+            "Features not measured for a: node `evidence` parameter `surface`: no surface distinct from the ground was found."
+        ));
+        assert!(!painted(cx, "ground ΔE"));
+
         // Preview: the specimen unless asked, against rev-1; one open at a time; closed.
         click(cx, "design-lab-send-preview");
         let preview = match staged(cx) {

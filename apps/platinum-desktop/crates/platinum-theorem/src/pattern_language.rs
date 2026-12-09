@@ -431,7 +431,12 @@ pub struct VisualDifference {
     pub a_content_id: String,
     pub b_content_id: String,
     pub pixels: dl::raster::Diff,
-    pub features: dl::infer::FeatureComparison,
+    /// Absent when either side's render shows no surface the feature measure can find;
+    /// `limitations` then names the side and the reason.
+    #[serde(default)]
+    pub features: Option<dl::infer::FeatureComparison>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
 }
 
 /// What `compare` explained about two programs. Nothing in it ranks one side above the
