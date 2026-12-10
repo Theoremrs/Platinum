@@ -11,7 +11,9 @@ use gpui_kit::{
 };
 use platinum_core::stream::{RunPhase, ThreadLifecycleState, ThreadRecord, fold_search_text};
 
-use crate::actions::{NewThread, OpenDevices, OpenHome, OpenSettings, ToggleFilesPanel};
+use crate::actions::{
+    NewThread, OpenDevices, OpenHome, OpenSettings, OpenWorkbench, ToggleFilesPanel,
+};
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::icons::{AppIcon, app_icon, app_icon_name};
 
@@ -124,6 +126,7 @@ impl Render for SidebarView {
 
         let controller_new = self.controller.clone();
         let controller_home = self.controller.clone();
+        let controller_workbench = self.controller.clone();
         let controller_devices = self.controller.clone();
         let controller_files = self.controller.clone();
         let controller_settings = self.controller.clone();
@@ -382,6 +385,22 @@ impl Render for SidebarView {
                                 controller_home.update(cx, |ctrl, cx| {
                                     ctrl.active_surface = ActiveSurface::Home;
                                     cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("platinum-nav-workbench")
+                            .small()
+                            .icon(app_icon_name(AppIcon::Workbench))
+                            .accessibility_label("Graph Workbench")
+                            .tooltip_with_action("Graph Workbench", &OpenWorkbench, None)
+                            .when(active_surface == ActiveSurface::Workbench, |b| {
+                                b.secondary()
+                            })
+                            .when(active_surface != ActiveSurface::Workbench, |b| b.ghost())
+                            .on_click(move |_, _, cx| {
+                                controller_workbench.update(cx, |ctrl, cx| {
+                                    ctrl.open_workbench(cx);
                                 });
                             }),
                     )

@@ -1,8 +1,10 @@
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::speech::{SpeechButton, SpeechEvent, SpeechState, SpeechWaveform};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -10,9 +12,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
-use platinum_core::ids::{AccountId, ScopedThreadKey};
+use platinum_core::ids::{AccountId, RunId, ScopedThreadKey};
+use platinum_core::stream::SteeringStage;
 
-use crate::controller::{DesktopController, ReasoningEffort};
+use crate::controller::{ActiveSurface, DesktopController, ReasoningEffort};
 use crate::icons::{AppIcon, app_icon_name};
 
 /// Generous native multiline composer backed by GPUI Kit `TextareaState` and
@@ -36,6 +39,8 @@ pub struct ComposerView {
     queue_edit_input: Entity<InputState>,
     speech: Entity<SpeechState>,
     synced_thread: Option<ScopedThreadKey>,
+    synced_surface: ActiveSurface,
+    synced_steering_target: Option<(ScopedThreadKey, RunId)>,
     last_synced_text: String,
     editing_queue_id: Option<String>,
     queue_edit_notice: Option<String>,
@@ -66,6 +71,8 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_thread = controller.read(cx).active_thread.clone();
+        let initial_surface = controller.read(cx).active_surface;
+        let initial_steering_target = controller.read(cx).workbench_steering_target.clone();
         let submit_on_enter = send_on_enter(controller.read(cx));
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -131,6 +138,23 @@ impl ComposerView {
                     if text == this.last_synced_text && !composing {
                         return;
                     }
+                    let surface = ctrl_for_input.read(cx).active_surface;
+                    if surface == ActiveSurface::Workbench {
+                        let Some((target, _)) = this.synced_steering_target.clone() else {
+                            return;
+                        };
+                        this.last_synced_text = text.clone();
+                        ctrl_for_input.update(cx, |ctrl, cx| {
+                            if ctrl
+                                .workbench_steering_target
+                                .as_ref()
+                                .is_some_and(|(k, _)| k == &target)
+                            {
+                                ctrl.set_workbench_steering_draft(&target, text, cx);
+                            }
+                        });
+                        return;
+                    }
                     let Some(target) = this.synced_thread.clone() else {
                         return;
                     };
@@ -180,8 +204,45 @@ impl ComposerView {
                 this.textarea
                     .update(cx, |ta, cx| ta.set_submit_on_enter(submit_on_enter, cx));
             }
+            let surface = ctrl.read(cx).active_surface;
+            if surface == ActiveSurface::Workbench {
+                let target = ctrl.read(cx).workbench_steering_target.clone();
+                if this.synced_surface != ActiveSurface::Workbench
+                    || target != this.synced_steering_target
+                {
+                    this.synced_surface = ActiveSurface::Workbench;
+                    this.synced_steering_target = target.clone();
+                    let next_text = target
+                        .as_ref()
+                        .map(|(k, _)| ctrl.read(cx).workbench_steering_draft(k))
+                        .unwrap_or_default();
+                    this.last_synced_text = next_text.clone();
+                    this.textarea.update(cx, |ta, cx| {
+                        if ta.value().as_str() != next_text {
+                            ta.set_value(next_text, window, cx);
+                        }
+                    });
+                } else if let Some((ref key, _)) = target {
+                    let updated = ctrl.read(cx).workbench_steering_draft(key);
+                    let current = this.textarea.read(cx).value().to_string();
+                    if updated != this.last_synced_text
+                        && updated != current
+                        && !this.textarea.read(cx).is_composing()
+                    {
+                        this.last_synced_text = updated.clone();
+                        this.textarea.update(cx, |ta, cx| {
+                            ta.set_value(updated, window, cx);
+                        });
+                    }
+                }
+                cx.notify();
+                return;
+            }
+
+            let switched_from_workbench = this.synced_surface == ActiveSurface::Workbench;
+            this.synced_surface = surface;
             let active = ctrl.read(cx).active_thread.clone();
-            if active != this.synced_thread {
+            if switched_from_workbench || active != this.synced_thread {
                 this.synced_thread = active.clone();
                 this.editing_queue_id = None;
                 this.queue_edit_notice = None;
@@ -239,6 +300,8 @@ impl ComposerView {
             queue_edit_input,
             speech,
             synced_thread: initial_thread,
+            synced_surface: initial_surface,
+            synced_steering_target: initial_steering_target,
             last_synced_text: String::new(),
             editing_queue_id: None,
             queue_edit_notice: None,
@@ -336,6 +399,19 @@ impl ComposerView {
             return;
         }
 
+        if self.controller.read(cx).active_surface == ActiveSurface::Workbench {
+            let Some((target, run_id)) = self.controller.read(cx).workbench_steering_target.clone()
+            else {
+                return;
+            };
+            self.last_synced_text = text.clone();
+            let _ = self.controller.update(cx, |ctrl, cx| {
+                ctrl.steer_active_run_async(target, run_id, Some(text), cx)
+            });
+            cx.notify();
+            return;
+        }
+
         let Some(target) = self.controller.read(cx).active_thread.clone() else {
             return;
         };
@@ -380,6 +456,33 @@ impl Render for ComposerView {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
         let d = ctrl.appearance.resolved_density();
+        let in_workbench = ctrl.active_surface == ActiveSurface::Workbench;
+        let steering_target = ctrl.workbench_steering_target.clone();
+        let steering_error = ctrl.workbench_steering_error.clone();
+        let active_agent_runs = if in_workbench {
+            ctrl.active_agent_runs()
+        } else {
+            Vec::new()
+        };
+        let steering_target_info = steering_target.as_ref().map(|(key, run_id)| {
+            let thread = ctrl.catalog.thread(key);
+            let title = thread
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| key.thread_id.as_str().to_string());
+            let still_active = thread.is_some_and(|t| {
+                t.active_run_id.as_ref() == Some(run_id)
+                    && (t.run_phase.is_active()
+                        || t.run_phase == platinum_core::stream::RunPhase::WaitingForUser)
+            });
+            let latest_stage = thread.and_then(|t| {
+                t.steering_records
+                    .iter()
+                    .rev()
+                    .find(|r| &r.target_run_id == run_id)
+                    .map(|r| r.stage.clone())
+            });
+            (title, run_id.clone(), still_active, latest_stage)
+        });
         let active_thread = ctrl.active_thread.clone();
         let active_rec = ctrl.active_thread_record().cloned();
         let is_archived = active_rec.as_ref().is_some_and(|t| !t.accepts_new_sends());
@@ -476,6 +579,8 @@ impl Render for ComposerView {
         let ctrl_voice = self.controller.clone();
         let ctrl_stop = self.controller.clone();
         let ctrl_restore = self.controller.clone();
+        let ctrl_clear_steer = self.controller.clone();
+        let ctrl_pick_steer = self.controller.clone();
         let thread_for_mode = active_thread.clone();
         let thread_for_attach = active_thread.clone();
         let thread_for_voice = active_thread.clone();
@@ -521,7 +626,160 @@ impl Render for ComposerView {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .when(is_archived, |el| {
+                    .when(in_workbench, |el| {
+                        let c_clear = ctrl_clear_steer.clone();
+                        let c_pick = ctrl_pick_steer.clone();
+                        el.child(
+                            v_flex()
+                                .id("gwb-composer-steering-bar")
+                                .gap_1p5()
+                                .pb_1p5()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .when_some(
+                                    steering_target_info.clone(),
+                                    |bar, (title, run_id, still_active, latest_stage)| {
+                                        let timing = if still_active {
+                                            "Apply to this run at its next checkpoint"
+                                        } else {
+                                            "Run ended — select another active run to steer"
+                                        };
+                                        let stage_text = latest_stage.as_ref().map(|s| match s {
+                                            SteeringStage::PendingDelivery => {
+                                                "Request sending (not yet accepted)".to_string()
+                                            }
+                                            SteeringStage::AcceptedQueued { .. } => {
+                                                "Queued for next checkpoint (not yet applied)"
+                                                    .to_string()
+                                            }
+                                            SteeringStage::Applied { .. } => {
+                                                "Applied to run (awaiting changed output)"
+                                                    .to_string()
+                                            }
+                                            SteeringStage::ReflectedInResult { .. } => {
+                                                "Reflected in result".to_string()
+                                            }
+                                            SteeringStage::Rejected { code, .. } => {
+                                                format!("Rejected by owner ({code})")
+                                            }
+                                            SteeringStage::UndeliveredOnRunEnd { .. } => {
+                                                "Run ended before instruction was applied"
+                                                    .to_string()
+                                            }
+                                        });
+                                        bar.child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .flex_wrap()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .child(
+                                                            Tag::info().xsmall().child(
+                                                                SharedString::from(format!(
+                                                                    "Recipient: {title} ({})",
+                                                                    run_id.as_str()
+                                                                )),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(timing),
+                                                        )
+                                                        .when_some(stage_text, |row, st| {
+                                                            row.child(
+                                                                div()
+                                                                    .id("gwb-composer-steering-stage")
+                                                                    .child(
+                                                                        Tag::secondary()
+                                                                            .xsmall()
+                                                                            .child(
+                                                                                SharedString::from(
+                                                                                    st,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .test_support(),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("gwb-steer-clear-target")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Clear target")
+                                                        .on_click(move |_, _, cx| {
+                                                            c_clear.update(cx, |ctrl, cx| {
+                                                                ctrl.clear_workbench_steering_target(
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                    },
+                                )
+                                .when(steering_target_info.is_none(), |bar| {
+                                    if active_agent_runs.is_empty() {
+                                        bar.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(
+                                                    "No active agent run — local calculations run directly on the canvas.",
+                                                ),
+                                        )
+                                    } else {
+                                        bar.child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Choose an active run to steer:"),
+                                                )
+                                                .children(active_agent_runs.iter().map(
+                                                    |(tkey, rid, title, _, _)| {
+                                                        let k = tkey.clone();
+                                                        let r = rid.clone();
+                                                        let c = c_pick.clone();
+                                                        Button::new(SharedString::from(format!(
+                                                            "gwb-composer-pick-run-{}",
+                                                            rid.as_str()
+                                                        )))
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label(format!("{title} ({})", rid.as_str()))
+                                                        .on_click(move |_, _, cx| {
+                                                            let k = k.clone();
+                                                            let r = r.clone();
+                                                            c.update(cx, |ctrl, cx| {
+                                                                ctrl.select_workbench_steering_target(
+                                                                    k, r, cx,
+                                                                );
+                                                            });
+                                                        })
+                                                    },
+                                                )),
+                                        )
+                                    }
+                                })
+                                .when_some(steering_error.clone(), |bar, err| {
+                                    bar.child(Alert::error("gwb-composer-steering-error", err))
+                                })
+                                .test_support(),
+                        )
+                    })
+                    .when(!in_workbench && is_archived, |el| {
                         el.child(
                             h_flex()
                                 .px_2p5()
@@ -1097,20 +1355,45 @@ impl Render for ComposerView {
                                                 }),
                                         )
                                     })
-                                    .when(is_streaming && has_draft_text && !is_archived, |el| {
+                                    .when(in_workbench && steering_target_info.is_some(), |el| {
                                         el.child(
-                                            Button::new("platinum-queue-btn")
-                                                .outline()
+                                            Button::new("gwb-steer-send-btn")
+                                                .primary()
                                                 .xsmall()
-                                                .icon(app_icon_name(AppIcon::Queue))
-                                                .label("Queue")
-                                                .tooltip("Queue follow-up prompt after current turn")
+                                                .icon(app_icon_name(AppIcon::Send))
+                                                .label("Apply to this run")
+                                                .tooltip(
+                                                    "Queue steering instruction for the named active run at its next checkpoint",
+                                                )
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit_current_draft(window, cx);
                                                 })),
                                         )
                                     })
-                                    .when(is_streaming, |el| {
+                                    .when(
+                                        !in_workbench
+                                            && is_streaming
+                                            && has_draft_text
+                                            && !is_archived,
+                                        |el| {
+                                            el.child(
+                                                Button::new("platinum-queue-btn")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .icon(app_icon_name(AppIcon::Queue))
+                                                    .label("Queue")
+                                                    .tooltip(
+                                                        "Queue follow-up prompt after current turn",
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit_current_draft(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
+                                    .when(!in_workbench && is_streaming, |el| {
                                         el.child(
                                             Button::new("platinum-stop-btn")
                                                 .danger()
@@ -1125,7 +1408,7 @@ impl Render for ComposerView {
                                                 }),
                                         )
                                     })
-                                    .when(!is_streaming && !is_archived, |el| {
+                                    .when(!in_workbench && !is_streaming && !is_archived, |el| {
                                         el.child(
                                             Button::new("platinum-send-btn")
                                                 .primary()

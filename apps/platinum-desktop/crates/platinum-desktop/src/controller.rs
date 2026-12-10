@@ -4,6 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
+use gpui_graph_workbench::{
+    CanvasId, CanvasPoint, ConnectionEndpoint, ConnectionRefusal, ConnectionTarget, CurrencyCode,
+    DependencyAvailability, DependencyId, ExecutionRefusal, MoneyAmount, ObjectId, OperationKindId,
+    OperationRegistry, PlacementId as WorkbenchPlacementId, PortId, RelationshipKind, ResultId,
+    RunId as WorkbenchRunId, SpaceId, StepId, TypedValue, WorkbenchContextMode, WorkbenchError,
+    WorkbenchOwner,
+    builtins::{OP_SUBTRACT_CURRENCY, register_reference_host_operations},
+    types::{parse_decimal_to_cents, parse_numeric_list_to_cents},
+};
 use gpui_kit::{App, Context, Task, Window};
 use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
@@ -36,8 +45,9 @@ use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, Un
 use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
-    MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
-    ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage, ThreadRecord,
+    MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, RunSteeringRecord,
+    SteeringStage, StreamProjector, ThreadCatalog, ThreadFindMatch, ThreadLifecycleState,
+    ThreadMessage, ThreadRecord,
 };
 use platinum_core::topology::{
     FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState, RouteKind,
@@ -79,6 +89,7 @@ pub enum ActiveSurface {
     Home,
     Onboarding,
     Thread,
+    Workbench,
     Devices,
     Settings,
 }
@@ -168,6 +179,11 @@ pub struct WorkbenchObservation {
     pub last_error: Option<String>,
     pub last_git_error: Option<String>,
     pub transport_audits: Vec<TransportAuditSnapshot>,
+    pub active_workbench_canvas: Option<String>,
+    pub workbench_canvas_count: usize,
+    pub workbench_dispatch_count: u64,
+    pub workbench_compact_mode: bool,
+    pub workbench_steering_run_id: Option<String>,
 }
 
 /// Single-owner GPUI entity coordinating Platinum Desktop state, Theorem HTTP+SSE
@@ -250,6 +266,27 @@ pub struct DesktopController {
     pub topology_show_technical: bool,
     pub cloud_adapter: Arc<dyn CloudResourceAdapter>,
 
+    /// Standalone Graph Workbench owner (durable saved canvases, typed objects, and deterministic executions).
+    pub workbench: WorkbenchOwner,
+    pub active_workbench_canvas: Option<CanvasId>,
+    pub workbench_context_mode: WorkbenchContextMode,
+    pub workbench_compact_mode: bool,
+    pub workbench_selected_placement: Option<WorkbenchPlacementId>,
+    pub workbench_pending_connect_source: Option<ConnectionEndpoint>,
+    pub workbench_last_connection_refusal: Option<ConnectionRefusal>,
+    pub workbench_last_execution_refusal: Option<ExecutionRefusal>,
+    pub workbench_pending_runs: BTreeMap<StepId, (CanvasId, WorkbenchRunId)>,
+    /// When true, deterministic step executions pause after admitting `Pending` until
+    /// explicitly completed via [`Self::complete_pending_workbench_run`] so tests can assert
+    /// `Pending` vs `Completed` without timing races.
+    pub workbench_hold_execution_phase: bool,
+    /// Explicitly targeted active Theorem run for Graph Workbench steering (never silently retargeted).
+    pub workbench_steering_target: Option<(ScopedThreadKey, RunId)>,
+    /// Unsent steering drafts keyed by target thread so collapse/reopen and selection changes retain them.
+    pub workbench_steering_drafts: BTreeMap<ScopedThreadKey, String>,
+    pub workbench_steering_error: Option<String>,
+    pub workbench_steering_in_flight: Option<String>,
+
     pub terminals: Arc<TerminalRegistry>,
     pub active_terminal: Option<TerminalSessionId>,
     pub terminal_placement: Option<PlacementId>,
@@ -331,6 +368,15 @@ impl DesktopController {
             WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
+        let mut workbench_registry = OperationRegistry::new();
+        let mut workbench_deps = DependencyAvailability::new();
+        register_reference_host_operations(&mut workbench_registry, &mut workbench_deps);
+        let workbench = WorkbenchOwner::open(
+            config.profile_dir.join("workbench"),
+            workbench_registry,
+            workbench_deps,
+        )
+        .context("open graph workbench owner store")?;
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
@@ -429,6 +475,20 @@ impl DesktopController {
             topology_search: String::new(),
             topology_show_technical: false,
             cloud_adapter: Arc::new(UnavailableCloudAdapter),
+            workbench,
+            active_workbench_canvas: None,
+            workbench_context_mode: WorkbenchContextMode::Plan,
+            workbench_compact_mode: false,
+            workbench_selected_placement: None,
+            workbench_pending_connect_source: None,
+            workbench_last_connection_refusal: None,
+            workbench_last_execution_refusal: None,
+            workbench_pending_runs: BTreeMap::new(),
+            workbench_hold_execution_phase: false,
+            workbench_steering_target: None,
+            workbench_steering_drafts: BTreeMap::new(),
+            workbench_steering_error: None,
+            workbench_steering_in_flight: None,
             terminals: Arc::new(TerminalRegistry::new()),
             active_terminal: None,
             terminal_placement: None,
@@ -2003,6 +2063,7 @@ impl DesktopController {
                 run_id,
                 assistant_text,
                 live_parts,
+                steering_records,
                 phase,
                 cursor,
             } => {
@@ -2010,6 +2071,7 @@ impl DesktopController {
                     thread.run_phase = phase;
                     thread.applied_cursor = cursor;
                     thread.show_in_flight(&run_id, &assistant_text, live_parts);
+                    merge_owner_steering_records(&mut thread.steering_records, steering_records);
                 }
                 cx.notify();
             }
@@ -2019,6 +2081,7 @@ impl DesktopController {
                 authoritative_detail,
             } => {
                 let projector = *projector;
+                let projected_steering = projector.steering_records().to_vec();
                 let is_terminal = projector.phase().is_settled();
                 if is_terminal {
                     let saved = self.connections.clear_active_run(&target);
@@ -2028,7 +2091,9 @@ impl DesktopController {
                     let mut updated = (*detail).into_domain_thread(target.environment_id.clone());
                     if let Some(prev) = self.catalog.thread(&target) {
                         updated.pinned = prev.pinned;
+                        updated.steering_records = prev.steering_records.clone();
                     }
+                    merge_owner_steering_records(&mut updated.steering_records, projected_steering);
                     updated.applied_cursor = projector.applied_cursor();
                     if is_terminal {
                         updated.run_phase = projector.phase();
@@ -2040,6 +2105,7 @@ impl DesktopController {
                     }
                     self.catalog.upsert_thread(updated);
                 } else if let Some(thread) = self.catalog.thread_mut(&target) {
+                    merge_owner_steering_records(&mut thread.steering_records, projected_steering);
                     thread.applied_cursor = projector.applied_cursor();
                     thread.run_phase = projector.phase();
                     if is_terminal {
@@ -4114,7 +4180,7 @@ impl DesktopController {
             self.active_environment = Some(env_id.clone());
             self.supervisor.select(&env_id);
             self.last_notice = Some(format!(
-                "New threads will start on {}. Existing threads stay where they are.",
+                "Future runs will start on {}. Existing running work keeps its current computer.",
                 self.environments
                     .get(&env_id)
                     .map(|e| e.label.as_str())
@@ -4452,6 +4518,17 @@ impl DesktopController {
             last_error: self.last_error.clone(),
             last_git_error: self.last_git_error.clone(),
             transport_audits,
+            active_workbench_canvas: self
+                .active_workbench_canvas
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+            workbench_canvas_count: self.workbench.list_canvases().len(),
+            workbench_dispatch_count: self.workbench.dispatch_count(),
+            workbench_compact_mode: self.workbench_compact_mode,
+            workbench_steering_run_id: self
+                .workbench_steering_target
+                .as_ref()
+                .map(|(_, run_id)| run_id.as_str().to_string()),
         }
     }
 
@@ -4998,6 +5075,918 @@ impl DesktopController {
     pub fn all_terminal_snapshots(&self) -> Vec<TerminalSessionSnapshot> {
         self.terminals.list()
     }
+
+    // ---- Graph Workbench & Real Active-Agent Steering (`GWB-MM-001`..`008`, `T01`..`T06`) ----
+
+    /// Open the Graph Workbench surface without starting or dispatching any work.
+    pub fn open_workbench(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = false;
+        self.active_surface = ActiveSurface::Workbench;
+        cx.notify();
+    }
+
+    /// Create a new empty saved canvas (independent of any program, model, trigger, or Space)
+    /// and open it for authoring.
+    pub fn create_workbench_canvas(
+        &mut self,
+        title: impl Into<String>,
+        space_id: Option<SpaceId>,
+        cx: &mut Context<Self>,
+    ) -> Result<CanvasId> {
+        let canvas = self
+            .workbench
+            .create_canvas(title, space_id)
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                anyhow!("{err}")
+            })?;
+        let cid = canvas.canvas_id.clone();
+        self.active_workbench_canvas = Some(cid.clone());
+        self.workbench_context_mode = canvas.context_mode;
+        self.workbench_selected_placement = None;
+        self.workbench_pending_connect_source = None;
+        self.workbench_last_connection_refusal = None;
+        self.workbench_last_execution_refusal = None;
+        self.last_error = None;
+        self.last_notice = Some(format!(
+            "Created saved canvas \"{}\" — opening or closing it does not run work.",
+            canvas.title
+        ));
+        cx.notify();
+        Ok(cid)
+    }
+
+    /// Reopen an existing saved canvas as a read/attach operation (NEVER dispatches work).
+    pub fn open_workbench_canvas(&mut self, canvas_id: CanvasId, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = self.workbench.canvas(&canvas_id).cloned() else {
+            self.last_error = Some(format!(
+                "Saved canvas `{}` could not be opened because its owner record was not found.",
+                canvas_id.as_str()
+            ));
+            cx.notify();
+            return false;
+        };
+        self.active_workbench_canvas = Some(canvas_id);
+        self.workbench_context_mode = canvas.context_mode;
+        self.workbench_selected_placement = None;
+        self.workbench_pending_connect_source = None;
+        self.workbench_last_connection_refusal = None;
+        self.workbench_last_execution_refusal = None;
+        self.active_surface = ActiveSurface::Workbench;
+        self.last_error = None;
+        cx.notify();
+        true
+    }
+
+    /// Close the active canvas view and return to Workbench Home.
+    ///
+    /// Strictly a view operation: leaves saved canvases, results, pending runs, active agent
+    /// runs, steering target, and unsent steering drafts completely intact (`GWB-MM-006`).
+    pub fn close_workbench_canvas(&mut self, cx: &mut Context<Self>) {
+        self.active_workbench_canvas = None;
+        self.workbench_selected_placement = None;
+        self.workbench_pending_connect_source = None;
+        self.workbench_last_connection_refusal = None;
+        self.workbench_last_execution_refusal = None;
+        self.last_notice = Some(
+            "Closed canvas view. Saved composition, results, and any active runs remain intact."
+                .to_string(),
+        );
+        cx.notify();
+    }
+
+    /// Switch Plan / Operate / History context mode without retargeting drafts or dispatching runs.
+    pub fn set_workbench_context_mode(
+        &mut self,
+        mode: WorkbenchContextMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench_context_mode = mode;
+        if let Some(cid) = self.active_workbench_canvas.clone() {
+            let _ = self.workbench.set_canvas_context_mode(&cid, mode);
+        }
+        cx.notify();
+    }
+
+    /// Switch Compact overview vs Expanded full canvas while retaining target, draft, and canvas.
+    pub fn set_workbench_compact_mode(&mut self, compact: bool, cx: &mut Context<Self>) {
+        self.workbench_compact_mode = compact;
+        cx.notify();
+    }
+
+    pub fn toggle_workbench_compact_mode(&mut self, cx: &mut Context<Self>) {
+        self.workbench_compact_mode = !self.workbench_compact_mode;
+        cx.notify();
+    }
+
+    fn next_workbench_card_position(&self, canvas_id: &CanvasId, column: f32) -> CanvasPoint {
+        let count = self
+            .workbench
+            .canvas(canvas_id)
+            .map_or(0, |c| c.placements.len());
+        let row = (count % 4) as f32;
+        CanvasPoint::new(36.0 + column * 290.0, 32.0 + row * 195.0)
+    }
+
+    /// Add a typed numeric currency list input (e.g. `120, 80, 50` in `USD`) to the active canvas.
+    pub fn add_workbench_numeric_list(
+        &mut self,
+        title: impl Into<String>,
+        raw_values: &str,
+        currency: CurrencyCode,
+        cx: &mut Context<Self>,
+    ) -> Result<(ObjectId, WorkbenchPlacementId)> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("Open or create a canvas before adding an input."))?;
+        let amounts = parse_numeric_list_to_cents(raw_values).map_err(|err| {
+            let msg = err.to_string();
+            self.last_error = Some(msg.clone());
+            cx.notify();
+            anyhow!(msg)
+        })?;
+        let pos = self.next_workbench_card_position(&cid, 0.0);
+        let (obj, placement_id) = self
+            .workbench
+            .add_object_to_canvas(
+                &cid,
+                title,
+                TypedValue::CurrencyList {
+                    currency,
+                    values_cents: amounts,
+                },
+                pos,
+            )
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.workbench_selected_placement = Some(placement_id.clone());
+        self.last_error = None;
+        cx.notify();
+        Ok((obj.object_id, placement_id))
+    }
+
+    /// Add a single currency amount (e.g. `300 USD` budget) to the active canvas.
+    pub fn add_workbench_currency_amount(
+        &mut self,
+        title: impl Into<String>,
+        raw_amount: &str,
+        currency: CurrencyCode,
+        cx: &mut Context<Self>,
+    ) -> Result<(ObjectId, WorkbenchPlacementId)> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("Open or create a canvas before adding an input."))?;
+        let cents = parse_decimal_to_cents(raw_amount).map_err(|err| {
+            let msg = err.to_string();
+            self.last_error = Some(msg.clone());
+            cx.notify();
+            anyhow!(msg)
+        })?;
+        let pos = self.next_workbench_card_position(&cid, 0.0);
+        let (obj, placement_id) = self
+            .workbench
+            .add_object_to_canvas(
+                &cid,
+                title,
+                TypedValue::CurrencyScalar(MoneyAmount::from_cents(cents, currency)),
+                pos,
+            )
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.workbench_selected_placement = Some(placement_id.clone());
+        self.last_error = None;
+        cx.notify();
+        Ok((obj.object_id, placement_id))
+    }
+
+    /// Add a plain text document card (useful for notes and incompatible-type testing `T02`).
+    pub fn add_workbench_text_note(
+        &mut self,
+        title: impl Into<String>,
+        text: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(ObjectId, WorkbenchPlacementId)> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("Open or create a canvas before adding a note."))?;
+        let title_str = title.into();
+        let pos = self.next_workbench_card_position(&cid, 0.0);
+        let (obj, placement_id) = self
+            .workbench
+            .add_object_to_canvas(
+                &cid,
+                title_str.clone(),
+                TypedValue::TextDocument {
+                    title: title_str,
+                    body: text.into(),
+                },
+                pos,
+            )
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.workbench_selected_placement = Some(placement_id.clone());
+        self.last_error = None;
+        cx.notify();
+        Ok((obj.object_id, placement_id))
+    }
+
+    /// Edit an existing numeric currency list in place: persists immediately, preserves connections,
+    /// NEVER auto-executes, and causes earlier results to show as stale until explicit rerun.
+    pub fn update_workbench_numeric_list(
+        &mut self,
+        object_id: &ObjectId,
+        raw_values: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let currency = match self.workbench.object(object_id).map(|o| &o.value) {
+            Some(TypedValue::CurrencyList { currency, .. }) => currency.clone(),
+            _ => {
+                let msg = "Only numeric currency lists can be edited with this editor.".to_string();
+                self.last_error = Some(msg.clone());
+                cx.notify();
+                return Err(anyhow!(msg));
+            }
+        };
+        let amounts = parse_numeric_list_to_cents(raw_values).map_err(|err| {
+            let msg = err.to_string();
+            self.last_error = Some(msg.clone());
+            cx.notify();
+            anyhow!(msg)
+        })?;
+        self.workbench
+            .update_object_value(
+                object_id,
+                TypedValue::CurrencyList {
+                    currency,
+                    values_cents: amounts,
+                },
+            )
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.last_error = None;
+        self.last_notice = Some(
+            "Input saved. Earlier results remain visible and marked stale until you rerun."
+                .to_string(),
+        );
+        cx.notify();
+        Ok(())
+    }
+
+    /// Add a registered operation step to the active canvas (authoring only; zero dispatch).
+    pub fn add_workbench_step(
+        &mut self,
+        kind_id: &OperationKindId,
+        custom_title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(StepId, WorkbenchPlacementId)> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("Open or create a canvas before adding a step."))?;
+        let pos = self.next_workbench_card_position(&cid, 1.0);
+        let (step, placement_id) = self
+            .workbench
+            .add_step_to_canvas(&cid, kind_id, custom_title, pos)
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.workbench_selected_placement = Some(placement_id.clone());
+        self.last_error = None;
+        cx.notify();
+        Ok((step.step_id, placement_id))
+    }
+
+    pub fn select_workbench_connect_source(
+        &mut self,
+        source: Option<ConnectionEndpoint>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench_pending_connect_source = source;
+        self.workbench_last_connection_refusal = None;
+        cx.notify();
+    }
+
+    /// Attempt to create a named, owner-validated relationship on the active canvas.
+    ///
+    /// On incompatible type refusal, records `workbench_last_connection_refusal` locally beside
+    /// the affected action and leaves all authored values, cards, and prior connections intact.
+    pub fn connect_workbench_endpoints(
+        &mut self,
+        relationship: RelationshipKind,
+        from: ConnectionEndpoint,
+        to: ConnectionTarget,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("No active canvas."))?;
+        match self.workbench.connect(&cid, relationship, from, to) {
+            Ok(_) => {
+                self.workbench_pending_connect_source = None;
+                self.workbench_last_connection_refusal = None;
+                self.workbench_last_execution_refusal = None;
+                self.last_error = None;
+                cx.notify();
+                Ok(())
+            }
+            Err(WorkbenchError::ConnectionRefused(refusal)) => {
+                let msg = format!("{} {}", refusal.reason, refusal.remedy);
+                self.workbench_last_connection_refusal = Some(*refusal);
+                self.workbench_pending_connect_source = None;
+                cx.notify();
+                Err(anyhow!(msg))
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                Err(anyhow!("{err}"))
+            }
+        }
+    }
+
+    /// Remove a placement from the active canvas only ("Remove from this canvas").
+    /// Canonical objects and saved results survive independently (`GWB-MM-T05`).
+    pub fn remove_workbench_placement(
+        &mut self,
+        placement_id: &WorkbenchPlacementId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("No active canvas."))?;
+        self.workbench
+            .remove_placement(&cid, placement_id)
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                anyhow!("{err}")
+            })?;
+        if self.workbench_selected_placement.as_ref() == Some(placement_id) {
+            self.workbench_selected_placement = None;
+        }
+        self.last_notice = Some(
+            "Removed from this canvas. The underlying saved object or result remains available."
+                .to_string(),
+        );
+        cx.notify();
+        Ok(())
+    }
+
+    /// Reposition a placement card on the active canvas (layout only; zero execution/default change).
+    pub fn move_workbench_placement(
+        &mut self,
+        placement_id: &WorkbenchPlacementId,
+        position: CanvasPoint,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("No active canvas."))?;
+        self.workbench
+            .move_placement(&cid, placement_id, position)
+            .map_err(|err| anyhow!("{err}"))?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Place a saved result reference onto another canvas (`GWB-MM-T05`, zero redispatch).
+    pub fn place_workbench_result_on_canvas(
+        &mut self,
+        target_canvas_id: &CanvasId,
+        result_id: &ResultId,
+        cx: &mut Context<Self>,
+    ) -> Result<WorkbenchPlacementId> {
+        let pos = self.next_workbench_card_position(target_canvas_id, 0.0);
+        let pid = self
+            .workbench
+            .place_result_on_canvas(target_canvas_id, result_id, pos)
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.last_notice = Some(
+            "Placed saved result reference on the selected canvas without rerunning its producer."
+                .to_string(),
+        );
+        cx.notify();
+        Ok(pid)
+    }
+
+    /// Toggle availability of an advertised operation dependency (e.g. `dep.exchange_rate_table`
+    /// for `GWB-MM-T02` missing-dependency block & recovery).
+    pub fn set_workbench_dependency_available(
+        &mut self,
+        dep_id: DependencyId,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.set_dependency_available(dep_id, available);
+        if available {
+            self.workbench_last_execution_refusal = None;
+            self.last_notice = Some("Required dependency restored. Ready to run.".to_string());
+        }
+        cx.notify();
+    }
+
+    /// Explicitly run a deterministic step on the active canvas via two-phase admission:
+    /// 1. Admits `Pending` immediately in `WorkbenchOwner` and renders `Pending` state.
+    /// 2. Unless `workbench_hold_execution_phase` is enabled (for deterministic Pending inspection),
+    ///    completes asynchronously via `complete_pending_workbench_run` after a short yield.
+    pub fn run_workbench_step(
+        &mut self,
+        step_id: &StepId,
+        cx: &mut Context<Self>,
+    ) -> Result<WorkbenchRunId> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("No active canvas."))?;
+        let run = match self.workbench.admit_step_execution(&cid, step_id) {
+            Ok(run) => run,
+            Err(WorkbenchError::ExecutionRefused(refusal)) => {
+                let msg = format!("{} {}", refusal.reason, refusal.remedy);
+                self.workbench_last_execution_refusal = Some(*refusal);
+                cx.notify();
+                return Err(anyhow!(msg));
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return Err(anyhow!("{err}"));
+            }
+        };
+        let run_id = run.run_id;
+        self.workbench_last_execution_refusal = None;
+        self.workbench_pending_runs
+            .insert(step_id.clone(), (cid, run_id.clone()));
+        cx.notify();
+
+        if !self.workbench_hold_execution_phase {
+            let sid = step_id.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let _ = this.update(cx, |ctrl, cx| {
+                    let _ = ctrl.complete_pending_workbench_run(&sid, cx);
+                });
+            })
+            .detach();
+        }
+        Ok(run_id)
+    }
+
+    /// Complete a previously admitted `Pending` workbench calculation step through `WorkbenchOwner`.
+    pub fn complete_pending_workbench_run(
+        &mut self,
+        step_id: &StepId,
+        cx: &mut Context<Self>,
+    ) -> Result<ResultId> {
+        let Some((canvas_id, run_id)) = self.workbench_pending_runs.remove(step_id) else {
+            return Err(anyhow!("No pending run for step `{}`.", step_id.as_str()));
+        };
+        match self.workbench.complete_step_execution(&canvas_id, &run_id) {
+            Ok(result) => {
+                self.workbench_last_execution_refusal = None;
+                self.last_error = None;
+                cx.notify();
+                Ok(result.result_id)
+            }
+            Err(WorkbenchError::ExecutionRefused(refusal)) => {
+                let msg = format!("{} {}", refusal.reason, refusal.remedy);
+                self.workbench_last_execution_refusal = Some(*refusal);
+                cx.notify();
+                Err(anyhow!(msg))
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                Err(anyhow!("{err}"))
+            }
+        }
+    }
+
+    /// Author a downstream `Subtract from budget` step wired directly to an existing canonical
+    /// saved `ResultId` (never retyped!) and a `Budget` currency scalar, ready for explicit Run.
+    pub fn reuse_workbench_result_in_budget_subtraction(
+        &mut self,
+        result_id: &ResultId,
+        raw_budget: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<StepId> {
+        let cid = self
+            .active_workbench_canvas
+            .clone()
+            .ok_or_else(|| anyhow!("No active canvas."))?;
+        let currency = match self.workbench.result(result_id).map(|r| &r.value) {
+            Some(TypedValue::CurrencyScalar(amount)) => amount.currency.clone(),
+            _ => {
+                let msg =
+                    "Only currency amount results can be subtracted from a budget.".to_string();
+                self.last_error = Some(msg.clone());
+                cx.notify();
+                return Err(anyhow!(msg));
+            }
+        };
+        let budget_cents = parse_decimal_to_cents(raw_budget).map_err(|err| {
+            let msg = err.to_string();
+            self.last_error = Some(msg.clone());
+            cx.notify();
+            anyhow!(msg)
+        })?;
+        let budget_pos = self.next_workbench_card_position(&cid, 1.0);
+        let (budget_obj, _) = self
+            .workbench
+            .add_object_to_canvas(
+                &cid,
+                "Budget",
+                TypedValue::CurrencyScalar(MoneyAmount::from_cents(budget_cents, currency)),
+                budget_pos,
+            )
+            .map_err(|err| anyhow!("{err}"))?;
+
+        let sub_pos = self.next_workbench_card_position(&cid, 2.0);
+        let (sub_step, sub_placement) = self
+            .workbench
+            .add_step_to_canvas(
+                &cid,
+                &OperationKindId::new(OP_SUBTRACT_CURRENCY),
+                None,
+                sub_pos,
+            )
+            .map_err(|err| anyhow!("{err}"))?;
+
+        self.workbench
+            .connect(
+                &cid,
+                RelationshipKind::UsesResult,
+                ConnectionEndpoint::ObjectOutput {
+                    object_id: budget_obj.object_id,
+                },
+                ConnectionTarget::StepInput {
+                    step_id: sub_step.step_id.clone(),
+                    port_id: PortId::new("budget"),
+                },
+            )
+            .map_err(|err| anyhow!("{err}"))?;
+
+        // Wire the canonical ResultId reference directly — never retyped!
+        self.workbench
+            .reuse_result_in_step(&cid, result_id, &sub_step.step_id, &PortId::new("amount"))
+            .map_err(|err| anyhow!("{err}"))?;
+
+        self.workbench_selected_placement = Some(sub_placement);
+        self.last_error = None;
+        self.last_notice = Some(
+            "Connected saved result reference to Subtract from budget. Click Run calculation to compute."
+                .to_string(),
+        );
+        cx.notify();
+        Ok(sub_step.step_id)
+    }
+
+    /// Return all currently active Theorem agent runs across connected environments for
+    /// Graph Workbench compact/full Operate overview (`GWB-MM-T03`).
+    pub fn active_agent_runs(&self) -> Vec<(ScopedThreadKey, RunId, String, String, RunPhase)> {
+        let mut out = Vec::new();
+        for thread in self.catalog.all_threads() {
+            if let Some(ref run_id) = thread.active_run_id
+                && (thread.run_phase.is_active() || thread.run_phase == RunPhase::WaitingForUser)
+            {
+                let env_label = self
+                    .environments
+                    .get(&thread.key.environment_id)
+                    .map(|e| e.label.clone())
+                    .unwrap_or_else(|| thread.key.environment_id.as_str().to_string());
+                out.push((
+                    thread.key.clone(),
+                    run_id.clone(),
+                    thread.title.clone(),
+                    env_label,
+                    thread.run_phase,
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
+        out
+    }
+
+    /// Explicitly choose which named active run the Workbench bottom composer steers.
+    /// Does NOT erase any retained draft for this target (`GWB-MM-T03`, `GWB-MM-T06`).
+    pub fn select_workbench_steering_target(
+        &mut self,
+        target: ScopedThreadKey,
+        run_id: RunId,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .workbench_steering_target
+            .as_ref()
+            .is_none_or(|(k, r)| k != &target || r != &run_id);
+        self.workbench_steering_target = Some((target, run_id));
+        if changed {
+            self.workbench_steering_error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_workbench_steering_target(&mut self, cx: &mut Context<Self>) {
+        self.workbench_steering_target = None;
+        self.workbench_steering_error = None;
+        cx.notify();
+    }
+
+    pub fn set_workbench_steering_draft(
+        &mut self,
+        target: &ScopedThreadKey,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench_steering_drafts.insert(target.clone(), text);
+        cx.notify();
+    }
+
+    pub fn workbench_steering_draft(&self, target: &ScopedThreadKey) -> String {
+        self.workbench_steering_drafts
+            .get(target)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Send a real steering instruction (`POST /v1/theorem/agent/stream/{run_id}/commands`
+    /// with `{"command": "message", "text": ...}`) to the named active Theorem run.
+    ///
+    /// Strictly distinguishes:
+    /// - `PendingDelivery` (in-flight HTTP command)
+    /// - `AcceptedQueued` (owner recorded `CHAT.MESSAGE.INBOUND`, queued for next checkpoint)
+    /// - `Applied` (owner emitted `CHAT.MESSAGE.DELIVERED` on live stream)
+    /// - `ReflectedInResult` (subsequent output delta arrived after application)
+    /// - `Rejected` (owner refused command -> error shown, draft & target retained verbatim)
+    pub fn steer_active_run_async(
+        &mut self,
+        target: ScopedThreadKey,
+        run_id: RunId,
+        explicit_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let text = explicit_text
+            .unwrap_or_else(|| self.workbench_steering_draft(&target))
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            let msg = "Enter a steering instruction before applying it to this run.".to_string();
+            self.workbench_steering_error = Some(msg.clone());
+            cx.notify();
+            return Err(anyhow!(msg));
+        }
+
+        let client = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| {
+                let msg = format!(
+                    "Environment `{}` is not connected; steering was not sent.",
+                    target.environment_id.as_str()
+                );
+                self.workbench_steering_error = Some(msg.clone());
+                cx.notify();
+                anyhow!(msg)
+            })?
+            .client
+            .clone();
+
+        let idem = Self::fresh_idempotency_key(&target.environment_id);
+        let idem_str = idem.as_str().to_string();
+        self.workbench_steering_target = Some((target.clone(), run_id.clone()));
+        self.workbench_steering_drafts
+            .insert(target.clone(), text.clone());
+        self.workbench_steering_error = None;
+        self.workbench_steering_in_flight = Some(idem_str.clone());
+
+        if let Some(thread) = self.catalog.thread_mut(&target) {
+            thread.steering_records.push(RunSteeringRecord {
+                idempotency_key: idem_str.clone(),
+                target_run_id: run_id.clone(),
+                text: text.clone(),
+                timing_label: "Apply to this run at its next checkpoint".to_string(),
+                stage: SteeringStage::PendingDelivery,
+            });
+        }
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_for_http = run_id.clone();
+        let text_for_http = text.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .send_run_message(&run_for_http, &text_for_http, &idem)
+                .await
+                .map_err(|err| match err {
+                    TheoremChatError::Problem { code, detail, .. } => (code, detail),
+                    other => ("steering_failed".to_string(), other.to_string()),
+                });
+            let _ = tx.send(res);
+        });
+
+        let target_for_reply = target;
+        let run_for_reply = run_id;
+        let sent_text = text;
+        cx.spawn(async move |this, cx| {
+            let reply = loop {
+                match rx.try_recv() {
+                    Ok(reply) => break reply,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err((
+                            "steering_cancelled".to_string(),
+                            "Steering request was cancelled before the owner confirmed it."
+                                .to_string(),
+                        ));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = this.update(cx, |ctrl, cx| {
+                if ctrl.workbench_steering_in_flight.as_deref() == Some(idem_str.as_str()) {
+                    ctrl.workbench_steering_in_flight = None;
+                }
+                match reply {
+                    Ok(receipt) => {
+                        ctrl.workbench_steering_error = None;
+                        if ctrl
+                            .workbench_steering_drafts
+                            .get(&target_for_reply)
+                            .is_some_and(|d| d.trim() == sent_text.trim())
+                        {
+                            ctrl.workbench_steering_drafts.remove(&target_for_reply);
+                        }
+                        if let Some(thread) = ctrl.catalog.thread_mut(&target_for_reply) {
+                            if let Some(existing) = thread
+                                .steering_records
+                                .iter_mut()
+                                .find(|r| r.idempotency_key == idem_str)
+                            {
+                                existing.idempotency_key = receipt.message_id.clone();
+                                if matches!(existing.stage, SteeringStage::PendingDelivery) {
+                                    existing.stage = SteeringStage::AcceptedQueued {
+                                        message_id: receipt.message_id,
+                                        accepted_seq: 0,
+                                    };
+                                }
+                            } else if !thread
+                                .steering_records
+                                .iter()
+                                .any(|r| r.idempotency_key == receipt.message_id)
+                            {
+                                thread.steering_records.push(RunSteeringRecord {
+                                    idempotency_key: receipt.message_id.clone(),
+                                    target_run_id: run_for_reply.clone(),
+                                    text: receipt.text,
+                                    timing_label: "Apply to this run at its next checkpoint"
+                                        .to_string(),
+                                    stage: SteeringStage::AcceptedQueued {
+                                        message_id: receipt.message_id,
+                                        accepted_seq: 0,
+                                    },
+                                });
+                            }
+                        }
+                        ctrl.last_notice = Some(format!(
+                            "Steering queued for {} at its next checkpoint (not yet applied).",
+                            run_for_reply.as_str()
+                        ));
+                    }
+                    Err((code, detail)) => {
+                        let human = format!(
+                            "Owner rejected steering for {} ({code}): {detail}. Your draft and target remain intact.",
+                            run_for_reply.as_str()
+                        );
+                        ctrl.workbench_steering_error = Some(human);
+                        if let Some(thread) = ctrl.catalog.thread_mut(&target_for_reply)
+                            && let Some(existing) = thread
+                                .steering_records
+                                .iter_mut()
+                                .find(|r| r.idempotency_key == idem_str)
+                        {
+                            existing.stage = SteeringStage::Rejected { code, detail };
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        Ok(())
+    }
+
+    /// Stop one specifically named active Theorem run (supported compact control in `T03`)
+    /// without disturbing sibling runs.
+    pub fn stop_specific_run_async(
+        &mut self,
+        target: ScopedThreadKey,
+        run_id: RunId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let client = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| anyhow!("missing environment"))?
+            .client
+            .clone();
+        let idem = Self::fresh_idempotency_key(&target.environment_id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rid_http = run_id.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .cancel_run(&rid_http, Some("user_requested"), &idem)
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let reply = loop {
+                match rx.try_recv() {
+                    Ok(reply) => break reply,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = this.update(cx, |ctrl, cx| {
+                match reply {
+                    Ok(_) => {
+                        if let Some(thread) = ctrl.catalog.thread_mut(&target)
+                            && thread.active_run_id.as_ref() == Some(&run_id)
+                        {
+                            thread.run_phase = RunPhase::Cancelled;
+                            thread.active_run_id = None;
+                        }
+                        ctrl.last_notice = Some(format!(
+                            "Stopped run {}. Other runs remain unaffected.",
+                            run_id.as_str()
+                        ));
+                    }
+                    Err(err) => {
+                        ctrl.last_error =
+                            Some(format!("Could not stop run {}: {err}", run_id.as_str()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+}
+
+/// Merge owner-projected steering records (from SSE `CHAT.MESSAGE.INBOUND` / `DELIVERED` /
+/// subsequent output deltas) into a thread's `steering_records`, promoting matching locally
+/// pending records while preserving any still-in-flight or rejected local attempts.
+fn merge_owner_steering_records(
+    existing: &mut Vec<RunSteeringRecord>,
+    projected: Vec<RunSteeringRecord>,
+) {
+    for owner_rec in projected {
+        if let Some(slot) = existing.iter_mut().find(|r| {
+            r.idempotency_key == owner_rec.idempotency_key
+                || (r.target_run_id == owner_rec.target_run_id
+                    && r.text == owner_rec.text
+                    && matches!(
+                        r.stage,
+                        SteeringStage::PendingDelivery | SteeringStage::AcceptedQueued { .. }
+                    ))
+        }) {
+            *slot = owner_rec;
+        } else {
+            existing.push(owner_rec);
+        }
+    }
 }
 
 /// One update from a background run task, with the authority it speaks for.
@@ -5037,6 +6026,7 @@ enum StreamUpdateMsg {
         run_id: RunId,
         assistant_text: String,
         live_parts: Vec<MessagePart>,
+        steering_records: Vec<RunSteeringRecord>,
         phase: RunPhase,
         cursor: platinum_core::ids::SequenceCursor,
     },
@@ -5117,6 +6107,7 @@ async fn follow_run(
                         run_id: run_id.clone(),
                         assistant_text: projector.assistant_text().to_string(),
                         live_parts: projector.live_parts(),
+                        steering_records: projector.steering_records().to_vec(),
                         phase: projector.phase(),
                         cursor: projector.applied_cursor(),
                     });

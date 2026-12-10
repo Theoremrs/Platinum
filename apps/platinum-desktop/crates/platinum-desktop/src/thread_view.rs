@@ -47,10 +47,10 @@ pub struct ThreadWorkspaceView {
 impl ThreadWorkspaceView {
     pub fn new(
         controller: Entity<DesktopController>,
+        composer: Entity<ComposerView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| ComposerView::new(controller.clone(), window, cx));
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread…"));
         let onboard_url_input = cx.new(|cx| {
@@ -107,7 +107,9 @@ impl Render for ThreadWorkspaceView {
             ActiveSurface::Home => self.render_home(cx).into_any_element(),
             ActiveSurface::Onboarding => self.render_onboarding(cx).into_any_element(),
             ActiveSurface::Thread => self.render_thread(cx).into_any_element(),
-            ActiveSurface::Devices | ActiveSurface::Settings => div().into_any_element(),
+            ActiveSurface::Devices | ActiveSurface::Settings | ActiveSurface::Workbench => {
+                div().into_any_element()
+            }
         }
     }
 }
@@ -192,6 +194,7 @@ impl ThreadWorkspaceView {
             .collect();
 
         let ctrl_new = self.controller.clone();
+        let ctrl_workbench = self.controller.clone();
         let ctrl_devices = self.controller.clone();
         let ctrl_onboard = self.controller.clone();
 
@@ -224,19 +227,39 @@ impl ThreadWorkspaceView {
                                     .child("Welcome back"),
                             )
                             .child(
-                                Button::new("platinum-home-new-thread")
-                                    .outline()
-                                    .small()
-                                    .icon(app_icon_name(AppIcon::NewThread))
-                                    .label("New thread")
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_new.update(cx, |ctrl, cx| {
-                                            if let Err(err) = ctrl.create_thread_async(None, cx) {
-                                                ctrl.last_error = Some(err.to_string());
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("platinum-home-open-workbench")
+                                            .outline()
+                                            .small()
+                                            .icon(app_icon_name(AppIcon::Workbench))
+                                            .label("Graph Workbench")
+                                            .tooltip("Open Graph Workbench without starting work (⇧⌘G)")
+                                            .on_click(move |_, _, cx| {
+                                                ctrl_workbench.update(cx, |ctrl, cx| {
+                                                    ctrl.open_workbench(cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("platinum-home-new-thread")
+                                            .outline()
+                                            .small()
+                                            .icon(app_icon_name(AppIcon::NewThread))
+                                            .label("New thread")
+                                            .on_click(move |_, _, cx| {
+                                                ctrl_new.update(cx, |ctrl, cx| {
+                                                    if let Err(err) =
+                                                        ctrl.create_thread_async(None, cx)
+                                                    {
+                                                        ctrl.last_error = Some(err.to_string());
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                    ),
                             ),
                     )
                     .when_some(last_error, |el, err| {
