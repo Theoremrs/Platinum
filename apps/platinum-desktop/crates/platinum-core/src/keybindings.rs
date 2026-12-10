@@ -524,6 +524,13 @@ pub fn builtin_keybinding_definitions() -> Vec<KeybindingDefinition> {
             BindingContext::Global,
         ),
         (
+            "nav.workbench",
+            "Graph Workbench",
+            "Navigation",
+            "shift-cmd-g",
+            BindingContext::Global,
+        ),
+        (
             "view.sidebar",
             "Toggle Sidebar",
             "Panels",

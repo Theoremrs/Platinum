@@ -1,0 +1,20 @@
+[package]
+name = "gpui-graph-workbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone, Theorem-independent Graph Workbench core library for saved canvases, typed objects, extensible operations, validation, and execution lineage."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

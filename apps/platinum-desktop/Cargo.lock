@@ -2990,6 +2990,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-graph-canvas"
+version = "1.0.0"
+dependencies = [
+ "gpui-graph-workbench",
+ "gpui-kit",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "gpui-graph-workbench"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "gpui-kit"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5913,6 +5935,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gpui-graph-workbench",
  "platinum-core",
  "platinum-t3-bridge",
  "platinum-theorem",
@@ -5943,6 +5966,8 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs 6.0.0",
+ "gpui-graph-canvas",
+ "gpui-graph-workbench",
  "gpui-kit",
  "open",
  "platinum-core",
@@ -5954,6 +5979,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

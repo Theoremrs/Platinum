@@ -921,4 +921,314 @@ mod local_server_fidelity {
             "a terminal run ends its stream"
         );
     }
+
+    #[tokio::test]
+    async fn run_message_command_distinguishes_accepted_applied_result_rejection_and_sibling_isolation()
+     {
+        let fx = Fixture::start(LocalProviderMode::HeldActiveRun {
+            partial_text: "Starting analysis…".into(),
+        })
+        .await;
+        let (thr_a, branch_a, rev_a) = fx.thread().await;
+        let (thr_b, branch_b, rev_b) = fx.thread().await;
+
+        let turn_a = fx
+            .client
+            .send_turn(&admission(
+                &thr_a,
+                &branch_a,
+                rev_a,
+                LOCAL_DEFAULT_MODEL_REF,
+            ))
+            .await
+            .expect("start run A");
+        let turn_b = fx
+            .client
+            .send_turn(&admission(
+                &thr_b,
+                &branch_b,
+                rev_b,
+                LOCAL_DEFAULT_MODEL_REF,
+            ))
+            .await
+            .expect("start sibling run B");
+
+        let run_a = RunId::new(turn_a.run.run_id.clone());
+        let run_b = RunId::new(turn_b.run.run_id.clone());
+        let mut stream_a = fx
+            .client
+            .stream_run_events(&run_a, 0)
+            .await
+            .expect("stream A");
+        let mut proj_a = platinum_core::stream::StreamProjector::for_run(run_a.clone(), 1);
+        for _ in 0..2 {
+            let ev = stream_a.recv().await.expect("initial run A event");
+            proj_a.ingest(1, ev);
+        }
+
+        // Owner rejection path: inject temporary command refusal -> returns typed error, zero inbound recorded.
+        fx.server.update_faults(|f| {
+            f.reject_commands_with = Some((
+                409,
+                "checkpoint_busy".into(),
+                "Run checkpoint busy; retry shortly.".into(),
+            ));
+        });
+        let rejected = fx
+            .client
+            .send_run_message(
+                &run_a,
+                "Switch focus to USD budget",
+                &IdempotencyKey::new("steer-fail"),
+            )
+            .await
+            .expect_err("injected owner refusal must propagate");
+        assert!(rejected.to_string().contains("checkpoint_busy"));
+        assert!(fx.server.inbound_messages(run_a.as_str()).is_empty());
+
+        // Clear fault and steer run A -> AcceptedQueued (`CHAT.MESSAGE.INBOUND`), NOT yet applied!
+        fx.server.update_faults(|f| f.reject_commands_with = None);
+        let receipt = fx
+            .client
+            .send_run_message(
+                &run_a,
+                "Switch focus to USD budget",
+                &IdempotencyKey::new("steer-ok"),
+            )
+            .await
+            .expect("steering accepted");
+        assert_eq!(receipt.text, "Switch focus to USD budget");
+        assert_eq!(
+            receipt.idempotency_key.as_deref(),
+            Some("chat-command:steer-ok"),
+            "owner event key must match Theorem's chat-command:<client_key> prefix"
+        );
+        assert!(
+            !receipt.message_id.contains("steer-ok"),
+            "owner message_id must be opaque, not embedding raw client key"
+        );
+        let accepted_ev = stream_a.recv().await.expect("inbound event");
+        proj_a.ingest(1, accepted_ev);
+        assert!(matches!(
+            proj_a.steering_records()[0].stage,
+            platinum_core::stream::SteeringStage::AcceptedQueued { .. }
+        ));
+        assert!(
+            fx.server.delivered_messages(run_a.as_str()).is_empty(),
+            "accepted is not yet applied"
+        );
+
+        // Apply at checkpoint + emit negative post-steering prose -> OutputAfterApplied (NOT EffectVerified!)
+        // and preview slices ONLY post-steering output without pre-steering "Starting analysis…" header!
+        let applied = fx.server.apply_inbound_to_held_run(
+            run_a.as_str(),
+            &["\nI could not make that change yet; awaiting USD ledger."],
+            false,
+        );
+        assert_eq!(applied.len(), 1);
+        let applied_ev = stream_a.recv().await.expect("delivered event");
+        proj_a.ingest(1, applied_ev);
+        assert!(matches!(
+            proj_a.steering_records()[0].stage,
+            platinum_core::stream::SteeringStage::Applied { .. }
+        ));
+
+        let delta_ev = stream_a.recv().await.expect("steered output delta");
+        proj_a.ingest(1, delta_ev);
+        match &proj_a.steering_records()[0].stage {
+            platinum_core::stream::SteeringStage::OutputAfterApplied {
+                post_delivery_preview,
+                ..
+            } => {
+                assert!(post_delivery_preview.contains("I could not make that change yet"));
+                assert!(
+                    !post_delivery_preview.contains("Starting analysis"),
+                    "post-steering preview must never slice pre-steering output"
+                );
+            }
+            other => panic!("expected truthful OutputAfterApplied, got {other:?}"),
+        }
+
+        // Now emit an explicitly correlated owner effect -> promotes to EffectVerified!
+        fx.server.emit_correlated_steering_effect(
+            run_a.as_str(),
+            &receipt.message_id,
+            "artifact:usd-budget-report",
+            "Applied USD budget filter",
+        );
+        fx.server.advance_held_run(run_a.as_str(), &[], true);
+        let effect_ev = stream_a.recv().await.expect("correlated effect event");
+        proj_a.ingest(1, effect_ev);
+        assert!(matches!(
+            &proj_a.steering_records()[0].stage,
+            platinum_core::stream::SteeringStage::EffectVerified {
+                correlation_ref,
+                effect_summary,
+                ..
+            } if correlation_ref == "artifact:usd-budget-report"
+                && effect_summary.contains("Applied USD budget filter")
+        ));
+
+        // Independent owner readback confirms sibling run B received zero steering commands.
+        assert_eq!(fx.server.inbound_messages(run_a.as_str()).len(), 1);
+        assert_eq!(fx.server.delivered_messages(run_a.as_str()).len(), 1);
+        assert!(
+            fx.server.inbound_messages(run_b.as_str()).is_empty(),
+            "sibling run B must be completely unaffected"
+        );
+        assert!(fx.server.delivered_messages(run_b.as_str()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn steering_reconciles_chat_command_prefix_in_both_orders_and_deduplicates_dropped_response_retry()
+     {
+        use platinum_core::stream::{
+            SteeringStage, begin_steering_submission, reconcile_owner_steering_projection,
+            reconcile_steering_failure, reconcile_steering_http_receipt,
+            retry_steering_idempotency_key,
+        };
+
+        let fx = Fixture::start(LocalProviderMode::HeldActiveRun {
+            partial_text: "Pre-steering context. ".repeat(12),
+        })
+        .await;
+        let (thr, branch, rev) = fx.thread().await;
+        let turn = fx
+            .client
+            .send_turn(&admission(&thr, &branch, rev, LOCAL_DEFAULT_MODEL_REF))
+            .await
+            .expect("start run");
+        let run_id = RunId::new(turn.run.run_id.clone());
+        let mut stream = fx
+            .client
+            .stream_run_events(&run_id, 0)
+            .await
+            .expect("open stream");
+        let mut proj = platinum_core::stream::StreamProjector::for_run(run_id.clone(), 1);
+        for _ in 0..2 {
+            proj.ingest(1, stream.recv().await.expect("initial event"));
+        }
+
+        let mut records = Vec::new();
+
+        // 1. Dropped HTTP response AFTER owner admits command (`503 response_dropped_after_admit`):
+        //    First test without draining SSE yet so client sees `DeliveryUncertain` and retries
+        //    with the EXACT preserved client idempotency key `k-uncertain`!
+        fx.server
+            .update_faults(|f| f.drop_command_response_after_admit = true);
+        begin_steering_submission(
+            &mut records,
+            "k-uncertain",
+            run_id.clone(),
+            "Verify EUR conversion".into(),
+        );
+        let dropped = fx
+            .client
+            .send_run_message(
+                &run_id,
+                "Verify EUR conversion",
+                &IdempotencyKey::new("k-uncertain"),
+            )
+            .await
+            .expect_err("503 dropped response after admit");
+        let (status, code) = problem_code(dropped);
+        assert_eq!(status, 503);
+        reconcile_steering_failure(
+            &mut records,
+            "k-uncertain",
+            &run_id,
+            status >= 500,
+            code,
+            "response dropped".into(),
+        );
+        assert!(matches!(
+            records[0].stage,
+            SteeringStage::DeliveryUncertain {
+                attempt_count: 1,
+                ..
+            }
+        ));
+        let retry_key = retry_steering_idempotency_key(&records, &run_id, "Verify EUR conversion")
+            .expect("must reuse exact client key on uncertain delivery");
+        assert_eq!(retry_key, "k-uncertain");
+
+        // Now SSE event (`chat-command:k-uncertain`) arrives BEFORE the retry HTTP receipt!
+        let sse_inbound = stream.recv().await.expect("SSE inbound for k-uncertain");
+        proj.ingest(1, sse_inbound);
+        reconcile_owner_steering_projection(&mut records, proj.steering_records());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].idempotency_key, "k-uncertain");
+        assert!(matches!(
+            records[0].stage,
+            SteeringStage::AcceptedQueued { .. }
+        ));
+
+        // Retry HTTP call with the preserved `retry_key` arrives AFTER SSE:
+        // owner deduplicates (`inbound_messages.len() == 1`) and client keeps ONE record!
+        let retry_receipt = fx
+            .client
+            .send_run_message(
+                &run_id,
+                "Verify EUR conversion",
+                &IdempotencyKey::new(&retry_key),
+            )
+            .await
+            .expect("idempotent retry succeeds");
+        reconcile_steering_http_receipt(
+            &mut records,
+            &retry_key,
+            &run_id,
+            &retry_receipt.message_id,
+            retry_receipt.idempotency_key,
+            retry_receipt.seq,
+            &retry_receipt.text,
+        );
+        assert_eq!(
+            records.len(),
+            1,
+            "SSE-before-HTTP + retry must reconcile to one single record"
+        );
+        assert_eq!(
+            fx.server.inbound_messages(run_id.as_str()).len(),
+            1,
+            "owner must record exactly one inbound message across uncertain retry"
+        );
+
+        // 2. Opposite ordering (HTTP receipt BEFORE SSE) on a second instruction `k-http-first`:
+        begin_steering_submission(
+            &mut records,
+            "k-http-first",
+            run_id.clone(),
+            "Include GBP fallback".into(),
+        );
+        let receipt_2 = fx
+            .client
+            .send_run_message(
+                &run_id,
+                "Include GBP fallback",
+                &IdempotencyKey::new("k-http-first"),
+            )
+            .await
+            .expect("second steering accepted");
+        reconcile_steering_http_receipt(
+            &mut records,
+            "k-http-first",
+            &run_id,
+            &receipt_2.message_id,
+            receipt_2.idempotency_key,
+            receipt_2.seq,
+            &receipt_2.text,
+        );
+        assert_eq!(records.len(), 2);
+
+        // Now SSE arrives AFTER HTTP receipt -> still 2 records total!
+        let sse_inbound_2 = stream.recv().await.expect("SSE inbound for k-http-first");
+        proj.ingest(1, sse_inbound_2);
+        reconcile_owner_steering_projection(&mut records, proj.steering_records());
+        assert_eq!(
+            records.len(),
+            2,
+            "HTTP-before-SSE with chat-command: prefix must also reconcile without duplicates"
+        );
+    }
 }

@@ -18,6 +18,7 @@ pub enum KnownPanelKind {
     DiffReview,
     Settings,
     Files,
+    GraphWorkbench,
 }
 
 /// Persisted descriptor for an unregistered / future panel kind (`PTD-018`, `PTD-AT-10`).

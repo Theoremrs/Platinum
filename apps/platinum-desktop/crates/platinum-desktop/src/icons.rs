@@ -72,6 +72,8 @@ pub enum AppIcon {
     Box,
     Link,
     Keyboard,
+    Workbench,
+    History,
 }
 
 impl AppIcon {
@@ -132,6 +134,8 @@ impl AppIcon {
             Self::Box => "box",
             Self::Link => "link",
             Self::Keyboard => "keyboard",
+            Self::Workbench => "workbench",
+            Self::History => "history",
         }
     }
 
@@ -192,6 +196,8 @@ impl AppIcon {
             Self::Box => IconName::Box,
             Self::Link => IconName::Link2,
             Self::Keyboard => IconName::Keyboard,
+            Self::Workbench => IconName::Box,
+            Self::History => IconName::RefreshCw,
         }
     }
 }

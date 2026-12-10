@@ -54,6 +54,7 @@ enum PaletteCommand {
     SelectThread { key: ScopedThreadKey },
     NewThread,
     OpenHome,
+    OpenWorkbench,
     OpenDevices,
     OpenSettings,
     ToggleTerminal,
@@ -115,6 +116,14 @@ impl Render for CommandPaletteView {
                     category: "Action",
                     shortcut: Some("⌘N"),
                     command: PaletteCommand::NewThread,
+                },
+                PaletteRow {
+                    id: "cmd-open-workbench".to_string(),
+                    icon: IconName::Box,
+                    title: "Graph Workbench".to_string(),
+                    category: "Navigation",
+                    shortcut: Some("⇧⌘G"),
+                    command: PaletteCommand::OpenWorkbench,
                 },
                 PaletteRow {
                     id: "cmd-open-devices".to_string(),
@@ -292,6 +301,9 @@ impl Render for CommandPaletteView {
                                                 PaletteCommand::OpenHome => {
                                                     ctrl.active_surface = ActiveSurface::Home;
                                                     cx.notify();
+                                                }
+                                                PaletteCommand::OpenWorkbench => {
+                                                    ctrl.open_workbench(cx);
                                                 }
                                                 PaletteCommand::OpenDevices => {
                                                     ctrl.open_devices_for_environment(None, cx);

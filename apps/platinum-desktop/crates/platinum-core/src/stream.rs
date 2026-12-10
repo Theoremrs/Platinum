@@ -623,6 +623,327 @@ pub struct ThreadFindMatch {
     pub excerpt: String,
 }
 
+/// Strip Theorem's `"chat-command:"` event idempotency prefix so client command keys and
+/// projected owner event keys reconcile to one canonical client command identity.
+#[must_use]
+pub fn normalize_steering_command_key(raw: &str) -> &str {
+    raw.strip_prefix("chat-command:").unwrap_or(raw)
+}
+
+/// Truthful multi-stage delivery lifecycle for steering an active agent run (`GWB-MM-T03`).
+///
+/// Strictly distinguishes all four post-send outcomes so sending or receiving prose is never
+/// misrepresented as an achieved effect:
+/// 1. `AcceptedQueued` — owner recorded the instruction (`CHAT.MESSAGE.INBOUND` / `user_input:queued`).
+/// 2. `Applied` — running turn consumed it at a checkpoint (`CHAT.MESSAGE.DELIVERED` / `user_input:delivered`).
+/// 3. `OutputAfterApplied` — new output arrived after `delivered_seq` (sliced strictly from the
+///    post-application output offset, never pre-steering prose, and not claiming the effect succeeded).
+/// 4. `EffectVerified` — an explicitly correlated owner effect/artifact confirmed the change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum SteeringStage {
+    /// Submitted from client; awaiting owner acceptance receipt.
+    PendingDelivery,
+    /// Transport error, timeout, or `5xx` dropped response left delivery uncertain.
+    /// Retrying the same text reuses the exact immutable `idempotency_key` so an already-admitted
+    /// command is deduplicated at the owner instead of queued twice.
+    DeliveryUncertain { error: String, attempt_count: u32 },
+    /// Accepted by owner (`CHAT.MESSAGE.INBOUND`) and queued for the run's next checkpoint.
+    AcceptedQueued {
+        message_id: String,
+        accepted_seq: u64,
+    },
+    /// Consumed by the running turn at its checkpoint (`CHAT.MESSAGE.DELIVERED`).
+    Applied {
+        message_id: String,
+        delivered_seq: u64,
+    },
+    /// New assistant output arrived after `delivered_seq` (does not by itself claim effect success).
+    OutputAfterApplied {
+        message_id: String,
+        delivered_seq: u64,
+        output_seq: u64,
+        post_delivery_preview: String,
+    },
+    /// Explicitly correlated owner artifact or verified effect attributed to `message_id`.
+    EffectVerified {
+        message_id: String,
+        delivered_seq: u64,
+        effect_seq: u64,
+        correlation_ref: String,
+        effect_summary: String,
+    },
+    /// Definitively rejected by the owner (`4xx`); user draft and target remain intact for recovery.
+    Rejected { code: String, detail: String },
+    /// Accepted by owner, but the run ended before reaching a checkpoint that read it.
+    UndeliveredOnRunEnd { message_id: String },
+}
+
+impl SteeringStage {
+    pub const fn badge_label(&self) -> &'static str {
+        match self {
+            Self::PendingDelivery => "Sending…",
+            Self::DeliveryUncertain { .. } => "Delivery uncertain — retry safely",
+            Self::AcceptedQueued { .. } => "Queued for next checkpoint",
+            Self::Applied { .. } => "Applied to run",
+            Self::OutputAfterApplied { .. } => "New output after instruction",
+            Self::EffectVerified { .. } => "Verified effect in result",
+            Self::Rejected { .. } => "Rejected by owner",
+            Self::UndeliveredOnRunEnd { .. } => "Not read before run ended",
+        }
+    }
+
+    #[must_use]
+    pub fn message_id(&self) -> Option<&str> {
+        match self {
+            Self::AcceptedQueued { message_id, .. }
+            | Self::Applied { message_id, .. }
+            | Self::OutputAfterApplied { message_id, .. }
+            | Self::EffectVerified { message_id, .. }
+            | Self::UndeliveredOnRunEnd { message_id } => Some(message_id.as_str()),
+            Self::PendingDelivery | Self::DeliveryUncertain { .. } | Self::Rejected { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn stage_rank(&self) -> u8 {
+        match self {
+            Self::PendingDelivery => 1,
+            Self::DeliveryUncertain { .. } | Self::Rejected { .. } => 2,
+            Self::AcceptedQueued { .. } => 3,
+            Self::UndeliveredOnRunEnd { .. } => 4,
+            Self::Applied { .. } => 5,
+            Self::OutputAfterApplied { .. } => 6,
+            Self::EffectVerified { .. } => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_owner_confirmed(&self) -> bool {
+        self.stage_rank() >= 3
+    }
+}
+
+/// One tracked steering instruction bound to a specific named run (`GWB-MM-T03`).
+///
+/// `idempotency_key` holds the immutable normalized client command identity (`k`), while
+/// `owner_event_key` (`chat-command:k`) and `owner_message_id` (`chatmsg_...`) are stored in
+/// separate fields so HTTP receipts and SSE events reconcile into one record regardless of arrival order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSteeringRecord {
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_event_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_message_id: Option<String>,
+    pub target_run_id: RunId,
+    pub text: String,
+    pub timing_label: String,
+    #[serde(default)]
+    pub applied_output_offset: usize,
+    pub stage: SteeringStage,
+}
+
+/// Whether `records` currently has an in-flight `PendingDelivery` steering submission for `run_id`.
+#[must_use]
+pub fn has_in_flight_steering(records: &[RunSteeringRecord], run_id: &RunId) -> bool {
+    records
+        .iter()
+        .any(|r| &r.target_run_id == run_id && matches!(r.stage, SteeringStage::PendingDelivery))
+}
+
+/// Return the preserved client `idempotency_key` when retrying the exact same steering text
+/// after an uncertain transport/`5xx` delivery on `run_id`.
+#[must_use]
+pub fn retry_steering_idempotency_key(
+    records: &[RunSteeringRecord],
+    run_id: &RunId,
+    text: &str,
+) -> Option<String> {
+    let trimmed = text.trim();
+    records
+        .iter()
+        .rev()
+        .find(|r| &r.target_run_id == run_id)
+        .and_then(|r| match &r.stage {
+            SteeringStage::DeliveryUncertain { .. } if r.text.trim() == trimmed => {
+                Some(r.idempotency_key.clone())
+            }
+            _ => None,
+        })
+}
+
+/// Stage or resume a client steering submission under immutable `client_key`.
+pub fn begin_steering_submission(
+    records: &mut Vec<RunSteeringRecord>,
+    client_key: &str,
+    run_id: RunId,
+    text: String,
+) {
+    let norm = normalize_steering_command_key(client_key).to_string();
+    if let Some(existing) = records
+        .iter_mut()
+        .find(|r| r.idempotency_key == norm && r.target_run_id == run_id)
+    {
+        if !existing.stage.is_owner_confirmed() {
+            existing.text = text;
+            existing.stage = SteeringStage::PendingDelivery;
+        }
+        return;
+    }
+    records.push(RunSteeringRecord {
+        idempotency_key: norm,
+        owner_event_key: None,
+        owner_message_id: None,
+        target_run_id: run_id,
+        text,
+        timing_label: "Apply to this run at its next checkpoint".to_string(),
+        applied_output_offset: 0,
+        stage: SteeringStage::PendingDelivery,
+    });
+}
+
+/// Reconcile an HTTP `RunMessageReceipt` into `records` without duplicating an already-projected
+/// SSE event or regressing a more advanced stage (`Applied`, `OutputAfterApplied`, `EffectVerified`).
+pub fn reconcile_steering_http_receipt(
+    records: &mut Vec<RunSteeringRecord>,
+    client_key: &str,
+    run_id: &RunId,
+    message_id: &str,
+    owner_event_key: Option<String>,
+    accepted_seq: u64,
+    text: &str,
+) {
+    let norm = normalize_steering_command_key(client_key);
+    let event_norm = owner_event_key
+        .as_deref()
+        .map(normalize_steering_command_key);
+
+    if let Some(existing) = records.iter_mut().find(|r| {
+        &r.target_run_id == run_id
+            && (r.idempotency_key == norm
+                || event_norm.is_some_and(|ek| r.idempotency_key == ek)
+                || (!message_id.is_empty()
+                    && (r.owner_message_id.as_deref() == Some(message_id)
+                        || r.stage.message_id() == Some(message_id))))
+    }) {
+        if !message_id.is_empty() {
+            existing.owner_message_id = Some(message_id.to_string());
+        }
+        if owner_event_key.is_some() {
+            existing.owner_event_key = owner_event_key;
+        }
+        if !existing.stage.is_owner_confirmed() {
+            existing.stage = SteeringStage::AcceptedQueued {
+                message_id: message_id.to_string(),
+                accepted_seq,
+            };
+        } else if let SteeringStage::AcceptedQueued {
+            accepted_seq: ref mut seq_slot,
+            ..
+        } = existing.stage
+            && *seq_slot == 0
+            && accepted_seq > 0
+        {
+            *seq_slot = accepted_seq;
+        }
+        return;
+    }
+
+    records.push(RunSteeringRecord {
+        idempotency_key: norm.to_string(),
+        owner_event_key,
+        owner_message_id: (!message_id.is_empty()).then(|| message_id.to_string()),
+        target_run_id: run_id.clone(),
+        text: text.to_string(),
+        timing_label: "Apply to this run at its next checkpoint".to_string(),
+        applied_output_offset: 0,
+        stage: SteeringStage::AcceptedQueued {
+            message_id: message_id.to_string(),
+            accepted_seq,
+        },
+    });
+}
+
+/// Record a failed or uncertain steering HTTP response without clobbering an SSE-confirmed stage.
+pub fn reconcile_steering_failure(
+    records: &mut [RunSteeringRecord],
+    client_key: &str,
+    run_id: &RunId,
+    is_uncertain_delivery: bool,
+    code: String,
+    detail: String,
+) -> bool {
+    let norm = normalize_steering_command_key(client_key);
+    let Some(existing) = records
+        .iter_mut()
+        .find(|r| &r.target_run_id == run_id && r.idempotency_key == norm)
+    else {
+        return false;
+    };
+    if existing.stage.is_owner_confirmed() {
+        // SSE already proved the owner accepted (or applied) this exact command!
+        return true;
+    }
+    if is_uncertain_delivery {
+        let prev_attempts = match &existing.stage {
+            SteeringStage::DeliveryUncertain { attempt_count, .. } => *attempt_count,
+            _ => 0,
+        };
+        existing.stage = SteeringStage::DeliveryUncertain {
+            error: format!("{code}: {detail}"),
+            attempt_count: prev_attempts.saturating_add(1),
+        };
+    } else {
+        existing.stage = SteeringStage::Rejected { code, detail };
+    }
+    false
+}
+
+/// Reconcile owner-projected SSE steering records into a thread's `steering_records`
+/// while preserving immutable `idempotency_key`s and monotonically advancing stages.
+pub fn reconcile_owner_steering_projection(
+    existing: &mut Vec<RunSteeringRecord>,
+    projected: &[RunSteeringRecord],
+) {
+    for owner_rec in projected {
+        let owner_norm = normalize_steering_command_key(&owner_rec.idempotency_key);
+        let owner_msg_id = owner_rec
+            .owner_message_id
+            .as_deref()
+            .or_else(|| owner_rec.stage.message_id());
+
+        if let Some(slot) = existing.iter_mut().find(|r| {
+            r.target_run_id == owner_rec.target_run_id
+                && (r.idempotency_key == owner_norm
+                    || owner_rec
+                        .owner_event_key
+                        .as_deref()
+                        .map(normalize_steering_command_key)
+                        .is_some_and(|ek| r.idempotency_key == ek)
+                    || owner_msg_id.is_some_and(|mid| {
+                        r.owner_message_id.as_deref() == Some(mid)
+                            || r.stage.message_id() == Some(mid)
+                    }))
+        }) {
+            if owner_rec.owner_event_key.is_some() {
+                slot.owner_event_key = owner_rec.owner_event_key.clone();
+            }
+            if owner_msg_id.is_some() {
+                slot.owner_message_id = owner_msg_id.map(ToString::to_string);
+            }
+            if owner_rec.applied_output_offset > 0 {
+                slot.applied_output_offset = owner_rec.applied_output_offset;
+            }
+            if owner_rec.stage.stage_rank() >= slot.stage.stage_rank() {
+                slot.stage = owner_rec.stage.clone();
+            }
+        } else {
+            existing.push(owner_rec.clone());
+        }
+    }
+}
+
 /// Summary and live state of a conversation thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -648,6 +969,9 @@ pub struct ThreadRecord {
     pub selected_branch_id: Option<String>,
     pub applied_cursor: SequenceCursor,
     pub messages: Vec<ThreadMessage>,
+    /// Tracked mid-run steering instructions and their truthful delivery/application stages.
+    #[serde(default)]
+    pub steering_records: Vec<RunSteeringRecord>,
 }
 
 impl ThreadRecord {
@@ -676,6 +1000,7 @@ impl ThreadRecord {
             selected_branch_id: None,
             applied_cursor: SequenceCursor(0),
             messages: Vec::new(),
+            steering_records: Vec::new(),
         }
     }
 
@@ -813,6 +1138,27 @@ pub enum StreamEventKind {
         part_id: PartId,
         part: Box<MessagePart>,
     },
+    /// Owner accepted a mid-run steering message (`CHAT.MESSAGE.INBOUND` or `user_input:queued`) for the next checkpoint.
+    SteeringAccepted {
+        message_id: String,
+        text: String,
+        idempotency_key: Option<String>,
+    },
+    /// Running turn consumed a previously accepted steering message (`CHAT.MESSAGE.DELIVERED` or `user_input:delivered`).
+    SteeringApplied {
+        message_id: String,
+    },
+    /// Owner recorded an explicit artifact or verified effect correlated to `message_id`.
+    SteeringEffectVerified {
+        message_id: String,
+        correlation_ref: String,
+        effect_summary: String,
+    },
+    /// Owner settled a queued input as `not_delivered` before the run ended.
+    SteeringUndelivered {
+        message_id: String,
+        reason: Option<String>,
+    },
     /// A sequenced owner event with nothing to render. It still occupies its
     /// sequence number, so the contiguous cursor must advance past it.
     Sequenced,
@@ -839,6 +1185,7 @@ pub struct StreamProjector {
     seen_sequences: BTreeSet<u64>,
     assistant_text: String,
     live_parts: Vec<(PartId, MessagePart)>,
+    steering_records: Vec<RunSteeringRecord>,
     phase: RunPhase,
     generation: u64,
 }
@@ -853,6 +1200,7 @@ impl StreamProjector {
             seen_sequences: BTreeSet::new(),
             assistant_text: String::new(),
             live_parts: Vec::new(),
+            steering_records: Vec::new(),
             phase: RunPhase::Accepted,
             generation,
         }
@@ -887,6 +1235,11 @@ impl StreamProjector {
             .iter()
             .map(|(_, part)| part.clone())
             .collect()
+    }
+
+    /// Tracked steering instructions projected from owner events on this run.
+    pub fn steering_records(&self) -> &[RunSteeringRecord] {
+        &self.steering_records
     }
 
     /// Return current run phase.
@@ -935,6 +1288,35 @@ impl StreamProjector {
                 StreamEventKind::AssistantDelta { text } => {
                     self.phase = RunPhase::ProviderActive;
                     self.assistant_text.push_str(&text);
+                    for rec in &mut self.steering_records {
+                        let maybe_applied = match &rec.stage {
+                            SteeringStage::Applied {
+                                message_id,
+                                delivered_seq,
+                            }
+                            | SteeringStage::OutputAfterApplied {
+                                message_id,
+                                delivered_seq,
+                                ..
+                            } if next_seq > *delivered_seq => {
+                                Some((message_id.clone(), *delivered_seq))
+                            }
+                            _ => None,
+                        };
+                        if let Some((message_id, delivered_seq)) = maybe_applied {
+                            let start = rec.applied_output_offset.min(self.assistant_text.len());
+                            let post_slice = self.assistant_text[start..].trim_start();
+                            if !post_slice.is_empty() {
+                                let preview: String = post_slice.chars().take(160).collect();
+                                rec.stage = SteeringStage::OutputAfterApplied {
+                                    message_id,
+                                    delivered_seq,
+                                    output_seq: next_seq,
+                                    post_delivery_preview: preview,
+                                };
+                            }
+                        }
+                    }
                 }
                 StreamEventKind::PartUpserted { part_id, part } => {
                     match self.live_parts.iter_mut().find(|(id, _)| *id == part_id) {
@@ -947,18 +1329,113 @@ impl StreamProjector {
                         RunPhase::ProviderActive
                     };
                 }
+                StreamEventKind::SteeringAccepted {
+                    message_id,
+                    text,
+                    idempotency_key,
+                } => {
+                    let norm_key = idempotency_key
+                        .as_deref()
+                        .map(normalize_steering_command_key)
+                        .unwrap_or(message_id.as_str())
+                        .to_string();
+                    let run_id = self
+                        .expected_run_id
+                        .clone()
+                        .unwrap_or_else(|| event.run_id.clone());
+                    let stage = SteeringStage::AcceptedQueued {
+                        message_id: message_id.clone(),
+                        accepted_seq: next_seq,
+                    };
+                    if let Some(existing) = self.steering_records.iter_mut().find(|r| {
+                        r.idempotency_key == norm_key
+                            || r.owner_message_id.as_deref() == Some(message_id.as_str())
+                            || r.stage.message_id() == Some(message_id.as_str())
+                    }) {
+                        if idempotency_key.is_some() {
+                            existing.owner_event_key = idempotency_key;
+                        }
+                        existing.owner_message_id = Some(message_id);
+                        if !existing.stage.is_owner_confirmed() {
+                            existing.stage = stage;
+                        }
+                    } else {
+                        self.steering_records.push(RunSteeringRecord {
+                            idempotency_key: norm_key,
+                            owner_event_key: idempotency_key,
+                            owner_message_id: Some(message_id),
+                            target_run_id: run_id,
+                            text,
+                            timing_label: "Apply to this run at its next checkpoint".to_string(),
+                            applied_output_offset: 0,
+                            stage,
+                        });
+                    }
+                }
+                StreamEventKind::SteeringApplied { message_id } => {
+                    let current_offset = self.assistant_text.len();
+                    if let Some(existing) = self.steering_records.iter_mut().find(|r| {
+                        r.owner_message_id.as_deref() == Some(message_id.as_str())
+                            || r.stage.message_id() == Some(message_id.as_str())
+                    }) && existing.stage.stage_rank() < 5
+                    {
+                        existing.owner_message_id = Some(message_id.clone());
+                        existing.applied_output_offset = current_offset;
+                        existing.stage = SteeringStage::Applied {
+                            message_id,
+                            delivered_seq: next_seq,
+                        };
+                    }
+                }
+                StreamEventKind::SteeringEffectVerified {
+                    message_id,
+                    correlation_ref,
+                    effect_summary,
+                } => {
+                    if let Some(existing) = self.steering_records.iter_mut().find(|r| {
+                        r.owner_message_id.as_deref() == Some(message_id.as_str())
+                            || r.stage.message_id() == Some(message_id.as_str())
+                    }) {
+                        let delivered_seq = match &existing.stage {
+                            SteeringStage::Applied { delivered_seq, .. }
+                            | SteeringStage::OutputAfterApplied { delivered_seq, .. }
+                            | SteeringStage::EffectVerified { delivered_seq, .. } => *delivered_seq,
+                            _ => next_seq,
+                        };
+                        existing.owner_message_id = Some(message_id.clone());
+                        existing.stage = SteeringStage::EffectVerified {
+                            message_id,
+                            delivered_seq,
+                            effect_seq: next_seq,
+                            correlation_ref,
+                            effect_summary,
+                        };
+                    }
+                }
+                StreamEventKind::SteeringUndelivered { message_id, .. } => {
+                    if let Some(existing) = self.steering_records.iter_mut().find(|r| {
+                        r.owner_message_id.as_deref() == Some(message_id.as_str())
+                            || r.stage.message_id() == Some(message_id.as_str())
+                    }) && matches!(existing.stage, SteeringStage::AcceptedQueued { .. })
+                    {
+                        existing.stage = SteeringStage::UndeliveredOnRunEnd { message_id };
+                    }
+                }
                 StreamEventKind::Sequenced => {}
                 StreamEventKind::PhaseChanged { phase } => {
                     self.phase = phase;
                 }
                 StreamEventKind::Completed => {
                     self.phase = RunPhase::Completed;
+                    self.mark_unapplied_steering_undelivered();
                 }
                 StreamEventKind::Failed { .. } => {
                     self.phase = RunPhase::Failed;
+                    self.mark_unapplied_steering_undelivered();
                 }
                 StreamEventKind::Cancelled => {
                     self.phase = RunPhase::Cancelled;
+                    self.mark_unapplied_steering_undelivered();
                 }
             }
             self.applied_cursor = SequenceCursor(next_seq);
@@ -972,6 +1449,16 @@ impl StreamProjector {
             part.effective_delivery()
                 .is_some_and(|delivery| !delivery.is_resolved())
         })
+    }
+
+    fn mark_unapplied_steering_undelivered(&mut self) {
+        for rec in &mut self.steering_records {
+            if let SteeringStage::AcceptedQueued { message_id, .. } = &rec.stage {
+                rec.stage = SteeringStage::UndeliveredOnRunEnd {
+                    message_id: message_id.clone(),
+                };
+            }
+        }
     }
 }
 
@@ -1704,5 +2191,193 @@ mod tests {
                 receipt_seq: None
             })
         );
+    }
+
+    #[test]
+    fn steering_projector_distinguishes_accepted_applied_post_offset_output_verified_effect_and_both_receipt_orders()
+     {
+        let run = RunId::new("run-steer-1");
+        let mut proj = StreamProjector::for_run(run.clone(), 1);
+
+        // 0. Pre-steering substantial output MUST NEVER leak into post-steering output previews!
+        let old_header = "OLD_PRE_STEERING_HEADER ".repeat(10);
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 1,
+                run_id: run.clone(),
+                kind: StreamEventKind::AssistantDelta { text: old_header },
+            },
+        );
+
+        // 1. Client submits with client key `k1`, then SSE arrives BEFORE HTTP with real Theorem
+        //    `chat-command:k1` event prefix and opaque `chatmsg_9876` owner message ID.
+        let mut client_records = Vec::new();
+        begin_steering_submission(
+            &mut client_records,
+            "k1",
+            run.clone(),
+            "focus on parser errors".into(),
+        );
+        assert!(has_in_flight_steering(&client_records, &run));
+
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 2,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringAccepted {
+                    message_id: "chatmsg_9876".into(),
+                    text: "focus on parser errors".into(),
+                    idempotency_key: Some("chat-command:k1".into()),
+                },
+            },
+        );
+        reconcile_owner_steering_projection(&mut client_records, proj.steering_records());
+        assert_eq!(client_records.len(), 1);
+        assert_eq!(client_records[0].idempotency_key, "k1");
+        assert_eq!(
+            client_records[0].owner_event_key.as_deref(),
+            Some("chat-command:k1")
+        );
+        assert_eq!(
+            client_records[0].owner_message_id.as_deref(),
+            Some("chatmsg_9876")
+        );
+
+        // HTTP receipt arrives AFTER SSE -> MUST reconcile into the SAME single record!
+        reconcile_steering_http_receipt(
+            &mut client_records,
+            "k1",
+            &run,
+            "chatmsg_9876",
+            Some("chat-command:k1".into()),
+            2,
+            "focus on parser errors",
+        );
+        assert_eq!(
+            client_records.len(),
+            1,
+            "SSE-before-HTTP with chat-command: prefix must never duplicate steering records"
+        );
+
+        // 2. Owner applies message at checkpoint -> Applied (captures pre-steering output offset).
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 3,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringApplied {
+                    message_id: "chatmsg_9876".into(),
+                },
+            },
+        );
+        reconcile_owner_steering_projection(&mut client_records, proj.steering_records());
+        assert!(matches!(
+            &client_records[0].stage,
+            SteeringStage::Applied {
+                message_id,
+                delivered_seq: 3
+            } if message_id == "chatmsg_9876"
+        ));
+
+        // 3. Subsequent assistant text saying "I could not make that change." -> truthful
+        //    `OutputAfterApplied` (NOT `EffectVerified`!), slicing ONLY post-steering text!
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 4,
+                run_id: run.clone(),
+                kind: StreamEventKind::AssistantDelta {
+                    text: "\nI could not make that change.".into(),
+                },
+            },
+        );
+        reconcile_owner_steering_projection(&mut client_records, proj.steering_records());
+        match &client_records[0].stage {
+            SteeringStage::OutputAfterApplied {
+                message_id,
+                delivered_seq: 3,
+                output_seq: 4,
+                post_delivery_preview,
+            } => {
+                assert_eq!(message_id, "chatmsg_9876");
+                assert_eq!(post_delivery_preview, "I could not make that change.");
+                assert!(
+                    !post_delivery_preview.contains("OLD_PRE_STEERING_HEADER"),
+                    "post-steering preview must never slice pre-steering prose"
+                );
+            }
+            other => panic!("expected OutputAfterApplied, got {other:?}"),
+        }
+
+        // 4. Only an explicitly correlated owner effect promotes to `EffectVerified`.
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 5,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringEffectVerified {
+                    message_id: "chatmsg_9876".into(),
+                    correlation_ref: "artifact:parser-fix".into(),
+                    effect_summary: "Updated parser diagnostics filter".into(),
+                },
+            },
+        );
+        reconcile_owner_steering_projection(&mut client_records, proj.steering_records());
+        assert!(matches!(
+            &client_records[0].stage,
+            SteeringStage::EffectVerified {
+                message_id,
+                correlation_ref,
+                effect_summary,
+                ..
+            } if message_id == "chatmsg_9876"
+                && correlation_ref == "artifact:parser-fix"
+                && effect_summary.contains("Updated parser diagnostics")
+        ));
+
+        // 5. Transport uncertainty retains client key for idempotent retry, and second inbound
+        //    accepted right before run ends without delivery settles as `UndeliveredOnRunEnd`.
+        begin_steering_submission(&mut client_records, "k2", run.clone(), "too late".into());
+        reconcile_steering_failure(
+            &mut client_records,
+            "k2",
+            &run,
+            true,
+            "transport_dropped".into(),
+            "connection reset".into(),
+        );
+        assert_eq!(
+            retry_steering_idempotency_key(&client_records, &run, "too late").as_deref(),
+            Some("k2")
+        );
+
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 6,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringAccepted {
+                    message_id: "chatmsg_late".into(),
+                    text: "too late".into(),
+                    idempotency_key: Some("chat-command:k2".into()),
+                },
+            },
+        );
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 7,
+                run_id: run,
+                kind: StreamEventKind::Completed,
+            },
+        );
+        reconcile_owner_steering_projection(&mut client_records, proj.steering_records());
+        assert_eq!(client_records.len(), 2);
+        assert!(matches!(
+            &client_records[1].stage,
+            SteeringStage::UndeliveredOnRunEnd { message_id } if message_id == "chatmsg_late"
+        ));
     }
 }

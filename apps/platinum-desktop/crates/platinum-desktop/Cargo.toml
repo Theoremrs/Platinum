@@ -16,6 +16,8 @@ default = []
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
+gpui-graph-canvas.workspace = true
+gpui-graph-workbench.workspace = true
 gpui-kit.workspace = true
 open.workspace = true
 platinum-core.workspace = true
@@ -25,6 +27,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["syntect", "speech", "test-support"] }
@@ -36,5 +39,12 @@ tempfile.workspace = true
 name = "screenshots"
 # Uses GPUI Kit's real Metal/WGPU offscreen renderer on the main thread.
 # Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
+test = false
+harness = false
+
+[[test]]
+name = "workbench_screenshots"
+# Uses GPUI Kit's real Metal/Vulkan WGPU offscreen renderer to capture Graph Workbench states.
+# Run explicitly with: PLATINUM_SCREENSHOT_DIR=/path/to/out cargo test --locked -p platinum-desktop --test workbench_screenshots
 test = false
 harness = false
