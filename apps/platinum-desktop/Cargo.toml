@@ -3,6 +3,7 @@ resolver = "2"
 default-members = ["crates/platinum-desktop"]
 members = [
     "crates/gpui-graph-workbench",
+    "crates/gpui-graph-canvas",
     "crates/platinum-core",
     "crates/platinum-theorem",
     "crates/platinum-desktop",
@@ -21,6 +22,7 @@ publish = false
 gpui-kit = { version = "=0.12.0", features = ["syntect", "speech"] }
 
 gpui-graph-workbench = { path = "crates/gpui-graph-workbench" }
+gpui-graph-canvas = { path = "crates/gpui-graph-canvas" }
 platinum-core = { path = "crates/platinum-core" }
 platinum-theorem = { path = "crates/platinum-theorem" }
 platinum-t3-bridge = { path = "crates/platinum-t3-bridge" }

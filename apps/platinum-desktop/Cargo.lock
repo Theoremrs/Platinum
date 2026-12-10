@@ -2990,6 +2990,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-graph-canvas"
+version = "1.0.0"
+dependencies = [
+ "gpui-graph-workbench",
+ "gpui-kit",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "gpui-graph-workbench"
 version = "1.0.0"
 dependencies = [
