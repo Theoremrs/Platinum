@@ -410,7 +410,13 @@ impl ComposerView {
         if self.textarea.read(cx).is_composing() {
             return;
         }
-        let text = self.textarea.read(cx).value().to_string();
+        let mut text = self.textarea.read(cx).value().to_string();
+        if text.trim().is_empty()
+            && self.controller.read(cx).active_surface == ActiveSurface::Workbench
+            && let Some((ref target, _)) = self.controller.read(cx).workbench_steering_target
+        {
+            text = self.controller.read(cx).workbench_steering_draft(target);
+        }
         if text.trim().is_empty() {
             return;
         }

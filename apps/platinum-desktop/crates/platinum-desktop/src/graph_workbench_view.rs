@@ -1194,7 +1194,7 @@ impl PlatinumWorkbenchHost {
                                     .id("gwb-canvas-title")
                                     .text_sm()
                                     .font_semibold()
-                                    .child(canvas_rec.title.clone())
+                                    .child(canvas_rec.title)
                                     .test_support(),
                             )
                             .child(Tag::secondary().xsmall().child(SharedString::from(space_badge)))

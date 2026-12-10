@@ -238,6 +238,8 @@ fn capture_all(out_dir: &Path) {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
         cx.run_until_parked();
         let both_active = cx.update(|cx| {
             let ctrl = controller.read(cx);
@@ -295,6 +297,8 @@ fn capture_all(out_dir: &Path) {
     // Wait until the real Theorem owner has recorded the inbound message before advancing checkpoint.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
         cx.run_until_parked();
         let queued = cx.update(|cx| {
             controller.read(cx).catalog.thread(&thr_a).is_some_and(|t| {
@@ -313,26 +317,48 @@ fn capture_all(out_dir: &Path) {
     }
     let delivered = server.apply_inbound_to_held_run(
         run_a.as_str(),
-        &["\nApplied steering: 30 USD remaining budget verified against 270 USD total."],
+        &["\nPost-instruction output: verified 30 USD remaining budget against 270 USD total."],
         false,
     );
     assert_eq!(delivered.len(), 1, "owner checkpoint must consume steering");
+    assert!(
+        server
+            .emit_correlated_steering_effect(
+                run_a.as_str(),
+                &delivered[0].0,
+                "artifact:budget-30-usd",
+                "30 USD remaining budget verified against 270 USD total",
+            )
+            .is_some(),
+        "emit correlated steering effect"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut verified_ok = false;
     loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
         cx.run_until_parked();
         let _ = cx.update_window(handle, |_, w, cx| w.render_frame(cx));
-        let reflected = cx.update(|cx| {
+        let verified = cx.update(|cx| {
             controller.read(cx).catalog.thread(&thr_a).is_some_and(|t| {
                 t.steering_records
                     .iter()
-                    .any(|r| matches!(r.stage, SteeringStage::ReflectedInResult { .. }))
+                    .any(|r| matches!(r.stage, SteeringStage::EffectVerified { .. }))
             })
         });
-        if reflected || Instant::now() >= deadline {
+        if verified {
+            verified_ok = true;
             break;
         }
-        thread::sleep(Duration::from_millis(25));
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
+    assert!(
+        verified_ok,
+        "EffectVerified stage must render before capturing shot 06"
+    );
     save_shot(
         &mut cx,
         handle,

@@ -21,8 +21,9 @@ use gpui_graph_workbench::{
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, SharedString, TestAppContext,
-    Window, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, TestAppContext, Window,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use platinum_core::ids::{EnvironmentId, RunId};
 use platinum_core::stream::{RunPhase, SteeringStage};
@@ -177,8 +178,8 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
     let (window_handle, view, controller) = mount_workbench(cx, tmp.path());
 
     // 1. Idle host starts with zero canvases, zero dispatches, and no Theorem server required.
-    let (canvas_id, num_obj_id, total_step_id, total_res_1, total_res_2, sub_step_id, sub_res_id) =
-        cx.update_window(window_handle, |_, window, cx| {
+    let (canvas_id, num_obj_id, total_step_id) = cx
+        .update_window(window_handle, |_, window, cx| {
             window.render_frame(cx);
             let obs = controller.read(cx).observe(cx);
             assert!(obs.home_visible);
@@ -189,6 +190,7 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
             window.click("platinum-home-open-workbench", cx);
             window.render_frame(cx);
             assert_eq!(controller.read(cx).active_surface, ActiveSurface::Workbench);
+            assert!(window.try_find("gwb-unified-surface").is_some());
             assert!(window.try_find("gwb-home").is_some());
             assert!(window.try_find("gwb-home-empty").is_some());
             assert_eq!(controller.read(cx).workbench.dispatch_count(), 0);
@@ -296,15 +298,16 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
                 "connection meaning label must be visible"
             );
 
-            // Hold execution at Pending phase so UI visibly distinguishes Pending from Completed!
-            controller.update(cx, |ctrl, _| ctrl.workbench_hold_execution_phase = true);
+            // Exercise the ORDINARY asynchronous completion path (`workbench_hold_execution_phase == false`!):
+            // immediately after clicking Run calculation, Pending renders before the async timer fires.
+            assert!(!controller.read(cx).workbench_hold_execution_phase);
             window.click(id(format!("gwb-run-step-{}", total_sid.as_str())), cx);
             window.render_frame(cx);
             assert!(
                 window
                     .try_find(id(format!("gwb-step-pending-{}", total_sid.as_str())))
                     .is_some(),
-                "Pending state must render distinctly before completion"
+                "Pending state must render distinctly before async completion"
             );
             assert!(
                 controller
@@ -315,13 +318,31 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
                 "completed result must not appear while run is still Pending"
             );
 
-            // Complete admitted run -> observe actual 250 USD result.
-            let res_1 = controller
-                .update(cx, |ctrl, cx| {
-                    ctrl.complete_pending_workbench_run(&total_sid, cx)
-                })
-                .expect("complete first total run");
+            (cid, num_oid, total_sid)
+        })
+        .expect("author and start first async total run");
+
+    // Let the real GPUI background executor complete the run asynchronously (NO manual helper!).
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .workbench
+                .latest_result_for_step(&total_step_id)
+                .is_some()
+        })
+    });
+
+    let total_res_1 = cx
+        .update_window(window_handle, |_, window, cx| {
             window.render_frame(cx);
+            let res_1 = controller
+                .read(cx)
+                .workbench
+                .latest_result_for_step(&total_step_id)
+                .expect("async result 1")
+                .result_id
+                .clone();
             assert!(
                 window
                     .try_find(id(format!("gwb-result-current-{}", res_1.as_str())))
@@ -335,7 +356,8 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
             assert_eq!(controller.read(cx).workbench.dispatch_count(), 1);
 
             // Revise 80 -> 100 via inline editor: old 250 USD remains visible and marked stale, NO silent rerun!
-            window.click(id(format!("gwb-edit-obj-{}", num_oid.as_str())), cx);
+            let gwb_view = view.read(cx).graph_workbench_view();
+            window.click(id(format!("gwb-edit-obj-{}", num_obj_id.as_str())), cx);
             window.render_frame(cx);
             let edit_in = gwb_view.read(cx).edit_values_input();
             edit_in.update(cx, |s, cx| s.set_value("120, 100, 50", window, cx));
@@ -358,15 +380,33 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
                 "250 USD"
             );
 
-            // Explicit rerun -> 270 USD.
-            window.click(id(format!("gwb-run-step-{}", total_sid.as_str())), cx);
+            // Explicit rerun -> completes asynchronously to 270 USD.
+            window.click(id(format!("gwb-run-step-{}", total_step_id.as_str())), cx);
+            window.render_frame(cx);
+            res_1
+        })
+        .expect("revise 80->100 and trigger async rerun");
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .workbench
+                .latest_result_for_step(&total_step_id)
+                .is_some_and(|r| r.result_id != total_res_1)
+        })
+    });
+
+    let (total_res_2, sub_step_id) = cx
+        .update_window(window_handle, |_, window, cx| {
             window.render_frame(cx);
             let res_2 = controller
-                .update(cx, |ctrl, cx| {
-                    ctrl.complete_pending_workbench_run(&total_sid, cx)
-                })
-                .expect("complete revised total run");
-            window.render_frame(cx);
+                .read(cx)
+                .workbench
+                .latest_result_for_step(&total_step_id)
+                .expect("async result 2")
+                .result_id
+                .clone();
             assert!(
                 window
                     .try_find(id(format!("gwb-result-current-{}", res_2.as_str())))
@@ -379,6 +419,7 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
             assert_eq!(controller.read(cx).workbench.dispatch_count(), 2);
 
             // Reuse canonical 270 USD result reference (NOT retyped) in Subtract from budget (300 - 270 = 30 USD).
+            let gwb_view = view.read(cx).graph_workbench_view();
             window.click(id(format!("gwb-reuse-result-{}", res_2.as_str())), cx);
             window.render_frame(cx);
             let budget_in = gwb_view.read(cx).reuse_budget_input();
@@ -390,7 +431,7 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
             let canvas_now = controller
                 .read(cx)
                 .workbench
-                .canvas(&cid)
+                .canvas(&canvas_id)
                 .expect("canvas")
                 .clone();
             let sub_sid = canvas_now
@@ -413,15 +454,33 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
                 })
                 .expect("subtraction step must reference canonical 270 USD ResultId directly");
 
-            // Explicitly run subtraction -> 30 USD.
+            // Explicitly run subtraction -> completes asynchronously to 30 USD.
             window.click(id(format!("gwb-run-step-{}", sub_sid.as_str())), cx);
             window.render_frame(cx);
-            let sub_res = controller
-                .update(cx, |ctrl, cx| {
-                    ctrl.complete_pending_workbench_run(&sub_sid, cx)
-                })
-                .expect("complete budget subtraction");
+            (res_2, sub_sid)
+        })
+        .expect("wire budget subtraction and trigger async run");
+
+    pump_gpui_until(cx, Duration::from_secs(3), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .workbench
+                .latest_result_for_step(&sub_step_id)
+                .is_some()
+        })
+    });
+
+    let sub_res_id = cx
+        .update_window(window_handle, |_, window, cx| {
             window.render_frame(cx);
+            let sub_res = controller
+                .read(cx)
+                .workbench
+                .latest_result_for_step(&sub_step_id)
+                .expect("async subtraction result")
+                .result_id
+                .clone();
             assert_eq!(
                 element_label(window, id(format!("gwb-result-value-{}", sub_res.as_str()))),
                 "30 USD",
@@ -435,13 +494,13 @@ fn gwb_mm_t01_cold_start_estimate_create_run_revise_reuse_reopen_without_redispa
             assert!(window.try_find("gwb-home").is_some());
             assert!(
                 window
-                    .try_find(id(format!("gwb-saved-canvas-{}", cid.as_str())))
+                    .try_find(id(format!("gwb-saved-canvas-{}", canvas_id.as_str())))
                     .is_some()
             );
 
-            (cid, num_oid, total_sid, res_1, res_2, sub_sid, sub_res)
+            sub_res
         })
-        .expect("run Task A cold-start window");
+        .expect("verify 30 USD and close canvas");
 
     // Full workbench shutdown + reconstruction from durable profile dir!
     close_workbench(cx, window_handle, view, controller);
@@ -958,13 +1017,54 @@ fn gwb_mm_t03_active_agent_compact_expand_steer_stages_rejection_recovery_and_si
     })
     .expect("verify collapse/reopen draft preservation");
 
-    // Owner consumes inbound at checkpoint (`CHAT.MESSAGE.DELIVERED`) + emits changed output!
+    // Owner consumes inbound at checkpoint (`CHAT.MESSAGE.DELIVERED`) + emits post-application output
+    // saying it could NOT yet make a change -> MUST become `OutputAfterApplied` (NOT pre-steering prose
+    // and NOT `EffectVerified`!).
     let delivered = server.apply_inbound_to_held_run(
         run_a.as_str(),
-        &["\nSteered result: USD budget total 270 USD verified."],
-        true,
+        &["\nI could not make that change without verifying the 270 USD basis first."],
+        false,
     );
     assert_eq!(delivered.len(), 1);
+
+    pump_gpui_until(cx, Duration::from_secs(5), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .catalog
+                .thread(&thread_a)
+                .is_some_and(|t| {
+                    // Must reconcile HTTP + `"chat-command:<key>"` SSE into ONE record (never 2!).
+                    let active_for_run: Vec<_> = t
+                        .steering_records
+                        .iter()
+                        .filter(|r| {
+                            r.target_run_id == run_a
+                                && !matches!(r.stage, SteeringStage::Rejected { .. })
+                        })
+                        .collect();
+                    active_for_run.len() == 1
+                        && matches!(
+                            &active_for_run[0].stage,
+                            SteeringStage::OutputAfterApplied { post_delivery_preview, .. }
+                                if post_delivery_preview.contains("I could not make that change")
+                                    && !post_delivery_preview.contains("Initial active pass")
+                        )
+                })
+        })
+    });
+
+    // Now owner emits an explicitly correlated `CHAT.STEERING.EFFECT` -> promotes to `EffectVerified`!
+    assert!(
+        server
+            .emit_correlated_steering_effect(
+                run_a.as_str(),
+                &delivered[0].0,
+                "artifact:usd-budget-270",
+                "USD budget total 270 USD verified",
+            )
+            .is_some()
+    );
 
     pump_gpui_until(cx, Duration::from_secs(5), |cx| {
         cx.update(|cx| {
@@ -976,8 +1076,12 @@ fn gwb_mm_t03_active_agent_compact_expand_steer_stages_rejection_recovery_and_si
                     t.steering_records.iter().any(|r| {
                         matches!(
                             &r.stage,
-                            SteeringStage::ReflectedInResult { result_preview, .. }
-                                if result_preview.contains("USD budget total 270 USD verified")
+                            SteeringStage::EffectVerified {
+                                correlation_ref,
+                                effect_summary,
+                                ..
+                            } if correlation_ref == "artifact:usd-budget-270"
+                                && effect_summary.contains("USD budget total 270 USD verified")
                         )
                     })
                 })
@@ -1436,18 +1540,30 @@ fn gwb_mm_t06_context_switches_keyboard_access_composer_growth_and_no_occlusion(
             "context switching must never accidentally dispatch the unsent draft"
         );
 
-        // Verify measured GPUI layout bounds at desktop 1280x820: zero occlusion!
+        // Verify measured GPUI layout bounds at desktop 1280x820: ONE unified surface + zero occlusion!
         let gwb_view = view.read(cx).graph_workbench_view();
+        let surface_b = gwb_view
+            .read(cx)
+            .unified_surface_bounds(cx)
+            .expect("unified surface bounds measured");
         let canvas_b = gwb_view
             .read(cx)
-            .canvas_viewport_bounds()
+            .canvas_viewport_bounds(cx)
             .expect("canvas viewport bounds measured");
         let comp_b = gwb_view
             .read(cx)
-            .composer_slot_bounds()
+            .composer_slot_bounds(cx)
             .expect("composer slot bounds measured");
         assert!(f32::from(canvas_b.size.height) > 200.0);
         assert!(f32::from(comp_b.size.height) > 80.0);
+        assert!(
+            surface_b.top() <= canvas_b.top() + px(0.5)
+                && comp_b.bottom() <= surface_b.bottom() + px(0.5),
+            "canvas ({:?}) and floating composer ({:?}) must share unified surface ({:?})",
+            canvas_b,
+            comp_b,
+            surface_b
+        );
         assert!(
             canvas_b.bottom() <= comp_b.top() + px(0.5),
             "canvas viewport ({:?}) must NEVER be occluded by bottom composer ({:?})",
@@ -1464,11 +1580,11 @@ fn gwb_mm_t06_context_switches_keyboard_access_composer_growth_and_no_occlusion(
         let gwb_view = view.read(cx).graph_workbench_view();
         let canvas_b = gwb_view
             .read(cx)
-            .canvas_viewport_bounds()
+            .canvas_viewport_bounds(cx)
             .expect("resized canvas bounds");
         let comp_b = gwb_view
             .read(cx)
-            .composer_slot_bounds()
+            .composer_slot_bounds(cx)
             .expect("resized composer bounds");
         assert!(f32::from(canvas_b.size.height) > 120.0);
         assert!(
@@ -1483,6 +1599,405 @@ fn gwb_mm_t06_context_switches_keyboard_access_composer_growth_and_no_occlusion(
         );
     })
     .expect("verify resized zero occlusion");
+
+    server.shutdown();
+    close_workbench(cx, window_handle, view, controller);
+}
+
+/// Mounted UI regression suite covering PR #32 review findings:
+/// 1. Negative fractional currency edit (`-0.50` -> `-0.50`, never flips to `+0.50`).
+/// 2. 5th & 6th input cards placed with zero spatial collision + live pointer drag & arrow-key relocation.
+/// 3. Persistent corner minimap (`#gwb-corner-minimap`) double-click expansion into full workspace.
+/// 4. Steering dropped-response SSE reconciliation (`"chat-command:<key>"`) and transport-drop retry key reuse.
+#[gpui_kit::test]
+fn gwb_review_regressions_negative_currency_fifth_card_drag_minimap_double_click_and_uncertain_retry(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp profile");
+    let (window_handle, view, controller) = mount_workbench(cx, tmp.path());
+
+    // 1, 2 & 3: Negative `-0.50` edit, 6 non-overlapping input cards, pointer drag, and corner-minimap double-click!
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-home-open-workbench", cx);
+        window.render_frame(cx);
+        window.click("gwb-new-canvas", cx);
+        window.render_frame(cx);
+
+        let gwb_view = view.read(cx).graph_workbench_view();
+        let cid = controller
+            .read(cx)
+            .active_workbench_canvas
+            .clone()
+            .expect("canvas");
+
+        // Add card #1 with negative fractional currency `-0.50, 10.25` in USD!
+        window.click("gwb-empty-add-input", cx);
+        window.render_frame(cx);
+        gwb_view
+            .read(cx)
+            .input_label_field()
+            .update(cx, |s, cx| s.set_value("Negative test", window, cx));
+        gwb_view
+            .read(cx)
+            .input_value_field()
+            .update(cx, |s, cx| s.set_value("-0.50, 10.25", window, cx));
+        window.click("gwb-confirm-add-input", cx);
+        window.render_frame(cx);
+
+        let neg_oid = controller
+            .read(cx)
+            .workbench
+            .objects()
+            .keys()
+            .next()
+            .cloned()
+            .expect("negative list object");
+        assert_eq!(
+            element_label(window, id(format!("gwb-obj-preview-{}", neg_oid.as_str()))),
+            "-0.50, 10.25 (USD)"
+        );
+
+        // Open inline editor and save UNCHANGED text -> MUST remain `-0.50, 10.25 (USD)`!
+        window.click(id(format!("gwb-edit-obj-{}", neg_oid.as_str())), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            gwb_view.read(cx).edit_values_input().read(cx).value().as_str(),
+            "-0.50, 10.25",
+            "negative fractional amount must keep its minus sign in edit field"
+        );
+        window.click("gwb-save-obj-edit", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            element_label(window, id(format!("gwb-obj-preview-{}", neg_oid.as_str()))),
+            "-0.50, 10.25 (USD)",
+            "saving unchanged -0.50 edit must not lose negative sign"
+        );
+
+        // Add cards #2..=#6 (including a single scalar `-0.50`) and verify ZERO overlap across all 6 cards!
+        for idx in 2..=6 {
+            window.click("gwb-add-input-toggle", cx);
+            window.render_frame(cx);
+            if idx == 2 {
+                window.click("gwb-input-kind-scalar", cx);
+                window.render_frame(cx);
+                gwb_view
+                    .read(cx)
+                    .input_label_field()
+                    .update(cx, |s, cx| s.set_value("Credit adjustment", window, cx));
+                gwb_view
+                    .read(cx)
+                    .input_value_field()
+                    .update(cx, |s, cx| s.set_value("-0.50", window, cx));
+            } else {
+                window.click("gwb-input-kind-list", cx);
+                window.render_frame(cx);
+                gwb_view
+                    .read(cx)
+                    .input_label_field()
+                    .update(cx, |s, cx| s.set_value(format!("Card {idx}"), window, cx));
+                gwb_view
+                    .read(cx)
+                    .input_value_field()
+                    .update(cx, |s, cx| s.set_value(format!("{}", idx * 10), window, cx));
+            }
+            window.click("gwb-confirm-add-input", cx);
+            window.render_frame(cx);
+        }
+
+        let placements = controller
+            .read(cx)
+            .workbench
+            .canvas(&cid)
+            .expect("canvas")
+            .placements
+            .clone();
+        assert_eq!(placements.len(), 6);
+
+        // Check actual rendered GPUI bounds of all 6 node frames: zero pairwise overlap!
+        let frame_bounds: Vec<_> = placements
+            .iter()
+            .map(|pl| {
+                window
+                    .find(id(format!("gwb-node-frame-{}", pl.placement_id.as_str())))
+                    .bounds()
+            })
+            .collect();
+        for i in 0..frame_bounds.len() {
+            for j in (i + 1)..frame_bounds.len() {
+                let a = frame_bounds[i];
+                let b = frame_bounds[j];
+                let overlaps = a.left() < b.right()
+                    && a.right() > b.left()
+                    && a.top() < b.bottom()
+                    && a.bottom() > b.top();
+                assert!(
+                    !overlaps,
+                    "card #{i} ({a:?}) and card #{j} ({b:?}) must NOT collide (5th-card overlap regression)"
+                );
+            }
+        }
+
+        // Drag card #1 via its grip handle (`gwb-node-drag-...`) and verify layout-only relocation!
+        let first_pid = placements[0].placement_id.clone();
+        let initial_pos = placements[0].position;
+        let drag_grip = window
+            .find(id(format!("gwb-node-drag-{}", first_pid.as_str())))
+            .bounds();
+        let start_pt = point(
+            drag_grip.origin.x + px(12.0),
+            drag_grip.origin.y + px(4.0),
+        );
+        let moved_pt = point(start_pt.x + px(140.0), start_pt.y + px(35.0));
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: start_pt,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                position: moved_pt,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: moved_pt,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        let relocated_pos = controller
+            .read(cx)
+            .workbench
+            .canvas(&cid)
+            .expect("canvas")
+            .placements
+            .iter()
+            .find(|p| p.placement_id == first_pid)
+            .expect("first card")
+            .position;
+        assert!(
+            relocated_pos.x > initial_pos.x + 100.0 && relocated_pos.y > initial_pos.y + 20.0,
+            "pointer drag must relocate node from {initial_pos:?} to {relocated_pos:?}"
+        );
+        assert_eq!(controller.read(cx).workbench.dispatch_count(), 0);
+
+        // Collapse into Compact mode and DOUBLE-CLICK `#gwb-corner-minimap` to expand back to full workspace!
+        window.click("gwb-toggle-compact", cx);
+        window.render_frame(cx);
+        assert!(controller.read(cx).workbench_compact_mode);
+        let mini_bounds = window.find("gwb-corner-minimap").bounds();
+        let mini_center = point(
+            mini_bounds.origin.x + px(40.0),
+            mini_bounds.origin.y + px(40.0),
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: mini_center,
+                modifiers: Modifiers::default(),
+                click_count: 2,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            !controller.read(cx).workbench_compact_mode,
+            "double-clicking corner minimap must expand back into full workspace"
+        );
+    })
+    .expect("verify negative currency, 6-card layout, drag relocation, and minimap double-click");
+
+    close_workbench(cx, window_handle, view, controller);
+}
+
+/// Mounted UI regression proving:
+/// 1. When the Theorem owner accepts an instruction and emits `"chat-command:<client_key>"` on SSE
+///    BEFORE / WITHOUT an HTTP 200 response (`drop_next_command_response = true`), Platinum
+///    reconciles into ONE single record (no stuck second `PendingDelivery` row and no wrong-label rejection).
+/// 2. When the server returns 503 (`DeliveryUncertain`), the preserved client `idempotency_key`
+///    is reused verbatim on retry so the owner receives at most one command.
+#[gpui_kit::test]
+fn gwb_review_regression_steering_dropped_response_and_uncertain_retry_key_reuse(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp profile");
+    let (window_handle, view, controller) = mount_workbench(cx, tmp.path());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "tok-drop",
+        LocalProviderMode::HeldActiveRun {
+            partial_text: "LONG PRE-STEERING HEADER: analyzing repository modules…".to_string(),
+        },
+    );
+
+    let thread_key = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-drop".to_string()),
+                cx,
+            )
+            .expect("connect");
+            let t = ctrl
+                .create_thread(Some("Drop & Retry Run".to_string()), cx)
+                .expect("thread");
+            ctrl.send_prompt_async(t.clone(), Some("Start analysis".to_string()), cx)
+                .expect("send");
+            t
+        })
+    });
+
+    pump_gpui_until(cx, Duration::from_secs(5), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .catalog
+                .thread(&thread_key)
+                .is_some_and(|t| t.active_run_id.is_some() && t.run_phase.is_active())
+        })
+    });
+
+    let run_id = cx.update(|cx| {
+        controller
+            .read(cx)
+            .catalog
+            .thread(&thread_key)
+            .and_then(|t| t.active_run_id.clone())
+            .expect("run id")
+    });
+
+    // Case A: Server returns 503 (`status >= 500` -> `DeliveryUncertain`), NOT accepted by owner yet.
+    // Verify record enters `DeliveryUncertain` and retrying reuses the EXACT same client `idempotency_key`!
+    server.update_faults(|f| {
+        f.reject_commands_with = Some((
+            503,
+            "gateway_timeout".to_string(),
+            "Upstream proxy timed out before confirming command.".to_string(),
+        ));
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.open_workbench(cx);
+            ctrl.select_workbench_steering_target(thread_key.clone(), run_id.clone(), cx);
+        });
+        window.render_frame(cx);
+        let composer = view.read(cx).composer(cx);
+        let focus = composer.read(cx).textarea_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.input("Verify currency rounding bounds", cx);
+        window.render_frame(cx);
+    })
+    .expect("enter steering draft in composer");
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("gwb-steer-send-btn", cx);
+        window.render_frame(cx);
+    })
+    .expect("submit steering during 503 uncertain fault");
+
+    pump_gpui_until(cx, Duration::from_secs(5), |cx| {
+        cx.update(|cx| {
+            controller
+                .read(cx)
+                .catalog
+                .thread(&thread_key)
+                .is_some_and(|t| {
+                    t.steering_records.len() == 1
+                        && matches!(
+                            t.steering_records[0].stage,
+                            SteeringStage::DeliveryUncertain { .. }
+                        )
+                })
+        })
+    });
+
+    let preserved_client_key = cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        assert!(
+            ctrl.workbench_steering_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Delivery uncertain"),
+            "5xx/transport error must be surfaced as uncertain delivery, not owner rejection"
+        );
+        ctrl.catalog
+            .thread(&thread_key)
+            .expect("thread")
+            .steering_records[0]
+            .idempotency_key
+            .clone()
+    });
+
+    // Now clear 503 fault AND enable `drop_command_response_after_admit = true` so the owner records
+    // `"chat-command:<preserved_client_key>"` on SSE while dropping the HTTP response!
+    server.update_faults(|f| {
+        f.reject_commands_with = None;
+        f.drop_command_response_after_admit = true;
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.click("gwb-steer-send-btn", cx);
+        window.render_frame(cx);
+    })
+    .expect("retry steering with preserved key while HTTP response drops");
+
+    pump_gpui_until(cx, Duration::from_secs(5), |cx| {
+        cx.update(|cx| {
+            let ctrl = controller.read(cx);
+            ctrl.workbench_steering_in_flight.is_none()
+                && ctrl.catalog.thread(&thread_key).is_some_and(|t| {
+                    t.steering_records.len() == 1
+                        && matches!(
+                            t.steering_records[0].stage,
+                            SteeringStage::AcceptedQueued { .. }
+                        )
+                })
+        })
+    });
+
+    // Verify: ONE record in catalog, key preserved verbatim, owner received `"chat-command:<key>"` once!
+    let inbound = server.inbound_messages(run_id.as_str());
+    assert_eq!(inbound.len(), 1);
+    assert!(inbound[0].0.starts_with("inbound_"));
+    assert_eq!(inbound[0].1, "Verify currency rounding bounds");
+    cx.update(|cx| {
+        let ctrl = controller.read(cx);
+        let recs = &ctrl
+            .catalog
+            .thread(&thread_key)
+            .expect("thread")
+            .steering_records;
+        assert_eq!(recs.len(), 1, "SSE + HTTP must never split into 2 records");
+        assert_eq!(recs[0].idempotency_key, preserved_client_key);
+        assert_eq!(
+            recs[0].owner_event_key.as_deref(),
+            Some(format!("chat-command:{preserved_client_key}").as_str())
+        );
+        assert_eq!(
+            recs[0].owner_message_id.as_deref(),
+            Some(inbound[0].0.as_str())
+        );
+    });
 
     server.shutdown();
     close_workbench(cx, window_handle, view, controller);

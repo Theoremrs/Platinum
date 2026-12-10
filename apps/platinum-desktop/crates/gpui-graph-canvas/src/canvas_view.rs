@@ -514,7 +514,7 @@ impl<H: GraphCanvasHost> GraphCanvasView<H> {
 
         v_flex()
             .id("gwb-corner-minimap")
-            .w(px(if collapsed_mode { mw.max(272.0) } else { mw }))
+            .w(px(if collapsed_mode { mw.max(296.0) } else { mw }))
             .p_2()
             .gap_1p5()
             .rounded_lg()
@@ -537,18 +537,22 @@ impl<H: GraphCanvasHost> GraphCanvasView<H> {
                     .gap_1()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
                             .child(if collapsed_mode {
-                                "MINIMAP · DOUBLE-CLICK TO EXPAND"
+                                "MINIMAP · 2× CLICK TO EXPAND"
                             } else {
                                 "MINIMAP"
                             }),
                     )
                     .child(
                         h_flex()
-                            .gap_1()
+                            .flex_shrink_0()
+                            .gap_0p5()
                             .items_center()
                             .child(
                                 Button::new("gwb-minimap-follow-active")
@@ -1143,7 +1147,7 @@ impl<H: GraphCanvasHost> GraphCanvasView<H> {
             )
             // Layer 5: Persistent corner minimap anchored bottom-right above composer exclusion zone
             .when_some(minimap_overlay, |el, mini| {
-                el.child(div().absolute().bottom_3().right_4().child(mini))
+                el.child(div().absolute().bottom_2().right_2().child(mini))
             })
             .test_support()
             .into_any_element()

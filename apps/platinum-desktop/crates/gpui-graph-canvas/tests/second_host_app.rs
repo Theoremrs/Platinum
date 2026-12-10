@@ -720,7 +720,7 @@ fn second_independent_gpui_host_mounts_canvas_custom_presenters_profiles_minimap
             .expect("resolution explanation")
             .clone();
         assert_eq!(exp_before.profile_id, "compact_task");
-        assert!((exp_before.card_width_px - 246.0).abs() < 0.5);
+        assert!((exp_before.card_width_px - 232.0).abs() < 0.5);
 
         window.click("gwb-cycle-design-profile", cx);
         window.render_frame(cx);

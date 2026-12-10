@@ -172,6 +172,7 @@ pub struct FixtureState {
     pub workbench: WorkbenchOwner,
     pub active_workbench_canvas: Option<CanvasId>,
     pub workbench_last_refusal: Option<String>,
+    pub workbench_native_window_output: Option<Value>,
 }
 
 /// Manages all live fixtures and evidence records across one driver process.
@@ -320,6 +321,7 @@ impl FixtureManager {
             workbench,
             active_workbench_canvas: None,
             workbench_last_refusal: None,
+            workbench_native_window_output: None,
         };
 
         match kind {
@@ -1363,7 +1365,11 @@ impl FixtureManager {
                 let canvas = f.workbench.create_canvas(title, None)?;
                 f.active_workbench_canvas = Some(canvas.canvas_id.clone());
                 f.workbench_last_refusal = None;
-                return Ok(json!({ "ok": true, "canvas_id": canvas.canvas_id.as_str() }));
+                return Ok(json!({
+                    "ok": true,
+                    "execution_layer": "owner_contract_api",
+                    "canvas_id": canvas.canvas_id.as_str(),
+                }));
             }
             "workbench.add_numeric_list" => {
                 let cid = f
@@ -1395,6 +1401,7 @@ impl FixtureManager {
                 )?;
                 return Ok(json!({
                     "ok": true,
+                    "execution_layer": "owner_contract_api",
                     "object_id": obj.object_id.as_str(),
                     "placement_id": pid.as_str(),
                 }));
@@ -1420,6 +1427,7 @@ impl FixtureManager {
                 )?;
                 return Ok(json!({
                     "ok": true,
+                    "execution_layer": "owner_contract_api",
                     "object_id": obj.object_id.as_str(),
                     "placement_id": pid.as_str(),
                 }));
@@ -1441,6 +1449,7 @@ impl FixtureManager {
                 )?;
                 return Ok(json!({
                     "ok": true,
+                    "execution_layer": "owner_contract_api",
                     "step_id": step.step_id.as_str(),
                     "placement_id": pid.as_str(),
                 }));
@@ -1482,6 +1491,7 @@ impl FixtureManager {
                         f.workbench_last_refusal = None;
                         return Ok(json!({
                             "ok": true,
+                            "execution_layer": "owner_contract_api",
                             "accepted": true,
                             "connection_id": conn.connection_id.as_str(),
                         }));
@@ -1490,6 +1500,7 @@ impl FixtureManager {
                         f.workbench_last_refusal = Some(err.to_string());
                         return Ok(json!({
                             "ok": true,
+                            "execution_layer": "owner_contract_api",
                             "accepted": false,
                             "refusal": err.to_string(),
                         }));
@@ -1513,6 +1524,7 @@ impl FixtureManager {
                     .complete_step_execution(&cid, &admitted.run_id)?;
                 return Ok(json!({
                     "ok": true,
+                    "execution_layer": "owner_contract_api",
                     "run_id": admitted.run_id.as_str(),
                     "admitted_status": pending_status,
                     "result_id": result.result_id.as_str(),
@@ -1586,7 +1598,11 @@ impl FixtureManager {
                     &sub_step.step_id,
                     &PortId::new("amount"),
                 )?;
-                return Ok(json!({ "ok": true, "step_id": sub_step.step_id.as_str() }));
+                return Ok(json!({
+                    "ok": true,
+                    "execution_layer": "owner_contract_api",
+                    "step_id": sub_step.step_id.as_str(),
+                }));
             }
             "workbench.place_result_on_canvas" => {
                 let target_cid = CanvasId::new(
@@ -1604,7 +1620,11 @@ impl FixtureManager {
                     &rid,
                     CanvasPoint::new(40.0, 40.0),
                 )?;
-                return Ok(json!({ "ok": true, "placement_id": pid.as_str() }));
+                return Ok(json!({
+                    "ok": true,
+                    "execution_layer": "owner_contract_api",
+                    "placement_id": pid.as_str(),
+                }));
             }
             "workbench.remove_placement" => {
                 let cid = CanvasId::new(
@@ -1642,6 +1662,53 @@ impl FixtureManager {
                 );
                 f.workbench = open_driver_workbench(&f.workbench_dir)?;
                 f.active_workbench_canvas = Some(cid);
+                return Ok(json!({
+                    "ok": true,
+                    "execution_layer": "owner_contract_api",
+                }));
+            }
+            "workbench.verify_native_window" => {
+                let profile_dir = f.temp_dir.path().join("profile");
+                fs::create_dir_all(&profile_dir)?;
+                let output = Command::new(&cfg.native_build)
+                    .arg("--profile-dir")
+                    .arg(&profile_dir)
+                    .arg("--verify-window")
+                    .output()
+                    .with_context(|| {
+                        format!(
+                            "launch native platinum-desktop binary {}",
+                            cfg.native_build.display()
+                        )
+                    })?;
+                if !output.status.success() {
+                    return Err(anyhow!(
+                        "native binary exited with {:?}: {}",
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let parsed = stdout
+                    .lines()
+                    .rev()
+                    .find_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "expected JSON observation from --verify-window, got: {}",
+                            stdout.trim()
+                        )
+                    })?;
+                f.workbench_native_window_output = Some(parsed.clone());
+                f.native_launch_output = Some(parsed.clone());
+                // Reload owner after native window exit to prove zero redispatch occurred on disk!
+                f.workbench = open_driver_workbench(&f.workbench_dir)?;
+                return Ok(json!({
+                    "ok": true,
+                    "execution_layer": "mounted_native_window_binary",
+                    "native_window_observation": parsed,
+                    "post_reopen_dispatch_count": f.workbench.dispatch_count(),
+                }));
             }
             "steering.send_message" => {
                 let env = data
@@ -2079,12 +2146,24 @@ impl FixtureManager {
                 "workbench.state" => {
                     let rb = f.workbench.readback();
                     json!({
+                        "execution_layer": "owner_contract_api",
                         "active_canvas_id": f.active_workbench_canvas.as_ref().map(|c| c.as_str()),
                         "canvas_count": rb.canvases.len(),
                         "object_count": rb.objects.len(),
                         "result_count": rb.results.len(),
                         "dispatch_count": rb.dispatch_count,
                         "last_refusal": f.workbench_last_refusal,
+                    })
+                }
+                "workbench.native_window" => {
+                    let obs = f.workbench_native_window_output.clone().ok_or_else(|| {
+                        anyhow!(
+                            "run ui.act workbench.verify_native_window before observing workbench.native_window"
+                        )
+                    })?;
+                    json!({
+                        "execution_layer": "mounted_native_window_binary",
+                        "native_window_observation": obs,
                     })
                 }
                 other => return Err(anyhow!("unsupported ui.observe query `{other}`")),
@@ -2096,7 +2175,9 @@ impl FixtureManager {
                 .fixtures
                 .get(fixture_id)
                 .ok_or_else(|| anyhow!("unknown fixture `{fixture_id}`"))?;
-            query == "workspace" && f.native_launch_output.is_some()
+            (query == "workspace" && f.native_launch_output.is_some())
+                || (query == "workbench.native_window"
+                    && f.workbench_native_window_output.is_some())
         };
         let evidence_tier = if is_real_binary_launch {
             "mounted_native_binary_verify_window"

@@ -351,27 +351,27 @@ impl Default for DesignProfile {
 }
 
 impl DesignProfile {
-    /// Default balanced task profile (`246px` cards, `104px` wire gutters -> `350px` column pitch).
+    /// Default balanced task profile (`232px` cards, `98px` wire gutters -> `330px` column pitch).
     pub fn compact_task() -> Self {
         let mut tokens = BTreeMap::new();
-        tokens.insert("wire_gutter".into(), 104.0);
+        tokens.insert("wire_gutter".into(), 98.0);
         Self {
             profile_id: "compact_task".to_string(),
             label: "Compact task".to_string(),
             base_unit_px: 8.0,
             card_width_expr: DesignExpression::var(LayoutVar::BaseUnit)
-                * DesignExpression::constant(30.75),
-            default_card_height_px: 152.0,
+                * DesignExpression::constant(29.0),
+            default_card_height_px: 134.0,
             column_pitch_expr: DesignExpression::var(LayoutVar::CardWidth)
                 + DesignExpression::var(LayoutVar::Token("wire_gutter".into())),
             row_gap_expr: DesignExpression::var(LayoutVar::BaseUnit)
-                * DesignExpression::constant(3.0),
-            margin_px: 20.0,
+                * DesignExpression::constant(2.0),
+            margin_px: 16.0,
             port_anchor_y_px: 46.0,
             grid_spacing_px: 22.0,
             semantic_zoom_compact_threshold: 0.68,
-            minimap_width_px: 224.0,
-            minimap_height_px: 144.0,
+            minimap_width_px: 154.0,
+            minimap_height_px: 82.0,
             tokens,
             constraints: vec![
                 LayoutConstraint::MinimumOriginMargin {
@@ -379,9 +379,9 @@ impl DesignProfile {
                     min_y: 16.0,
                 },
                 LayoutConstraint::MinimumWireGutter {
-                    min_gutter_px: 96.0,
+                    min_gutter_px: 90.0,
                 },
-                LayoutConstraint::NonOverlappingPlacements { min_gap_px: 18.0 },
+                LayoutConstraint::NonOverlappingPlacements { min_gap_px: 14.0 },
                 LayoutConstraint::OverlayExclusionSafeZone {
                     extra_padding_px: 36.0,
                 },
