@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui_graph_workbench::{
-    CanvasId, CanvasPoint, ConnectionEndpoint, ConnectionRefusal, ConnectionTarget, CurrencyCode,
-    DependencyAvailability, DependencyId, ExecutionRefusal, MoneyAmount, ObjectId, OperationKindId,
+    CanvasId, CanvasLayoutResolver, CanvasPoint, ConnectionEndpoint, ConnectionRefusal,
+    ConnectionTarget, CurrencyCode, DependencyAvailability, DependencyId, DesignProfile,
+    ExecutionRefusal, MeasuredCanvasMetrics, MoneyAmount, ObjectId, OperationKindId,
     OperationRegistry, PlacementId as WorkbenchPlacementId, PortId, RelationshipKind, ResultId,
     RunId as WorkbenchRunId, SpaceId, StepId, TypedValue, WorkbenchContextMode, WorkbenchError,
     WorkbenchOwner,
@@ -46,8 +47,10 @@ use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
     MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, RunSteeringRecord,
-    SteeringStage, StreamProjector, ThreadCatalog, ThreadFindMatch, ThreadLifecycleState,
-    ThreadMessage, ThreadRecord,
+    StreamProjector, ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage,
+    ThreadRecord, begin_steering_submission, has_in_flight_steering,
+    reconcile_owner_steering_projection, reconcile_steering_failure,
+    reconcile_steering_http_receipt, retry_steering_idempotency_key,
 };
 use platinum_core::topology::{
     FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState, RouteKind,
@@ -2071,7 +2074,10 @@ impl DesktopController {
                     thread.run_phase = phase;
                     thread.applied_cursor = cursor;
                     thread.show_in_flight(&run_id, &assistant_text, live_parts);
-                    merge_owner_steering_records(&mut thread.steering_records, steering_records);
+                    reconcile_owner_steering_projection(
+                        &mut thread.steering_records,
+                        &steering_records,
+                    );
                 }
                 cx.notify();
             }
@@ -2093,7 +2099,10 @@ impl DesktopController {
                         updated.pinned = prev.pinned;
                         updated.steering_records = prev.steering_records.clone();
                     }
-                    merge_owner_steering_records(&mut updated.steering_records, projected_steering);
+                    reconcile_owner_steering_projection(
+                        &mut updated.steering_records,
+                        &projected_steering,
+                    );
                     updated.applied_cursor = projector.applied_cursor();
                     if is_terminal {
                         updated.run_phase = projector.phase();
@@ -2105,7 +2114,10 @@ impl DesktopController {
                     }
                     self.catalog.upsert_thread(updated);
                 } else if let Some(thread) = self.catalog.thread_mut(&target) {
-                    merge_owner_steering_records(&mut thread.steering_records, projected_steering);
+                    reconcile_owner_steering_projection(
+                        &mut thread.steering_records,
+                        &projected_steering,
+                    );
                     thread.applied_cursor = projector.applied_cursor();
                     thread.run_phase = projector.phase();
                     if is_terminal {
@@ -5179,16 +5191,13 @@ impl DesktopController {
         cx.notify();
     }
 
-    fn next_workbench_card_position(&self, canvas_id: &CanvasId, column: f32) -> CanvasPoint {
-        let target_x = 18.0 + column * 350.0;
-        let col_count = self.workbench.canvas(canvas_id).map_or(0, |c| {
-            c.placements
-                .iter()
-                .filter(|p| (p.position.x - target_x).abs() < 40.0)
-                .count()
-        });
-        let row = (col_count % 4) as f32;
-        CanvasPoint::new(target_x, 20.0 + row * 148.0)
+    fn next_workbench_card_position(&self, canvas_id: &CanvasId, column: usize) -> CanvasPoint {
+        let Some(canvas) = self.workbench.canvas(canvas_id) else {
+            return CanvasPoint::new(24.0 + (column as f32) * 334.0, 24.0);
+        };
+        let profile = DesignProfile::compact_task();
+        let metrics = MeasuredCanvasMetrics::default();
+        CanvasLayoutResolver::suggest_next_placement(canvas, column, &profile, &metrics).0
     }
 
     /// Add a typed numeric currency list input (e.g. `120, 80, 50` in `USD`) to the active canvas.
@@ -5209,7 +5218,7 @@ impl DesktopController {
             cx.notify();
             anyhow!(msg)
         })?;
-        let pos = self.next_workbench_card_position(&cid, 0.0);
+        let pos = self.next_workbench_card_position(&cid, 0);
         let (obj, placement_id) = self
             .workbench
             .add_object_to_canvas(
@@ -5250,7 +5259,7 @@ impl DesktopController {
             cx.notify();
             anyhow!(msg)
         })?;
-        let pos = self.next_workbench_card_position(&cid, 0.0);
+        let pos = self.next_workbench_card_position(&cid, 0);
         let (obj, placement_id) = self
             .workbench
             .add_object_to_canvas(
@@ -5282,7 +5291,7 @@ impl DesktopController {
             .clone()
             .ok_or_else(|| anyhow!("Open or create a canvas before adding a note."))?;
         let title_str = title.into();
-        let pos = self.next_workbench_card_position(&cid, 0.0);
+        let pos = self.next_workbench_card_position(&cid, 0);
         let (obj, placement_id) = self
             .workbench
             .add_object_to_canvas(
@@ -5350,6 +5359,49 @@ impl DesktopController {
         Ok(())
     }
 
+    /// Edit an existing single currency scalar amount in place (including negative fractional
+    /// values like `-0.50`): persists atomically, preserves connections, never auto-executes,
+    /// and marks dependent results stale until explicit rerun.
+    pub fn update_workbench_currency_amount(
+        &mut self,
+        object_id: &ObjectId,
+        raw_amount: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let currency = match self.workbench.object(object_id).map(|o| &o.value) {
+            Some(TypedValue::CurrencyScalar(amount)) => amount.currency.clone(),
+            _ => {
+                let msg = "Only currency amount inputs can be edited with this editor.".to_string();
+                self.last_error = Some(msg.clone());
+                cx.notify();
+                return Err(anyhow!(msg));
+            }
+        };
+        let cents = parse_decimal_to_cents(raw_amount).map_err(|err| {
+            let msg = err.to_string();
+            self.last_error = Some(msg.clone());
+            cx.notify();
+            anyhow!(msg)
+        })?;
+        self.workbench
+            .update_object_value(
+                object_id,
+                TypedValue::CurrencyScalar(MoneyAmount::from_cents(cents, currency)),
+            )
+            .map_err(|err| {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                anyhow!("{err}")
+            })?;
+        self.last_error = None;
+        self.last_notice = Some(
+            "Input saved. Earlier results remain visible and marked stale until you rerun."
+                .to_string(),
+        );
+        cx.notify();
+        Ok(())
+    }
+
     /// Add a registered operation step to the active canvas (authoring only; zero dispatch).
     pub fn add_workbench_step(
         &mut self,
@@ -5367,9 +5419,8 @@ impl DesktopController {
                 .filter(|p| matches!(p.target, gpui_graph_workbench::PlacementTarget::Step { .. }))
                 .count()
         });
-        let step_col = 1.0 + (existing_steps % 3) as f32;
-        let step_row = (existing_steps / 3) as f32;
-        let pos = CanvasPoint::new(18.0 + step_col * 350.0, 20.0 + step_row * 340.0);
+        let step_lane = 1 + (existing_steps % 2);
+        let pos = self.next_workbench_card_position(&cid, step_lane);
         let (step, placement_id) = self
             .workbench
             .add_step_to_canvas(&cid, kind_id, custom_title, pos)
@@ -5486,7 +5537,7 @@ impl DesktopController {
         result_id: &ResultId,
         cx: &mut Context<Self>,
     ) -> Result<WorkbenchPlacementId> {
-        let pos = self.next_workbench_card_position(target_canvas_id, 0.0);
+        let pos = self.next_workbench_card_position(target_canvas_id, 0);
         let pid = self
             .workbench
             .place_result_on_canvas(target_canvas_id, result_id, pos)
@@ -5636,7 +5687,7 @@ impl DesktopController {
             cx.notify();
             anyhow!(msg)
         })?;
-        let budget_pos = self.next_workbench_card_position(&cid, 0.0);
+        let budget_pos = self.next_workbench_card_position(&cid, 0);
         let (budget_obj, _) = self
             .workbench
             .add_object_to_canvas(
@@ -5653,9 +5704,8 @@ impl DesktopController {
                 .filter(|p| matches!(p.target, gpui_graph_workbench::PlacementTarget::Step { .. }))
                 .count()
         });
-        let step_col = 1.0 + (existing_steps % 3) as f32;
-        let step_row = (existing_steps / 3) as f32;
-        let sub_pos = CanvasPoint::new(18.0 + step_col * 350.0, 20.0 + step_row * 340.0);
+        let step_lane = 1 + (existing_steps % 2);
+        let sub_pos = self.next_workbench_card_position(&cid, step_lane);
         let (sub_step, sub_placement) = self
             .workbench
             .add_step_to_canvas(
@@ -5767,10 +5817,12 @@ impl DesktopController {
     /// with `{"command": "message", "text": ...}`) to the named active Theorem run.
     ///
     /// Strictly distinguishes:
-    /// - `PendingDelivery` (in-flight HTTP command)
-    /// - `AcceptedQueued` (owner recorded `CHAT.MESSAGE.INBOUND`, queued for next checkpoint)
+    /// - `PendingDelivery` (in-flight HTTP command, guarded against concurrent submission)
+    /// - `DeliveryUncertain` (transport/5xx failure preserving immutable client key for safe retry)
+    /// - `AcceptedQueued` (owner recorded `CHAT.MESSAGE.INBOUND` with `"chat-command:<key>"`, queued)
     /// - `Applied` (owner emitted `CHAT.MESSAGE.DELIVERED` on live stream)
-    /// - `ReflectedInResult` (subsequent output delta arrived after application)
+    /// - `OutputAfterApplied` (subsequent output delta sliced strictly from post-application offset)
+    /// - `EffectVerified` (explicitly correlated `CHAT.STEERING.EFFECT` artifact/outcome)
     /// - `Rejected` (owner refused command -> error shown, draft & target retained verbatim)
     pub fn steer_active_run_async(
         &mut self,
@@ -5785,6 +5837,21 @@ impl DesktopController {
             .to_string();
         if text.is_empty() {
             let msg = "Enter a steering instruction before applying it to this run.".to_string();
+            self.workbench_steering_error = Some(msg.clone());
+            cx.notify();
+            return Err(anyhow!(msg));
+        }
+
+        if self.workbench_steering_in_flight.is_some()
+            || self
+                .catalog
+                .thread(&target)
+                .is_some_and(|t| has_in_flight_steering(&t.steering_records, &run_id))
+        {
+            let msg = format!(
+                "A steering instruction for {} is already in flight; wait for acknowledgement before sending another.",
+                run_id.as_str()
+            );
             self.workbench_steering_error = Some(msg.clone());
             cx.notify();
             return Err(anyhow!(msg));
@@ -5805,7 +5872,13 @@ impl DesktopController {
             .client
             .clone();
 
-        let idem = Self::fresh_idempotency_key(&target.environment_id);
+        let reused_key = self
+            .catalog
+            .thread(&target)
+            .and_then(|t| retry_steering_idempotency_key(&t.steering_records, &run_id, &text));
+        let idem = reused_key
+            .map(IdempotencyKey::new)
+            .unwrap_or_else(|| Self::fresh_idempotency_key(&target.environment_id));
         let idem_str = idem.as_str().to_string();
         self.workbench_steering_target = Some((target.clone(), run_id.clone()));
         self.workbench_steering_drafts
@@ -5814,13 +5887,12 @@ impl DesktopController {
         self.workbench_steering_in_flight = Some(idem_str.clone());
 
         if let Some(thread) = self.catalog.thread_mut(&target) {
-            thread.steering_records.push(RunSteeringRecord {
-                idempotency_key: idem_str.clone(),
-                target_run_id: run_id.clone(),
-                text: text.clone(),
-                timing_label: "Apply to this run at its next checkpoint".to_string(),
-                stage: SteeringStage::PendingDelivery,
-            });
+            begin_steering_submission(
+                &mut thread.steering_records,
+                &idem_str,
+                run_id.clone(),
+                text.clone(),
+            );
         }
         cx.notify();
 
@@ -5832,8 +5904,15 @@ impl DesktopController {
                 .send_run_message(&run_for_http, &text_for_http, &idem)
                 .await
                 .map_err(|err| match err {
-                    TheoremChatError::Problem { code, detail, .. } => (code, detail),
-                    other => ("steering_failed".to_string(), other.to_string()),
+                    TheoremChatError::Problem {
+                        status,
+                        code,
+                        detail,
+                    } => (status >= 500, code, detail),
+                    TheoremChatError::Transport(t) => {
+                        (true, "transport_uncertain".to_string(), t.to_string())
+                    }
+                    other => (true, "delivery_uncertain".to_string(), other.to_string()),
                 });
             let _ = tx.send(res);
         });
@@ -5847,8 +5926,9 @@ impl DesktopController {
                     Ok(reply) => break reply,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         break Err((
-                            "steering_cancelled".to_string(),
-                            "Steering request was cancelled before the owner confirmed it."
+                            true,
+                            "delivery_uncertain".to_string(),
+                            "Steering response channel closed before the owner confirmed delivery."
                                 .to_string(),
                         ));
                     }
@@ -5874,54 +5954,58 @@ impl DesktopController {
                             ctrl.workbench_steering_drafts.remove(&target_for_reply);
                         }
                         if let Some(thread) = ctrl.catalog.thread_mut(&target_for_reply) {
-                            if let Some(existing) = thread
-                                .steering_records
-                                .iter_mut()
-                                .find(|r| r.idempotency_key == idem_str)
-                            {
-                                existing.idempotency_key = receipt.message_id.clone();
-                                if matches!(existing.stage, SteeringStage::PendingDelivery) {
-                                    existing.stage = SteeringStage::AcceptedQueued {
-                                        message_id: receipt.message_id,
-                                        accepted_seq: 0,
-                                    };
-                                }
-                            } else if !thread
-                                .steering_records
-                                .iter()
-                                .any(|r| r.idempotency_key == receipt.message_id)
-                            {
-                                thread.steering_records.push(RunSteeringRecord {
-                                    idempotency_key: receipt.message_id.clone(),
-                                    target_run_id: run_for_reply.clone(),
-                                    text: receipt.text,
-                                    timing_label: "Apply to this run at its next checkpoint"
-                                        .to_string(),
-                                    stage: SteeringStage::AcceptedQueued {
-                                        message_id: receipt.message_id,
-                                        accepted_seq: 0,
-                                    },
-                                });
-                            }
+                            reconcile_steering_http_receipt(
+                                &mut thread.steering_records,
+                                &idem_str,
+                                &run_for_reply,
+                                &receipt.message_id,
+                                receipt.idempotency_key,
+                                receipt.seq,
+                                &receipt.text,
+                            );
                         }
                         ctrl.last_notice = Some(format!(
                             "Steering queued for {} at its next checkpoint (not yet applied).",
                             run_for_reply.as_str()
                         ));
                     }
-                    Err((code, detail)) => {
-                        let human = format!(
-                            "Owner rejected steering for {} ({code}): {detail}. Your draft and target remain intact.",
-                            run_for_reply.as_str()
-                        );
-                        ctrl.workbench_steering_error = Some(human);
-                        if let Some(thread) = ctrl.catalog.thread_mut(&target_for_reply)
-                            && let Some(existing) = thread
-                                .steering_records
-                                .iter_mut()
-                                .find(|r| r.idempotency_key == idem_str)
-                        {
-                            existing.stage = SteeringStage::Rejected { code, detail };
+                    Err((is_uncertain, code, detail)) => {
+                        let already_confirmed_by_sse = ctrl
+                            .catalog
+                            .thread_mut(&target_for_reply)
+                            .is_some_and(|thread| {
+                                reconcile_steering_failure(
+                                    &mut thread.steering_records,
+                                    &idem_str,
+                                    &run_for_reply,
+                                    is_uncertain,
+                                    code.clone(),
+                                    detail.clone(),
+                                )
+                            });
+                        if already_confirmed_by_sse {
+                            ctrl.workbench_steering_error = None;
+                            if ctrl
+                                .workbench_steering_drafts
+                                .get(&target_for_reply)
+                                .is_some_and(|d| d.trim() == sent_text.trim())
+                            {
+                                ctrl.workbench_steering_drafts.remove(&target_for_reply);
+                            }
+                            ctrl.last_notice = Some(format!(
+                                "Steering confirmed on live stream for {}.",
+                                run_for_reply.as_str()
+                            ));
+                        } else if is_uncertain {
+                            ctrl.workbench_steering_error = Some(format!(
+                                "Delivery uncertain for {} ({code}): {detail}. Your draft and command key were kept so retrying will not duplicate the instruction.",
+                                run_for_reply.as_str()
+                            ));
+                        } else {
+                            ctrl.workbench_steering_error = Some(format!(
+                                "Owner rejected steering for {} ({code}): {detail}. Your draft and target remain intact.",
+                                run_for_reply.as_str()
+                            ));
                         }
                     }
                 }
@@ -5992,30 +6076,6 @@ impl DesktopController {
         })
         .detach();
         Ok(())
-    }
-}
-
-/// Merge owner-projected steering records (from SSE `CHAT.MESSAGE.INBOUND` / `DELIVERED` /
-/// subsequent output deltas) into a thread's `steering_records`, promoting matching locally
-/// pending records while preserving any still-in-flight or rejected local attempts.
-fn merge_owner_steering_records(
-    existing: &mut Vec<RunSteeringRecord>,
-    projected: Vec<RunSteeringRecord>,
-) {
-    for owner_rec in projected {
-        if let Some(slot) = existing.iter_mut().find(|r| {
-            r.idempotency_key == owner_rec.idempotency_key
-                || (r.target_run_id == owner_rec.target_run_id
-                    && r.text == owner_rec.text
-                    && matches!(
-                        r.stage,
-                        SteeringStage::PendingDelivery | SteeringStage::AcceptedQueued { .. }
-                    ))
-        }) {
-            *slot = owner_rec;
-        } else {
-            existing.push(owner_rec);
-        }
     }
 }
 

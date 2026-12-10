@@ -1,44 +1,45 @@
-//! Native GPUI Graph Workbench view (`GWB-MM-001`..`008`, `T01`..`T06`).
+//! Native GPUI Graph Workbench view (`GWB-MM-001`..`008`, `T01`..`T06`) mounted on the
+//! public standalone [`gpui_graph_canvas::GraphCanvasView`].
 //!
-//! Design commitments from `PLATINUM-MENTAL-MODEL-AMENDMENT-1.0.md`:
-//! - **Cold-start usable**: opens from ordinary idle Platinum without pre-created canvases,
-//!   inputs, operations, connections, models, credentials, or triggers.
-//! - **Compact task vocabulary**: Canvas, Input, Step, Connection, Result, and Run (when active).
-//! - **Honest semantics**: opening/closing a canvas never runs or stops work; editing an input
-//!   marks prior outputs stale until explicit rerun; "Remove from this canvas" removes placement
-//!   only without deleting canonical objects/results; steering distinguishes queued, applied,
-//!   reflected in result, and owner rejection without retargeting drafts or affecting siblings.
-//! - **Zero composer occlusion**: spatial canvas and bottom composer occupy separate flex rows
-//!   whose measured GPUI bounds (`canvas_viewport_bounds`, `composer_slot_bounds`) never overlap.
+//! Design commitments from `PLATINUM-MENTAL-MODEL-AMENDMENT-1.0.md` and PR #32 review repairs:
+//! - **Single unified surface**: the spatial dot-grid canvas (`#gwb-unified-surface`), floating
+//!   quiet context header, interactive nodes/wires, persistent corner minimap (`#gwb-corner-minimap`
+//!   with active-node following and double-click expansion), and floating multiline composer
+//!   (`#gwb-composer-slot` -> `#platinum-composer`) all share ONE continuous surface with zero
+//!   split background shelves or horizontal divider walls, while preserving strict non-overlapping
+//!   exclusion bounds (`viewport_bounds.bottom() <= composer_slot_bounds.top()`).
+//! - **Public reusable boundary**: Platinum implements [`GraphCanvasHost`] via
+//!   [`PlatinumWorkbenchHost`] rather than keeping a private application-only spatial canvas.
+//! - **Cold-start usable & truthful**: opens from ordinary idle Platinum without pre-created
+//!   canvases, inputs, operations, connections, models, credentials, or triggers; preserves
+//!   negative fractional currency signs (`-0.50`) through [`format_cents_plain`]; separates
+//!   post-application output (`OutputAfterApplied`) from correlated effect (`EffectVerified`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use gpui_graph_canvas::{ActiveWorkSummary, GraphCanvasHost, GraphCanvasView, HostNodeRenderArgs};
 use gpui_graph_workbench::{
-    CanvasId, ConnectionEndpoint, ConnectionTarget, CurrencyCode, ExecutionPolicy,
-    ExecutionRunStatus, PlacementId, PlacementTarget, RelationshipKind, ResultFreshness, ResultId,
-    StepId, StepReadiness, TypedValue, WorkbenchContextMode,
+    CanvasId, CanvasPoint, CanvasRecord, ConnectionEndpoint, ConnectionTarget, CurrencyCode,
+    ExecutionPolicy, ExecutionRunStatus, ObjectId, PlacementId, PlacementTarget, RelationshipKind,
+    ResultFreshness, ResultId, StepId, StepReadiness, TypedValue, WorkbenchContextMode,
+    WorkbenchOwner, format_cents_plain,
 };
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Bounds, ContentMask, Context, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathBuilder, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, canvas, div, fill, point,
-    prelude::FluentBuilder as _, px, rems, size,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, Window, div, prelude::FluentBuilder as _, rems,
 };
 use platinum_core::stream::{MessagePart, RunPhase, SteeringStage};
 
 use crate::composer::ComposerView;
 use crate::controller::DesktopController;
 use crate::icons::{AppIcon, app_icon_name};
-
-const CARD_WIDTH_PX: f32 = 246.0;
-const PORT_ANCHOR_Y_PX: f32 = 46.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AddInputKind {
@@ -47,16 +48,9 @@ enum AddInputKind {
     TextNote,
 }
 
-#[derive(Clone, Copy)]
-struct WirePaint {
-    start: (f32, f32),
-    end: (f32, f32),
-    color: Hsla,
-}
-
-/// First-class native GPUI Graph Workbench view backed by standalone `WorkbenchOwner`
-/// and real Theorem active-run steering.
-pub struct GraphWorkbenchView {
+/// Platinum's adapter implementing the public [`GraphCanvasHost`] boundary for
+/// [`GraphCanvasView`].
+pub struct PlatinumWorkbenchHost {
     controller: Entity<DesktopController>,
     composer: Entity<ComposerView>,
 
@@ -70,7 +64,7 @@ pub struct GraphWorkbenchView {
     add_step_open: bool,
     step_search_input: Entity<InputState>,
 
-    editing_object_id: Option<gpui_graph_workbench::ObjectId>,
+    editing_object_id: Option<ObjectId>,
     edit_values_input: Entity<InputState>,
 
     reusing_result_id: Option<ResultId>,
@@ -79,9 +73,22 @@ pub struct GraphWorkbenchView {
     placing_result_id: Option<ResultId>,
     other_canvas_title_input: Entity<InputState>,
 
-    canvas_viewport_bounds: Option<Bounds<Pixels>>,
-    composer_slot_bounds: Option<Bounds<Pixels>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// First-class native GPUI Graph Workbench view mounting the standalone reusable
+/// [`GraphCanvasView<PlatinumWorkbenchHost>`].
+pub struct GraphWorkbenchView {
+    host: Entity<PlatinumWorkbenchHost>,
+    canvas_view: Entity<GraphCanvasView<PlatinumWorkbenchHost>>,
+
+    new_canvas_title_input: Entity<InputState>,
+    input_label_field: Entity<InputState>,
+    input_value_field: Entity<InputState>,
+    step_search_input: Entity<InputState>,
+    edit_values_input: Entity<InputState>,
+    reuse_budget_input: Entity<InputState>,
+    other_canvas_title_input: Entity<InputState>,
 }
 
 impl GraphWorkbenchView {
@@ -106,7 +113,8 @@ impl GraphWorkbenchView {
                 .placeholder("Search steps (total, sum, budget, subtract, convert, manual)…")
         });
         let edit_values_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Comma-separated amounts (e.g. 120, 100, 50)")
+            InputState::new(window, cx)
+                .placeholder("Amount or comma-separated amounts (e.g. 120, 100, 50 or -0.50)")
         });
         let reuse_budget_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -119,42 +127,75 @@ impl GraphWorkbenchView {
                 .default_value("Summary canvas")
         });
 
-        let search_sub = cx.subscribe(&step_search_input, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
+        let host_title = new_canvas_title_input.clone();
+        let host_label = input_label_field.clone();
+        let host_value = input_value_field.clone();
+        let host_search = step_search_input.clone();
+        let host_edit = edit_values_input.clone();
+        let host_budget = reuse_budget_input.clone();
+        let host_other = other_canvas_title_input.clone();
+
+        let host = cx.new(|cx| {
+            let search_sub = cx.subscribe(&host_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            let ctrl_sub = cx.observe(&controller, |_, _, cx| cx.notify());
+            PlatinumWorkbenchHost {
+                controller,
+                composer,
+                new_canvas_title_input: host_title,
+                add_input_open: false,
+                add_input_kind: AddInputKind::NumericList,
+                selected_currency: CurrencyCode::usd(),
+                input_label_field: host_label,
+                input_value_field: host_value,
+                add_step_open: false,
+                step_search_input: host_search,
+                editing_object_id: None,
+                edit_values_input: host_edit,
+                reusing_result_id: None,
+                reuse_budget_input: host_budget,
+                placing_result_id: None,
+                other_canvas_title_input: host_other,
+                _subscriptions: vec![search_sub, ctrl_sub],
             }
         });
-        let ctrl_sub = cx.observe(&controller, |_, _, cx| cx.notify());
+
+        let canvas_view = cx.new(|cx| GraphCanvasView::new(host.clone(), window, cx));
 
         Self {
-            controller,
-            composer,
+            host,
+            canvas_view,
             new_canvas_title_input,
-            add_input_open: false,
-            add_input_kind: AddInputKind::NumericList,
-            selected_currency: CurrencyCode::usd(),
             input_label_field,
             input_value_field,
-            add_step_open: false,
             step_search_input,
-            editing_object_id: None,
             edit_values_input,
-            reusing_result_id: None,
             reuse_budget_input,
-            placing_result_id: None,
             other_canvas_title_input,
-            canvas_viewport_bounds: None,
-            composer_slot_bounds: None,
-            _subscriptions: vec![search_sub, ctrl_sub],
         }
     }
 
-    pub fn canvas_viewport_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.canvas_viewport_bounds
+    pub fn host(&self) -> &Entity<PlatinumWorkbenchHost> {
+        &self.host
     }
 
-    pub fn composer_slot_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.composer_slot_bounds
+    pub fn canvas_view(&self) -> &Entity<GraphCanvasView<PlatinumWorkbenchHost>> {
+        &self.canvas_view
+    }
+
+    pub fn unified_surface_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        self.canvas_view.read(cx).surface_bounds()
+    }
+
+    pub fn canvas_viewport_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        self.canvas_view.read(cx).viewport_bounds()
+    }
+
+    pub fn composer_slot_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        self.canvas_view.read(cx).bottom_overlay_bounds()
     }
 
     pub fn new_canvas_title_input(&self) -> Entity<InputState> {
@@ -184,7 +225,339 @@ impl GraphWorkbenchView {
     pub fn other_canvas_title_input(&self) -> Entity<InputState> {
         self.other_canvas_title_input.clone()
     }
+}
 
+impl Render for GraphWorkbenchView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("platinum-graph-workbench")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(self.canvas_view.clone())
+            .test_support()
+    }
+}
+
+impl GraphCanvasHost for PlatinumWorkbenchHost {
+    fn owner<'a>(&'a self, cx: &'a App) -> &'a WorkbenchOwner {
+        &self.controller.read(cx).workbench
+    }
+
+    fn active_canvas_id(&self, cx: &App) -> Option<CanvasId> {
+        self.controller.read(cx).active_workbench_canvas.clone()
+    }
+
+    fn active_placement_id(&self, cx: &App) -> Option<PlacementId> {
+        let ctrl = self.controller.read(cx);
+        let cid = ctrl.active_workbench_canvas.as_ref()?;
+        let canvas = ctrl.workbench.canvas(cid)?;
+        for step_id in ctrl.workbench_pending_runs.keys() {
+            if let Some(pl) = canvas.placements.iter().find(|p| {
+                matches!(
+                    &p.target,
+                    PlacementTarget::Step { step_id: s } if s == step_id
+                )
+            }) {
+                return Some(pl.placement_id.clone());
+            }
+        }
+        ctrl.workbench_selected_placement.clone()
+    }
+
+    fn selected_placement_id(&self, cx: &App) -> Option<PlacementId> {
+        self.controller
+            .read(cx)
+            .workbench_selected_placement
+            .clone()
+    }
+
+    fn select_placement(&mut self, placement_id: Option<PlacementId>, cx: &mut Context<Self>) {
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.workbench_selected_placement = placement_id;
+            cx.notify();
+        });
+    }
+
+    fn move_placement(
+        &mut self,
+        _canvas_id: &CanvasId,
+        placement_id: &PlacementId,
+        position: CanvasPoint,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller.update(cx, |ctrl, cx| {
+            let _ = ctrl.move_workbench_placement(placement_id, position, cx);
+        });
+    }
+
+    fn is_minimap_collapsed(&self, cx: &App) -> bool {
+        self.controller.read(cx).workbench_compact_mode
+    }
+
+    fn set_minimap_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.set_workbench_compact_mode(collapsed, cx);
+        });
+    }
+
+    fn active_work_summaries(&self, cx: &App) -> Vec<ActiveWorkSummary> {
+        let ctrl = self.controller.read(cx);
+        let target_run = ctrl
+            .workbench_steering_target
+            .as_ref()
+            .map(|(_, rid)| rid.clone());
+        ctrl.active_agent_runs()
+            .into_iter()
+            .map(|(tkey, run_id, title, env_label, phase)| {
+                let phase_label = match phase {
+                    RunPhase::Accepted => "Accepted",
+                    RunPhase::ProviderActive => "Running",
+                    RunPhase::WaitingForUser => "Needs input",
+                    RunPhase::SettlementPending => "Finishing",
+                    _ => "Active",
+                };
+                let latest_stage_badge = ctrl.catalog.thread(&tkey).and_then(|t| {
+                    t.steering_records
+                        .iter()
+                        .rev()
+                        .find(|r| r.target_run_id == run_id)
+                        .map(|r| short_steering_stage_badge(&r.stage))
+                });
+                ActiveWorkSummary {
+                    work_id: run_id.as_str().to_string(),
+                    title,
+                    status_label: format!("{phase_label} · {env_label}"),
+                    linked_placement: None,
+                    is_selected_target: target_run.as_ref() == Some(&run_id),
+                    latest_stage_badge,
+                    output_preview: None,
+                }
+            })
+            .collect()
+    }
+
+    fn select_active_work_target(&mut self, work_id: &str, cx: &mut Context<Self>) {
+        let found = self
+            .controller
+            .read(cx)
+            .active_agent_runs()
+            .into_iter()
+            .find(|(_, rid, ..)| rid.as_str() == work_id)
+            .map(|(k, r, ..)| (k, r));
+        if let Some((tkey, run_id)) = found {
+            self.controller.update(cx, |ctrl, cx| {
+                ctrl.select_workbench_steering_target(tkey, run_id, cx);
+            });
+        }
+    }
+
+    fn stop_active_work(&mut self, work_id: &str, cx: &mut Context<Self>) {
+        let found = self
+            .controller
+            .read(cx)
+            .active_agent_runs()
+            .into_iter()
+            .find(|(_, rid, ..)| rid.as_str() == work_id)
+            .map(|(k, r, ..)| (k, r));
+        if let Some((tkey, run_id)) = found {
+            self.controller.update(cx, |ctrl, cx| {
+                let _ = ctrl.stop_specific_run_async(tkey, run_id, cx);
+            });
+        }
+    }
+
+    fn render_top_chrome(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let cid = self.controller.read(cx).active_workbench_canvas.clone()?;
+        Some(self.render_canvas_top_chrome(&cid, cx))
+    }
+
+    fn render_landing(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        Some(self.render_home(cx).into_any_element())
+    }
+
+    fn render_empty_canvas(
+        &mut self,
+        _canvas: &CanvasRecord,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let border_col = theme.border;
+        let popover_bg = theme.popover.opacity(0.94);
+        let theme_muted = theme.muted_foreground;
+        let v_in = cx.entity();
+        let v_step = cx.entity();
+        Some(
+            v_flex()
+                .id("gwb-empty-canvas")
+                .size_full()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(
+                    v_flex()
+                        .max_w(rems(30.0))
+                        .p_5()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(border_col)
+                        .bg(popover_bg)
+                        .shadow_sm()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .child("Empty saved canvas"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme_muted)
+                                .child(
+                                    "Add an input (such as a numeric list) and a step (such as Total), then connect them and run when you are ready.",
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("gwb-empty-add-input")
+                                        .primary()
+                                        .small()
+                                        .icon(app_icon_name(AppIcon::Plus))
+                                        .label("Add input")
+                                        .on_click(move |_, _, cx| {
+                                            v_in.update(cx, |v, cx| {
+                                                v.add_input_open = true;
+                                                v.add_step_open = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("gwb-empty-add-step")
+                                        .outline()
+                                        .small()
+                                        .icon(app_icon_name(AppIcon::Sparkles))
+                                        .label("Add step")
+                                        .on_click(move |_, _, cx| {
+                                            v_step.update(cx, |v, cx| {
+                                                v.add_step_open = true;
+                                                v.add_input_open = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
+    fn render_alternate_mode(
+        &mut self,
+        canvas: &CanvasRecord,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match self.controller.read(cx).workbench_context_mode {
+            WorkbenchContextMode::Plan => None,
+            WorkbenchContextMode::Operate => Some(
+                v_flex()
+                    .id("gwb-operate-panel")
+                    .size_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_3()
+                    .child(self.render_active_runs_overview(false, cx))
+                    .test_support()
+                    .into_any_element(),
+            ),
+            WorkbenchContextMode::History => Some(
+                self.render_history_panel(&canvas.canvas_id, cx)
+                    .into_any_element(),
+            ),
+        }
+    }
+
+    fn render_collapsed_overview(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        Some(
+            self.render_active_runs_overview(true, cx)
+                .into_any_element(),
+        )
+    }
+
+    fn render_host_node(
+        &mut self,
+        args: &HostNodeRenderArgs<'_>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match &args.placement.target {
+            PlacementTarget::Object { object_id } => Some(
+                self.render_object_card(args.placement.placement_id.clone(), object_id, cx)
+                    .into_any_element(),
+            ),
+            PlacementTarget::Step { step_id } => {
+                let (pending_source, available_sources) = {
+                    let ctrl = self.controller.read(cx);
+                    (
+                        ctrl.workbench_pending_connect_source.clone(),
+                        collect_canvas_sources(args.canvas, &ctrl.workbench),
+                    )
+                };
+                Some(
+                    self.render_step_card(
+                        &args.canvas.canvas_id,
+                        args.placement.placement_id.clone(),
+                        step_id,
+                        pending_source.as_ref(),
+                        &available_sources,
+                        cx,
+                    )
+                    .into_any_element(),
+                )
+            }
+            PlacementTarget::Result { result_id } => Some(
+                self.render_result_card(
+                    &args.canvas.canvas_id,
+                    args.placement.placement_id.clone(),
+                    result_id,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            PlacementTarget::Machine { .. } | PlacementTarget::ActiveRun { .. } => None,
+        }
+    }
+
+    fn render_bottom_overlay(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        Some(self.composer.clone().into_any_element())
+    }
+}
+
+impl PlatinumWorkbenchHost {
     fn submit_new_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_label = self.input_label_field.read(cx).value().trim().to_string();
         let raw_val = self.input_value_field.read(cx).value().trim().to_string();
@@ -272,18 +645,13 @@ impl GraphWorkbenchView {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_semibold()
-                                    .child("Graph Workbench"),
-                            )
+                            .child(div().text_xl().font_semibold().child("Graph Workbench"))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(
-                                        "Arrange inputs, connect steps, and inspect results. Creating or opening a canvas never runs work automatically.",
+                                        "Arrange inputs, connect steps, and inspect results on one continuous workspace. Creating or opening a canvas never runs work automatically.",
                                     ),
                             ),
                     )
@@ -328,7 +696,7 @@ impl GraphWorkbenchView {
                         .rounded_md()
                         .border_1()
                         .border_color(theme.border)
-                        .bg(theme.secondary)
+                        .bg(theme.popover.opacity(0.92))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(note)
@@ -355,7 +723,8 @@ impl GraphWorkbenchView {
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(theme.border)
-                                .bg(theme.secondary)
+                                .bg(theme.popover.opacity(0.92))
+                                .shadow_sm()
                                 .child(
                                     div()
                                         .text_sm()
@@ -393,7 +762,8 @@ impl GraphWorkbenchView {
                             .rounded_lg()
                             .border_1()
                             .border_color(theme.border)
-                            .bg(theme.secondary)
+                            .bg(theme.popover.opacity(0.92))
+                            .shadow_sm()
                             .items_center()
                             .justify_between()
                             .gap_3()
@@ -466,7 +836,8 @@ impl GraphWorkbenchView {
             .rounded_lg()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.secondary)
+            .bg(theme.popover.opacity(0.94))
+            .shadow_sm()
             .child(
                 h_flex()
                     .items_center()
@@ -487,11 +858,14 @@ impl GraphWorkbenchView {
                                         "ACTIVE AGENT RUNS"
                                     }),
                             )
-                            .when_some(active_canvas_summary.filter(|_| compact), |row, (t, n, e)| {
-                                row.child(Tag::secondary().xsmall().child(SharedString::from(
-                                    format!("Canvas: {t} ({n} items, {e} links)"),
-                                )))
-                            }),
+                            .when_some(
+                                active_canvas_summary.filter(|_| compact),
+                                |row, (t, n, e)| {
+                                    row.child(Tag::secondary().xsmall().child(SharedString::from(
+                                        format!("Canvas: {t} ({n} items, {e} links)"),
+                                    )))
+                                },
+                            ),
                     )
                     .when(compact, |row| {
                         row.child(
@@ -581,12 +955,7 @@ impl GraphWorkbenchView {
                                         .gap_1p5()
                                         .items_center()
                                         .flex_wrap()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_medium()
-                                                .child(title),
-                                        )
+                                        .child(div().text_sm().font_medium().child(title))
                                         .child(Tag::info().xsmall().child(SharedString::from(
                                             run_id.as_str().to_string(),
                                         )))
@@ -676,6 +1045,12 @@ impl GraphWorkbenchView {
                                                 "Sending steering request (pending delivery)"
                                                     .to_string()
                                             }
+                                            SteeringStage::DeliveryUncertain {
+                                                error,
+                                                attempt_count,
+                                            } => format!(
+                                                "Delivery uncertain (attempt #{attempt_count}): {error}"
+                                            ),
                                             SteeringStage::AcceptedQueued { .. } => {
                                                 "Accepted & queued for next checkpoint (not yet applied)"
                                                     .to_string()
@@ -684,11 +1059,18 @@ impl GraphWorkbenchView {
                                                 "Applied to running turn (awaiting changed output)"
                                                     .to_string()
                                             }
-                                            SteeringStage::ReflectedInResult {
-                                                result_preview,
+                                            SteeringStage::OutputAfterApplied {
+                                                post_delivery_preview,
                                                 ..
                                             } => format!(
-                                                "Reflected in result: {result_preview}"
+                                                "New output after instruction: {post_delivery_preview}"
+                                            ),
+                                            SteeringStage::EffectVerified {
+                                                correlation_ref,
+                                                effect_summary,
+                                                ..
+                                            } => format!(
+                                                "Verified effect ({correlation_ref}): {effect_summary}"
                                             ),
                                             SteeringStage::Rejected { code, detail } => {
                                                 format!("Rejected ({code}): {detail}")
@@ -712,9 +1094,11 @@ impl GraphWorkbenchView {
                                                     .font_medium()
                                                     .child(format!("“{}”", rec.text)),
                                             )
-                                            .child(Tag::secondary().xsmall().child(
-                                                SharedString::from(stage_label),
-                                            ))
+                                            .child(
+                                                Tag::secondary()
+                                                    .xsmall()
+                                                    .child(SharedString::from(stage_label)),
+                                            )
                                             .test_support()
                                     })),
                             )
@@ -725,15 +1109,10 @@ impl GraphWorkbenchView {
             .test_support()
     }
 
-    fn render_canvas_surface(
-        &self,
-        canvas_id: &CanvasId,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_canvas_top_chrome(&self, canvas_id: &CanvasId, cx: &mut Context<Self>) -> AnyElement {
         let (
             canvas_rec,
             mode,
-            pending_source,
             pending_source_label,
             conn_refusal,
             exec_refusal,
@@ -750,14 +1129,13 @@ impl GraphWorkbenchView {
                     ))
                     .into_any_element();
             };
-            let pending_source = ctrl.workbench_pending_connect_source.clone();
-            let pending_source_label = pending_source
+            let pending_source_label = ctrl
+                .workbench_pending_connect_source
                 .as_ref()
                 .map(|src| describe_endpoint(src, &ctrl.workbench));
             (
                 canvas_rec,
                 ctrl.workbench_context_mode,
-                pending_source,
                 pending_source_label,
                 ctrl.workbench_last_connection_refusal.clone(),
                 ctrl.workbench_last_execution_refusal.clone(),
@@ -772,24 +1150,6 @@ impl GraphWorkbenchView {
         let add_step_drawer = self
             .add_step_open
             .then(|| self.render_add_step_drawer(cx).into_any_element());
-        let mode_body = match mode {
-            WorkbenchContextMode::Plan => self
-                .render_plan_canvas(&canvas_rec, pending_source.as_ref(), cx)
-                .into_any_element(),
-            WorkbenchContextMode::Operate => v_flex()
-                .id("gwb-operate-panel")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_4()
-                .gap_3()
-                .child(self.render_active_runs_overview(false, cx))
-                .test_support()
-                .into_any_element(),
-            WorkbenchContextMode::History => {
-                self.render_history_panel(canvas_id, cx).into_any_element()
-            }
-        };
 
         let theme = cx.theme();
         let this_in_toggle = cx.entity();
@@ -809,11 +1169,10 @@ impl GraphWorkbenchView {
 
         v_flex()
             .id("gwb-canvas-view")
-            .size_full()
-            .min_w_0()
-            .min_h_0()
+            .w_full()
+            .flex_shrink_0()
             .child(
-                // Single quiet contextual bar (no competing permanent toolbars)
+                // Quiet contextual header floating on the unified canvas surface
                 h_flex()
                     .id("gwb-context-bar")
                     .px_4()
@@ -822,8 +1181,9 @@ impl GraphWorkbenchView {
                     .items_center()
                     .justify_between()
                     .flex_wrap()
+                    .bg(theme.background.opacity(0.86))
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.55))
                     .child(
                         h_flex()
                             .gap_2()
@@ -880,7 +1240,7 @@ impl GraphWorkbenchView {
                             .rounded_md()
                             .border_1()
                             .border_color(theme.border)
-                            .bg(theme.secondary)
+                            .bg(theme.popover.opacity(0.92))
                             .child(
                                 Button::new("gwb-mode-plan")
                                     .xsmall()
@@ -937,7 +1297,7 @@ impl GraphWorkbenchView {
                                     .ghost()
                                     .icon(app_icon_name(AppIcon::Collapse))
                                     .label("Compact")
-                                    .tooltip("Collapse to compact active-work overview (preserves draft and active runs)")
+                                    .tooltip("Collapse to compact active-work & minimap overview (preserves draft and active runs)")
                                     .on_click(move |_, _, cx| {
                                         ctrl_compact.update(cx, |ctrl, cx| {
                                             ctrl.set_workbench_compact_mode(true, cx);
@@ -1009,7 +1369,12 @@ impl GraphWorkbenchView {
                 )
             })
             .when_some(last_error, |el, err| {
-                el.child(div().px_4().pt_2().child(Alert::error("gwb-canvas-error", err)))
+                el.child(
+                    div()
+                        .px_4()
+                        .pt_2()
+                        .child(Alert::error("gwb-canvas-error", err)),
+                )
             })
             .when_some(last_notice, |el, note| {
                 el.child(
@@ -1029,19 +1394,15 @@ impl GraphWorkbenchView {
                         .id("gwb-connect-hint")
                         .px_4()
                         .py_1p5()
-                        .bg(theme.secondary)
+                        .bg(theme.popover.opacity(0.92))
                         .border_b_1()
                         .border_color(theme.border)
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .child(format!(
-                                    "Connecting from \"{src_label}\" — click any named input port on a step (relationship: Uses this result)."
-                                )),
-                        )
+                        .child(div().text_xs().child(format!(
+                            "Connecting from \"{src_label}\" — click any named input port on a step (relationship: Uses this result)."
+                        )))
                         .child(
                             Button::new("gwb-cancel-connect")
                                 .xsmall()
@@ -1056,7 +1417,6 @@ impl GraphWorkbenchView {
                         .test_support(),
                 )
             })
-            .child(mode_body)
             .test_support()
             .into_any_element()
     }
@@ -1081,7 +1441,8 @@ impl GraphWorkbenchView {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.secondary)
+            .bg(theme.popover.opacity(0.95))
+            .shadow_sm()
             .child(
                 h_flex()
                     .gap_1p5()
@@ -1240,7 +1601,8 @@ impl GraphWorkbenchView {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.secondary)
+            .bg(theme.popover.opacity(0.95))
+            .shadow_sm()
             .child(
                 h_flex()
                     .gap_2()
@@ -1364,306 +1726,10 @@ impl GraphWorkbenchView {
             .test_support()
     }
 
-    fn render_plan_canvas(
-        &self,
-        canvas_rec: &gpui_graph_workbench::CanvasRecord,
-        pending_source: Option<&ConnectionEndpoint>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme_primary = cx.theme().primary;
-        let theme_info = cx.theme().info;
-        let theme_success = cx.theme().success;
-        let theme_muted = cx.theme().muted_foreground;
-        let sidebar_bg = cx.theme().sidebar;
-        let border_col = cx.theme().border;
-        let popover_bg = cx.theme().popover;
-        let card_bg = cx.theme().background;
-        let secondary_bg = cx.theme().secondary;
-
-        if canvas_rec.placements.is_empty() {
-            let v_in = cx.entity();
-            let v_step = cx.entity();
-            return v_flex()
-                .id("gwb-empty-canvas")
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .child(
-                    v_flex()
-                        .max_w(rems(30.0))
-                        .p_5()
-                        .gap_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border_col)
-                        .bg(secondary_bg)
-                        .child(
-                            div()
-                                .text_base()
-                                .font_semibold()
-                                .child("Empty saved canvas"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme_muted)
-                                .child(
-                                    "Add an input (such as a numeric list) and a step (such as Total), then connect them and run when you are ready.",
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("gwb-empty-add-input")
-                                        .primary()
-                                        .small()
-                                        .icon(app_icon_name(AppIcon::Plus))
-                                        .label("Add input")
-                                        .on_click(move |_, _, cx| {
-                                            v_in.update(cx, |v, cx| {
-                                                v.add_input_open = true;
-                                                v.add_step_open = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("gwb-empty-add-step")
-                                        .outline()
-                                        .small()
-                                        .icon(app_icon_name(AppIcon::Sparkles))
-                                        .label("Add step")
-                                        .on_click(move |_, _, cx| {
-                                            v_step.update(cx, |v, cx| {
-                                                v.add_step_open = true;
-                                                v.add_input_open = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-                .test_support()
-                .into_any_element();
-        }
-
-        // Map placed targets to spatial anchors so GPU-painted bezier wires align cleanly.
-        let mut obj_pos: BTreeMap<String, (f32, f32)> = BTreeMap::new();
-        let mut step_pos: BTreeMap<String, (f32, f32)> = BTreeMap::new();
-        let mut res_pos: BTreeMap<String, (f32, f32)> = BTreeMap::new();
-
-        for pl in &canvas_rec.placements {
-            let p = (pl.position.x, pl.position.y);
-            match &pl.target {
-                PlacementTarget::Object { object_id } => {
-                    obj_pos.insert(object_id.as_str().to_string(), p);
-                }
-                PlacementTarget::Step { step_id } => {
-                    step_pos.insert(step_id.as_str().to_string(), p);
-                }
-                PlacementTarget::Result { result_id } => {
-                    res_pos.insert(result_id.as_str().to_string(), p);
-                }
-                PlacementTarget::Machine { .. } | PlacementTarget::ActiveRun { .. } => {}
-            }
-        }
-
-        let mut wires = Vec::new();
-        let mut wire_labels: Vec<(String, f32, f32, String)> = Vec::new();
-        let available_sources = {
-            let ctrl = self.controller.read(cx);
-            for conn in &canvas_rec.connections {
-                let start = match &conn.from {
-                    ConnectionEndpoint::ObjectOutput { object_id } => obj_pos
-                        .get(object_id.as_str())
-                        .map(|&(x, y)| (x + CARD_WIDTH_PX, y + PORT_ANCHOR_Y_PX)),
-                    ConnectionEndpoint::StepOutput { step_id, .. } => step_pos
-                        .get(step_id.as_str())
-                        .map(|&(x, y)| (x + CARD_WIDTH_PX, y + PORT_ANCHOR_Y_PX)),
-                    ConnectionEndpoint::ResultOutput { result_id } => res_pos
-                        .get(result_id.as_str())
-                        .copied()
-                        .or_else(|| {
-                            ctrl.workbench
-                                .result(result_id)
-                                .and_then(|r| step_pos.get(r.producer_step_id.as_str()).copied())
-                        })
-                        .map(|(x, y)| (x + CARD_WIDTH_PX, y + PORT_ANCHOR_Y_PX)),
-                    ConnectionEndpoint::MachineNode { .. }
-                    | ConnectionEndpoint::ActiveRunNode { .. } => None,
-                };
-                let end = match &conn.to {
-                    ConnectionTarget::StepInput { step_id, .. }
-                    | ConnectionTarget::StepSchedule { step_id } => step_pos
-                        .get(step_id.as_str())
-                        .map(|&(x, y)| (x, y + PORT_ANCHOR_Y_PX)),
-                    ConnectionTarget::Container { placement_id } => canvas_rec
-                        .placements
-                        .iter()
-                        .find(|p| &p.placement_id == placement_id)
-                        .map(|p| (p.position.x, p.position.y + PORT_ANCHOR_Y_PX)),
-                    ConnectionTarget::WorkAssignment { .. } => None,
-                };
-                if let (Some(s), Some(e)) = (start, end) {
-                    let color = match conn.relationship {
-                        RelationshipKind::UsesResult => theme_primary,
-                        RelationshipKind::MustFinishBefore => theme_info,
-                        RelationshipKind::AssignedTo => theme_success,
-                        RelationshipKind::Contains => theme_muted,
-                    };
-                    wires.push(WirePaint {
-                        start: s,
-                        end: e,
-                        color,
-                    });
-                    wire_labels.push((
-                        conn.connection_id.as_str().to_string(),
-                        (s.0 + e.0) * 0.5,
-                        (s.1 + e.1) * 0.5,
-                        conn.relationship.human_label().to_string(),
-                    ));
-                }
-            }
-            collect_canvas_sources(canvas_rec, &ctrl.workbench)
-        };
-        let dot_color = theme_muted.opacity(0.2);
-        let muted_fg = theme_muted;
-
-        let placement_elements: Vec<_> = canvas_rec
-            .placements
-            .iter()
-            .map(|pl| {
-                let left = px(pl.position.x);
-                let top = px(pl.position.y);
-                let card = match &pl.target {
-                    PlacementTarget::Object { object_id } => self
-                        .render_object_card(pl.placement_id.clone(), object_id, cx)
-                        .into_any_element(),
-                    PlacementTarget::Step { step_id } => self
-                        .render_step_card(
-                            &canvas_rec.canvas_id,
-                            pl.placement_id.clone(),
-                            step_id,
-                            pending_source,
-                            &available_sources,
-                            cx,
-                        )
-                        .into_any_element(),
-                    PlacementTarget::Result { result_id } => self
-                        .render_result_card(
-                            &canvas_rec.canvas_id,
-                            pl.placement_id.clone(),
-                            result_id,
-                            cx,
-                        )
-                        .into_any_element(),
-                    PlacementTarget::Machine { resource_id, label } => v_flex()
-                        .p_3()
-                        .gap_1()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border_col)
-                        .bg(card_bg)
-                        .child(div().text_xs().font_semibold().child(label.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(format!("Computer: {resource_id}")),
-                        )
-                        .into_any_element(),
-                    PlacementTarget::ActiveRun {
-                        run_id,
-                        thread_title,
-                    } => v_flex()
-                        .p_3()
-                        .gap_1()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border_col)
-                        .bg(card_bg)
-                        .child(div().text_xs().font_semibold().child(thread_title.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(format!("Active run: {run_id}")),
-                        )
-                        .into_any_element(),
-                };
-                div()
-                    .absolute()
-                    .left(left)
-                    .top(top)
-                    .w(px(CARD_WIDTH_PX))
-                    .child(card)
-            })
-            .collect();
-
-        div()
-            .id("gwb-plan-canvas-scroll")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_scroll()
-            .bg(sidebar_bg)
-            .child(
-                div()
-                    .relative()
-                    .min_w(px(1000.0))
-                    .min_h(px(540.0))
-                    .w_full()
-                    .h_full()
-                    // Layer 1: GPU-painted dot grid & typed cubic-bezier wires
-                    .child(
-                        canvas(
-                            move |bounds, _, _| bounds,
-                            move |_, bounds, window, _| {
-                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                    paint_dot_grid(bounds, dot_color, window);
-                                    for wire in &wires {
-                                        paint_bezier_wire(bounds, *wire, window);
-                                    }
-                                });
-                            },
-                        )
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                    )
-                    // Layer 2: Relationship meaning pills along wire midpoints
-                    .children(wire_labels.into_iter().map(|(cid, mx, my, label)| {
-                        let aria = label.clone();
-                        div()
-                            .id(SharedString::from(format!("gwb-wire-label-{cid}")))
-                            .aria_label(aria)
-                            .absolute()
-                            .left(px((mx - 48.0).max(4.0)))
-                            .top(px((my - 11.0).max(4.0)))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(border_col)
-                            .bg(popover_bg)
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(label)
-                            .test_support()
-                    }))
-                    // Layer 3: Placed cards (Inputs, Steps, Saved Result references)
-                    .children(placement_elements),
-            )
-            .into_any_element()
-    }
-
     fn render_object_card(
         &self,
         placement_id: PlacementId,
-        object_id: &gpui_graph_workbench::ObjectId,
+        object_id: &ObjectId,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -1684,21 +1750,22 @@ impl GraphWorkbenchView {
             == Some(&ConnectionEndpoint::ObjectOutput {
                 object_id: object_id.clone(),
             });
-        let can_edit_list = matches!(obj.value, TypedValue::CurrencyList { .. });
-        let initial_edit_text = match &obj.value {
-            TypedValue::CurrencyList { values_cents, .. } => values_cents
-                .iter()
-                .map(|c| {
-                    if c % 100 == 0 {
-                        format!("{}", c / 100)
-                    } else {
-                        format!("{}.{:02}", c / 100, (c % 100).abs())
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            _ => String::new(),
+        // Defect #8 fix: always format through `format_cents_plain` so negative fractional
+        // amounts like `-0.50` (`-50` cents) retain their `-` sign when opened for editing!
+        let editable_currency_kind = match &obj.value {
+            TypedValue::CurrencyList { values_cents, .. } => Some((
+                true,
+                values_cents
+                    .iter()
+                    .copied()
+                    .map(format_cents_plain)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )),
+            TypedValue::CurrencyScalar(amount) => Some((false, format_cents_plain(amount.cents))),
+            _ => None,
         };
+        let is_list_edit = editable_currency_kind.as_ref().is_some_and(|(l, _)| *l);
 
         let oid_conn = object_id.clone();
         let oid_edit = object_id.clone();
@@ -1726,7 +1793,7 @@ impl GraphWorkbenchView {
             } else {
                 theme.border
             })
-            .bg(theme.background)
+            .bg(theme.popover.opacity(0.96))
             .shadow_sm()
             .child(
                 h_flex()
@@ -1782,9 +1849,15 @@ impl GraphWorkbenchView {
                                             let oid = oid_save.clone();
                                             let ok = ctrl_save
                                                 .update(cx, |ctrl, cx| {
-                                                    ctrl.update_workbench_numeric_list(
-                                                        &oid, &raw, cx,
-                                                    )
+                                                    if is_list_edit {
+                                                        ctrl.update_workbench_numeric_list(
+                                                            &oid, &raw, cx,
+                                                        )
+                                                    } else {
+                                                        ctrl.update_workbench_currency_amount(
+                                                            &oid, &raw, cx,
+                                                        )
+                                                    }
                                                 })
                                                 .is_ok();
                                             if ok {
@@ -1842,29 +1915,33 @@ impl GraphWorkbenchView {
                             });
                         }),
                     )
-                    .when(can_edit_list && !is_editing, |row| {
-                        let init = initial_edit_text.clone();
-                        row.child(
-                            Button::new(SharedString::from(format!(
-                                "gwb-edit-obj-{}",
-                                oid_edit.as_str()
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .label("Edit values")
-                            .on_click(move |_, window, cx| {
-                                let oid = oid_edit.clone();
-                                let init = init.clone();
-                                v_edit.update(cx, |v, cx| {
-                                    v.editing_object_id = Some(oid);
-                                    v.edit_values_input.update(cx, |s, cx| {
-                                        s.set_value(init, window, cx);
-                                    });
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                    })
+                    .when_some(
+                        editable_currency_kind.filter(|_| !is_editing),
+                        |row, (_, init)| {
+                            row.child(
+                                Button::new(SharedString::from(format!(
+                                    "gwb-edit-obj-{}",
+                                    oid_edit.as_str()
+                                )))
+                                .xsmall()
+                                .ghost()
+                                .label("Edit values")
+                                .on_click(
+                                    move |_, window, cx| {
+                                        let oid = oid_edit.clone();
+                                        let init = init.clone();
+                                        v_edit.update(cx, |v, cx| {
+                                            v.editing_object_id = Some(oid);
+                                            v.edit_values_input.update(cx, |s, cx| {
+                                                s.set_value(init, window, cx);
+                                            });
+                                            cx.notify();
+                                        });
+                                    },
+                                ),
+                            )
+                        },
+                    )
                     .child(
                         Button::new(SharedString::from(format!(
                             "gwb-remove-placement-{}",
@@ -1953,7 +2030,7 @@ impl GraphWorkbenchView {
             } else {
                 theme.warning.opacity(0.6)
             })
-            .bg(theme.background)
+            .bg(theme.popover.opacity(0.96))
             .shadow_sm()
             .child(
                 h_flex()
@@ -1998,16 +2075,11 @@ impl GraphWorkbenchView {
                             .items_center()
                             .justify_between()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .child(format!(
-                                        "{} ({})",
-                                        port.label,
-                                        port.value_type.human_label()
-                                    )),
-                            )
+                            .child(div().text_xs().font_medium().child(format!(
+                                "{} ({})",
+                                port.label,
+                                port.value_type.human_label()
+                            )))
                             .when_some(p_src, |row, src| {
                                 row.child(
                                     Button::new(SharedString::from(format!(
@@ -2036,27 +2108,21 @@ impl GraphWorkbenchView {
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(match connected_label.as_ref() {
-                                Some(src_name) => format!("Uses this result: {src_name}"),
-                                None => "Not connected yet".to_string(),
-                            }),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        match connected_label.as_ref() {
+                            Some(src_name) => format!("Uses this result: {src_name}"),
+                            None => "Not connected yet".to_string(),
+                        },
+                    ))
                     .when(
                         connected_label.is_none()
                             && pending_source.is_none()
                             && !available_sources.is_empty(),
                         |col| {
-                        let sid_k = step_id.clone();
-                        let pid_k = port.port_id.clone();
-                        col.child(
-                            h_flex()
-                                .gap_1()
-                                .flex_wrap()
-                                .children(available_sources.iter().map(|(src_id, src_label, ep)| {
+                            let sid_k = step_id.clone();
+                            let pid_k = port.port_id.clone();
+                            col.child(h_flex().gap_1().flex_wrap().children(
+                                available_sources.iter().map(|(src_id, src_label, ep)| {
                                     let c_kbd = self.controller.clone();
                                     let ep_c = ep.clone();
                                     let s_c = sid_k.clone();
@@ -2085,9 +2151,10 @@ impl GraphWorkbenchView {
                                             );
                                         });
                                     })
-                                })),
-                        )
-                    })
+                                }),
+                            ))
+                        },
+                    )
             }))
             // Required dependencies & direct availability toggle / restore remedy (`GWB-MM-T02`)
             .when(!desc.required_dependencies.is_empty(), |card| {
@@ -2159,11 +2226,11 @@ impl GraphWorkbenchView {
                         .bg(theme.warning.opacity(0.12))
                         .border_1()
                         .border_color(theme.warning.opacity(0.45))
-                        .children(readiness_blockers.iter().map(|b| {
-                            div()
-                                .text_xs()
-                                .child(format!("{} {}", b.message, b.remedy))
-                        }))
+                        .children(
+                            readiness_blockers.iter().map(|b| {
+                                div().text_xs().child(format!("{} {}", b.message, b.remedy))
+                            }),
+                        )
                         .test_support(),
                 )
             })
@@ -2530,7 +2597,7 @@ impl GraphWorkbenchView {
             } else {
                 theme.border
             })
-            .bg(theme.background)
+            .bg(theme.popover.opacity(0.96))
             .shadow_sm()
             .child(
                 h_flex()
@@ -2639,7 +2706,7 @@ impl GraphWorkbenchView {
 
         v_flex()
             .id("gwb-history-panel")
-            .flex_1()
+            .size_full()
             .min_h_0()
             .overflow_y_scroll()
             .p_4()
@@ -2659,7 +2726,7 @@ impl GraphWorkbenchView {
                         .rounded_lg()
                         .border_1()
                         .border_color(theme.border)
-                        .bg(theme.secondary)
+                        .bg(theme.popover.opacity(0.92))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("No calculations have been run on this canvas yet."),
@@ -2697,7 +2764,8 @@ impl GraphWorkbenchView {
                     .rounded_md()
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.secondary)
+                    .bg(theme.popover.opacity(0.94))
+                    .shadow_sm()
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -2737,81 +2805,22 @@ impl GraphWorkbenchView {
     }
 }
 
-impl Render for GraphWorkbenchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_canvas, compact) = {
-            let ctrl = self.controller.read(cx);
-            (
-                ctrl.active_workbench_canvas.clone(),
-                ctrl.workbench_compact_mode,
-            )
-        };
-
-        let main_body = if compact {
-            v_flex()
-                .id("gwb-compact-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_4()
-                .child(self.render_active_runs_overview(true, cx))
-                .into_any_element()
-        } else if let Some(ref cid) = active_canvas {
-            self.render_canvas_surface(cid, cx).into_any_element()
-        } else {
-            self.render_home(cx).into_any_element()
-        };
-
-        let theme = cx.theme();
-        let this_canvas_bounds = cx.entity();
-        let this_composer_bounds = cx.entity();
-
-        v_flex()
-            .id("platinum-graph-workbench")
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                // Viewport region strictly separated above bottom composer (`GWB-MM-T06` zero occlusion)
-                div()
-                    .id("gwb-spatial-viewport")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .on_prepaint(move |bounds, _, cx| {
-                        this_canvas_bounds.update(cx, |v, _| {
-                            v.canvas_viewport_bounds = Some(bounds);
-                        });
-                    })
-                    .child(main_body)
-                    .test_support(),
-            )
-            .child(
-                // Persistent bottom composer — always accessible, measured exclusion bounds
-                div()
-                    .id("gwb-composer-slot")
-                    .flex_shrink_0()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .on_prepaint(move |bounds, _, cx| {
-                        this_composer_bounds.update(cx, |v, _| {
-                            v.composer_slot_bounds = Some(bounds);
-                        });
-                    })
-                    .child(self.composer.clone())
-                    .test_support(),
-            )
-            .test_support()
+fn short_steering_stage_badge(stage: &SteeringStage) -> String {
+    match stage {
+        SteeringStage::PendingDelivery => "Sending".to_string(),
+        SteeringStage::DeliveryUncertain { .. } => "Uncertain".to_string(),
+        SteeringStage::AcceptedQueued { .. } => "Queued".to_string(),
+        SteeringStage::Applied { .. } => "Applied".to_string(),
+        SteeringStage::OutputAfterApplied { .. } => "Output after".to_string(),
+        SteeringStage::EffectVerified { .. } => "Verified".to_string(),
+        SteeringStage::Rejected { .. } => "Rejected".to_string(),
+        SteeringStage::UndeliveredOnRunEnd { .. } => "Ended".to_string(),
     }
 }
 
 fn collect_canvas_sources(
-    canvas: &gpui_graph_workbench::CanvasRecord,
-    owner: &gpui_graph_workbench::WorkbenchOwner,
+    canvas: &CanvasRecord,
+    owner: &WorkbenchOwner,
 ) -> Vec<(String, String, ConnectionEndpoint)> {
     let mut out = Vec::new();
     for pl in &canvas.placements {
@@ -2855,10 +2864,7 @@ fn collect_canvas_sources(
     out
 }
 
-fn describe_endpoint(
-    ep: &ConnectionEndpoint,
-    owner: &gpui_graph_workbench::WorkbenchOwner,
-) -> String {
+fn describe_endpoint(ep: &ConnectionEndpoint, owner: &WorkbenchOwner) -> String {
     match ep {
         ConnectionEndpoint::ObjectOutput { object_id } => owner
             .object(object_id)
@@ -2874,59 +2880,5 @@ fn describe_endpoint(
             .unwrap_or_else(|| "Saved result".to_string()),
         ConnectionEndpoint::MachineNode { resource_id } => format!("Computer {resource_id}"),
         ConnectionEndpoint::ActiveRunNode { run_id } => format!("Active run {run_id}"),
-    }
-}
-
-fn paint_dot_grid(bounds: Bounds<Pixels>, dot_color: Hsla, window: &mut Window) {
-    let spacing = 22.0_f32;
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    let mut y = 12.0;
-    while y < h {
-        let mut x = 12.0;
-        while x < w {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
-                    size(px(1.8), px(1.8)),
-                ),
-                dot_color,
-            ));
-            x += spacing;
-        }
-        y += spacing;
-    }
-}
-
-fn paint_bezier_wire(bounds: Bounds<Pixels>, wire: WirePaint, window: &mut Window) {
-    let p0 = point(
-        bounds.origin.x + px(wire.start.0),
-        bounds.origin.y + px(wire.start.1),
-    );
-    let p3 = point(
-        bounds.origin.x + px(wire.end.0),
-        bounds.origin.y + px(wire.end.1),
-    );
-    let dx = (wire.end.0 - wire.start.0).abs().max(48.0) * 0.45;
-    let p1 = point(p0.x + px(dx), p0.y);
-    let p2 = point(p3.x - px(dx), p3.y);
-
-    let mut builder = PathBuilder::stroke(px(2.0));
-    builder.move_to(p0);
-    builder.cubic_bezier_to(p3, p1, p2);
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, wire.color);
-    }
-
-    // Endpoint arrowhead
-    let ax = f32::from(p3.x);
-    let ay = f32::from(p3.y);
-    let mut arrow = PathBuilder::fill();
-    arrow.move_to(Point::new(px(ax), px(ay)));
-    arrow.line_to(Point::new(px(ax - 7.0), px(ay - 4.0)));
-    arrow.line_to(Point::new(px(ax - 7.0), px(ay + 4.0)));
-    arrow.close();
-    if let Ok(path) = arrow.build() {
-        window.paint_path(path, wire.color);
     }
 }

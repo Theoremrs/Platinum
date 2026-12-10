@@ -5,7 +5,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::speech::{SpeechButton, SpeechEvent, SpeechState, SpeechWaveform};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
@@ -473,6 +475,7 @@ impl Render for ComposerView {
         let in_workbench = ctrl.active_surface == ActiveSurface::Workbench;
         let steering_target = ctrl.workbench_steering_target.clone();
         let steering_error = ctrl.workbench_steering_error.clone();
+        let steering_in_flight = ctrl.workbench_steering_in_flight.is_some();
         let active_agent_runs = if in_workbench {
             ctrl.active_agent_runs()
         } else {
@@ -627,7 +630,7 @@ impl Render for ComposerView {
             .px(px(d.page_inset_x_px))
             .pb(px(d.composer_inset_y_px + 2.0))
             .pt_1()
-            .bg(theme.background)
+            .when(!in_workbench, |el| el.bg(theme.background))
             .child(
                 v_flex()
                     .w_full()
@@ -639,7 +642,12 @@ impl Render for ComposerView {
                     .rounded(px(d.radius_lg_px))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.secondary)
+                    .bg(if in_workbench {
+                        theme.popover.opacity(0.95)
+                    } else {
+                        theme.secondary
+                    })
+                    .when(in_workbench, |el| el.shadow_md())
                     .when(in_workbench, |el| {
                         let c_clear = ctrl_clear_steer.clone();
                         let c_pick = ctrl_pick_steer.clone();
@@ -662,6 +670,12 @@ impl Render for ComposerView {
                                             SteeringStage::PendingDelivery => {
                                                 "Request sending (not yet accepted)".to_string()
                                             }
+                                            SteeringStage::DeliveryUncertain {
+                                                attempt_count,
+                                                ..
+                                            } => format!(
+                                                "Delivery uncertain (attempt #{attempt_count} — retry reuses key)"
+                                            ),
                                             SteeringStage::AcceptedQueued { .. } => {
                                                 "Queued for next checkpoint (not yet applied)"
                                                     .to_string()
@@ -670,9 +684,15 @@ impl Render for ComposerView {
                                                 "Applied to run (awaiting changed output)"
                                                     .to_string()
                                             }
-                                            SteeringStage::ReflectedInResult { .. } => {
-                                                "Reflected in result".to_string()
+                                            SteeringStage::OutputAfterApplied { .. } => {
+                                                "New output received after instruction".to_string()
                                             }
+                                            SteeringStage::EffectVerified {
+                                                correlation_ref,
+                                                ..
+                                            } => format!(
+                                                "Verified effect in result ({correlation_ref})"
+                                            ),
                                             SteeringStage::Rejected { code, .. } => {
                                                 format!("Rejected by owner ({code})")
                                             }
@@ -1394,8 +1414,13 @@ impl Render for ComposerView {
                                             Button::new("gwb-steer-send-btn")
                                                 .primary()
                                                 .xsmall()
+                                                .disabled(steering_in_flight)
                                                 .icon(app_icon_name(AppIcon::Send))
-                                                .label("Apply to this run")
+                                                .label(if steering_in_flight {
+                                                    "Sending…"
+                                                } else {
+                                                    "Apply to this run"
+                                                })
                                                 .tooltip(
                                                     "Queue steering instruction for the named active run at its next checkpoint",
                                                 )

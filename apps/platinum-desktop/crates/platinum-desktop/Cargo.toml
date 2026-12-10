@@ -16,6 +16,7 @@ default = []
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
+gpui-graph-canvas.workspace = true
 gpui-graph-workbench.workspace = true
 gpui-kit.workspace = true
 open.workspace = true
