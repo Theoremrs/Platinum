@@ -1323,3 +1323,210 @@ fn hub_60fps_animated_page_settles_without_15s_coalesce_starvation() {
     drop(frame);
     hub.close_view(view_id);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ptl_at_04_unified_zero_copy_hub_url_input_ime_selection_and_accessibility() {
+    use platinum_ladybird::{HubKeyEventKind, LadybirdHubClient};
+    use std::time::{Duration, Instant};
+
+    let hub_path = LadybirdHubClient::default_hub_path();
+    assert!(hub_path.exists());
+
+    let fixture = LocalFixtureHttpServer::start(DEPENDENCY_FIXTURE_HTML);
+    let mut hub =
+        LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10)).expect("spawn hub");
+    let view_id = hub
+        .create_view(640, 420, 2.0, Duration::from_secs(10))
+        .expect("create zero-copy view");
+
+    // 1. Strict HTTP/HTTPS origin isolation on the zero-copy Hub path.
+    assert!(hub.load_url(view_id, "file:///etc/hosts").is_err());
+    assert!(hub.load_url(view_id, "javascript:alert(1)").is_err());
+
+    // 2. Navigate to real HTTP URL on the SAME zero-copy view_id and receive 0-copy IOSurface!
+    hub.load_url(view_id, &fixture.url)
+        .expect("load HTTP URL on zero-copy hub");
+    let frame1 = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(15))
+        .expect("receive zero-copy IOSurface frame from HTTP URL");
+    assert!(frame1.backing.zero_copy_imported);
+    assert!(frame1.backing.iosurface_backed);
+    drop(frame1);
+
+    // Wait briefly if title arrived right around load_finish.
+    let meta_deadline = Instant::now() + Duration::from_secs(5);
+    while hub.view_metadata(view_id).title.is_empty() && Instant::now() < meta_deadline {
+        let _ = hub.poll_presented_frame(view_id, 50);
+    }
+    let meta = hub.view_metadata(view_id);
+    assert_eq!(meta.title, "Ladybird Dependency Audit");
+    assert_eq!(meta.url, fixture.url);
+
+    // 3. Query real accessibility tree directly from `ladybird-hub` via Mach fileport SHM!
+    let tree = hub
+        .request_accessibility_tree(view_id, Duration::from_secs(10))
+        .expect("request accessibility tree from hub");
+    let inc_btn = tree
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Increment counter")
+        .expect("find Increment counter button in AX tree")
+        .clone();
+    let note_input = tree
+        .iter()
+        .find(|n| n.is_editable)
+        .expect("find editable note-input in AX tree")
+        .clone();
+
+    // 4. Real coordinate click (`view_enqueue_mouse_event`) on Increment button!
+    let (bx, by, bw, bh) = inc_btn.bounds_px;
+    // Note: AX bounds in Ladybird are CSS/layout pixels; scale by DPR=2.0 if needed or check!
+    // Wait: we can also test `click_at` AND verify via AX tree! Let's check what coordinate units `bounds` uses!
+    if bw > 0 && bh > 0 {
+        // Click using `perform_accessibility_action("press")` first AND `click_at`!
+        hub.perform_accessibility_action(view_id, inc_btn.node_id, "press")
+            .expect("perform AX press on button");
+    } else {
+        hub.click_at(view_id, bx.max(20), by.max(20))
+            .expect("click_at");
+    }
+
+    // Poll until AX tree reflects counter == "1", then test coordinate click -> counter == "2"!
+    let mut saw_one = false;
+    let ax_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ax_deadline {
+        let updated = hub
+            .request_accessibility_tree(view_id, Duration::from_secs(3))
+            .expect("re-query AX tree");
+        if updated.iter().any(|n| n.name.trim() == "1") {
+            saw_one = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(saw_one, "expected counter to reach 1 after AX press");
+
+    // Now test real `view_enqueue_mouse_event` coordinate click on `inc_btn` (device pixels = CSS bounds * DPR)!
+    let dpr = 2;
+    let click_x = (bx + bw / 2) * dpr;
+    let click_y = (by + bh / 2) * dpr;
+    hub.click_at(view_id, click_x, click_y)
+        .expect("coordinate click_at on button");
+    let mut saw_two = false;
+    let click_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < click_deadline {
+        let updated = hub
+            .request_accessibility_tree(view_id, Duration::from_secs(3))
+            .expect("re-query AX tree after click_at");
+        if updated.iter().any(|n| n.name.trim() == "2") {
+            saw_two = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        saw_two,
+        "expected counter to reach 2 after real device-pixel mouse click at ({click_x}, {click_y}), bounds={:?}",
+        inc_btn.bounds_px
+    );
+
+    // 5. Focus input, compose & commit real IME text (`監査済み`), and type `!` via `enqueue_key_event`!
+    hub.set_system_focus(view_id, true)
+        .expect("set system focus");
+    hub.perform_accessibility_action(view_id, note_input.node_id, "focus")
+        .expect("focus editable input");
+    hub.set_marked_text_ime(view_id, "kan")
+        .expect("set marked text");
+    hub.commit_text_ime(view_id, "監査済み")
+        .expect("commit IME text");
+    // Key_ExclamationPoint = 0x61 in Ladybird KeyCode.ipc
+    hub.enqueue_key_event(
+        view_id,
+        HubKeyEventKind::Down,
+        0x61,
+        0x04,
+        u32::from(b'!'),
+        true,
+    )
+    .expect("key down !");
+    hub.enqueue_key_event(
+        view_id,
+        HubKeyEventKind::Up,
+        0x61,
+        0x04,
+        u32::from(b'!'),
+        false,
+    )
+    .expect("key up !");
+
+    let mut final_input_val = String::new();
+    let ime_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ime_deadline {
+        let updated = hub
+            .request_accessibility_tree(view_id, Duration::from_secs(3))
+            .expect("re-query AX tree after IME");
+        if let Some(inp) = updated.iter().find(|n| n.is_editable)
+            && let Some(val) = &inp.value
+            && val.contains("監査済み")
+        {
+            final_input_val = val.clone();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        final_input_val.contains("監査済み"),
+        "expected editable input value to contain committed IME text, got {final_input_val:?}"
+    );
+
+    // 6. Select text inside the focused <input>, then click the body paragraph to blur <input>
+    //    and read back full page selection for canonical Keep provenance on the SAME zero-copy view!
+    hub.select_all(view_id).expect("select all in input");
+    let input_selected = hub
+        .request_selected_text(view_id, Duration::from_secs(3))
+        .expect("request selected text from focused input");
+    assert!(
+        input_selected.contains("監査済み"),
+        "expected focused input selection to contain IME text, got {input_selected:?}"
+    );
+
+    // Move DOM focus from <input> to <button> so document-level `select_all` selects page prose for Keep!
+    hub.perform_accessibility_action(view_id, inc_btn.node_id, "focus")
+        .expect("focus button to exit text input before document select_all");
+    hub.select_all(view_id).expect("select all document body");
+
+    let mut selected = String::new();
+    let sel_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < sel_deadline {
+        selected = hub
+            .request_selected_text(view_id, Duration::from_secs(3))
+            .expect("request selected text");
+        if selected.contains("SharedImageBuffer") {
+            break;
+        }
+        hub.select_all(view_id)
+            .expect("retry select all after blur");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        selected.contains("SharedImageBuffer"),
+        "expected selected text from zero-copy hub view, got {selected:?}"
+    );
+
+    // 7. Resize the SAME zero-copy view without reloading: fresh IOSurface frame + preserved DOM state!
+    let loads_before_resize = hub.view_metadata(view_id).load_count;
+    hub.set_viewport(view_id, 500, 340, 2.0)
+        .expect("resize unified view");
+    let resized_frame = hub
+        .recv_next_presented_frame(view_id, false, Duration::from_secs(10))
+        .expect("receive resized zero-copy frame");
+    assert!(resized_frame.backing.zero_copy_imported);
+    drop(resized_frame);
+    assert_eq!(
+        hub.view_metadata(view_id).load_count,
+        loads_before_resize,
+        "viewport resize must not reload the live page"
+    );
+
+    hub.close_view(view_id);
+}

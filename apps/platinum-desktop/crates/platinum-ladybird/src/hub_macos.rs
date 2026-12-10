@@ -83,19 +83,38 @@ const MSG_HUB_SERVER_INITIALIZE_RESPONSE: i32 = 2;
 const MSG_HUB_SERVER_CREATE_VIEW: i32 = 3;
 const MSG_HUB_SERVER_CREATE_VIEW_RESPONSE: i32 = 4;
 const MSG_HUB_SERVER_UI_DID_START: i32 = 7;
+const MSG_HUB_SERVER_VIEW_REQUEST_SELECTED_TEXT: i32 = 83;
 const MSG_HUB_SERVER_VIEW_SET_VIEWPORT: i32 = 133;
 const MSG_HUB_SERVER_RELEASE_BACKING_STORE: i32 = 137;
+const MSG_HUB_SERVER_VIEW_ENQUEUE_KEY_EVENT: i32 = 138;
+const MSG_HUB_SERVER_VIEW_ENQUEUE_MOUSE_EVENT: i32 = 139;
+const MSG_HUB_SERVER_VIEW_LOAD: i32 = 142;
 const MSG_HUB_SERVER_VIEW_LOAD_HTML: i32 = 143;
 const MSG_HUB_SERVER_VIEW_SET_SYSTEM_VISIBILITY_STATE: i32 = 147;
 const MSG_HUB_SERVER_VIEW_SET_HOSTS_REMOTE_LAYER: i32 = 151;
+const MSG_HUB_SERVER_VIEW_SET_HAS_SYSTEM_FOCUS: i32 = 157;
+const MSG_HUB_SERVER_VIEW_RELOAD: i32 = 161;
+const MSG_HUB_SERVER_VIEW_SELECT_ALL: i32 = 167;
+const MSG_HUB_SERVER_VIEW_REQUEST_ACCESSIBILITY_TREE: i32 = 182;
+const MSG_HUB_SERVER_VIEW_PERFORM_ACCESSIBILITY_ACTION: i32 = 183;
+const MSG_HUB_SERVER_VIEW_SET_MARKED_TEXT_FROM_INPUT_METHOD: i32 = 195;
+const MSG_HUB_SERVER_VIEW_COMMIT_TEXT_FROM_INPUT_METHOD: i32 = 196;
 const MSG_HUB_SERVER_VIEW_REQUEST_CLOSE: i32 = 199;
 
 /// Ladybird `2026.49.1` `HubClient.ipc` message IDs.
+const MSG_HUB_CLIENT_VIEW_SELECTED_TEXT: i32 = 5;
 const MSG_HUB_CLIENT_VIEW_INSTALL_BACKING_STORES: i32 = 96;
 const MSG_HUB_CLIENT_VIEW_ADD_BACKING_STORES: i32 = 97;
 const MSG_HUB_CLIENT_VIEW_RETIRE_BACKING_STORES: i32 = 98;
 const MSG_HUB_CLIENT_VIEW_PRESENT_BACKING_STORE: i32 = 99;
+const MSG_HUB_CLIENT_VIEW_LOAD_START: i32 = 114;
 const MSG_HUB_CLIENT_VIEW_LOAD_FINISH: i32 = 115;
+const MSG_HUB_CLIENT_VIEW_CLOSE: i32 = 117;
+const MSG_HUB_CLIENT_VIEW_TITLE_CHANGE: i32 = 121;
+const MSG_HUB_CLIENT_VIEW_URL_CHANGE: i32 = 122;
+const MSG_HUB_CLIENT_VIEW_LOADING_STATE_CHANGE: i32 = 123;
+const MSG_HUB_CLIENT_VIEW_ACCESSIBILITY_TREE_RECEIVED: i32 = 140;
+const MSG_HUB_CLIENT_VIEW_WEB_CONTENT_CRASHED: i32 = 160;
 
 static NEXT_SERVICE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -130,6 +149,24 @@ unsafe extern "C" {
         count: u32,
     ) -> KernReturn;
     fn vm_deallocate(task: PortName, address: usize, size: usize) -> KernReturn;
+    fn mach_vm_read_overwrite(
+        target_task: PortName,
+        address: u64,
+        size: u64,
+        data: u64,
+        outsize: *mut u64,
+    ) -> KernReturn;
+    fn fileport_makefd(port: PortName) -> i32;
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn close(fd: i32) -> i32;
     fn bootstrap_register(
         bootstrap: PortName,
         service_name: *mut c_char,
@@ -615,6 +652,10 @@ impl IpcWriter {
         self.bytes.extend_from_slice(&v.to_ne_bytes());
     }
 
+    fn i64(&mut self, v: i64) {
+        self.bytes.extend_from_slice(&v.to_ne_bytes());
+    }
+
     fn u64(&mut self, v: u64) {
         self.bytes.extend_from_slice(&v.to_ne_bytes());
     }
@@ -626,6 +667,26 @@ impl IpcWriter {
     fn byte_string(&mut self, s: &str) {
         self.u32(s.len() as u32);
         self.bytes.extend_from_slice(s.as_bytes());
+    }
+
+    fn utf16_string(&mut self, s: &str) {
+        if s.is_ascii() {
+            self.bool(true); // has_latin1_storage
+            self.u32(s.len() as u32);
+            self.bytes.extend_from_slice(s.as_bytes());
+        } else {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.bool(false); // UTF-16 code units
+            self.u32(units.len() as u32);
+            for unit in units {
+                self.bytes.extend_from_slice(&unit.to_ne_bytes());
+            }
+        }
+    }
+
+    fn http_url(&mut self, url: &str) {
+        self.byte_string(url);
+        self.bool(false); // Optional<URL::BlobURLEntry> = None
     }
 }
 
@@ -646,6 +707,14 @@ impl<'a> IpcReader<'a> {
         Some(slice)
     }
 
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.read_exact(1)?[0])
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        Some(self.u8()? != 0)
+    }
+
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_ne_bytes(self.read_exact(4)?.try_into().ok()?))
     }
@@ -654,12 +723,47 @@ impl<'a> IpcReader<'a> {
         Some(i32::from_ne_bytes(self.read_exact(4)?.try_into().ok()?))
     }
 
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_ne_bytes(self.read_exact(8)?.try_into().ok()?))
+    }
+
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_ne_bytes(self.read_exact(8)?.try_into().ok()?))
     }
 
     fn f64(&mut self) -> Option<f64> {
         Some(f64::from_ne_bytes(self.read_exact(8)?.try_into().ok()?))
+    }
+
+    fn byte_string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        if len > MAX_IPC_FRAME_BYTES {
+            return None;
+        }
+        let raw = self.read_exact(len)?;
+        Some(String::from_utf8_lossy(raw).into_owned())
+    }
+
+    fn utf16_string(&mut self) -> Option<String> {
+        let latin1 = self.bool()?;
+        let units = self.u32()? as usize;
+        if units > MAX_IPC_FRAME_BYTES / 2 {
+            return None;
+        }
+        if latin1 {
+            let raw = self.read_exact(units)?;
+            Some(raw.iter().map(|&b| char::from(b)).collect())
+        } else {
+            let raw = self.read_exact(units.checked_mul(2)?)?;
+            let u16s: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_ne_bytes)
+                .collect();
+            Some(String::from_utf16_lossy(&u16s))
+        }
     }
 }
 
@@ -790,6 +894,62 @@ pub struct HubReleaseStats {
     pub installed_backing_stores: usize,
 }
 
+/// Mouse button flags matching Ladybird `Web::UIEvents::MouseButton` (`2026.49.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HubMouseButton {
+    None = 0,
+    Primary = 1,
+    Secondary = 2,
+    Middle = 4,
+}
+
+/// Mouse/wheel event kinds matching Ladybird `Web::MouseEvent::Type` (`2026.49.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HubMouseEventKind {
+    Down = 0,
+    Up = 1,
+    Move = 2,
+    Leave = 3,
+    Cancel = 4,
+    Wheel = 5,
+}
+
+/// Keyboard event kinds matching Ladybird `Web::KeyEvent::Type` (`2026.49.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HubKeyEventKind {
+    Down = 0,
+    Up = 1,
+}
+
+/// Decoded accessibility tree node from `HubClient::view_accessibility_tree_received` (`2026.49.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubAccessibilityNode {
+    pub node_id: i64,
+    pub parent_id: i64,
+    pub child_ids: Vec<i64>,
+    pub role: String,
+    pub name: String,
+    /// Viewport-resolved bounds `(x, y, width, height)`.
+    pub bounds_px: (i32, i32, i32, i32),
+    pub is_focused: bool,
+    pub is_disabled: bool,
+    pub is_editable: bool,
+    pub value: Option<String>,
+}
+
+/// Live navigation/title/crash metadata tracked per `ladybird-hub` view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HubViewMetadata {
+    pub url: String,
+    pub title: String,
+    pub is_loading: bool,
+    pub load_count: u64,
+    pub web_content_crashed: bool,
+}
+
 /// Live zero-copy backing frame presented directly by `ladybird-hub`.
 pub struct PresentedHubFrame {
     pub view_id: u64,
@@ -826,6 +986,11 @@ pub struct LadybirdHubClient {
     send_channel: Arc<HubSendChannel>,
     view_pages: BTreeMap<u64, u64>,
     backing_stores: BTreeMap<(u64, i32), IosurfaceBacking>,
+    view_meta: BTreeMap<u64, HubViewMetadata>,
+    pending_frames: BTreeMap<u64, PresentedHubFrame>,
+    pending_selected_texts: BTreeMap<(u64, u64), String>,
+    latest_ax_trees: BTreeMap<u64, (u64, Vec<HubAccessibilityNode>)>,
+    next_request_id: u64,
 }
 
 impl LadybirdHubClient {
@@ -900,6 +1065,11 @@ impl LadybirdHubClient {
             send_channel: Arc::new(HubSendChannel::new(remote_send)),
             view_pages: BTreeMap::new(),
             backing_stores: BTreeMap::new(),
+            view_meta: BTreeMap::new(),
+            pending_frames: BTreeMap::new(),
+            pending_selected_texts: BTreeMap::new(),
+            latest_ax_trees: BTreeMap::new(),
+            next_request_id: 1,
         };
         client.initialize(timeout)?;
         Ok(client)
@@ -1109,9 +1279,13 @@ impl LadybirdHubClient {
         const POST_LOAD_COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
         let deadline = Instant::now() + timeout;
+        if !wait_for_load_finish && let Some(queued) = self.pending_frames.remove(&target_view_id) {
+            return Ok(queued);
+        }
         let mut saw_load_finish = !wait_for_load_finish;
         let mut load_finish_at: Option<Instant> = None;
-        let mut latest_pending: Option<PresentedHubFrame> = None;
+        let mut latest_pending: Option<PresentedHubFrame> =
+            self.pending_frames.remove(&target_view_id);
         let mut first_post_load_at: Option<Instant> = None;
         let mut latest_post_load: Option<PresentedHubFrame> = None;
 
@@ -1163,9 +1337,9 @@ impl LadybirdHubClient {
                     continue;
                 };
                 if magic == HUB_CLIENT_MAGIC && msg_id == MSG_HUB_CLIENT_VIEW_LOAD_FINISH {
-                    if let Some(vid) = r.u64()
-                        && vid == target_view_id
-                    {
+                    let vid = r.u64();
+                    self.handle_client_message(magic, msg_id, &frame.payload, frame.ports)?;
+                    if vid == Some(target_view_id) {
                         saw_load_finish = true;
                         load_finish_at = Some(Instant::now());
                     }
@@ -1311,6 +1485,120 @@ impl LadybirdHubClient {
                     }
                 }
             }
+            MSG_HUB_CLIENT_VIEW_PRESENT_BACKING_STORE => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let (Some(vid), Some(page_id), Some(bitmap_id), Some(w), Some(h), Some(dpr)) =
+                    (r.u64(), r.u64(), r.i32(), r.i32(), r.i32(), r.f64())
+                {
+                    self.view_pages.insert(vid, page_id);
+                    if w <= 0 || h <= 0 {
+                        let _ = self
+                            .send_channel
+                            .send_release_backing_store(page_id, bitmap_id);
+                    } else if let Some(presented) =
+                        self.build_presented_frame(vid, page_id, bitmap_id, w as u32, h as u32, dpr)
+                    {
+                        // Replacing `pending_frames[vid]` automatically drops & releases any older unconsumed frame!
+                        self.pending_frames.insert(vid, presented);
+                    } else {
+                        let _ = self
+                            .send_channel
+                            .send_release_backing_store(page_id, bitmap_id);
+                    }
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_SELECTED_TEXT => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let (Some(vid), Some(req_id), Some(has_text)) = (r.u64(), r.u64(), r.bool()) {
+                    let text = if has_text {
+                        r.byte_string().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if self.pending_selected_texts.len() >= 64
+                        && let Some(first_key) = self.pending_selected_texts.keys().next().copied()
+                    {
+                        self.pending_selected_texts.remove(&first_key);
+                    }
+                    self.pending_selected_texts.insert((vid, req_id), text);
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_LOAD_START => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let Some(vid) = r.u64() {
+                    self.view_meta.entry(vid).or_default().is_loading = true;
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_LOAD_FINISH => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let Some(vid) = r.u64() {
+                    let url = r.byte_string().unwrap_or_default();
+                    let meta = self.view_meta.entry(vid).or_default();
+                    meta.is_loading = false;
+                    meta.load_count = meta.load_count.saturating_add(1);
+                    if !url.is_empty() {
+                        meta.url = url;
+                    }
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_CLOSE => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let Some(vid) = r.u64() {
+                    self.pending_frames.remove(&vid);
+                    if let Some(pid) = self.view_pages.remove(&vid) {
+                        self.backing_stores.retain(|(p, _), _| *p != pid);
+                    }
+                    self.latest_ax_trees.remove(&vid);
+                    self.view_meta.remove(&vid);
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_TITLE_CHANGE => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let (Some(vid), Some(title)) = (r.u64(), r.utf16_string()) {
+                    self.view_meta.entry(vid).or_default().title = title;
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_URL_CHANGE => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let (Some(vid), Some(url)) = (r.u64(), r.byte_string()) {
+                    self.view_meta.entry(vid).or_default().url = url;
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_LOADING_STATE_CHANGE => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let (Some(vid), Some(loading)) = (r.u64(), r.bool()) {
+                    self.view_meta.entry(vid).or_default().is_loading = loading;
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_ACCESSIBILITY_TREE_RECEIVED => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let (Some(vid), Some(seq), Some(valid)) = (r.u64(), r.u64(), r.bool())
+                    && valid
+                    && let Some(encoded_size) = r.u64()
+                    && let Some(fileport) = ports.into_iter().next()
+                    && let Ok(bytes) =
+                        read_anonymous_buffer_from_fileport(fileport, encoded_size as usize)
+                    && let Some(nodes) = decode_accessibility_tree(&bytes)
+                {
+                    self.latest_ax_trees.insert(vid, (seq, nodes));
+                }
+            }
+            MSG_HUB_CLIENT_VIEW_WEB_CONTENT_CRASHED => {
+                let mut r = IpcReader::new(payload);
+                let _ = (r.u32(), r.i32());
+                if let Some(vid) = r.u64() {
+                    self.view_meta.entry(vid).or_default().web_content_crashed = true;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1321,6 +1609,340 @@ impl LadybirdHubClient {
         let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_REQUEST_CLOSE);
         req.u64(view_id);
         let _ = self.send_channel.send_payload(&req.bytes);
+    }
+
+    /// Navigate `view_id` to an `http://` or `https://` URL on the unified zero-copy Hub path.
+    pub fn load_url(&mut self, view_id: u64, url: &str) -> Result<(), SurfaceBridgeError> {
+        if !platinum_core::browser::is_allowed_browser_http_url(url) {
+            return Err(SurfaceBridgeError::NativeGpu(format!(
+                "origin isolation refused URL `{url}`"
+            )));
+        }
+        let meta = self.view_meta.entry(view_id).or_default();
+        meta.is_loading = true;
+        meta.web_content_crashed = false;
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_LOAD);
+        req.u64(view_id);
+        req.http_url(url);
+        req.u8(0); // Web::Bindings::NavigationHistoryBehavior::Auto
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    /// Reload `view_id` in place.
+    pub fn reload_view(&self, view_id: u64, bypass_cache: bool) -> Result<(), SurfaceBridgeError> {
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_RELOAD);
+        req.u64(view_id);
+        req.u8(u8::from(bypass_cache));
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    /// Update system focus state for `view_id`.
+    pub fn set_system_focus(&self, view_id: u64, focused: bool) -> Result<(), SurfaceBridgeError> {
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_SET_HAS_SYSTEM_FOCUS);
+        req.u64(view_id);
+        req.bool(focused);
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    fn alloc_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        id
+    }
+
+    /// Enqueue a native mouse or wheel event in device pixels (`Web::MouseEvent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_mouse_event(
+        &mut self,
+        view_id: u64,
+        kind: HubMouseEventKind,
+        x_px: i32,
+        y_px: i32,
+        button: HubMouseButton,
+        buttons: u8,
+        modifiers: u32,
+        wheel_delta_x: f64,
+        wheel_delta_y: f64,
+        click_count: i32,
+    ) -> Result<u64, SurfaceBridgeError> {
+        let input_id = self.alloc_request_id();
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_ENQUEUE_MOUSE_EVENT);
+        req.u64(view_id);
+        req.u64(input_id);
+        // Web::MouseEvent (`InputEvent.ipc`):
+        req.u8(kind as u8);
+        req.i32(x_px);
+        req.i32(y_px);
+        req.i32(x_px); // screen_position.x
+        req.i32(y_px); // screen_position.y
+        req.u8(button as u8);
+        req.u8(buttons);
+        req.u32(modifiers);
+        req.f64(wheel_delta_x);
+        req.f64(wheel_delta_y);
+        req.f64(wheel_delta_x * 3.0); // wheel_tick_120ths_x (Precise: 120 / 40 = 3.0)
+        req.f64(wheel_delta_y * 3.0); // wheel_tick_120ths_y
+        req.u8(1); // WheelDeltaPrecision::Precise
+        req.u8(0); // ScrollGesturePhase::None
+        req.i32(click_count);
+        req.bool(false); // async_scroll_performed_default_action
+        req.u64(input_id); // event.id
+        req.bool(false); // scrollbar_dragged_by_compositor = None
+        req.bool(false); // pointer_data.properties = None
+        req.bool(false); // wheel_gesture_mark = None
+        self.send_channel.send_payload(&req.bytes)?;
+        Ok(input_id)
+    }
+
+    /// Click primary mouse button at `(x_px, y_px)` in device pixels.
+    pub fn click_at(
+        &mut self,
+        view_id: u64,
+        x_px: i32,
+        y_px: i32,
+    ) -> Result<(), SurfaceBridgeError> {
+        self.set_system_focus(view_id, true)?;
+        self.enqueue_mouse_event(
+            view_id,
+            HubMouseEventKind::Move,
+            x_px,
+            y_px,
+            HubMouseButton::None,
+            0,
+            0,
+            0.0,
+            0.0,
+            0,
+        )?;
+        self.enqueue_mouse_event(
+            view_id,
+            HubMouseEventKind::Down,
+            x_px,
+            y_px,
+            HubMouseButton::Primary,
+            HubMouseButton::Primary as u8,
+            0,
+            0.0,
+            0.0,
+            1,
+        )?;
+        self.enqueue_mouse_event(
+            view_id,
+            HubMouseEventKind::Up,
+            x_px,
+            y_px,
+            HubMouseButton::Primary,
+            0,
+            0,
+            0.0,
+            0.0,
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Scroll via precise wheel delta at `(x_px, y_px)` in device pixels.
+    pub fn wheel_scroll_at(
+        &mut self,
+        view_id: u64,
+        x_px: i32,
+        y_px: i32,
+        delta_x_px: f64,
+        delta_y_px: f64,
+    ) -> Result<u64, SurfaceBridgeError> {
+        self.enqueue_mouse_event(
+            view_id,
+            HubMouseEventKind::Wheel,
+            x_px,
+            y_px,
+            HubMouseButton::None,
+            0,
+            0,
+            delta_x_px,
+            delta_y_px,
+            0,
+        )
+    }
+
+    /// Enqueue a native keyboard event on `view_id` (`Web::KeyEvent`).
+    pub fn enqueue_key_event(
+        &mut self,
+        view_id: u64,
+        kind: HubKeyEventKind,
+        key_code: u8,
+        modifiers: u32,
+        code_point: u32,
+        should_insert_text: bool,
+    ) -> Result<u64, SurfaceBridgeError> {
+        let input_id = self.alloc_request_id();
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_ENQUEUE_KEY_EVENT);
+        req.u64(view_id);
+        req.u64(input_id);
+        let mods = if kind == HubKeyEventKind::Down {
+            modifiers | 0x80 // KeyModifier::Is_Press
+        } else {
+            modifiers
+        };
+        req.u8(kind as u8);
+        req.u8(key_code);
+        req.u32(mods);
+        req.u32(code_point);
+        req.bool(false); // repeat
+        req.bool(should_insert_text);
+        req.bool(false); // async_scroll_performed_default_action
+        req.bool(false); // user_input_scroll_count_with_nothing_to_scroll = None
+        req.u64(input_id); // event.id
+        req.u32(0); // editing_commands = empty Vector
+        req.bool(false); // native_editing_binding_resolved
+        req.u8(key_code); // physical_key
+        self.send_channel.send_payload(&req.bytes)?;
+        Ok(input_id)
+    }
+
+    /// Update active IME marked/preedit composition text on `view_id`.
+    pub fn set_marked_text_ime(&self, view_id: u64, text: &str) -> Result<(), SurfaceBridgeError> {
+        let mut req = IpcWriter::new(
+            HUB_SERVER_MAGIC,
+            MSG_HUB_SERVER_VIEW_SET_MARKED_TEXT_FROM_INPUT_METHOD,
+        );
+        req.u64(view_id);
+        req.utf16_string(text);
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    /// Commit finalized IME text into the focused element on `view_id`.
+    pub fn commit_text_ime(&self, view_id: u64, text: &str) -> Result<(), SurfaceBridgeError> {
+        let mut req = IpcWriter::new(
+            HUB_SERVER_MAGIC,
+            MSG_HUB_SERVER_VIEW_COMMIT_TEXT_FROM_INPUT_METHOD,
+        );
+        req.u64(view_id);
+        req.utf16_string(text);
+        req.i32(0); // replacement_start
+        req.i32(0); // replacement_length
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    /// Select all page content on `view_id`.
+    pub fn select_all(&self, view_id: u64) -> Result<(), SurfaceBridgeError> {
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_SELECT_ALL);
+        req.u64(view_id);
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    fn pump_once(&mut self, timeout_ms: u32) -> Result<bool, SurfaceBridgeError> {
+        self.ensure_child_alive()?;
+        let Some(frame) = recv_ipc_frame(&self.local_recv, timeout_ms)? else {
+            return Ok(false);
+        };
+        let mut r = IpcReader::new(&frame.payload);
+        if let (Some(magic), Some(msg_id)) = (r.u32(), r.i32()) {
+            self.handle_client_message(magic, msg_id, &frame.payload, frame.ports)?;
+        }
+        Ok(true)
+    }
+
+    /// Request and await the active text selection from `view_id` (`Keep` provenance).
+    pub fn request_selected_text(
+        &mut self,
+        view_id: u64,
+        timeout: Duration,
+    ) -> Result<String, SurfaceBridgeError> {
+        let request_id = self.alloc_request_id();
+        let mut req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_VIEW_REQUEST_SELECTED_TEXT);
+        req.u64(view_id);
+        req.u64(request_id);
+        self.send_channel.send_payload(&req.bytes)?;
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(text) = self.pending_selected_texts.remove(&(view_id, request_id)) {
+                return Ok(text);
+            }
+            let poll_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 50) as u32;
+            let _ = self.pump_once(poll_ms)?;
+        }
+        if let Some(text) = self.pending_selected_texts.remove(&(view_id, request_id)) {
+            return Ok(text);
+        }
+        Err(SurfaceBridgeError::NativeGpu(
+            "timed out waiting for HubClient::view_selected_text".into(),
+        ))
+    }
+
+    /// Request and decode the live accessibility tree for `view_id` via `fileport_makefd` SHM.
+    pub fn request_accessibility_tree(
+        &mut self,
+        view_id: u64,
+        timeout: Duration,
+    ) -> Result<Vec<HubAccessibilityNode>, SurfaceBridgeError> {
+        let prev_seq = self
+            .latest_ax_trees
+            .get(&view_id)
+            .map_or(0, |(seq, _)| *seq);
+        let mut req = IpcWriter::new(
+            HUB_SERVER_MAGIC,
+            MSG_HUB_SERVER_VIEW_REQUEST_ACCESSIBILITY_TREE,
+        );
+        req.u64(view_id);
+        self.send_channel.send_payload(&req.bytes)?;
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some((seq, nodes)) = self.latest_ax_trees.get(&view_id)
+                && *seq > prev_seq
+            {
+                return Ok(nodes.clone());
+            }
+            let poll_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 50) as u32;
+            let _ = self.pump_once(poll_ms)?;
+        }
+        if let Some((_, nodes)) = self.latest_ax_trees.get(&view_id) {
+            return Ok(nodes.clone());
+        }
+        Err(SurfaceBridgeError::NativeGpu(
+            "timed out waiting for HubClient::view_accessibility_tree_received".into(),
+        ))
+    }
+
+    /// Perform an accessibility action (`"press"`, `"focus"`, `"scroll_into_view"`) on `node_id`.
+    pub fn perform_accessibility_action(
+        &self,
+        view_id: u64,
+        node_id: i64,
+        action: &str,
+    ) -> Result<(), SurfaceBridgeError> {
+        let mut req = IpcWriter::new(
+            HUB_SERVER_MAGIC,
+            MSG_HUB_SERVER_VIEW_PERFORM_ACCESSIBILITY_ACTION,
+        );
+        req.u64(view_id);
+        req.i64(node_id);
+        req.byte_string(action);
+        self.send_channel.send_payload(&req.bytes)
+    }
+
+    /// Snapshot current URL, title, loading state, and crash state for `view_id`.
+    #[must_use]
+    pub fn view_metadata(&self, view_id: u64) -> HubViewMetadata {
+        self.view_meta.get(&view_id).cloned().unwrap_or_default()
+    }
+
+    /// Non-blocking / bounded event pump returning the latest presented frame for `target_view_id` if any arrived.
+    pub fn poll_presented_frame(
+        &mut self,
+        target_view_id: u64,
+        timeout_ms: u32,
+    ) -> Result<Option<PresentedHubFrame>, SurfaceBridgeError> {
+        let _ = self.pump_once(timeout_ms)?;
+        while self.pump_once(0)? {}
+        Ok(self.pending_frames.remove(&target_view_id))
     }
 }
 
@@ -1351,6 +1973,191 @@ fn decode_backing_store_ids(r: &mut IpcReader<'_>) -> Result<Vec<i32>, SurfaceBr
         ids.push(bid);
     }
     Ok(ids)
+}
+
+fn read_anonymous_buffer_from_fileport(
+    fileport: OwnedMachPort,
+    encoded_size: usize,
+) -> Result<Vec<u8>, SurfaceBridgeError> {
+    if encoded_size == 0 {
+        return Ok(Vec::new());
+    }
+    if encoded_size > MAX_IPC_FRAME_BYTES || !is_valid_port(fileport.name()) {
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "invalid Core::AnonymousBuffer size {encoded_size} or Mach fileport"
+        )));
+    }
+    // SAFETY: `fileport_makefd` converts a valid macOS Mach fileport send right into a new POSIX FD;
+    // `fileport` drops immediately after to release the Mach send right (matching `AttachmentMachPort.cpp`).
+    let fd = unsafe { fileport_makefd(fileport.name()) };
+    drop(fileport);
+    if fd < 0 {
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "fileport_makefd failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    const PROT_READ: i32 = 0x1;
+    const MAP_SHARED: i32 = 0x1;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+    // SAFETY: Maps `encoded_size` read-only from the kernel SHM fileport FD.
+    let mapped = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            encoded_size,
+            PROT_READ,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    // SAFETY: Close the POSIX FD promptly after `mmap`.
+    unsafe {
+        close(fd);
+    }
+    if mapped == MAP_FAILED || mapped.is_null() {
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "mmap(AnonymousBuffer, {encoded_size}) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut out = vec![0u8; encoded_size];
+    let mut copied_size: u64 = 0;
+    // SAFETY: Copy through `mach_vm_read_overwrite` (matching Ladybird `AnonymousBuffer.cpp`)
+    // so any concurrent SHM truncation fails cleanly with an error instead of raising SIGBUS!
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            task_self(),
+            mapped as u64,
+            encoded_size as u64,
+            out.as_mut_ptr() as u64,
+            &raw mut copied_size,
+        )
+    };
+    // SAFETY: Unmap temporary SHM mapping immediately after copy.
+    unsafe {
+        munmap(mapped, encoded_size);
+    }
+    if kr != KERN_SUCCESS || copied_size != (encoded_size as u64) {
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "mach_vm_read_overwrite(AnonymousBuffer) failed: kr=0x{kr:08x}, copied={copied_size}/{encoded_size}"
+        )));
+    }
+    Ok(out)
+}
+
+fn decode_accessibility_tree(bytes: &[u8]) -> Option<Vec<HubAccessibilityNode>> {
+    const MAX_AX_NODES: usize = 200_000;
+    let mut r = IpcReader::new(bytes);
+    let count = r.u32()? as usize;
+    if count > MAX_AX_NODES {
+        return None;
+    }
+    let mut nodes = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let node_id = r.i64()?;
+        let parent_id = r.i64()?;
+        let child_count = r.u32()? as usize;
+        if child_count > MAX_AX_NODES {
+            return None;
+        }
+        let mut child_ids = Vec::with_capacity(child_count.min(256));
+        for _ in 0..child_count {
+            child_ids.push(r.i64()?);
+        }
+        let role = r.byte_string()?;
+        let name = r.byte_string()?;
+        let bounds_px = (r.i32()?, r.i32()?, r.i32()?, r.i32()?);
+        let is_focused = r.bool()?;
+        let is_disabled = r.bool()?;
+        let _heading_level = r.i32()?;
+        let _hierarchical_level = r.i32()?;
+        let _is_selected = r.bool()?;
+        let _checked_state = r.u8()?;
+        let _expanded_state = r.u8()?;
+        let is_editable = r.bool()?;
+        let _is_multi_line = r.bool()?;
+        let _is_password = r.bool()?;
+        let _is_read_only = r.bool()?;
+        let _is_required = r.bool()?;
+        let _is_invalid = r.bool()?;
+        let _is_multi_selectable = r.bool()?;
+        let _pressed_state = r.u8()?;
+        let _is_visited = r.bool()?;
+        let _caret_offset = r.i32()?;
+        let _selection_start = r.i32()?;
+        let _selection_end = r.i32()?;
+
+        let mut value = None;
+        if r.bool()? {
+            // AccessibilityNodeDetails (`AccessibilityNodeData.ipc`)
+            let _description = r.byte_string()?;
+            let val = r.byte_string()?;
+            if !val.is_empty() || is_editable {
+                value = Some(val);
+            }
+            let _url = r.byte_string()?;
+            let _language = r.byte_string()?;
+            let _live = r.byte_string()?;
+            let _keybinding = r.byte_string()?;
+            let _col_span = r.i32()?;
+            let _row_span = r.i32()?;
+            let _cell_col = r.i32()?;
+            let _tbl_rows = r.i32()?;
+            let _tbl_cols = r.i32()?;
+            let _tbl_caption = r.i64()?;
+            let _tbl_summary = r.byte_string()?;
+            let col_hdr_len = r.u32()? as usize;
+            let _ = r.read_exact(col_hdr_len.checked_mul(8)?)?;
+            let row_hdr_len = r.u32()? as usize;
+            let _ = r.read_exact(row_hdr_len.checked_mul(8)?)?;
+            for _ in 0..4 {
+                if r.bool()? {
+                    let _ = r.f64()?;
+                }
+            }
+        }
+        if r.bool()? {
+            // AccessibilityTextStyle: 7 Strings
+            for _ in 0..7 {
+                let _ = r.byte_string()?;
+            }
+        }
+        if r.bool()? {
+            // AccessibilityTextGeometry: Vector<i32>
+            let geom_len = r.u32()? as usize;
+            let _ = r.read_exact(geom_len.checked_mul(4)?)?;
+        }
+        if is_editable && value.is_none() {
+            value = Some(String::new());
+        }
+        nodes.push(HubAccessibilityNode {
+            node_id,
+            parent_id,
+            child_ids,
+            role,
+            name,
+            bounds_px,
+            is_focused,
+            is_disabled,
+            is_editable,
+            value,
+        });
+    }
+
+    // Resolve ancestor-relative bounds into viewport-relative bounds (`resolve_accessibility_bounds`).
+    let mut origins: BTreeMap<i64, (i32, i32)> = BTreeMap::new();
+    for node in &mut nodes {
+        let (px, py) = origins.get(&node.parent_id).copied().unwrap_or((0, 0));
+        if node.bounds_px == (0, 0, 0, 0) {
+            origins.insert(node.node_id, (px, py));
+            continue;
+        }
+        node.bounds_px.0 = node.bounds_px.0.saturating_add(px);
+        node.bounds_px.1 = node.bounds_px.1.saturating_add(py);
+        origins.insert(node.node_id, (node.bounds_px.0, node.bounds_px.1));
+    }
+    Some(nodes)
 }
 
 fn check_hub_child_alive(child: &mut Child) -> Result<(), SurfaceBridgeError> {
