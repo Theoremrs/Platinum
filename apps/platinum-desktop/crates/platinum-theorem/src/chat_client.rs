@@ -706,7 +706,7 @@ impl WireProjectedEvent {
     #[must_use]
     pub fn into_stream_chunk(self) -> StreamChunkEvent {
         let kind = match self.source_event_type.as_str() {
-            "CHAT.MESSAGE.PART" => live_part_kind(&self.payload),
+            "CHAT.MESSAGE.PART" => live_part_kind(&self.payload, self.idempotency_key),
             // The event that records a decision is that decision's receipt.
             "CHAT.APPROVAL.DECIDED" => match self.payload.get("part").and_then(part_upsert) {
                 Some(StreamEventKind::PartUpserted { part_id, mut part }) => {
@@ -751,6 +751,35 @@ impl WireProjectedEvent {
                     StreamEventKind::SteeringApplied { message_id }
                 }
             }
+            "CHAT.STEERING.EFFECT" => {
+                let message_id = self
+                    .payload
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let correlation_ref = self
+                    .payload
+                    .get("correlationRef")
+                    .and_then(Value::as_str)
+                    .unwrap_or("effect")
+                    .to_string();
+                let effect_summary = self
+                    .payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Steering effect recorded")
+                    .to_string();
+                if message_id.is_empty() {
+                    StreamEventKind::Sequenced
+                } else {
+                    StreamEventKind::SteeringEffectVerified {
+                        message_id,
+                        correlation_ref,
+                        effect_summary,
+                    }
+                }
+            }
             "RUN.CREATED" => StreamEventKind::PhaseChanged {
                 phase: RunPhase::Accepted,
             },
@@ -779,10 +808,43 @@ impl WireProjectedEvent {
 /// Text arrives as a cumulative `part.text` plus a `text-delta` stream part; only the
 /// delta is appended. `text-start` / `text-end` carry nothing to render. Every other
 /// part type replaces its rendered part by `partId`, exactly as it will be stored.
-fn live_part_kind(payload: &Value) -> StreamEventKind {
+fn live_part_kind(payload: &Value, idempotency_key: Option<String>) -> StreamEventKind {
     let Some(part) = payload.get("part") else {
         return StreamEventKind::Sequenced;
     };
+    if part.get("type").and_then(Value::as_str) == Some("user_input") {
+        let input_id = part
+            .get("inputId")
+            .or_else(|| part.get("partId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if input_id.is_empty() {
+            return StreamEventKind::Sequenced;
+        }
+        return match part.get("status").and_then(Value::as_str) {
+            Some("queued") => StreamEventKind::SteeringAccepted {
+                message_id: input_id,
+                text: part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                idempotency_key,
+            },
+            Some("delivered") => StreamEventKind::SteeringApplied {
+                message_id: input_id,
+            },
+            Some("not_delivered") => StreamEventKind::SteeringUndelivered {
+                message_id: input_id,
+                reason: part
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            },
+            _ => StreamEventKind::Sequenced,
+        };
+    }
     if part.get("type").and_then(Value::as_str) != Some("text") {
         return part_upsert(part).unwrap_or(StreamEventKind::Sequenced);
     }
@@ -877,29 +939,38 @@ impl DecisionReceipt {
     }
 }
 
-/// Owner receipt returned for a mid-run steering `message` command (`CHAT.MESSAGE.INBOUND`).
+/// Owner receipt returned for a mid-run steering `message` or `input` command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunMessageReceipt {
     pub run_id: String,
     pub message_id: String,
     pub seq: u64,
     pub text: String,
+    /// The owner event's `idempotencyKey` (e.g. `"chat-command:<client_key>"` in Theorem).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl RunMessageReceipt {
-    /// Parse the owner's projected `CHAT.MESSAGE.INBOUND` response body.
+    /// Parse the owner's projected `CHAT.MESSAGE.INBOUND` or `user_input` `CHAT.MESSAGE.PART` response body.
     pub fn from_owner_response(body: Value) -> Result<Self, serde_json::Error> {
         let event: WireProjectedEvent = serde_json::from_value(body)?;
+        let part = event.payload.get("part");
         let message_id = event
             .payload
             .get("messageId")
             .and_then(Value::as_str)
+            .or_else(|| {
+                part.and_then(|p| p.get("inputId").or_else(|| p.get("partId")))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or_default()
             .to_string();
         let text = event
             .payload
             .get("text")
             .and_then(Value::as_str)
+            .or_else(|| part.and_then(|p| p.get("text")).and_then(Value::as_str))
             .unwrap_or_default()
             .to_string();
         Ok(Self {
@@ -907,6 +978,7 @@ impl RunMessageReceipt {
             message_id,
             seq: event.seq,
             text,
+            idempotency_key: event.idempotency_key,
         })
     }
 }

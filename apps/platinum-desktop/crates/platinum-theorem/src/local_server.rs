@@ -856,6 +856,30 @@ impl LocalTheoremServer {
         pending
     }
 
+    /// Record an explicitly correlated owner effect/artifact attributed to `message_id` on `run_id`.
+    pub fn emit_correlated_steering_effect(
+        &self,
+        run_id: &str,
+        message_id: &str,
+        correlation_ref: &str,
+        summary: &str,
+    ) -> Option<u64> {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let seq = guard.append_event(
+            run_id,
+            "effect",
+            "CHAT.STEERING.EFFECT",
+            json!({
+                "messageId": message_id,
+                "correlationRef": correlation_ref,
+                "summary": summary,
+            }),
+            None,
+        );
+        guard.flush();
+        seq
+    }
+
     /// Independent owner readback of accepted `CHAT.MESSAGE.INBOUND` records on `run_id`.
     pub fn inbound_messages(&self, run_id: &str) -> Vec<(String, String, u64)> {
         let guard = self.inner.lock().expect("server lock poisoned");
@@ -2224,7 +2248,7 @@ async fn handle_run_command(
         return CommandRefusal::NotFound.into_response();
     };
     let response = match command.command.as_str() {
-        "message" => {
+        "message" | "input" => {
             let Some(text) = command
                 .text
                 .as_deref()
@@ -2239,7 +2263,20 @@ async fn handle_run_command(
             if run.terminal {
                 return CommandRefusal::Conflict("chat_run_ended").into_response();
             }
-            let message_id = format!("inbound-{idem}");
+            // Match Theorem's `chat_id("inbound", idempotency_key)` + `"chat-command:{idem}"`
+            // event token (`theorem_agent_stream.rs:5596-5599`).
+            let digest = {
+                use sha2::{Digest as _, Sha256};
+                let hash = Sha256::digest(format!("{run_id}:{idem}").as_bytes());
+                let mut hex = String::with_capacity(24);
+                for b in &hash[..12] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                hex
+            };
+            let message_id = format!("inbound_{digest}");
+            let command_token = format!("chat-command:{idem}");
             let seq = guard
                 .append_event(
                     &run_id,
@@ -2249,7 +2286,7 @@ async fn handle_run_command(
                         "messageId": message_id,
                         "text": text,
                     }),
-                    Some(&idem),
+                    Some(&command_token),
                 )
                 .expect("verified run exists");
             let event = guard.state.runs[&run_id]
@@ -2282,13 +2319,14 @@ async fn handle_run_command(
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
+                    let command_token = format!("chat-command:{idem}");
                     let seq = guard
                         .append_event(
                             &run_id,
                             "tool-call",
                             "CHAT.APPROVAL.DECIDED",
                             payload,
-                            Some(&idem),
+                            Some(&command_token),
                         )
                         .expect("verified run exists");
                     guard.state.admitted_approvals.push(AdmittedDecisionRecord {
