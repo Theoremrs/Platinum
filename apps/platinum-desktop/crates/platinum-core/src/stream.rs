@@ -623,6 +623,61 @@ pub struct ThreadFindMatch {
     pub excerpt: String,
 }
 
+/// Truthful multi-stage delivery lifecycle for steering an active agent run (`GWB-MM-T03`).
+///
+/// Sending an instruction is never presented as applied or as a completed result:
+/// `PendingDelivery` -> `AcceptedQueued` (`CHAT.MESSAGE.INBOUND`) -> `Applied`
+/// (`CHAT.MESSAGE.DELIVERED`) -> `ReflectedInResult` (subsequent run output).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum SteeringStage {
+    /// Submitted from client; awaiting owner acceptance receipt.
+    PendingDelivery,
+    /// Accepted by owner (`CHAT.MESSAGE.INBOUND`) and queued for the run's next checkpoint.
+    AcceptedQueued {
+        message_id: String,
+        accepted_seq: u64,
+    },
+    /// Consumed by the running turn at its checkpoint (`CHAT.MESSAGE.DELIVERED`).
+    Applied {
+        message_id: String,
+        delivered_seq: u64,
+    },
+    /// Output produced after the instruction was applied.
+    ReflectedInResult {
+        message_id: String,
+        delivered_seq: u64,
+        result_preview: String,
+    },
+    /// Rejected by the owner; user draft and target remain intact for recovery.
+    Rejected { code: String, detail: String },
+    /// Accepted by owner, but the run ended before reaching a checkpoint that read it.
+    UndeliveredOnRunEnd { message_id: String },
+}
+
+impl SteeringStage {
+    pub const fn badge_label(&self) -> &'static str {
+        match self {
+            Self::PendingDelivery => "Sending…",
+            Self::AcceptedQueued { .. } => "Queued for next checkpoint",
+            Self::Applied { .. } => "Applied to run",
+            Self::ReflectedInResult { .. } => "Reflected in result",
+            Self::Rejected { .. } => "Rejected by owner",
+            Self::UndeliveredOnRunEnd { .. } => "Not read before run ended",
+        }
+    }
+}
+
+/// One tracked steering instruction bound to a specific named run (`GWB-MM-T03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSteeringRecord {
+    pub idempotency_key: String,
+    pub target_run_id: RunId,
+    pub text: String,
+    pub timing_label: String,
+    pub stage: SteeringStage,
+}
+
 /// Summary and live state of a conversation thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -648,6 +703,9 @@ pub struct ThreadRecord {
     pub selected_branch_id: Option<String>,
     pub applied_cursor: SequenceCursor,
     pub messages: Vec<ThreadMessage>,
+    /// Tracked mid-run steering instructions and their truthful delivery/application stages.
+    #[serde(default)]
+    pub steering_records: Vec<RunSteeringRecord>,
 }
 
 impl ThreadRecord {
@@ -676,6 +734,7 @@ impl ThreadRecord {
             selected_branch_id: None,
             applied_cursor: SequenceCursor(0),
             messages: Vec::new(),
+            steering_records: Vec::new(),
         }
     }
 
@@ -813,6 +872,16 @@ pub enum StreamEventKind {
         part_id: PartId,
         part: Box<MessagePart>,
     },
+    /// Owner accepted a mid-run steering message (`CHAT.MESSAGE.INBOUND`) for the next checkpoint.
+    SteeringAccepted {
+        message_id: String,
+        text: String,
+        idempotency_key: Option<String>,
+    },
+    /// Running turn consumed a previously accepted steering message (`CHAT.MESSAGE.DELIVERED`).
+    SteeringApplied {
+        message_id: String,
+    },
     /// A sequenced owner event with nothing to render. It still occupies its
     /// sequence number, so the contiguous cursor must advance past it.
     Sequenced,
@@ -839,6 +908,7 @@ pub struct StreamProjector {
     seen_sequences: BTreeSet<u64>,
     assistant_text: String,
     live_parts: Vec<(PartId, MessagePart)>,
+    steering_records: Vec<RunSteeringRecord>,
     phase: RunPhase,
     generation: u64,
 }
@@ -853,6 +923,7 @@ impl StreamProjector {
             seen_sequences: BTreeSet::new(),
             assistant_text: String::new(),
             live_parts: Vec::new(),
+            steering_records: Vec::new(),
             phase: RunPhase::Accepted,
             generation,
         }
@@ -887,6 +958,11 @@ impl StreamProjector {
             .iter()
             .map(|(_, part)| part.clone())
             .collect()
+    }
+
+    /// Tracked steering instructions projected from owner events on this run.
+    pub fn steering_records(&self) -> &[RunSteeringRecord] {
+        &self.steering_records
     }
 
     /// Return current run phase.
@@ -935,6 +1011,21 @@ impl StreamProjector {
                 StreamEventKind::AssistantDelta { text } => {
                     self.phase = RunPhase::ProviderActive;
                     self.assistant_text.push_str(&text);
+                    let preview: String = self.assistant_text.chars().take(120).collect();
+                    for rec in &mut self.steering_records {
+                        if let SteeringStage::Applied {
+                            message_id,
+                            delivered_seq,
+                        } = &rec.stage
+                            && next_seq > *delivered_seq
+                        {
+                            rec.stage = SteeringStage::ReflectedInResult {
+                                message_id: message_id.clone(),
+                                delivered_seq: *delivered_seq,
+                                result_preview: preview.clone(),
+                            };
+                        }
+                    }
                 }
                 StreamEventKind::PartUpserted { part_id, part } => {
                     match self.live_parts.iter_mut().find(|(id, _)| *id == part_id) {
@@ -947,18 +1038,72 @@ impl StreamProjector {
                         RunPhase::ProviderActive
                     };
                 }
+                StreamEventKind::SteeringAccepted {
+                    message_id,
+                    text,
+                    idempotency_key,
+                } => {
+                    let key = idempotency_key.unwrap_or_else(|| message_id.clone());
+                    let run_id = self
+                        .expected_run_id
+                        .clone()
+                        .unwrap_or_else(|| event.run_id.clone());
+                    let stage = SteeringStage::AcceptedQueued {
+                        message_id: message_id.clone(),
+                        accepted_seq: next_seq,
+                    };
+                    if let Some(existing) = self.steering_records.iter_mut().find(|r| {
+                        r.idempotency_key == key
+                            || matches!(
+                                &r.stage,
+                                SteeringStage::AcceptedQueued { message_id: m, .. }
+                                | SteeringStage::Applied { message_id: m, .. }
+                                | SteeringStage::ReflectedInResult { message_id: m, .. }
+                                if m == &message_id
+                            )
+                    }) {
+                        if matches!(existing.stage, SteeringStage::PendingDelivery) {
+                            existing.stage = stage;
+                        }
+                    } else {
+                        self.steering_records.push(RunSteeringRecord {
+                            idempotency_key: key,
+                            target_run_id: run_id,
+                            text,
+                            timing_label: "Apply to this run at its next checkpoint".to_string(),
+                            stage,
+                        });
+                    }
+                }
+                StreamEventKind::SteeringApplied { message_id } => {
+                    if let Some(existing) = self.steering_records.iter_mut().find(|r| {
+                        matches!(
+                            &r.stage,
+                            SteeringStage::AcceptedQueued { message_id: m, .. }
+                            if m == &message_id
+                        )
+                    }) {
+                        existing.stage = SteeringStage::Applied {
+                            message_id,
+                            delivered_seq: next_seq,
+                        };
+                    }
+                }
                 StreamEventKind::Sequenced => {}
                 StreamEventKind::PhaseChanged { phase } => {
                     self.phase = phase;
                 }
                 StreamEventKind::Completed => {
                     self.phase = RunPhase::Completed;
+                    self.mark_unapplied_steering_undelivered();
                 }
                 StreamEventKind::Failed { .. } => {
                     self.phase = RunPhase::Failed;
+                    self.mark_unapplied_steering_undelivered();
                 }
                 StreamEventKind::Cancelled => {
                     self.phase = RunPhase::Cancelled;
+                    self.mark_unapplied_steering_undelivered();
                 }
             }
             self.applied_cursor = SequenceCursor(next_seq);
@@ -972,6 +1117,16 @@ impl StreamProjector {
             part.effective_delivery()
                 .is_some_and(|delivery| !delivery.is_resolved())
         })
+    }
+
+    fn mark_unapplied_steering_undelivered(&mut self) {
+        for rec in &mut self.steering_records {
+            if let SteeringStage::AcceptedQueued { message_id, .. } = &rec.stage {
+                rec.stage = SteeringStage::UndeliveredOnRunEnd {
+                    message_id: message_id.clone(),
+                };
+            }
+        }
     }
 }
 
@@ -1704,5 +1859,98 @@ mod tests {
                 receipt_seq: None
             })
         );
+    }
+
+    #[test]
+    fn steering_projector_distinguishes_accepted_applied_result_and_undelivered_on_end() {
+        let run = RunId::new("run-steer-1");
+        let mut proj = StreamProjector::for_run(run.clone(), 1);
+
+        // 1. Owner accepts inbound steering message -> AcceptedQueued (NOT applied yet).
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 1,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringAccepted {
+                    message_id: "inbound-k1".into(),
+                    text: "focus on parser errors".into(),
+                    idempotency_key: Some("k1".into()),
+                },
+            },
+        );
+        assert_eq!(proj.steering_records().len(), 1);
+        assert!(matches!(
+            &proj.steering_records()[0].stage,
+            SteeringStage::AcceptedQueued {
+                message_id,
+                accepted_seq: 1
+            } if message_id == "inbound-k1"
+        ));
+
+        // 2. Owner applies message at next checkpoint -> Applied (NOT yet reflected in output).
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 2,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringApplied {
+                    message_id: "inbound-k1".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            &proj.steering_records()[0].stage,
+            SteeringStage::Applied {
+                message_id,
+                delivered_seq: 2
+            } if message_id == "inbound-k1"
+        ));
+
+        // 3. Subsequent output delta -> ReflectedInResult.
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 3,
+                run_id: run.clone(),
+                kind: StreamEventKind::AssistantDelta {
+                    text: "Checked parser errors.".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            &proj.steering_records()[0].stage,
+            SteeringStage::ReflectedInResult {
+                message_id,
+                delivered_seq: 2,
+                result_preview,
+            } if message_id == "inbound-k1" && result_preview.contains("Checked parser errors.")
+        ));
+
+        // 4. A second inbound message accepted right before run ends without delivery -> UndeliveredOnRunEnd.
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 4,
+                run_id: run.clone(),
+                kind: StreamEventKind::SteeringAccepted {
+                    message_id: "inbound-k2".into(),
+                    text: "too late".into(),
+                    idempotency_key: Some("k2".into()),
+                },
+            },
+        );
+        proj.ingest(
+            1,
+            StreamChunkEvent {
+                sequence: 5,
+                run_id: run,
+                kind: StreamEventKind::Completed,
+            },
+        );
+        assert!(matches!(
+            &proj.steering_records()[1].stage,
+            SteeringStage::UndeliveredOnRunEnd { message_id } if message_id == "inbound-k2"
+        ));
     }
 }

@@ -2,6 +2,7 @@
 resolver = "2"
 default-members = ["crates/platinum-desktop"]
 members = [
+    "crates/gpui-graph-workbench",
     "crates/platinum-core",
     "crates/platinum-theorem",
     "crates/platinum-desktop",
@@ -19,6 +20,7 @@ publish = false
 # Exact coherent GPUI Kit 0.12.0 / gpui-pre 0.3.15 family (PTD-004).
 gpui-kit = { version = "=0.12.0", features = ["syntect", "speech"] }
 
+gpui-graph-workbench = { path = "crates/gpui-graph-workbench" }
 platinum-core = { path = "crates/platinum-core" }
 platinum-theorem = { path = "crates/platinum-theorem" }
 platinum-t3-bridge = { path = "crates/platinum-t3-bridge" }

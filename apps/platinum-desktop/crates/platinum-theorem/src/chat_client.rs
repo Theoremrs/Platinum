@@ -715,6 +715,42 @@ impl WireProjectedEvent {
                 }
                 _ => StreamEventKind::Sequenced,
             },
+            "CHAT.MESSAGE.INBOUND" => {
+                let message_id = self
+                    .payload
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let text = self
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if message_id.is_empty() {
+                    StreamEventKind::Sequenced
+                } else {
+                    StreamEventKind::SteeringAccepted {
+                        message_id,
+                        text,
+                        idempotency_key: self.idempotency_key,
+                    }
+                }
+            }
+            "CHAT.MESSAGE.DELIVERED" => {
+                let message_id = self
+                    .payload
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if message_id.is_empty() {
+                    StreamEventKind::Sequenced
+                } else {
+                    StreamEventKind::SteeringApplied { message_id }
+                }
+            }
             "RUN.CREATED" => StreamEventKind::PhaseChanged {
                 phase: RunPhase::Accepted,
             },
@@ -837,6 +873,40 @@ impl DecisionReceipt {
         Ok(Self::Recorded {
             seq: event.seq,
             part,
+        })
+    }
+}
+
+/// Owner receipt returned for a mid-run steering `message` command (`CHAT.MESSAGE.INBOUND`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMessageReceipt {
+    pub run_id: String,
+    pub message_id: String,
+    pub seq: u64,
+    pub text: String,
+}
+
+impl RunMessageReceipt {
+    /// Parse the owner's projected `CHAT.MESSAGE.INBOUND` response body.
+    pub fn from_owner_response(body: Value) -> Result<Self, serde_json::Error> {
+        let event: WireProjectedEvent = serde_json::from_value(body)?;
+        let message_id = event
+            .payload
+            .get("messageId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let text = event
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(Self {
+            run_id: event.run_id,
+            message_id,
+            seq: event.seq,
+            text,
         })
     }
 }
@@ -1417,6 +1487,32 @@ impl TheoremChatClient {
             .await?;
         let body: Value = Self::decode_or_problem(resp).await?;
         Ok(DecisionReceipt::from_owner_response(body)?)
+    }
+
+    /// Steer a named active run at its next checkpoint via Theorem's real
+    /// `POST /v1/theorem/agent/stream/:run_id/commands` `{"command": "message", "text": ...}` route.
+    pub async fn send_run_message(
+        &self,
+        run_id: &RunId,
+        text: &str,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<RunMessageReceipt, TheoremChatError> {
+        let path = format!("/v1/theorem/agent/stream/{run_id}/commands");
+        self.record_path("/v1/theorem/agent/stream/:run_id/commands");
+        let headers = self.common_headers(Some(idempotency_key), None, true)?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&serde_json::json!({
+                "command": "message",
+                "text": text,
+            }))
+            .send()
+            .await?;
+        let body: Value = Self::decode_or_problem(resp).await?;
+        Ok(RunMessageReceipt::from_owner_response(body)?)
     }
 }
 

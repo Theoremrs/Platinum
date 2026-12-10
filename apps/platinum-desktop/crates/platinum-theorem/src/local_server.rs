@@ -781,6 +781,113 @@ impl LocalTheoremServer {
         guard.flush();
     }
 
+    /// Apply any undelivered `CHAT.MESSAGE.INBOUND` steering instructions on a live held run
+    /// at its next checkpoint (`CHAT.MESSAGE.DELIVERED`), then optionally stream resulting
+    /// output chunks and close the run (`GWB-MM-T03`, matching Theorem's `take_inbound`).
+    ///
+    /// Returns `(message_id, text)` pairs that were delivered in this checkpoint.
+    pub fn apply_inbound_to_held_run(
+        &self,
+        run_id: &str,
+        result_chunks: &[&str],
+        complete: bool,
+    ) -> Vec<(String, String)> {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let pending: Vec<(String, String)> = {
+            let Some(run) = guard.state.runs.get(run_id) else {
+                return Vec::new();
+            };
+            if run.terminal {
+                return Vec::new();
+            }
+            let delivered: BTreeSet<String> = run
+                .events
+                .iter()
+                .filter(|e| e.source_event_type == "CHAT.MESSAGE.DELIVERED")
+                .filter_map(|e| {
+                    e.payload
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            run.events
+                .iter()
+                .filter(|e| e.source_event_type == "CHAT.MESSAGE.INBOUND")
+                .filter_map(|e| {
+                    let id = e.payload.get("messageId")?.as_str()?.to_string();
+                    if delivered.contains(&id) {
+                        return None;
+                    }
+                    let text = e.payload.get("text")?.as_str()?.to_string();
+                    Some((id, text))
+                })
+                .collect()
+        };
+
+        for (id, _) in &pending {
+            guard.append_event(
+                run_id,
+                "message",
+                "CHAT.MESSAGE.DELIVERED",
+                json!({ "messageId": id }),
+                Some(&format!("inbound-delivered:{id}")),
+            );
+        }
+
+        if !result_chunks.is_empty()
+            && let Some(mut text) = guard
+                .state
+                .runs
+                .get(run_id)
+                .map(|run| run_text(&run.events))
+        {
+            let part_id = run_text_part_id(run_id);
+            for chunk in result_chunks {
+                text.push_str(chunk);
+                let payload = text_delta_payload(&part_id, &text, chunk);
+                guard.append_event(run_id, "message", "CHAT.MESSAGE.PART", payload, None);
+            }
+        }
+        if complete {
+            guard.close_run(run_id, None);
+        }
+        guard.flush();
+        pending
+    }
+
+    /// Independent owner readback of accepted `CHAT.MESSAGE.INBOUND` records on `run_id`.
+    pub fn inbound_messages(&self, run_id: &str) -> Vec<(String, String, u64)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        let Some(run) = guard.state.runs.get(run_id) else {
+            return Vec::new();
+        };
+        run.events
+            .iter()
+            .filter(|e| e.source_event_type == "CHAT.MESSAGE.INBOUND")
+            .filter_map(|e| {
+                Some((
+                    e.payload.get("messageId")?.as_str()?.to_string(),
+                    e.payload.get("text")?.as_str()?.to_string(),
+                    e.seq,
+                ))
+            })
+            .collect()
+    }
+
+    /// Independent owner readback of applied `CHAT.MESSAGE.DELIVERED` records on `run_id`.
+    pub fn delivered_messages(&self, run_id: &str) -> Vec<(String, u64)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        let Some(run) = guard.state.runs.get(run_id) else {
+            return Vec::new();
+        };
+        run.events
+            .iter()
+            .filter(|e| e.source_event_type == "CHAT.MESSAGE.DELIVERED")
+            .filter_map(|e| Some((e.payload.get("messageId")?.as_str()?.to_string(), e.seq)))
+            .collect()
+    }
+
     /// Independently read authoritative owner state directly from the server store.
     pub fn read_owner_state(&self, thread_id: Option<&str>) -> OwnerConversationReadback {
         let guard = self.inner.lock().expect("server lock poisoned");
@@ -1885,7 +1992,7 @@ struct OwnerRunCommand {
     #[serde(default, rename = "receipt")]
     _receipt: Option<Value>,
     #[serde(default, rename = "text")]
-    _text: Option<String>,
+    text: Option<String>,
 }
 
 /// A decision as the owner records it; equality includes the reason (`ApprovalDecision`).
@@ -2053,12 +2160,10 @@ fn decide_owner_approval(
 }
 
 /// Commands the owner implements that this server does not model.
-const UNMODELLED_OWNER_COMMANDS: &[&str] = &[
-    "message",
-    "cancel",
-    "workspace-receipt",
-    "client-operation-receipt",
-];
+const UNMODELLED_OWNER_COMMANDS: &[&str] =
+    &["cancel", "workspace-receipt", "client-operation-receipt"];
+
+const RUN_MESSAGE_BYTE_LIMIT: usize = 64 * 1024;
 
 async fn handle_run_command(
     State(state): State<Arc<Mutex<ServerInner>>>,
@@ -2118,8 +2223,92 @@ async fn handle_run_command(
     let Some(run) = guard.state.runs.get(&run_id) else {
         return CommandRefusal::NotFound.into_response();
     };
-    match command.command.as_str() {
-        "approval" | "permission-response" => {}
+    let response = match command.command.as_str() {
+        "message" => {
+            let Some(text) = command
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                return CommandRefusal::Invalid("chat_message_text_required").into_response();
+            };
+            if text.len() > RUN_MESSAGE_BYTE_LIMIT {
+                return CommandRefusal::Invalid("chat_message_too_large").into_response();
+            }
+            if run.terminal {
+                return CommandRefusal::Conflict("chat_run_ended").into_response();
+            }
+            let message_id = format!("inbound-{idem}");
+            let seq = guard
+                .append_event(
+                    &run_id,
+                    "message",
+                    "CHAT.MESSAGE.INBOUND",
+                    json!({
+                        "messageId": message_id,
+                        "text": text,
+                    }),
+                    Some(&idem),
+                )
+                .expect("verified run exists");
+            let event = guard.state.runs[&run_id]
+                .events
+                .iter()
+                .find(|event| event.seq == seq)
+                .cloned()
+                .expect("inbound event was just appended");
+            serde_json::to_value(&event).unwrap_or(Value::Null)
+        }
+        "approval" | "permission-response" => {
+            let request = [&command.approval_id, &command.tool_call_id]
+                .into_iter()
+                .flatten()
+                .map(|id| id.trim())
+                .find(|id| !id.is_empty())
+                .and_then(|id| decision_on_run(&run.events, &run_id, id));
+            let Some(asked) = request else {
+                return CommandRefusal::NotFound.into_response();
+            };
+            match decide_owner_approval(&asked, command) {
+                Err(refusal) => return refusal.into_response(),
+                Ok(ApprovalOutcome::AlreadyDecided(body)) => body,
+                Ok(ApprovalOutcome::Decided {
+                    payload,
+                    record_kind,
+                    value,
+                }) => {
+                    let request_id = payload["approvalId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let seq = guard
+                        .append_event(
+                            &run_id,
+                            "tool-call",
+                            "CHAT.APPROVAL.DECIDED",
+                            payload,
+                            Some(&idem),
+                        )
+                        .expect("verified run exists");
+                    guard.state.admitted_approvals.push(AdmittedDecisionRecord {
+                        run_id: run_id.clone(),
+                        request_id,
+                        kind: record_kind.into(),
+                        value,
+                        idempotency_key: idem.clone(),
+                        seq,
+                    });
+                    let event = guard.state.runs[&run_id]
+                        .events
+                        .iter()
+                        .find(|event| event.seq == seq)
+                        .cloned()
+                        .expect("the decision event was just appended");
+                    serde_json::to_value(&event).unwrap_or(Value::Null)
+                }
+            }
+        }
         known if UNMODELLED_OWNER_COMMANDS.contains(&known) => {
             return problem(
                 StatusCode::NOT_IMPLEMENTED,
@@ -2128,53 +2317,6 @@ async fn handle_run_command(
             );
         }
         _ => return CommandRefusal::Invalid("chat_command_unknown").into_response(),
-    }
-    let request = [&command.approval_id, &command.tool_call_id]
-        .into_iter()
-        .flatten()
-        .map(|id| id.trim())
-        .find(|id| !id.is_empty())
-        .and_then(|id| decision_on_run(&run.events, &run_id, id));
-    let Some(asked) = request else {
-        return CommandRefusal::NotFound.into_response();
-    };
-    let response = match decide_owner_approval(&asked, command) {
-        Err(refusal) => return refusal.into_response(),
-        Ok(ApprovalOutcome::AlreadyDecided(body)) => body,
-        Ok(ApprovalOutcome::Decided {
-            payload,
-            record_kind,
-            value,
-        }) => {
-            let request_id = payload["approvalId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            let seq = guard
-                .append_event(
-                    &run_id,
-                    "tool-call",
-                    "CHAT.APPROVAL.DECIDED",
-                    payload,
-                    Some(&idem),
-                )
-                .expect("verified run exists");
-            guard.state.admitted_approvals.push(AdmittedDecisionRecord {
-                run_id: run_id.clone(),
-                request_id,
-                kind: record_kind.into(),
-                value,
-                idempotency_key: idem.clone(),
-                seq,
-            });
-            let event = guard.state.runs[&run_id]
-                .events
-                .iter()
-                .find(|event| event.seq == seq)
-                .cloned()
-                .expect("the decision event was just appended");
-            serde_json::to_value(&event).unwrap_or(Value::Null)
-        }
     };
 
     guard

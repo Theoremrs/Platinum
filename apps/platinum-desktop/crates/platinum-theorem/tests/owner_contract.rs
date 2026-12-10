@@ -921,4 +921,123 @@ mod local_server_fidelity {
             "a terminal run ends its stream"
         );
     }
+
+    #[tokio::test]
+    async fn run_message_command_distinguishes_accepted_applied_result_rejection_and_sibling_isolation()
+     {
+        let fx = Fixture::start(LocalProviderMode::HeldActiveRun {
+            partial_text: "Starting analysis…".into(),
+        })
+        .await;
+        let (thr_a, branch_a, rev_a) = fx.thread().await;
+        let (thr_b, branch_b, rev_b) = fx.thread().await;
+
+        let turn_a = fx
+            .client
+            .send_turn(&admission(
+                &thr_a,
+                &branch_a,
+                rev_a,
+                LOCAL_DEFAULT_MODEL_REF,
+            ))
+            .await
+            .expect("start run A");
+        let turn_b = fx
+            .client
+            .send_turn(&admission(
+                &thr_b,
+                &branch_b,
+                rev_b,
+                LOCAL_DEFAULT_MODEL_REF,
+            ))
+            .await
+            .expect("start sibling run B");
+
+        let run_a = RunId::new(turn_a.run.run_id.clone());
+        let run_b = RunId::new(turn_b.run.run_id.clone());
+        let mut stream_a = fx
+            .client
+            .stream_run_events(&run_a, 0)
+            .await
+            .expect("stream A");
+        let mut proj_a = platinum_core::stream::StreamProjector::for_run(run_a.clone(), 1);
+        for _ in 0..2 {
+            let ev = stream_a.recv().await.expect("initial run A event");
+            proj_a.ingest(1, ev);
+        }
+
+        // Owner rejection path: inject temporary command refusal -> returns typed error, zero inbound recorded.
+        fx.server.update_faults(|f| {
+            f.reject_commands_with = Some((
+                409,
+                "checkpoint_busy".into(),
+                "Run checkpoint busy; retry shortly.".into(),
+            ));
+        });
+        let rejected = fx
+            .client
+            .send_run_message(
+                &run_a,
+                "Switch focus to USD budget",
+                &IdempotencyKey::new("steer-fail"),
+            )
+            .await
+            .expect_err("injected owner refusal must propagate");
+        assert!(rejected.to_string().contains("checkpoint_busy"));
+        assert!(fx.server.inbound_messages(run_a.as_str()).is_empty());
+
+        // Clear fault and steer run A -> AcceptedQueued (`CHAT.MESSAGE.INBOUND`), NOT yet applied!
+        fx.server.update_faults(|f| f.reject_commands_with = None);
+        let receipt = fx
+            .client
+            .send_run_message(
+                &run_a,
+                "Switch focus to USD budget",
+                &IdempotencyKey::new("steer-ok"),
+            )
+            .await
+            .expect("steering accepted");
+        assert_eq!(receipt.text, "Switch focus to USD budget");
+        let accepted_ev = stream_a.recv().await.expect("inbound event");
+        proj_a.ingest(1, accepted_ev);
+        assert!(matches!(
+            proj_a.steering_records()[0].stage,
+            platinum_core::stream::SteeringStage::AcceptedQueued { .. }
+        ));
+        assert!(
+            fx.server.delivered_messages(run_a.as_str()).is_empty(),
+            "accepted is not yet applied"
+        );
+
+        // Apply at checkpoint + emit resulting output on run A; sibling run B remains untouched!
+        let applied = fx.server.apply_inbound_to_held_run(
+            run_a.as_str(),
+            &["\nApplied steering: USD budget checked."],
+            true,
+        );
+        assert_eq!(applied.len(), 1);
+        let applied_ev = stream_a.recv().await.expect("delivered event");
+        proj_a.ingest(1, applied_ev);
+        assert!(matches!(
+            proj_a.steering_records()[0].stage,
+            platinum_core::stream::SteeringStage::Applied { .. }
+        ));
+
+        let delta_ev = stream_a.recv().await.expect("steered output delta");
+        proj_a.ingest(1, delta_ev);
+        assert!(matches!(
+            &proj_a.steering_records()[0].stage,
+            platinum_core::stream::SteeringStage::ReflectedInResult { result_preview, .. }
+                if result_preview.contains("USD budget checked")
+        ));
+
+        // Independent owner readback confirms sibling run B received zero steering commands.
+        assert_eq!(fx.server.inbound_messages(run_a.as_str()).len(), 1);
+        assert_eq!(fx.server.delivered_messages(run_a.as_str()).len(), 1);
+        assert!(
+            fx.server.inbound_messages(run_b.as_str()).is_empty(),
+            "sibling run B must be completely unaffected"
+        );
+        assert!(fx.server.delivered_messages(run_b.as_str()).is_empty());
+    }
 }
