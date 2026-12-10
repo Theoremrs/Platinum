@@ -5925,6 +5925,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gpui-graph-workbench",
  "platinum-core",
  "platinum-t3-bridge",
  "platinum-theorem",

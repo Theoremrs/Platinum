@@ -7,6 +7,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use gpui_graph_workbench::{
+    CanvasId, CanvasPoint, ConnectionEndpoint, ConnectionTarget, CurrencyCode,
+    DependencyAvailability, DependencyId, MoneyAmount, ObjectId, OperationKindId,
+    OperationRegistry, PlacementId as WorkbenchPlacementId, PortId, RelationshipKind, ResultId,
+    StepId, TypedValue, WorkbenchOwner,
+    builtins::{OP_SUBTRACT_CURRENCY, register_reference_host_operations},
+    types::{parse_decimal_to_cents, parse_numeric_list_to_cents},
+};
 use platinum_core::appearance::{AppearanceMode, AppearanceStore};
 use platinum_core::connections::TurnAdmission;
 use platinum_core::drafts::{DraftStore, ExecutionPermissionMode, ReasoningEffort, TextSelection};
@@ -158,6 +166,12 @@ pub struct FixtureState {
 
     // Unknown Rich Parts Export (AT-15)
     pub exported_parts_path: Option<PathBuf>,
+
+    // Graph Workbench owner & cold-start state (`GWB-MM-T01`..`T06`)
+    pub workbench_dir: PathBuf,
+    pub workbench: WorkbenchOwner,
+    pub active_workbench_canvas: Option<CanvasId>,
+    pub workbench_last_refusal: Option<String>,
 }
 
 /// Manages all live fixtures and evidence records across one driver process.
@@ -248,6 +262,8 @@ impl FixtureManager {
         let appearance_path = profile.join("appearance.json");
         let panels_path = profile.join("panels.json");
         let onboarding_path = profile.join("onboarding.json");
+        let workbench_dir = profile.join("workbench");
+        let workbench = open_driver_workbench(&workbench_dir)?;
 
         let mut f = FixtureState {
             kind: kind.to_string(),
@@ -300,6 +316,10 @@ impl FixtureManager {
             owned_helper_alive: false,
             peak_owned_helper_count: 0,
             exported_parts_path: None,
+            workbench_dir,
+            workbench,
+            active_workbench_canvas: None,
+            workbench_last_refusal: None,
         };
 
         match kind {
@@ -616,6 +636,19 @@ impl FixtureManager {
                     EnvironmentId::new("local"),
                     ThreadId::new("thr-unknown"),
                 ));
+            }
+            "graph_workbench_cold_start" => {
+                // Deliberately idle: zero pre-created canvases, inputs, steps, connections, or results.
+            }
+            "graph_workbench_steering" => {
+                self.setup_local_server(
+                    &mut f,
+                    "local",
+                    "tok-local",
+                    LocalProviderMode::HeldActiveRun {
+                        partial_text: "Starting active run…".to_string(),
+                    },
+                )?;
             }
             other => {
                 return Err(anyhow!("unsupported fixture kind `{other}`"));
@@ -1322,6 +1355,342 @@ impl FixtureManager {
                     .ok_or_else(|| anyhow!("unregistered root `{root_label}`"))?;
                 f.scm.commit_repository_all(repo_dir, message)?;
             }
+            "workbench.create_canvas" => {
+                let title = data
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Estimate");
+                let canvas = f.workbench.create_canvas(title, None)?;
+                f.active_workbench_canvas = Some(canvas.canvas_id.clone());
+                f.workbench_last_refusal = None;
+                return Ok(json!({ "ok": true, "canvas_id": canvas.canvas_id.as_str() }));
+            }
+            "workbench.add_numeric_list" => {
+                let cid = f
+                    .active_workbench_canvas
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active workbench canvas"))?;
+                let title = data
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Estimate items");
+                let raw = data
+                    .get("values")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing values"))?;
+                let unit = data
+                    .get("currency")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("USD");
+                let currency = CurrencyCode::try_new(unit)?;
+                let cents = parse_numeric_list_to_cents(raw)?;
+                let (obj, pid) = f.workbench.add_object_to_canvas(
+                    &cid,
+                    title,
+                    TypedValue::CurrencyList {
+                        currency,
+                        values_cents: cents,
+                    },
+                    CanvasPoint::new(40.0, 40.0),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "object_id": obj.object_id.as_str(),
+                    "placement_id": pid.as_str(),
+                }));
+            }
+            "workbench.add_text_note" => {
+                let cid = f
+                    .active_workbench_canvas
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active workbench canvas"))?;
+                let title = data
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Project note");
+                let body = data.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let (obj, pid) = f.workbench.add_object_to_canvas(
+                    &cid,
+                    title,
+                    TypedValue::TextDocument {
+                        title: title.to_string(),
+                        body: body.to_string(),
+                    },
+                    CanvasPoint::new(40.0, 240.0),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "object_id": obj.object_id.as_str(),
+                    "placement_id": pid.as_str(),
+                }));
+            }
+            "workbench.add_step" => {
+                let cid = f
+                    .active_workbench_canvas
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active workbench canvas"))?;
+                let kind_id = data
+                    .get("kind_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing kind_id"))?;
+                let (step, pid) = f.workbench.add_step_to_canvas(
+                    &cid,
+                    &OperationKindId::new(kind_id),
+                    None,
+                    CanvasPoint::new(340.0, 40.0),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "step_id": step.step_id.as_str(),
+                    "placement_id": pid.as_str(),
+                }));
+            }
+            "workbench.connect" => {
+                let cid = f
+                    .active_workbench_canvas
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active workbench canvas"))?;
+                let from = if let Some(oid) = data.get("object_id").and_then(|v| v.as_str()) {
+                    ConnectionEndpoint::ObjectOutput {
+                        object_id: ObjectId::new(oid),
+                    }
+                } else if let Some(rid) = data.get("result_id").and_then(|v| v.as_str()) {
+                    ConnectionEndpoint::ResultOutput {
+                        result_id: ResultId::new(rid),
+                    }
+                } else {
+                    return Err(anyhow!("missing object_id or result_id"));
+                };
+                let step_id = data
+                    .get("step_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing step_id"))?;
+                let port_id = data
+                    .get("port_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing port_id"))?;
+                match f.workbench.connect(
+                    &cid,
+                    RelationshipKind::UsesResult,
+                    from,
+                    ConnectionTarget::StepInput {
+                        step_id: StepId::new(step_id),
+                        port_id: PortId::new(port_id),
+                    },
+                ) {
+                    Ok(conn) => {
+                        f.workbench_last_refusal = None;
+                        return Ok(json!({
+                            "ok": true,
+                            "accepted": true,
+                            "connection_id": conn.connection_id.as_str(),
+                        }));
+                    }
+                    Err(err) => {
+                        f.workbench_last_refusal = Some(err.to_string());
+                        return Ok(json!({
+                            "ok": true,
+                            "accepted": false,
+                            "refusal": err.to_string(),
+                        }));
+                    }
+                }
+            }
+            "workbench.run_step" => {
+                let cid = f
+                    .active_workbench_canvas
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active workbench canvas"))?;
+                let step_id = StepId::new(
+                    data.get("step_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing step_id"))?,
+                );
+                let admitted = f.workbench.admit_step_execution(&cid, &step_id)?;
+                let pending_status = admitted.status.label().to_string();
+                let result = f
+                    .workbench
+                    .complete_step_execution(&cid, &admitted.run_id)?;
+                return Ok(json!({
+                    "ok": true,
+                    "run_id": admitted.run_id.as_str(),
+                    "admitted_status": pending_status,
+                    "result_id": result.result_id.as_str(),
+                    "value": result.value.summary_text(),
+                }));
+            }
+            "workbench.update_numeric_list" => {
+                let oid = ObjectId::new(
+                    data.get("object_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing object_id"))?,
+                );
+                let raw = data
+                    .get("values")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing values"))?;
+                let unit = data
+                    .get("currency")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("USD");
+                let cents = parse_numeric_list_to_cents(raw)?;
+                f.workbench.update_object_value(
+                    &oid,
+                    TypedValue::CurrencyList {
+                        currency: CurrencyCode::try_new(unit)?,
+                        values_cents: cents,
+                    },
+                )?;
+            }
+            "workbench.reuse_result_in_budget_subtraction" => {
+                let cid = f
+                    .active_workbench_canvas
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active workbench canvas"))?;
+                let result_id = ResultId::new(
+                    data.get("result_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing result_id"))?,
+                );
+                let budget_raw = data.get("budget").and_then(|v| v.as_str()).unwrap_or("300");
+                let budget_cents = parse_decimal_to_cents(budget_raw)?;
+                let (budget_obj, _) = f.workbench.add_object_to_canvas(
+                    &cid,
+                    "Budget",
+                    TypedValue::CurrencyScalar(MoneyAmount::from_cents(
+                        budget_cents,
+                        CurrencyCode::usd(),
+                    )),
+                    CanvasPoint::new(340.0, 240.0),
+                )?;
+                let (sub_step, _) = f.workbench.add_step_to_canvas(
+                    &cid,
+                    &OperationKindId::new(OP_SUBTRACT_CURRENCY),
+                    None,
+                    CanvasPoint::new(640.0, 120.0),
+                )?;
+                f.workbench.connect(
+                    &cid,
+                    RelationshipKind::UsesResult,
+                    ConnectionEndpoint::ObjectOutput {
+                        object_id: budget_obj.object_id,
+                    },
+                    ConnectionTarget::StepInput {
+                        step_id: sub_step.step_id.clone(),
+                        port_id: PortId::new("budget"),
+                    },
+                )?;
+                f.workbench.reuse_result_in_step(
+                    &cid,
+                    &result_id,
+                    &sub_step.step_id,
+                    &PortId::new("amount"),
+                )?;
+                return Ok(json!({ "ok": true, "step_id": sub_step.step_id.as_str() }));
+            }
+            "workbench.place_result_on_canvas" => {
+                let target_cid = CanvasId::new(
+                    data.get("canvas_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing canvas_id"))?,
+                );
+                let rid = ResultId::new(
+                    data.get("result_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing result_id"))?,
+                );
+                let pid = f.workbench.place_result_on_canvas(
+                    &target_cid,
+                    &rid,
+                    CanvasPoint::new(40.0, 40.0),
+                )?;
+                return Ok(json!({ "ok": true, "placement_id": pid.as_str() }));
+            }
+            "workbench.remove_placement" => {
+                let cid = CanvasId::new(
+                    data.get("canvas_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing canvas_id"))?,
+                );
+                let pid = WorkbenchPlacementId::new(
+                    data.get("placement_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing placement_id"))?,
+                );
+                f.workbench.remove_placement(&cid, &pid)?;
+            }
+            "workbench.set_dependency_available" => {
+                let dep = DependencyId::new(
+                    data.get("dependency_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing dependency_id"))?,
+                );
+                let avail = data
+                    .get("available")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                f.workbench.set_dependency_available(dep, avail);
+            }
+            "workbench.close_canvas" => {
+                f.active_workbench_canvas = None;
+            }
+            "workbench.reopen_canvas" => {
+                let cid = CanvasId::new(
+                    data.get("canvas_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing canvas_id"))?,
+                );
+                f.workbench = open_driver_workbench(&f.workbench_dir)?;
+                f.active_workbench_canvas = Some(cid);
+            }
+            "steering.send_message" => {
+                let env = data
+                    .get("environment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local");
+                let run_id = RunId::new(
+                    data.get("run_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing run_id"))?,
+                );
+                let text = data
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing text"))?;
+                let client = f
+                    .clients
+                    .get(env)
+                    .ok_or_else(|| anyhow!("missing client `{env}`"))?;
+                let idem = IdempotencyKey::new(format!("steer-{}", Uuid::new_v4()));
+                let receipt = rt.block_on(client.send_run_message(&run_id, text, &idem))?;
+                return Ok(json!({
+                    "ok": true,
+                    "message_id": receipt.message_id,
+                    "run_id": receipt.run_id,
+                    "text": receipt.text,
+                }));
+            }
+            "steering.apply_held" => {
+                let env = data
+                    .get("environment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local");
+                let run_id = data
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing run_id"))?;
+                let delta = data
+                    .get("delta")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("\nSteered result applied.");
+                let close = data.get("close").and_then(|v| v.as_bool()).unwrap_or(false);
+                let server = f
+                    .servers
+                    .get(env)
+                    .ok_or_else(|| anyhow!("missing server `{env}`"))?;
+                let delivered = server.apply_inbound_to_held_run(run_id, &[delta], close);
+                return Ok(json!({ "ok": true, "delivered_ids": delivered }));
+            }
             other => {
                 return Err(anyhow!("unsupported ui.perform action `{other}`"));
             }
@@ -1425,6 +1794,7 @@ impl FixtureManager {
         f.appearance = AppearanceStore::open(&f.appearance_path);
         f.panels = PanelLayoutStore::open(&f.panels_path);
         f.onboarding = OnboardingStore::open(&f.onboarding_path);
+        f.workbench = open_driver_workbench(&f.workbench_dir)?;
         f.projectors.clear();
 
         // Reconnect fresh TheoremChatClient to any running servers and rehydrate catalog!
@@ -1704,6 +2074,17 @@ impl FixtureManager {
                         "known_text": known_text,
                         "unsupported_count": unknowns.len(),
                         "resource_refs": resource_refs,
+                    })
+                }
+                "workbench.state" => {
+                    let rb = f.workbench.readback();
+                    json!({
+                        "active_canvas_id": f.active_workbench_canvas.as_ref().map(|c| c.as_str()),
+                        "canvas_count": rb.canvases.len(),
+                        "object_count": rb.objects.len(),
+                        "result_count": rb.results.len(),
+                        "dispatch_count": rb.dispatch_count,
+                        "last_refusal": f.workbench_last_refusal,
                     })
                 }
                 other => return Err(anyhow!("unsupported ui.observe query `{other}`")),
@@ -2016,6 +2397,40 @@ impl FixtureManager {
                     let parsed: Value = serde_json::from_str(&raw)?;
                     ("filesystem", parsed)
                 }
+                "workbench.disk_snapshot" => {
+                    let snap = WorkbenchOwner::read_disk_snapshot(&f.workbench_dir)?;
+                    ("workbench-owner-disk", serde_json::to_value(snap)?)
+                }
+                "steering.owner_read" => {
+                    let env = data
+                        .get("environment")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("local");
+                    let run_id = data
+                        .get("run_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("missing run_id"))?;
+                    let server = f
+                        .servers
+                        .get(env)
+                        .ok_or_else(|| anyhow!("missing server `{env}`"))?;
+                    let inbound: Vec<Value> = server
+                        .inbound_messages(run_id)
+                        .into_iter()
+                        .map(
+                            |(id, text, seq)| json!({ "message_id": id, "text": text, "seq": seq }),
+                        )
+                        .collect();
+                    let delivered = server.delivered_messages(run_id);
+                    (
+                        "theorem-owner",
+                        json!({
+                            "run_id": run_id,
+                            "inbound_messages": inbound,
+                            "delivered_message_ids": delivered,
+                        }),
+                    )
+                }
                 other => return Err(anyhow!("unsupported owner.read query `{other}`")),
             }
         };
@@ -2245,6 +2660,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn sha256_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path).with_context(|| format!("hash file {}", path.display()))?;
     Ok(sha256_hex(&bytes))
+}
+
+fn open_driver_workbench(dir: &Path) -> Result<WorkbenchOwner> {
+    let mut registry = OperationRegistry::new();
+    let mut deps = DependencyAvailability::new();
+    register_reference_host_operations(&mut registry, &mut deps);
+    WorkbenchOwner::open(dir, registry, deps)
+        .map_err(|err| anyhow!("open workbench owner at {}: {err}", dir.display()))
 }
 
 /// The turn a driver step sends, built like the desktop's admission from the thread as
