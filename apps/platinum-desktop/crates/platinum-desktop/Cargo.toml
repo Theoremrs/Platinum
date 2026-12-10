@@ -40,3 +40,10 @@ name = "screenshots"
 # Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
 test = false
 harness = false
+
+[[test]]
+name = "workbench_screenshots"
+# Uses GPUI Kit's real Metal/Vulkan WGPU offscreen renderer to capture Graph Workbench states.
+# Run explicitly with: PLATINUM_SCREENSHOT_DIR=/path/to/out cargo test --locked -p platinum-desktop --test workbench_screenshots
+test = false
+harness = false

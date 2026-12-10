@@ -37,7 +37,7 @@ use crate::composer::ComposerView;
 use crate::controller::DesktopController;
 use crate::icons::{AppIcon, app_icon_name};
 
-const CARD_WIDTH_PX: f32 = 264.0;
+const CARD_WIDTH_PX: f32 = 246.0;
 const PORT_ANCHOR_Y_PX: f32 = 46.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1613,8 +1613,8 @@ impl GraphWorkbenchView {
             .child(
                 div()
                     .relative()
-                    .min_w(px(980.0))
-                    .min_h(px(580.0))
+                    .min_w(px(1000.0))
+                    .min_h(px(540.0))
                     .w_full()
                     .h_full()
                     // Layer 1: GPU-painted dot grid & typed cubic-bezier wires
@@ -1636,10 +1636,12 @@ impl GraphWorkbenchView {
                     )
                     // Layer 2: Relationship meaning pills along wire midpoints
                     .children(wire_labels.into_iter().map(|(cid, mx, my, label)| {
+                        let aria = label.clone();
                         div()
                             .id(SharedString::from(format!("gwb-wire-label-{cid}")))
+                            .aria_label(aria)
                             .absolute()
-                            .left(px((mx - 52.0).max(4.0)))
+                            .left(px((mx - 48.0).max(4.0)))
                             .top(px((my - 11.0).max(4.0)))
                             .px_1p5()
                             .py_0p5()
@@ -1743,19 +1745,21 @@ impl GraphWorkbenchView {
                     ))),
             )
             .when(!is_editing, |card| {
+                let preview = obj.value.summary_text();
                 card.child(
                     div()
                         .id(SharedString::from(format!(
                             "gwb-obj-preview-{}",
                             object_id.as_str()
                         )))
+                        .aria_label(preview.clone())
                         .px_2()
                         .py_1p5()
                         .rounded_md()
                         .bg(theme.secondary)
                         .text_xs()
                         .font_family(theme.mono_font_family.clone())
-                        .child(obj.value.summary_text())
+                        .child(preview)
                         .test_support(),
                 )
             })
@@ -2036,12 +2040,16 @@ impl GraphWorkbenchView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(match connected_label {
+                            .child(match connected_label.as_ref() {
                                 Some(src_name) => format!("Uses this result: {src_name}"),
                                 None => "Not connected yet".to_string(),
                             }),
                     )
-                    .when(pending_source.is_none() && !available_sources.is_empty(), |col| {
+                    .when(
+                        connected_label.is_none()
+                            && pending_source.is_none()
+                            && !available_sources.is_empty(),
+                        |col| {
                         let sid_k = step_id.clone();
                         let pid_k = port.port_id.clone();
                         col.child(
@@ -2096,9 +2104,11 @@ impl GraphWorkbenchView {
                         .bg(theme.secondary)
                         .items_center()
                         .justify_between()
-                        .gap_1()
+                        .gap_1p5()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(if avail {
                                     theme.muted_foreground
@@ -2121,6 +2131,7 @@ impl GraphWorkbenchView {
                                 },
                                 dep.dependency_id.as_str()
                             )))
+                            .flex_shrink_0()
                             .xsmall()
                             .when(!avail, |b| b.primary())
                             .when(avail, |b| b.ghost())
@@ -2255,18 +2266,20 @@ impl GraphWorkbenchView {
                                 .items_center()
                                 .justify_between()
                                 .gap_1()
-                                .child(
+                                .child({
+                                    let val_str = res.value.summary_text();
                                     div()
                                         .id(SharedString::from(format!(
                                             "gwb-result-value-{}",
                                             rid.as_str()
                                         )))
+                                        .aria_label(val_str.clone())
                                         .text_sm()
                                         .font_semibold()
                                         .font_family(theme.mono_font_family.clone())
-                                        .child(res.value.summary_text())
-                                        .test_support(),
-                                )
+                                        .child(val_str)
+                                        .test_support()
+                                })
                                 .child(if is_stale {
                                     div()
                                         .id(SharedString::from(format!(
@@ -2857,14 +2870,8 @@ fn describe_endpoint(
             .unwrap_or_else(|| step_id.as_str().to_string()),
         ConnectionEndpoint::ResultOutput { result_id } => owner
             .result(result_id)
-            .map(|r| {
-                format!(
-                    "Saved result {} ({})",
-                    r.value.summary_text(),
-                    result_id.as_str()
-                )
-            })
-            .unwrap_or_else(|| result_id.as_str().to_string()),
+            .map(|r| format!("{} result ({})", r.producer_title, r.value.summary_text()))
+            .unwrap_or_else(|| "Saved result".to_string()),
         ConnectionEndpoint::MachineNode { resource_id } => format!("Computer {resource_id}"),
         ConnectionEndpoint::ActiveRunNode { run_id } => format!("Active run {run_id}"),
     }

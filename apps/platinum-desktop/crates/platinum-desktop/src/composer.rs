@@ -8,8 +8,8 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
 use platinum_core::ids::{AccountId, RunId, ScopedThreadKey};
@@ -140,18 +140,16 @@ impl ComposerView {
                     }
                     let surface = ctrl_for_input.read(cx).active_surface;
                     if surface == ActiveSurface::Workbench {
-                        let Some((target, _)) = this.synced_steering_target.clone() else {
+                        let Some((target, run_id)) =
+                            ctrl_for_input.read(cx).workbench_steering_target.clone()
+                        else {
                             return;
                         };
+                        this.synced_surface = ActiveSurface::Workbench;
+                        this.synced_steering_target = Some((target.clone(), run_id));
                         this.last_synced_text = text.clone();
                         ctrl_for_input.update(cx, |ctrl, cx| {
-                            if ctrl
-                                .workbench_steering_target
-                                .as_ref()
-                                .is_some_and(|(k, _)| k == &target)
-                            {
-                                ctrl.set_workbench_steering_draft(&target, text, cx);
-                            }
+                            ctrl.set_workbench_steering_draft(&target, text, cx);
                         });
                         return;
                     }
@@ -210,18 +208,34 @@ impl ComposerView {
                 if this.synced_surface != ActiveSurface::Workbench
                     || target != this.synced_steering_target
                 {
+                    let was_same_target = this.synced_surface == ActiveSurface::Workbench
+                        && target == this.synced_steering_target;
                     this.synced_surface = ActiveSurface::Workbench;
                     this.synced_steering_target = target.clone();
                     let next_text = target
                         .as_ref()
                         .map(|(k, _)| ctrl.read(cx).workbench_steering_draft(k))
                         .unwrap_or_default();
-                    this.last_synced_text = next_text.clone();
-                    this.textarea.update(cx, |ta, cx| {
-                        if ta.value().as_str() != next_text {
-                            ta.set_value(next_text, window, cx);
+                    let current = this.textarea.read(cx).value().to_string();
+                    let is_focused = this.textarea.read(cx).focus_handle(cx).is_focused(window);
+                    // Preserve text the user already typed into a focused composer before this
+                    // observer tick ran instead of wiping it with an empty initial draft.
+                    if !was_same_target && is_focused && !current.is_empty() && next_text.is_empty()
+                    {
+                        this.last_synced_text = current.clone();
+                        if let Some((ref key, _)) = target {
+                            ctrl.update(cx, |c, cx| {
+                                c.set_workbench_steering_draft(key, current, cx);
+                            });
                         }
-                    });
+                    } else {
+                        this.last_synced_text = next_text.clone();
+                        this.textarea.update(cx, |ta, cx| {
+                            if ta.value().as_str() != next_text {
+                                ta.set_value(next_text, window, cx);
+                            }
+                        });
+                    }
                 } else if let Some((ref key, _)) = target {
                     let updated = ctrl.read(cx).workbench_steering_draft(key);
                     let current = this.textarea.read(cx).value().to_string();
@@ -679,12 +693,21 @@ impl Render for ComposerView {
                                                         .items_center()
                                                         .flex_wrap()
                                                         .child(
-                                                            Tag::info().xsmall().child(
-                                                                SharedString::from(format!(
+                                                            div()
+                                                                .id("gwb-composer-steering-recipient")
+                                                                .aria_label(format!(
                                                                     "Recipient: {title} ({})",
                                                                     run_id.as_str()
-                                                                )),
-                                                            ),
+                                                                ))
+                                                                .child(
+                                                                    Tag::info().xsmall().child(
+                                                                        SharedString::from(format!(
+                                                                            "Recipient: {title} ({})",
+                                                                            run_id.as_str()
+                                                                        )),
+                                                                    ),
+                                                                )
+                                                                .test_support(),
                                                         )
                                                         .child(
                                                             div()
@@ -693,9 +716,11 @@ impl Render for ComposerView {
                                                                 .child(timing),
                                                         )
                                                         .when_some(stage_text, |row, st| {
+                                                            let st_aria = st.clone();
                                                             row.child(
                                                                 div()
                                                                     .id("gwb-composer-steering-stage")
+                                                                    .aria_label(st_aria)
                                                                     .child(
                                                                         Tag::secondary()
                                                                             .xsmall()
@@ -774,7 +799,16 @@ impl Render for ComposerView {
                                     }
                                 })
                                 .when_some(steering_error.clone(), |bar, err| {
-                                    bar.child(Alert::error("gwb-composer-steering-error", err))
+                                    bar.child(
+                                        div()
+                                            .id("gwb-composer-steering-error")
+                                            .aria_label(err.clone())
+                                            .child(Alert::error(
+                                                "gwb-composer-steering-error-alert",
+                                                err,
+                                            ))
+                                            .test_support(),
+                                    )
                                 })
                                 .test_support(),
                         )

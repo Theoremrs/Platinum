@@ -5180,12 +5180,15 @@ impl DesktopController {
     }
 
     fn next_workbench_card_position(&self, canvas_id: &CanvasId, column: f32) -> CanvasPoint {
-        let count = self
-            .workbench
-            .canvas(canvas_id)
-            .map_or(0, |c| c.placements.len());
-        let row = (count % 4) as f32;
-        CanvasPoint::new(36.0 + column * 290.0, 32.0 + row * 195.0)
+        let target_x = 18.0 + column * 350.0;
+        let col_count = self.workbench.canvas(canvas_id).map_or(0, |c| {
+            c.placements
+                .iter()
+                .filter(|p| (p.position.x - target_x).abs() < 40.0)
+                .count()
+        });
+        let row = (col_count % 4) as f32;
+        CanvasPoint::new(target_x, 20.0 + row * 148.0)
     }
 
     /// Add a typed numeric currency list input (e.g. `120, 80, 50` in `USD`) to the active canvas.
@@ -5358,7 +5361,15 @@ impl DesktopController {
             .active_workbench_canvas
             .clone()
             .ok_or_else(|| anyhow!("Open or create a canvas before adding a step."))?;
-        let pos = self.next_workbench_card_position(&cid, 1.0);
+        let existing_steps = self.workbench.canvas(&cid).map_or(0, |c| {
+            c.placements
+                .iter()
+                .filter(|p| matches!(p.target, gpui_graph_workbench::PlacementTarget::Step { .. }))
+                .count()
+        });
+        let step_col = 1.0 + (existing_steps % 3) as f32;
+        let step_row = (existing_steps / 3) as f32;
+        let pos = CanvasPoint::new(18.0 + step_col * 350.0, 20.0 + step_row * 340.0);
         let (step, placement_id) = self
             .workbench
             .add_step_to_canvas(&cid, kind_id, custom_title, pos)
@@ -5529,6 +5540,17 @@ impl DesktopController {
                 cx.notify();
                 return Err(anyhow!(msg));
             }
+            Err(WorkbenchError::StepBlocked(reason)) => {
+                let refusal = ExecutionRefusal::new(
+                    "step_blocked",
+                    reason,
+                    "Resolve the blocking input or restore the missing dependency, then try again.",
+                );
+                let msg = format!("{} {}", refusal.reason, refusal.remedy);
+                self.workbench_last_execution_refusal = Some(refusal);
+                cx.notify();
+                return Err(anyhow!(msg));
+            }
             Err(err) => {
                 self.last_error = Some(err.to_string());
                 cx.notify();
@@ -5614,7 +5636,7 @@ impl DesktopController {
             cx.notify();
             anyhow!(msg)
         })?;
-        let budget_pos = self.next_workbench_card_position(&cid, 1.0);
+        let budget_pos = self.next_workbench_card_position(&cid, 0.0);
         let (budget_obj, _) = self
             .workbench
             .add_object_to_canvas(
@@ -5625,7 +5647,15 @@ impl DesktopController {
             )
             .map_err(|err| anyhow!("{err}"))?;
 
-        let sub_pos = self.next_workbench_card_position(&cid, 2.0);
+        let existing_steps = self.workbench.canvas(&cid).map_or(0, |c| {
+            c.placements
+                .iter()
+                .filter(|p| matches!(p.target, gpui_graph_workbench::PlacementTarget::Step { .. }))
+                .count()
+        });
+        let step_col = 1.0 + (existing_steps % 3) as f32;
+        let step_row = (existing_steps / 3) as f32;
+        let sub_pos = CanvasPoint::new(18.0 + step_col * 350.0, 20.0 + step_row * 340.0);
         let (sub_step, sub_placement) = self
             .workbench
             .add_step_to_canvas(
