@@ -294,19 +294,21 @@ impl OperationExecutor for CurrencyExchangeOp {
                 "Connect a USD amount or change the input's currency unit to USD.",
             ));
         }
-        // Exact integer arithmetic: 90 / 100 (0.90 EUR per USD) with half-up rounding.
-        let scaled = amount.cents.checked_mul(90).ok_or_else(|| {
+        // Exact widened i128 integer arithmetic: 90 / 100 (0.90 EUR per USD) with half-up rounding,
+        // preventing intermediate overflow on large valid i64 amounts.
+        let scaled = i128::from(amount.cents) * 90;
+        let rounded = if scaled >= 0 {
+            (scaled + 50) / 100
+        } else {
+            (scaled - 50) / 100
+        };
+        let eur_cents = i64::try_from(rounded).map_err(|_| {
             ExecutionRefusal::new(
                 "numeric_overflow",
                 "Conversion overflowed the numeric range.",
                 "Use a smaller amount.",
             )
         })?;
-        let eur_cents = if scaled >= 0 {
-            (scaled + 50) / 100
-        } else {
-            (scaled - 50) / 100
-        };
         let eur = CurrencyCode::try_new("EUR").expect("valid static currency code");
         Ok(TypedValue::CurrencyScalar(MoneyAmount::from_cents(
             eur_cents, eur,

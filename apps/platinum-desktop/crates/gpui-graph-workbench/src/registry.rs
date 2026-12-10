@@ -124,10 +124,39 @@ impl ExecutionRefusal {
 pub trait OperationExecutor: Send + Sync {
     fn descriptor(&self) -> OperationDescriptor;
 
+    /// Execute a single-output operation. Multi-output operations (`descriptor.outputs.len() > 1`)
+    /// should override [`OperationExecutor::execute_outputs`] to return distinct values keyed by port.
     fn execute(
         &self,
         inputs: &BTreeMap<PortId, TypedValue>,
     ) -> Result<TypedValue, ExecutionRefusal>;
+
+    /// Execute an operation returning values keyed by each declared output [`PortId`].
+    fn execute_outputs(
+        &self,
+        inputs: &BTreeMap<PortId, TypedValue>,
+    ) -> Result<BTreeMap<PortId, TypedValue>, ExecutionRefusal> {
+        let desc = self.descriptor();
+        if desc.outputs.len() > 1 {
+            return Err(ExecutionRefusal::new(
+                "multi_output_executor_required",
+                format!(
+                    "Operation `{}` declares {} output ports and must implement `execute_outputs`.",
+                    desc.title,
+                    desc.outputs.len()
+                ),
+                "Implement `OperationExecutor::execute_outputs` returning a value for each declared output port.",
+            ));
+        }
+        let val = self.execute(inputs)?;
+        let mut out = BTreeMap::new();
+        if let Some(primary) = desc.outputs.first() {
+            out.insert(primary.port_id.clone(), val);
+        } else {
+            out.insert(PortId::new("result"), val);
+        }
+        Ok(out)
+    }
 }
 
 /// Availability state of advertised runtime dependencies (for `GWB-MM-T02` remove/restore checks).

@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ids::{ObjectId, PortId, ResultId, StepId};
+use crate::ids::{ObjectId, PortId, ResultId, RunId, StepId};
 use crate::model::{
-    CanvasRecord, ConnectionEndpoint, ConnectionRefusal, ConnectionTarget, GraphConnection,
-    InputBasisSnapshot, MaterialObject, ReadinessBlocker, ResultFreshness, ResultRecord,
-    StepDefinition, StepReadiness,
+    CanvasRecord, ConnectionEndpoint, ConnectionRefusal, ConnectionTarget, ExecutionRecord,
+    ExecutionRunStatus, GraphConnection, InputBasisSnapshot, MaterialObject, ReadinessBlocker,
+    ResultFreshness, ResultRecord, StepDefinition, StepReadiness,
 };
 use crate::registry::{DependencyAvailability, ExecutionPolicy, OperationRegistry};
 use crate::types::{RelationshipKind, TypedValue, ValueType};
@@ -28,6 +28,7 @@ pub struct ValidationContext<'a> {
     pub objects: &'a BTreeMap<ObjectId, MaterialObject>,
     pub steps: &'a BTreeMap<StepId, StepDefinition>,
     pub results: &'a BTreeMap<ResultId, ResultRecord>,
+    pub runs: &'a BTreeMap<RunId, ExecutionRecord>,
     pub latest_result_by_step: &'a BTreeMap<StepId, ResultId>,
     pub registry: &'a OperationRegistry,
     pub dependencies: &'a DependencyAvailability,
@@ -73,17 +74,20 @@ pub fn resolve_endpoint(
                 .latest_result_by_step
                 .get(step_id)
                 .and_then(|rid| ctx.results.get(rid));
+            let port_value = latest.and_then(|r| r.value_for_port(port_id)).cloned();
+            let digest = port_value
+                .as_ref()
+                .map(TypedValue::content_digest)
+                .unwrap_or_else(|| "unexecuted".to_string());
             Some(ResolvedSource {
                 source_id: format!("step:{}:{}", step.step_id, port.port_id),
                 label: format!("{} ({})", step.title, port.label),
                 value_type: port.value_type.clone(),
-                value: latest.map(|r| r.value.clone()),
+                value: port_value,
                 revision: latest
                     .map(|r| crate::ids::Revision(r.produced_seq))
                     .unwrap_or(step.revision),
-                digest: latest
-                    .map(|r| r.value.content_digest())
-                    .unwrap_or_else(|| "unexecuted".to_string()),
+                digest,
             })
         }
         ConnectionEndpoint::MachineNode { .. } | ConnectionEndpoint::ActiveRunNode { .. } => None,
@@ -247,13 +251,47 @@ pub fn validate_connection(
             RelationshipKind::MustFinishBefore,
             ConnectionTarget::StepSchedule { step_id: target },
         ) => {
-            if let ConnectionEndpoint::StepOutput { step_id: src, .. } = from
-                && creates_step_cycle(&canvas.connections, src, target)
-            {
+            let Some(target_step) = ctx.steps.get(target) else {
+                return Err(Box::new(ConnectionRefusal {
+                    source_label: "Source".to_string(),
+                    source_type_label: "Step".to_string(),
+                    target_step_label: target.to_string(),
+                    target_port_label: "Schedule".to_string(),
+                    expected_type_label: "Target step".to_string(),
+                    reason: format!("Target step `{target}` does not exist."),
+                    remedy: "Select an existing target step.".to_string(),
+                }));
+            };
+            let ConnectionEndpoint::StepOutput { step_id: src, .. } = from else {
+                return Err(Box::new(ConnectionRefusal {
+                    source_label: "Selected source".to_string(),
+                    source_type_label: "Non-step item".to_string(),
+                    target_step_label: target_step.title.clone(),
+                    target_port_label: "Schedule".to_string(),
+                    expected_type_label: "Upstream step".to_string(),
+                    reason: format!(
+                        "`{}` requires an upstream step, not a static input or result.",
+                        relationship.human_label()
+                    ),
+                    remedy: "Connect from an operation step that must finish first.".to_string(),
+                }));
+            };
+            let Some(src_step) = ctx.steps.get(src) else {
                 return Err(Box::new(ConnectionRefusal {
                     source_label: src.to_string(),
                     source_type_label: "Step".to_string(),
-                    target_step_label: target.to_string(),
+                    target_step_label: target_step.title.clone(),
+                    target_port_label: "Schedule".to_string(),
+                    expected_type_label: "Upstream step".to_string(),
+                    reason: format!("Upstream step `{src}` does not exist."),
+                    remedy: "Choose an existing upstream step.".to_string(),
+                }));
+            };
+            if creates_step_cycle(&canvas.connections, src, target) {
+                return Err(Box::new(ConnectionRefusal {
+                    source_label: src_step.title.clone(),
+                    source_type_label: "Step".to_string(),
+                    target_step_label: target_step.title.clone(),
                     target_port_label: "Schedule".to_string(),
                     expected_type_label: "Upstream step".to_string(),
                     reason: "Scheduling dependency would create a cycle.".to_string(),
@@ -347,6 +385,25 @@ pub fn evaluate_step_readiness(
             }
             None => {}
             Some(c) => match resolve_endpoint(&c.from, ctx) {
+                Some(src) if !src.value_type.is_compatible_with(&port.value_type) => {
+                    blockers.push(ReadinessBlocker {
+                        code: format!("incompatible_input:{}", port.port_id),
+                        message: format!(
+                            "Connected source `{}` has type {}, which is incompatible with `{}` (expected {}).",
+                            src.label,
+                            src.value_type.human_label(),
+                            port.label,
+                            port.value_type.human_label()
+                        ),
+                        remedy: format!(
+                            "Connect a compatible {} source to `{}` or restore `{}`'s type.",
+                            port.value_type.human_label(),
+                            port.label,
+                            src.label
+                        ),
+                        missing_dependency: None,
+                    });
+                }
                 Some(src) if src.value.is_some() => {
                     let summary = src
                         .value
@@ -384,6 +441,81 @@ pub fn evaluate_step_readiness(
         }
     }
 
+    // Enforce scheduling dependencies (`RelationshipKind::MustFinishBefore`).
+    for conn in &canvas.connections {
+        if conn.relationship != RelationshipKind::MustFinishBefore {
+            continue;
+        }
+        let ConnectionTarget::StepSchedule {
+            step_id: ref target_step,
+        } = conn.to
+        else {
+            continue;
+        };
+        if target_step != &step.step_id {
+            continue;
+        }
+        let ConnectionEndpoint::StepOutput {
+            step_id: ref pred_id,
+            ..
+        } = conn.from
+        else {
+            blockers.push(ReadinessBlocker {
+                code: "invalid_schedule_predecessor".to_string(),
+                message: "Scheduling dependency does not reference a valid upstream step."
+                    .to_string(),
+                remedy: "Remove or reconnect the Must finish before relationship.".to_string(),
+                missing_dependency: None,
+            });
+            continue;
+        };
+        let Some(pred_step) = ctx.steps.get(pred_id) else {
+            blockers.push(ReadinessBlocker {
+                code: format!("missing_schedule_predecessor:{pred_id}"),
+                message: format!("Scheduled predecessor step `{pred_id}` is no longer present."),
+                remedy: "Remove the Must finish before connection or restore the upstream step."
+                    .to_string(),
+                missing_dependency: None,
+            });
+            continue;
+        };
+        let has_completed_run = ctx.runs.values().any(|r| {
+            &r.step_id == pred_id && matches!(r.status, ExecutionRunStatus::Completed { .. })
+        }) || ctx.latest_result_by_step.contains_key(pred_id);
+        if !has_completed_run {
+            blockers.push(ReadinessBlocker {
+                code: format!("schedule_predecessor_unexecuted:{pred_id}"),
+                message: format!(
+                    "Step `{}` must finish before `{}` can run.",
+                    pred_step.title, step.title
+                ),
+                remedy: format!(
+                    "Run `{}` first so its Must finish before dependency is satisfied.",
+                    pred_step.title
+                ),
+                missing_dependency: None,
+            });
+            continue;
+        }
+        if let Some(latest_rid) = ctx.latest_result_by_step.get(pred_id)
+            && let Some(latest_res) = ctx.results.get(latest_rid)
+            && evaluate_result_freshness(latest_res, Some(canvas), ctx).is_stale()
+        {
+            blockers.push(ReadinessBlocker {
+                code: format!("schedule_predecessor_stale:{pred_id}"),
+                message: format!(
+                    "Scheduled predecessor `{}` has stale output from earlier inputs.",
+                    pred_step.title
+                ),
+                remedy: format!(
+                    "Rerun `{}` first so it finishes with current inputs.",
+                    pred_step.title
+                ),
+                missing_dependency: None,
+            });
+        }
+    }
+
     if blockers.is_empty() {
         StepReadiness::Ready {
             action_label: desc.action_label,
@@ -418,6 +550,7 @@ pub fn resolve_step_inputs(
             continue;
         };
         if let Some(src) = resolve_endpoint(&conn.from, ctx)
+            && src.value_type.is_compatible_with(&port.value_type)
             && let Some(val) = src.value
         {
             basis.push(InputBasisSnapshot {
@@ -479,18 +612,34 @@ pub fn evaluate_result_freshness(
                 ));
             }
         } else if let Some(rest) = snap.source_id.strip_prefix("step:") {
-            let step_str = rest.split(':').next().unwrap_or(rest);
+            let mut parts = rest.splitn(2, ':');
+            let step_str = parts.next().unwrap_or(rest);
+            let port_opt = parts.next().map(PortId::new);
             let sid = StepId::new(step_str);
             if let Some(latest_id) = ctx.latest_result_by_step.get(&sid)
                 && let Some(latest_res) = ctx.results.get(latest_id)
-                && latest_res.value.content_digest() != snap.source_digest
             {
-                reasons.push(format!(
-                    "{} produced a newer result ({}, earlier was {})",
-                    latest_res.producer_title,
-                    latest_res.value.summary_text(),
-                    snap.value_summary
-                ));
+                let current_val = match &port_opt {
+                    Some(pid) => latest_res.value_for_port(pid),
+                    None => Some(&latest_res.value),
+                };
+                match current_val {
+                    Some(v) if v.content_digest() != snap.source_digest => {
+                        reasons.push(format!(
+                            "{} produced a newer result ({}, earlier was {})",
+                            latest_res.producer_title,
+                            v.summary_text(),
+                            snap.value_summary
+                        ));
+                    }
+                    None => {
+                        reasons.push(format!(
+                            "{} no longer provides output for `{}`",
+                            latest_res.producer_title, snap.port_label
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
     }

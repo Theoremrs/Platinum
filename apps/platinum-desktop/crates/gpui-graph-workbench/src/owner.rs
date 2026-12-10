@@ -1,18 +1,19 @@
 //! Durable, separated authoritative owners for Graph Workbench objects, saved canvases,
 //! and execution/result lineage (`DOD-002`, `DOD-003`, `GWB-FND-003`, `GWB-PGM-005..007`).
 //!
-//! Three independent files live under the owner directory so canvas/placement edits,
-//! canonical material objects, and execution history/results never collapse into one blob:
-//! - `objects.json` — canonical typed inputs & material objects (`ObjectId`, `Revision`)
-//! - `canvases.json` — saved canvases, placements, layout positions, steps, connections
-//! - `executions.json` — execution runs, canonical saved results, and durable `dispatch_count`
+//! Persistence contract:
+//! - Delegates to pluggable [`ObjectOwner`], [`CanvasStore`], and [`ExecutionOwner`] backends.
+//! - File-backed defaults (`FileObjectStore`, `FileCanvasStore`, `FileExecutionStore`) perform
+//!   atomic temp-file + `fsync` + `rename` replacement of each individual file (`objects.json`,
+//!   `canvases.json`, `executions.json`). There is no cross-file filesystem transaction; instead,
+//!   every mutation stages a candidate snapshot, persists it through the backing store(s) first
+//!   (rolling back `objects` if a paired `canvases` write fails), and publishes the candidate to
+//!   in-memory authoritative state ONLY after persistence succeeds. A failed save therefore never
+//!   corrupts in-memory state or leaks into a later unrelated save.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::ids::{
     CanvasId, ConnectionId, DependencyId, ObjectId, OperationKindId, PlacementId, PortId, ResultId,
@@ -27,6 +28,11 @@ use crate::model::{
 };
 use crate::registry::{
     DependencyAvailability, ExecutionRefusal, OperationDescriptor, OperationRegistry,
+};
+use crate::store::{
+    CanvasStore, CanvasesState, ExecutionOwner, ExecutionsState, FileCanvasStore,
+    FileExecutionStore, FileObjectStore, MemoryCanvasStore, MemoryExecutionStore,
+    MemoryObjectStore, ObjectOwner, ObjectsState,
 };
 use crate::types::{RelationshipKind, TypedValue};
 use crate::validation::{
@@ -63,40 +69,18 @@ pub enum WorkbenchError {
     InvalidTitle(String),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedObjects {
-    schema_version: u32,
-    next_seq: u64,
-    objects: BTreeMap<ObjectId, MaterialObject>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedCanvases {
-    schema_version: u32,
-    next_seq: u64,
-    canvases: BTreeMap<CanvasId, CanvasRecord>,
-    steps: BTreeMap<StepId, StepDefinition>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedExecutions {
-    schema_version: u32,
-    dispatch_count: u64,
-    next_seq: u64,
-    runs: BTreeMap<RunId, ExecutionRecord>,
-    results: BTreeMap<ResultId, ResultRecord>,
-    latest_result_by_step: BTreeMap<StepId, ResultId>,
-}
-
-/// Authoritative Graph Workbench owner coordinating objects, canvases, and executions.
+/// Authoritative Graph Workbench owner coordinating objects, canvases, and executions
+/// through pluggable [`ObjectOwner`], [`CanvasStore`], and [`ExecutionOwner`] backends.
 pub struct WorkbenchOwner {
-    storage_dir: Option<PathBuf>,
-    objects: PersistedObjects,
-    canvases: PersistedCanvases,
-    executions: PersistedExecutions,
+    object_store: Box<dyn ObjectOwner>,
+    canvas_store: Box<dyn CanvasStore>,
+    execution_store: Box<dyn ExecutionOwner>,
+    objects: ObjectsState,
+    canvases: CanvasesState,
+    executions: ExecutionsState,
     registry: OperationRegistry,
     dependencies: DependencyAvailability,
-    /// Optional fault injection: fail next canvas save to verify recovery without losing intent.
+    /// Optional fault injection: fail next save before committing candidate state.
     fail_next_write: Option<String>,
 }
 
@@ -107,42 +91,36 @@ impl WorkbenchOwner {
         dependencies: DependencyAvailability,
     ) -> Self {
         Self {
-            storage_dir: None,
-            objects: PersistedObjects {
-                schema_version: 1,
-                ..Default::default()
-            },
-            canvases: PersistedCanvases {
-                schema_version: 1,
-                ..Default::default()
-            },
-            executions: PersistedExecutions {
-                schema_version: 1,
-                ..Default::default()
-            },
+            object_store: Box::new(MemoryObjectStore::new()),
+            canvas_store: Box::new(MemoryCanvasStore::new()),
+            execution_store: Box::new(MemoryExecutionStore::new()),
+            objects: ObjectsState::default(),
+            canvases: CanvasesState::default(),
+            executions: ExecutionsState::default(),
             registry,
             dependencies,
             fail_next_write: None,
         }
     }
 
-    /// Open or initialize durable files under `storage_dir`.
+    /// Construct a [`WorkbenchOwner`] backed by consumer-supplied [`ObjectOwner`],
+    /// [`CanvasStore`], and [`ExecutionOwner`] implementations (`EXT-010`, `GWB-MM-T08`).
     ///
-    /// Reading/reopening NEVER dispatches any execution (`dispatch_count` is preserved verbatim).
-    pub fn open(
-        storage_dir: impl AsRef<Path>,
+    /// Attaching existing stores is strictly read-only and never dispatches runs.
+    pub fn with_stores(
+        object_store: Box<dyn ObjectOwner>,
+        canvas_store: Box<dyn CanvasStore>,
+        execution_store: Box<dyn ExecutionOwner>,
         registry: OperationRegistry,
         dependencies: DependencyAvailability,
     ) -> Result<Self, WorkbenchError> {
-        let dir = storage_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(|e| WorkbenchError::Storage(e.to_string()))?;
-
-        let objects: PersistedObjects = read_json_or_default(&dir.join("objects.json"))?;
-        let canvases: PersistedCanvases = read_json_or_default(&dir.join("canvases.json"))?;
-        let executions: PersistedExecutions = read_json_or_default(&dir.join("executions.json"))?;
-
+        let objects = object_store.load()?;
+        let canvases = canvas_store.load()?;
+        let executions = execution_store.load()?;
         Ok(Self {
-            storage_dir: Some(dir),
+            object_store,
+            canvas_store,
+            execution_store,
             objects,
             canvases,
             executions,
@@ -152,14 +130,33 @@ impl WorkbenchOwner {
         })
     }
 
+    /// Open or initialize durable per-domain files under `storage_dir`.
+    ///
+    /// Reading/reopening NEVER dispatches any execution (`dispatch_count` is preserved verbatim).
+    pub fn open(
+        storage_dir: impl AsRef<Path>,
+        registry: OperationRegistry,
+        dependencies: DependencyAvailability,
+    ) -> Result<Self, WorkbenchError> {
+        let dir = storage_dir.as_ref();
+        fs::create_dir_all(dir).map_err(|e| WorkbenchError::Storage(e.to_string()))?;
+        Self::with_stores(
+            Box::new(FileObjectStore::new(dir)),
+            Box::new(FileCanvasStore::new(dir)),
+            Box::new(FileExecutionStore::new(dir)),
+            registry,
+            dependencies,
+        )
+    }
+
     /// Read an independent snapshot straight from disk (oracle verification for `GWB-MM-T01/T05`).
     pub fn read_disk_snapshot(
         storage_dir: impl AsRef<Path>,
     ) -> Result<OwnerReadbackSnapshot, WorkbenchError> {
         let dir = storage_dir.as_ref();
-        let objects: PersistedObjects = read_json_or_default(&dir.join("objects.json"))?;
-        let canvases: PersistedCanvases = read_json_or_default(&dir.join("canvases.json"))?;
-        let executions: PersistedExecutions = read_json_or_default(&dir.join("executions.json"))?;
+        let objects = FileObjectStore::new(dir).load()?;
+        let canvases = FileCanvasStore::new(dir).load()?;
+        let executions = FileExecutionStore::new(dir).load()?;
         Ok(OwnerReadbackSnapshot {
             dispatch_count: executions.dispatch_count,
             canvas_count: canvases.canvases.len(),
@@ -195,6 +192,7 @@ impl WorkbenchOwner {
             objects: &self.objects.objects,
             steps: &self.canvases.steps,
             results: &self.executions.results,
+            runs: &self.executions.runs,
             latest_result_by_step: &self.executions.latest_result_by_step,
             registry: &self.registry,
             dependencies: &self.dependencies,
@@ -221,7 +219,7 @@ impl WorkbenchOwner {
         }
     }
 
-    /// Inject a one-shot storage write error (used by recovery tests).
+    /// Inject a one-shot storage write error (used by recovery and transactional commit tests).
     pub fn inject_next_write_failure(&mut self, reason: impl Into<String>) {
         self.fail_next_write = Some(reason.into());
     }
@@ -256,8 +254,9 @@ impl WorkbenchOwner {
         } else {
             trimmed.to_string()
         };
-        self.canvases.next_seq += 1;
-        let seq = self.canvases.next_seq;
+        let mut candidate = self.canvases.clone();
+        candidate.next_seq += 1;
+        let seq = candidate.next_seq;
         let canvas = CanvasRecord {
             canvas_id: CanvasId::generate("canvas"),
             title: final_title,
@@ -269,13 +268,10 @@ impl WorkbenchOwner {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.canvases
+        candidate
             .canvases
             .insert(canvas.canvas_id.clone(), canvas.clone());
-        if let Err(err) = self.flush_canvases() {
-            self.canvases.canvases.remove(&canvas.canvas_id);
-            return Err(err);
-        }
+        self.commit_canvases(candidate)?;
         Ok(canvas)
     }
 
@@ -294,13 +290,13 @@ impl WorkbenchOwner {
         canvas_id: &CanvasId,
         mode: WorkbenchContextMode,
     ) -> Result<(), WorkbenchError> {
-        let canvas = self
-            .canvases
+        let mut candidate = self.canvases.clone();
+        let canvas = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
         canvas.context_mode = mode;
-        self.flush_canvases()
+        self.commit_canvases(candidate)
     }
 
     pub fn rename_canvas(
@@ -314,17 +310,17 @@ impl WorkbenchOwner {
                 "Canvas title cannot be empty.".to_string(),
             ));
         }
-        self.canvases.next_seq += 1;
-        let seq = self.canvases.next_seq;
-        let canvas = self
-            .canvases
+        let mut candidate = self.canvases.clone();
+        candidate.next_seq += 1;
+        let seq = candidate.next_seq;
+        let canvas = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
         canvas.title = title;
         canvas.revision = canvas.revision.next();
         canvas.updated_seq = seq;
-        self.flush_canvases()
+        self.commit_canvases(candidate)
     }
 
     /// Layout-only move: updates ONLY the placement's position, never object/program identity
@@ -335,8 +331,8 @@ impl WorkbenchOwner {
         placement_id: &PlacementId,
         position: CanvasPoint,
     ) -> Result<(), WorkbenchError> {
-        let canvas = self
-            .canvases
+        let mut candidate = self.canvases.clone();
+        let canvas = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
@@ -347,7 +343,7 @@ impl WorkbenchOwner {
         {
             p.position = position;
         }
-        self.flush_canvases()
+        self.commit_canvases(candidate)
     }
 
     /// Remove a placement from one canvas WITHOUT deleting the underlying object or saved result
@@ -357,10 +353,8 @@ impl WorkbenchOwner {
         canvas_id: &CanvasId,
         placement_id: &PlacementId,
     ) -> Result<bool, WorkbenchError> {
-        self.canvases.next_seq += 1;
-        let seq = self.canvases.next_seq;
-        let canvas = self
-            .canvases
+        let mut candidate = self.canvases.clone();
+        let canvas = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
@@ -370,9 +364,13 @@ impl WorkbenchOwner {
             .retain(|p| &p.placement_id != placement_id);
         let removed = canvas.placements.len() != before;
         if removed {
-            canvas.revision = canvas.revision.next();
-            canvas.updated_seq = seq;
-            self.flush_canvases()?;
+            candidate.next_seq += 1;
+            let seq = candidate.next_seq;
+            if let Some(c) = candidate.canvases.get_mut(canvas_id) {
+                c.revision = c.revision.next();
+                c.updated_seq = seq;
+            }
+            self.commit_canvases(candidate)?;
         }
         Ok(removed)
     }
@@ -381,14 +379,15 @@ impl WorkbenchOwner {
     // Canonical Material Objects (Inputs)
     // -------------------------------------------------------------------------
 
-    /// Create an independently owned typed material object in `objects.json`.
+    /// Create an independently owned typed material object via [`ObjectOwner`].
     pub fn create_object(
         &mut self,
         title: impl Into<String>,
         value: TypedValue,
     ) -> Result<MaterialObject, WorkbenchError> {
-        self.objects.next_seq += 1;
-        let seq = self.objects.next_seq;
+        let mut candidate = self.objects.clone();
+        candidate.next_seq += 1;
+        let seq = candidate.next_seq;
         let digest = value.content_digest();
         let obj = MaterialObject {
             object_id: ObjectId::generate("obj"),
@@ -399,14 +398,12 @@ impl WorkbenchOwner {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.objects
-            .objects
-            .insert(obj.object_id.clone(), obj.clone());
-        self.flush_objects()?;
+        candidate.objects.insert(obj.object_id.clone(), obj.clone());
+        self.commit_objects(candidate)?;
         Ok(obj)
     }
 
-    /// Create an object and place a reference to it on `canvas_id`.
+    /// Create an object and place a reference to it on `canvas_id` with rollback if placement fails.
     pub fn add_object_to_canvas(
         &mut self,
         canvas_id: &CanvasId,
@@ -414,31 +411,50 @@ impl WorkbenchOwner {
         value: TypedValue,
         position: CanvasPoint,
     ) -> Result<(MaterialObject, PlacementId), WorkbenchError> {
-        if !self.canvases.canvases.contains_key(canvas_id) {
-            return Err(WorkbenchError::CanvasNotFound(canvas_id.clone()));
-        }
-        let obj = self.create_object(title, value)?;
-        let placement_id = self.place_target(
+        let mut cand_objects = self.objects.clone();
+        cand_objects.next_seq += 1;
+        let obj_seq = cand_objects.next_seq;
+        let digest = value.content_digest();
+        let obj = MaterialObject {
+            object_id: ObjectId::generate("obj"),
+            title: title.into(),
+            value,
+            revision: Revision(1),
+            digest,
+            created_seq: obj_seq,
+            updated_seq: obj_seq,
+        };
+        cand_objects
+            .objects
+            .insert(obj.object_id.clone(), obj.clone());
+
+        let mut cand_canvases = self.canvases.clone();
+        let placement_id = Self::stage_placement(
+            &mut cand_canvases,
             canvas_id,
             PlacementTarget::Object {
                 object_id: obj.object_id.clone(),
             },
             position,
         )?;
+
+        self.commit_objects_and_canvases(cand_objects, cand_canvases)?;
         Ok((obj, placement_id))
     }
 
     /// Update a canonical object's value in place (bumps `Revision`, preserves connections,
     /// NEVER auto-executes, leaves prior saved results visibly stale until explicit rerun).
+    ///
+    /// Stages a candidate [`ObjectsState`] first so a failed write never mutates memory.
     pub fn update_object_value(
         &mut self,
         object_id: &ObjectId,
         new_value: TypedValue,
     ) -> Result<MaterialObject, WorkbenchError> {
-        self.objects.next_seq += 1;
-        let seq = self.objects.next_seq;
-        let obj = self
-            .objects
+        let mut candidate = self.objects.clone();
+        candidate.next_seq += 1;
+        let seq = candidate.next_seq;
+        let obj = candidate
             .objects
             .get_mut(object_id)
             .ok_or_else(|| WorkbenchError::ObjectNotFound(object_id.clone()))?;
@@ -447,7 +463,7 @@ impl WorkbenchOwner {
         obj.revision = obj.revision.next();
         obj.updated_seq = seq;
         let updated = obj.clone();
-        self.flush_objects()?;
+        self.commit_objects(candidate)?;
         Ok(updated)
     }
 
@@ -488,21 +504,26 @@ impl WorkbenchOwner {
             revision: Revision(1),
             notes: String::new(),
         };
-        self.canvases
-            .steps
-            .insert(step.step_id.clone(), step.clone());
-        let placement_id = self.place_target(
+        let mut candidate = self.canvases.clone();
+        candidate.steps.insert(step.step_id.clone(), step.clone());
+        let placement_id = Self::stage_placement(
+            &mut candidate,
             canvas_id,
             PlacementTarget::Step {
                 step_id: step.step_id.clone(),
             },
             position,
         )?;
+        self.commit_canvases(candidate)?;
         Ok((step, placement_id))
     }
 
     pub fn step(&self, step_id: &StepId) -> Option<&StepDefinition> {
         self.canvases.steps.get(step_id)
+    }
+
+    pub fn steps(&self) -> &BTreeMap<StepId, StepDefinition> {
+        &self.canvases.steps
     }
 
     /// Place an existing canonical saved result onto another canvas by reference (`GWB-MM-T05`).
@@ -555,16 +576,15 @@ impl WorkbenchOwner {
         self.place_target(canvas_id, target, position)
     }
 
-    fn place_target(
-        &mut self,
+    fn stage_placement(
+        candidate: &mut CanvasesState,
         canvas_id: &CanvasId,
         target: PlacementTarget,
         position: CanvasPoint,
     ) -> Result<PlacementId, WorkbenchError> {
-        self.canvases.next_seq += 1;
-        let seq = self.canvases.next_seq;
-        let canvas = self
-            .canvases
+        candidate.next_seq += 1;
+        let seq = candidate.next_seq;
+        let canvas = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
@@ -581,15 +601,26 @@ impl WorkbenchOwner {
         });
         canvas.revision = canvas.revision.next();
         canvas.updated_seq = seq;
-        self.flush_canvases()?;
+        Ok(placement_id)
+    }
+
+    fn place_target(
+        &mut self,
+        canvas_id: &CanvasId,
+        target: PlacementTarget,
+        position: CanvasPoint,
+    ) -> Result<PlacementId, WorkbenchError> {
+        let mut candidate = self.canvases.clone();
+        let placement_id = Self::stage_placement(&mut candidate, canvas_id, target, position)?;
+        self.commit_canvases(candidate)?;
         Ok(placement_id)
     }
 
     /// Validate and connect a typed relationship on `canvas_id`.
     ///
     /// For `UsesResult` targeting a step input port, replaces any prior connection to that exact
-    /// input port cleanly after the new connection passes validation; if validation fails, the
-    /// existing connections and all authored values remain completely untouched (`GWB-MM-T02`).
+    /// input port cleanly after the new connection passes validation; if validation or storage
+    /// fails, existing connections and authored values remain completely untouched (`GWB-MM-T02`).
     pub fn connect(
         &mut self,
         canvas_id: &CanvasId,
@@ -610,10 +641,10 @@ impl WorkbenchOwner {
         let ctx = self.validation_ctx();
         validate_connection(canvas, relationship, &from, &to, &ctx)?;
 
-        self.canvases.next_seq += 1;
-        let seq = self.canvases.next_seq;
-        let canvas = self
-            .canvases
+        let mut candidate = self.canvases.clone();
+        candidate.next_seq += 1;
+        let seq = candidate.next_seq;
+        let canvas_mut = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
@@ -625,7 +656,7 @@ impl WorkbenchOwner {
                 port_id: ref target_port,
             } = to
         {
-            canvas.connections.retain(|c| {
+            canvas_mut.connections.retain(|c| {
                 !(c.relationship == RelationshipKind::UsesResult
                     && matches!(
                         &c.to,
@@ -641,10 +672,10 @@ impl WorkbenchOwner {
             from,
             to,
         };
-        canvas.connections.push(conn.clone());
-        canvas.revision = canvas.revision.next();
-        canvas.updated_seq = seq;
-        self.flush_canvases()?;
+        canvas_mut.connections.push(conn.clone());
+        canvas_mut.revision = canvas_mut.revision.next();
+        canvas_mut.updated_seq = seq;
+        self.commit_canvases(candidate)?;
         Ok(conn)
     }
 
@@ -653,10 +684,8 @@ impl WorkbenchOwner {
         canvas_id: &CanvasId,
         connection_id: &ConnectionId,
     ) -> Result<bool, WorkbenchError> {
-        self.canvases.next_seq += 1;
-        let seq = self.canvases.next_seq;
-        let canvas = self
-            .canvases
+        let mut candidate = self.canvases.clone();
+        let canvas = candidate
             .canvases
             .get_mut(canvas_id)
             .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?;
@@ -666,15 +695,19 @@ impl WorkbenchOwner {
             .retain(|c| &c.connection_id != connection_id);
         let removed = canvas.connections.len() != before;
         if removed {
-            canvas.revision = canvas.revision.next();
-            canvas.updated_seq = seq;
-            self.flush_canvases()?;
+            candidate.next_seq += 1;
+            let seq = candidate.next_seq;
+            if let Some(c) = candidate.canvases.get_mut(canvas_id) {
+                c.revision = c.revision.next();
+                c.updated_seq = seq;
+            }
+            self.commit_canvases(candidate)?;
         }
         Ok(removed)
     }
 
     // -------------------------------------------------------------------------
-    // Readiness, Execution (Pending -> Completed), & Freshness
+    // Readiness, Execution (Captured-Input Admission -> Idempotent Completion), & Freshness
     // -------------------------------------------------------------------------
 
     pub fn step_readiness(&self, canvas_id: &CanvasId, step_id: &StepId) -> StepReadiness {
@@ -691,11 +724,11 @@ impl WorkbenchOwner {
         evaluate_step_readiness(canvas, step, &ctx)
     }
 
-    /// Phase 1 of execution: validate readiness and admit a `Pending` run in the execution ledger.
+    /// Phase 1 of execution: validate readiness, capture the immutable typed input values,
+    /// step kind/revision, and `input_basis`, and persist a `Pending` run in the execution ledger.
     ///
-    /// Keeping admission distinct from completion ensures Pending is visibly distinct from
-    /// Completed and guarantees partial work and previous saved results remain intact if
-    /// execution is interrupted or refused (`GWB-MM-004`, `GWB-MM-T01`).
+    /// Subsequent edits to live objects or the canvas plan before [`Self::complete_step_execution`]
+    /// do NOT mutate this admitted run (`GWB-PGM-005..006`, `GWB-MM-004`).
     pub fn admit_step_execution(
         &mut self,
         canvas_id: &CanvasId,
@@ -731,95 +764,134 @@ impl WorkbenchOwner {
             }
         };
 
-        let (_, basis) = resolve_step_inputs(canvas, step, &ctx);
+        let (admitted_inputs, basis) = resolve_step_inputs(canvas, step, &ctx);
 
-        self.executions.dispatch_count = self.executions.dispatch_count.saturating_add(1);
-        self.executions.next_seq = self.executions.next_seq.saturating_add(1);
+        let mut candidate = self.executions.clone();
+        candidate.dispatch_count = candidate.dispatch_count.saturating_add(1);
+        candidate.next_seq = candidate.next_seq.saturating_add(1);
         let record = ExecutionRecord {
             run_id: RunId::generate("run"),
             step_id: step.step_id.clone(),
+            step_kind_id: Some(step.kind_id.clone()),
+            step_revision: step.revision,
             step_title: step.title.clone(),
             target_summary,
             status: ExecutionRunStatus::Pending,
+            admitted_inputs,
             input_basis: basis,
-            dispatch_seq: self.executions.dispatch_count,
+            dispatch_seq: candidate.dispatch_count,
         };
-        self.executions
-            .runs
-            .insert(record.run_id.clone(), record.clone());
-        self.prune_excess_runs();
-        self.flush_executions()?;
+        candidate.runs.insert(record.run_id.clone(), record.clone());
+        Self::prune_excess_runs_in(&mut candidate);
+        self.commit_executions(candidate)?;
         Ok(record)
     }
 
-    /// Phase 2 of execution: invoke the registered [`OperationExecutor`] for an admitted `Pending`
-    /// run, persist the canonical [`ResultRecord`], place a result reference on `canvas_id` if
-    /// none is placed for this step yet (or add the latest result reference), and return the result.
+    /// Phase 2 of execution: invoke the registered [`OperationExecutor`] against the exact
+    /// `admitted_inputs` captured when `run_id` was admitted, and persist the canonical [`ResultRecord`].
+    ///
+    /// Idempotent state-transition guard:
+    /// - If `run_id` is already `Completed`, returns the existing [`ResultRecord`] without
+    ///   re-executing or creating a duplicate result.
+    /// - If `run_id` already `Failed` or was `Cancelled`, returns the corresponding refusal
+    ///   without re-executing.
     pub fn complete_step_execution(
         &mut self,
         canvas_id: &CanvasId,
         run_id: &RunId,
     ) -> Result<ResultRecord, WorkbenchError> {
+        if !self.canvases.canvases.contains_key(canvas_id) {
+            return Err(WorkbenchError::CanvasNotFound(canvas_id.clone()));
+        }
         let run = self
             .executions
             .runs
             .get(run_id)
             .cloned()
             .ok_or_else(|| WorkbenchError::RunNotFound(run_id.clone()))?;
-        let canvas = self
-            .canvases
-            .canvases
-            .get(canvas_id)
-            .ok_or_else(|| WorkbenchError::CanvasNotFound(canvas_id.clone()))?
-            .clone();
-        let step = self
-            .canvases
-            .steps
-            .get(&run.step_id)
-            .ok_or_else(|| WorkbenchError::StepNotFound(run.step_id.clone()))?
-            .clone();
+
+        match &run.status {
+            ExecutionRunStatus::Completed { result_id } => {
+                return self
+                    .executions
+                    .results
+                    .get(result_id)
+                    .cloned()
+                    .ok_or_else(|| WorkbenchError::ResultNotFound(result_id.clone()));
+            }
+            ExecutionRunStatus::Failed { code, reason } => {
+                return Err(WorkbenchError::ExecutionRefused(Box::new(
+                    ExecutionRefusal::new(
+                        code.clone(),
+                        reason.clone(),
+                        "Resolve the error and admit a new calculation run.",
+                    ),
+                )));
+            }
+            ExecutionRunStatus::Cancelled { reason } => {
+                return Err(WorkbenchError::StepBlocked(format!(
+                    "Run `{}` was cancelled: {reason}",
+                    run.run_id
+                )));
+            }
+            ExecutionRunStatus::Pending | ExecutionRunStatus::Running => {}
+        }
+
+        let kind_id = match run.step_kind_id.clone() {
+            Some(k) => k,
+            None => self
+                .canvases
+                .steps
+                .get(&run.step_id)
+                .map(|s| s.kind_id.clone())
+                .ok_or_else(|| WorkbenchError::StepNotFound(run.step_id.clone()))?,
+        };
         let executor = self
             .registry
-            .get(&step.kind_id)
-            .ok_or_else(|| WorkbenchError::UnknownOperation(step.kind_id.clone()))?;
+            .get(&kind_id)
+            .ok_or_else(|| WorkbenchError::UnknownOperation(kind_id.clone()))?;
+        let desc = executor.descriptor();
 
-        let ctx = self.validation_ctx();
-        let (inputs, basis) = resolve_step_inputs(&canvas, &step, &ctx);
+        let execution_outcome = executor
+            .execute_outputs(&run.admitted_inputs)
+            .and_then(|map| validate_output_ports(&desc, map));
 
-        match executor.execute(&inputs) {
-            Ok(output_value) => {
-                self.executions.next_seq = self.executions.next_seq.saturating_add(1);
+        let mut candidate = self.executions.clone();
+        match execution_outcome {
+            Ok((primary_value, port_values)) => {
+                candidate.next_seq = candidate.next_seq.saturating_add(1);
                 let result = ResultRecord {
                     result_id: ResultId::generate("res"),
-                    producer_step_id: step.step_id.clone(),
-                    producer_title: step.title.clone(),
+                    producer_step_id: run.step_id.clone(),
+                    producer_title: run.step_title.clone(),
                     run_id: run_id.clone(),
-                    value: output_value,
-                    input_basis: basis,
-                    produced_seq: self.executions.next_seq,
+                    value: primary_value,
+                    port_values,
+                    input_basis: run.input_basis.clone(),
+                    produced_seq: candidate.next_seq,
                 };
-                self.executions
+                candidate
                     .results
                     .insert(result.result_id.clone(), result.clone());
-                self.executions
+                candidate
                     .latest_result_by_step
-                    .insert(step.step_id.clone(), result.result_id.clone());
-                if let Some(entry) = self.executions.runs.get_mut(run_id) {
+                    .insert(run.step_id, result.result_id.clone());
+                if let Some(entry) = candidate.runs.get_mut(run_id) {
                     entry.status = ExecutionRunStatus::Completed {
                         result_id: result.result_id.clone(),
                     };
                 }
-                self.flush_executions()?;
+                self.commit_executions(candidate)?;
                 Ok(result)
             }
             Err(refusal) => {
-                if let Some(entry) = self.executions.runs.get_mut(run_id) {
+                if let Some(entry) = candidate.runs.get_mut(run_id) {
                     entry.status = ExecutionRunStatus::Failed {
                         code: refusal.code.clone(),
                         reason: refusal.reason.clone(),
                     };
                 }
-                self.flush_executions()?;
+                self.commit_executions(candidate)?;
                 Err(WorkbenchError::ExecutionRefused(Box::new(refusal)))
             }
         }
@@ -919,16 +991,15 @@ impl WorkbenchOwner {
     }
 
     // -------------------------------------------------------------------------
-    // Durable Persistence Helpers
+    // Candidate-First Transactional Persistence Helpers
     // -------------------------------------------------------------------------
 
-    fn prune_excess_runs(&mut self) {
-        if self.executions.runs.len() <= MAX_EXECUTION_HISTORY {
+    fn prune_excess_runs_in(executions: &mut ExecutionsState) {
+        if executions.runs.len() <= MAX_EXECUTION_HISTORY {
             return;
         }
-        let excess = self.executions.runs.len() - MAX_EXECUTION_HISTORY;
-        let mut by_seq: Vec<(u64, RunId)> = self
-            .executions
+        let excess = executions.runs.len() - MAX_EXECUTION_HISTORY;
+        let mut by_seq: Vec<(u64, RunId)> = executions
             .runs
             .values()
             .filter(|r| {
@@ -941,7 +1012,7 @@ impl WorkbenchOwner {
             .collect();
         by_seq.sort_by_key(|(seq, _)| *seq);
         for (_, rid) in by_seq.into_iter().take(excess) {
-            self.executions.runs.remove(&rid);
+            executions.runs.remove(&rid);
         }
     }
 
@@ -952,55 +1023,104 @@ impl WorkbenchOwner {
         Ok(())
     }
 
-    fn flush_objects(&mut self) -> Result<(), WorkbenchError> {
+    fn commit_objects(&mut self, candidate: ObjectsState) -> Result<(), WorkbenchError> {
         self.take_injected_failure()?;
-        let Some(ref dir) = self.storage_dir else {
-            return Ok(());
-        };
-        write_json_atomic(&dir.join("objects.json"), &self.objects)
+        self.object_store.save(&candidate)?;
+        self.objects = candidate;
+        Ok(())
     }
 
-    fn flush_canvases(&mut self) -> Result<(), WorkbenchError> {
+    fn commit_canvases(&mut self, candidate: CanvasesState) -> Result<(), WorkbenchError> {
         self.take_injected_failure()?;
-        let Some(ref dir) = self.storage_dir else {
-            return Ok(());
-        };
-        write_json_atomic(&dir.join("canvases.json"), &self.canvases)
+        self.canvas_store.save(&candidate)?;
+        self.canvases = candidate;
+        Ok(())
     }
 
-    fn flush_executions(&mut self) -> Result<(), WorkbenchError> {
+    fn commit_executions(&mut self, candidate: ExecutionsState) -> Result<(), WorkbenchError> {
         self.take_injected_failure()?;
-        let Some(ref dir) = self.storage_dir else {
-            return Ok(());
-        };
-        write_json_atomic(&dir.join("executions.json"), &self.executions)
+        self.execution_store.save(&candidate)?;
+        self.executions = candidate;
+        Ok(())
+    }
+
+    fn commit_objects_and_canvases(
+        &mut self,
+        cand_objects: ObjectsState,
+        cand_canvases: CanvasesState,
+    ) -> Result<(), WorkbenchError> {
+        self.take_injected_failure()?;
+        self.object_store.save(&cand_objects)?;
+        if let Err(err) = self.canvas_store.save(&cand_canvases) {
+            let _ = self.object_store.save(&self.objects);
+            return Err(err);
+        }
+        self.objects = cand_objects;
+        self.canvases = cand_canvases;
+        Ok(())
     }
 }
 
-fn read_json_or_default<T: Default + for<'de> Deserialize<'de>>(
-    path: &Path,
-) -> Result<T, WorkbenchError> {
-    if !path.exists() {
-        return Ok(T::default());
+fn validate_output_ports(
+    desc: &OperationDescriptor,
+    mut port_values: BTreeMap<PortId, TypedValue>,
+) -> Result<(TypedValue, BTreeMap<PortId, TypedValue>), ExecutionRefusal> {
+    if desc.outputs.is_empty() {
+        let primary = port_values.values().next().cloned().ok_or_else(|| {
+            ExecutionRefusal::new(
+                "missing_output_value",
+                format!("Operation `{}` produced no output value.", desc.title),
+                "Return an output value from the operation executor.",
+            )
+        })?;
+        return Ok((primary, port_values));
     }
-    let bytes = fs::read(path).map_err(|e| WorkbenchError::Storage(e.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|e| WorkbenchError::Storage(e.to_string()))
-}
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), WorkbenchError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| WorkbenchError::Storage(e.to_string()))?;
+    let mut validated = BTreeMap::new();
+    let mut primary_opt: Option<TypedValue> = None;
+    for port in &desc.outputs {
+        let Some(val) = port_values.remove(&port.port_id) else {
+            if port.required || desc.outputs.len() == 1 || primary_opt.is_none() {
+                return Err(ExecutionRefusal::new(
+                    "missing_declared_output_port",
+                    format!(
+                        "Operation `{}` did not return a value for declared output port `{}`.",
+                        desc.title, port.label
+                    ),
+                    format!(
+                        "Ensure `execute_outputs` inserts a `{}` value for `{}`.",
+                        port.value_type.human_label(),
+                        port.port_id
+                    ),
+                ));
+            }
+            continue;
+        };
+        if !val.value_type().is_compatible_with(&port.value_type) {
+            return Err(ExecutionRefusal::new(
+                "output_port_type_mismatch",
+                format!(
+                    "Operation `{}` returned {} for output port `{}`, expected {}.",
+                    desc.title,
+                    val.value_type().human_label(),
+                    port.label,
+                    port.value_type.human_label()
+                ),
+                "Return a value matching each output port's declared ValueType.",
+            ));
+        }
+        if primary_opt.is_none() {
+            primary_opt = Some(val.clone());
+        }
+        validated.insert(port.port_id.clone(), val);
     }
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|e| WorkbenchError::Storage(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file =
-            fs::File::create(&tmp).map_err(|e| WorkbenchError::Storage(e.to_string()))?;
-        file.write_all(&bytes)
-            .map_err(|e| WorkbenchError::Storage(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| WorkbenchError::Storage(e.to_string()))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| WorkbenchError::Storage(e.to_string()))
+
+    let primary = primary_opt.ok_or_else(|| {
+        ExecutionRefusal::new(
+            "missing_primary_output",
+            format!("Operation `{}` produced no primary output.", desc.title),
+            "Provide a value for at least the primary output port.",
+        )
+    })?;
+    Ok((primary, validated))
 }

@@ -274,7 +274,7 @@ impl ValueType {
 }
 
 /// Typed runtime/persisted value carried by a material object or produced as a result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "value_kind", rename_all = "snake_case")]
 pub enum TypedValue {
     CurrencyList {

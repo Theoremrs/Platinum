@@ -59,7 +59,7 @@ impl WorkbenchContextMode {
 }
 
 /// Independently owned material object (input list, budget amount, document, or custom data).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaterialObject {
     pub object_id: ObjectId,
     pub title: String,
@@ -177,15 +177,33 @@ pub struct InputBasisSnapshot {
 }
 
 /// Canonical saved output produced by an admitted execution (`GWB-MM-006`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultRecord {
     pub result_id: ResultId,
     pub producer_step_id: StepId,
     pub producer_title: String,
     pub run_id: RunId,
+    /// Primary output value (the first declared output port, or sole output value).
     pub value: TypedValue,
+    /// Per-port output values for operations declaring one or more named output ports.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_values: BTreeMap<PortId, TypedValue>,
     pub input_basis: Vec<InputBasisSnapshot>,
     pub produced_seq: u64,
+}
+
+impl ResultRecord {
+    /// Resolve the typed value produced for a specific named output port.
+    ///
+    /// Legacy single-output records with empty `port_values` fall back to `self.value`;
+    /// records with explicit `port_values` resolve strictly by `port_id`.
+    pub fn value_for_port(&self, port_id: &PortId) -> Option<&TypedValue> {
+        if self.port_values.is_empty() {
+            Some(&self.value)
+        } else {
+            self.port_values.get(port_id)
+        }
+    }
 }
 
 /// Honest freshness status of a saved result against current live upstream inputs.
@@ -228,13 +246,23 @@ impl ExecutionRunStatus {
 }
 
 /// Durable execution ledger entry maintained by the execution owner.
+///
+/// Captures the exact `step_kind_id`, `step_revision`, `admitted_inputs`, and `input_basis`
+/// at admission so completion executes the admitted snapshot rather than drifting if the
+/// plan or live objects are edited while the run is in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionRecord {
     pub run_id: RunId,
     pub step_id: StepId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_kind_id: Option<OperationKindId>,
+    #[serde(default)]
+    pub step_revision: Revision,
     pub step_title: String,
     pub target_summary: String,
     pub status: ExecutionRunStatus,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub admitted_inputs: BTreeMap<PortId, TypedValue>,
     pub input_basis: Vec<InputBasisSnapshot>,
     pub dispatch_seq: u64,
 }
