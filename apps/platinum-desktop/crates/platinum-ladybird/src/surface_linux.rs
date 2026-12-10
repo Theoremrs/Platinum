@@ -39,7 +39,12 @@ const PROT_WRITE: c_int = 0x2;
 const MAP_SHARED: c_int = 0x01;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 const MFD_CLOEXEC: u32 = 0x0001;
+const MFD_ALLOW_SEALING: u32 = 0x0002;
 const POLLIN: i16 = 0x0001;
+const SEEK_END: c_int = 2;
+const F_GET_SEALS: c_int = 1034;
+const F_SEAL_SHRINK: c_int = 0x0002;
+const F_SEAL_WRITE: c_int = 0x0008;
 
 #[repr(C)]
 struct DmaBufSync {
@@ -55,9 +60,11 @@ struct PollFd {
 
 unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> c_int;
     fn ftruncate(fd: c_int, length: i64) -> c_int;
+    fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
     fn mmap(
         addr: *mut c_void,
         length: usize,
@@ -104,79 +111,85 @@ impl LinuxDmaBufHandle {
         let Some(ref fence) = self.acquire_fence else {
             return Ok(true);
         };
-        let mut pfd = PollFd {
-            fd: fence.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid stack `pollfd` array of length 1 for the duration of `poll`.
-        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            return Err(SurfaceBridgeError::NativeGpu(format!(
-                "DMA-BUF acquire fence poll failed: {}",
-                std::io::Error::last_os_error()
-            )));
+        loop {
+            let mut pfd = PollFd {
+                fd: fence.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack `pollfd` array of length 1 for the duration of `poll`.
+            let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(SurfaceBridgeError::NativeGpu(format!(
+                    "DMA-BUF acquire fence poll failed: {err}"
+                )));
+            }
+            return Ok(rc > 0 && (pfd.revents & POLLIN) != 0);
         }
-        Ok(rc > 0 && (pfd.revents & POLLIN) != 0)
+    }
+
+    fn sync_coherency_flag(&self, rw_flag: u64, start: bool) -> Result<(), SurfaceBridgeError> {
+        let mut sync = DmaBufSync {
+            flags: rw_flag
+                | if start {
+                    DMA_BUF_SYNC_START
+                } else {
+                    DMA_BUF_SYNC_END
+                },
+        };
+        for (idx, fd) in self.objects.iter().enumerate() {
+            loop {
+                // SAFETY: `fd` is a valid open DMA-BUF descriptor and `sync` matches `struct dma_buf_sync`.
+                let rc = unsafe {
+                    ioctl(
+                        fd.as_raw_fd(),
+                        DMA_BUF_IOCTL_SYNC,
+                        &mut sync as *mut DmaBufSync,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if start {
+                    let mut rollback = DmaBufSync {
+                        flags: rw_flag | DMA_BUF_SYNC_END,
+                    };
+                    for prev in &self.objects[..idx] {
+                        // SAFETY: Rolling back already-started DMA-BUF sync bracket on earlier FDs.
+                        let _ = unsafe {
+                            ioctl(
+                                prev.as_raw_fd(),
+                                DMA_BUF_IOCTL_SYNC,
+                                &mut rollback as *mut DmaBufSync,
+                            )
+                        };
+                    }
+                }
+                return Err(SurfaceBridgeError::NativeGpu(format!(
+                    "DMA_BUF_IOCTL_SYNC(start={start}) failed: {err}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Issue `DMA_BUF_IOCTL_SYNC` on every backing FD (`start = true` before access,
     /// `start = false` after access) so CPU/GPU cache coherency is explicitly bracketed.
     pub fn sync_read_coherency(&self, start: bool) -> Result<(), SurfaceBridgeError> {
-        let mut sync = DmaBufSync {
-            flags: DMA_BUF_SYNC_READ
-                | if start {
-                    DMA_BUF_SYNC_START
-                } else {
-                    DMA_BUF_SYNC_END
-                },
-        };
-        for fd in &self.objects {
-            // SAFETY: `fd` is a valid open DMA-BUF descriptor and `sync` matches `struct dma_buf_sync`.
-            let rc = unsafe {
-                ioctl(
-                    fd.as_raw_fd(),
-                    DMA_BUF_IOCTL_SYNC,
-                    &mut sync as *mut DmaBufSync,
-                )
-            };
-            if rc != 0 {
-                return Err(SurfaceBridgeError::NativeGpu(format!(
-                    "DMA_BUF_IOCTL_SYNC(start={start}) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(())
+        self.sync_coherency_flag(DMA_BUF_SYNC_READ, start)
     }
 
     /// Issue `DMA_BUF_IOCTL_SYNC` for write coherency.
     pub fn sync_write_coherency(&self, start: bool) -> Result<(), SurfaceBridgeError> {
-        let mut sync = DmaBufSync {
-            flags: DMA_BUF_SYNC_WRITE
-                | if start {
-                    DMA_BUF_SYNC_START
-                } else {
-                    DMA_BUF_SYNC_END
-                },
-        };
-        for fd in &self.objects {
-            // SAFETY: `fd` is a valid open DMA-BUF descriptor and `sync` matches `struct dma_buf_sync`.
-            let rc = unsafe {
-                ioctl(
-                    fd.as_raw_fd(),
-                    DMA_BUF_IOCTL_SYNC,
-                    &mut sync as *mut DmaBufSync,
-                )
-            };
-            if rc != 0 {
-                return Err(SurfaceBridgeError::NativeGpu(format!(
-                    "DMA_BUF_IOCTL_SYNC(write, start={start}) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(())
+        self.sync_coherency_flag(DMA_BUF_SYNC_WRITE, start)
     }
 }
 
@@ -186,6 +199,7 @@ pub struct LinuxMemfdBacking {
     fd: OwnedFd,
     mapping: NonNull<u8>,
     len: usize,
+    immutable_sealed: bool,
 }
 
 // SAFETY: `LinuxMemfdBacking` owns its kernel FD and `mmap` region exclusively;
@@ -198,7 +212,7 @@ impl LinuxMemfdBacking {
         descriptor.validate()?;
         let name: &CStr = c"platinum-ladybird-shm";
         // SAFETY: `name` is a valid NUL-terminated static C string.
-        let raw_fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC) };
+        let raw_fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
         if raw_fd < 0 {
             return Err(SurfaceBridgeError::NativeGpu(format!(
                 "memfd_create failed: {}",
@@ -217,21 +231,43 @@ impl LinuxMemfdBacking {
                 std::io::Error::last_os_error()
             )));
         }
-        Self::from_fd(descriptor, fd)
+        Self::map_fd_with_prot(descriptor, fd, PROT_READ | PROT_WRITE, true)
     }
 
-    /// Map an incoming `memfd` / SHM FD received from Ladybird over `SCM_RIGHTS`.
+    /// Map an incoming `memfd` / SHM FD received from Ladybird over `SCM_RIGHTS` read-only,
+    /// validating actual kernel file length before `mmap` to prevent `SIGBUS` (`RUST-004`).
     pub fn from_fd(
         descriptor: LinuxShmDescriptor,
         fd: OwnedFd,
     ) -> Result<Self, SurfaceBridgeError> {
         descriptor.validate()?;
-        // SAFETY: `fd` is an open SHM/memfd descriptor; `descriptor.byte_len > 0` after `validate()`.
+        // SAFETY: `fd` is an open file descriptor; `lseek(SEEK_END)` queries backing file length.
+        let actual_size = unsafe { lseek(fd.as_raw_fd(), 0, SEEK_END) };
+        if actual_size < 0 || (actual_size as u64) < (descriptor.byte_len as u64) {
+            return Err(SurfaceBridgeError::InvalidPixelBufferLength {
+                expected: descriptor.byte_len,
+                actual: usize::try_from(actual_size.max(0)).unwrap_or(0),
+            });
+        }
+        // SAFETY: `fcntl(F_GET_SEALS)` inspects `memfd` seals without mutating descriptor state.
+        let seals = unsafe { fcntl(fd.as_raw_fd(), F_GET_SEALS) };
+        let immutable_sealed = seals >= 0
+            && (seals & (F_SEAL_SHRINK | F_SEAL_WRITE)) == (F_SEAL_SHRINK | F_SEAL_WRITE);
+        Self::map_fd_with_prot(descriptor, fd, PROT_READ, immutable_sealed)
+    }
+
+    fn map_fd_with_prot(
+        descriptor: LinuxShmDescriptor,
+        fd: OwnedFd,
+        prot: c_int,
+        immutable_sealed: bool,
+    ) -> Result<Self, SurfaceBridgeError> {
+        // SAFETY: `fd` length was verified `>= descriptor.byte_len > 0`.
         let ptr = unsafe {
             mmap(
                 ptr::null_mut(),
                 descriptor.byte_len,
-                PROT_READ | PROT_WRITE,
+                prot,
                 MAP_SHARED,
                 fd.as_raw_fd(),
                 0,
@@ -252,6 +288,7 @@ impl LinuxMemfdBacking {
             fd,
             mapping,
             len,
+            immutable_sealed,
         })
     }
 
@@ -261,17 +298,29 @@ impl LinuxMemfdBacking {
         self.fd.as_raw_fd()
     }
 
-    /// Borrow the mapped pixel buffer bytes.
+    /// Copy an owned snapshot of the mapped SHM pixel buffer without creating a long-lived
+    /// Rust `&[u8]` alias over unsealed cross-process shared memory (`RUST-004`).
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `mapping` is a valid `mmap` of `len` bytes for the lifetime of `self`.
-        unsafe { std::slice::from_raw_parts(self.mapping.as_ptr(), self.len) }
+    pub fn read_bytes_snapshot(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len];
+        // SAFETY: `mapping` is readable for `self.len` bytes (verified via `ftruncate`/`lseek`
+        // and `F_SEAL_SHRINK` or local ownership), and `out` is a distinct heap buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(self.mapping.as_ptr(), out.as_mut_ptr(), self.len);
+        }
+        out
     }
 
-    /// Mutably borrow the mapped pixel buffer bytes.
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `mapping` is a valid `PROT_READ | PROT_WRITE` `mmap` of `len` bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.mapping.as_ptr(), self.len) }
+    /// Borrow the mapped pixel buffer directly ONLY when the `memfd` is locally owned
+    /// or kernel-sealed (`F_SEAL_SHRINK | F_SEAL_WRITE`) against concurrent mutation.
+    #[must_use]
+    pub fn as_sealed_bytes(&self) -> Option<&[u8]> {
+        if !self.immutable_sealed {
+            return None;
+        }
+        // SAFETY: Kernel seals (`F_SEAL_SHRINK | F_SEAL_WRITE`) or exclusive local ownership
+        // guarantee the mapped region cannot shrink or be concurrently mutated.
+        Some(unsafe { std::slice::from_raw_parts(self.mapping.as_ptr(), self.len) })
     }
 }
 

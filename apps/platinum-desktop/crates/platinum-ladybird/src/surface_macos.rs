@@ -38,8 +38,8 @@ use objc2_metal::{
     MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use platinum_core::browser::{
-    AlphaMode, ColorSpace, FrameLeasePool, FrameOrientation, FrameSurfaceDescriptor, PixelFormat,
-    ReaderLeaseToken,
+    AlphaMode, ColorSpace, FrameImportError, FrameLeasePool, FrameOrientation,
+    FrameSurfaceDescriptor, MAX_SURFACE_DIMENSION, PixelFormat, ReaderLeaseToken,
 };
 use platinum_core::identity::PresentationId;
 
@@ -59,8 +59,6 @@ struct SurfaceUniforms {
     float corner_radius; // physical pixels
     float2 target_size;  // physical pixels
     float2 uv_scale;     // active content rect / IOSurface backing size (handles resize slack)
-    float device_scale;
-    float _pad;
 };
 
 struct VertexOut {
@@ -95,6 +93,29 @@ static float rounded_rect_coverage(float2 pos, float2 size, float radius) {
     return clamp(0.5 - dist, 0.0, 1.0);
 }
 
+static float3 srgb_eotf(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, float3(2.4));
+    return select(hi, lo, c <= 0.04045);
+}
+
+static float3 srgb_oetf(float3 c) {
+    float3 clamped = clamp(c, 0.0, 1.0);
+    float3 lo = clamped * 12.92;
+    float3 hi = 1.055 * pow(clamped, float3(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, clamped <= 0.0031308);
+}
+
+static float3 display_p3_to_srgb(float3 p3) {
+    float3 lin_p3 = srgb_eotf(clamp(p3, 0.0, 1.0));
+    float3 lin_srgb = float3(
+         1.2249401 * lin_p3.r - 0.2249401 * lin_p3.g,
+        -0.0420569 * lin_p3.r + 1.0420569 * lin_p3.g,
+        -0.0196376 * lin_p3.r - 0.0786361 * lin_p3.g + 1.0982737 * lin_p3.b
+    );
+    return srgb_oetf(lin_srgb);
+}
+
 fragment float4 generalized_surface_fragment(
     VertexOut in [[stage_in]],
     texture2d<float> bgra_tex [[texture(0)]],
@@ -103,18 +124,19 @@ fragment float4 generalized_surface_fragment(
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 sample = bgra_tex.sample(s, in.uv);
 
-    float4 premul;
+    float alpha = (u.alpha_mode == 2u) ? 1.0 : sample.a;
+    float3 straight_rgb;
     if (u.alpha_mode == 0u) {
-        // Input is already premultiplied BGRA -> Metal sampled as RGBA premul.
-        premul = sample;
-    } else if (u.alpha_mode == 1u) {
-        // Straight alpha -> premultiply for premultiplied-alpha blend pipeline.
-        premul = float4(sample.rgb * sample.a, sample.a);
+        straight_rgb = (alpha > 0.0001) ? clamp(sample.rgb / alpha, 0.0, 1.0) : float3(0.0);
     } else {
-        // Opaque surface.
-        premul = float4(sample.rgb, 1.0);
+        straight_rgb = sample.rgb;
     }
 
+    if (u.color_space == 1u) {
+        straight_rgb = display_p3_to_srgb(straight_rgb);
+    }
+
+    float4 premul = float4(straight_rgb * alpha, alpha);
     float cov = rounded_rect_coverage(in.pixel_pos, u.target_size, u.corner_radius);
     return premul * cov;
 }
@@ -129,8 +151,6 @@ struct SurfaceUniforms {
     corner_radius: f32,
     target_size: [f32; 2],
     uv_scale: [f32; 2],
-    device_scale: f32,
-    _pad: f32,
 }
 
 #[link(name = "IOSurface", kind = "framework")]
@@ -170,6 +190,13 @@ impl IosurfaceBacking {
         height: u32,
         bgra_pixels: &[u8],
     ) -> Result<Self, SurfaceBridgeError> {
+        if width == 0
+            || height == 0
+            || width > MAX_SURFACE_DIMENSION
+            || height > MAX_SURFACE_DIMENSION
+        {
+            return Err(FrameImportError::InvalidDimensions { width, height }.into());
+        }
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
@@ -308,9 +335,17 @@ impl IosurfaceBacking {
                 IOSurfaceGetPixelFormat(ptr),
             )
         };
-        if width == 0 || height == 0 {
+        if width == 0
+            || height == 0
+            || width > MAX_SURFACE_DIMENSION
+            || height > MAX_SURFACE_DIMENSION
+        {
+            return Err(FrameImportError::InvalidDimensions { width, height }.into());
+        }
+        if pixel_format != kCVPixelFormatType_32BGRA {
             return Err(SurfaceBridgeError::NativeGpu(format!(
-                "Imported IOSurface #{iosurface_id} has zero dimension ({width}x{height}, fmt=0x{pixel_format:08x})"
+                "Imported IOSurface #{iosurface_id} has unsupported pixel format 0x{pixel_format:08x} (expected 32BGRA 0x{:08x})",
+                kCVPixelFormatType_32BGRA
             )));
         }
 
@@ -674,60 +709,51 @@ impl MetalIosurfaceBridge {
             )));
         }
 
+        let mut to_fire = Vec::new();
         let slot_id = {
+            // Fixed global lock order: ALWAYS `lease_pool` first, `slot_releases` second (`CON-004`).
             let mut pool = self
                 .lease_pool
                 .lock()
                 .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
-            match pool.begin_producer_write() {
+            let slot_id = match pool.begin_producer_write() {
                 Ok(id) => id,
                 Err(err) => {
+                    drop(pool);
                     fire_on_err(&mut on_producer_release);
                     return Err(SurfaceBridgeError::Contract(err));
                 }
+            };
+            if let Err(err) = pool.commit_producer_frame(slot_id, descriptor) {
+                drop(pool);
+                fire_on_err(&mut on_producer_release);
+                return Err(SurfaceBridgeError::Contract(err));
             }
-        };
+            self.slot_surfaces[slot_id] = Some(backing);
 
-        let commit_res = {
-            let mut pool = self
-                .lease_pool
-                .lock()
-                .map_err(|_| SurfaceBridgeError::NativeGpu("lease pool mutex poisoned".into()))?;
-            pool.commit_producer_frame(slot_id, descriptor)
-        };
-        if let Err(err) = commit_res {
-            fire_on_err(&mut on_producer_release);
-            return Err(SurfaceBridgeError::Contract(err));
-        }
-
-        self.slot_surfaces[slot_id] = Some(backing);
-        let mut to_fire = Vec::new();
-        {
-            // Fixed global lock order: ALWAYS `lease_pool` first, `slot_releases` second!
-            let pool_guard = self.lease_pool.lock().ok();
-            if let Ok(mut releases) = self.slot_releases.lock() {
-                for (idx, entry) in releases.iter_mut().enumerate() {
-                    if idx == slot_id {
-                        // Slot `slot_id` already has 0 active readers (guaranteed by `begin_producer_write`),
-                        // so replacing its entry extracts any prior unconsumed frame's release cleanly!
-                        if let Some(prev_entry) = std::mem::replace(
-                            entry,
-                            on_producer_release.take().map(SlotProducerRelease::new),
-                        ) {
-                            to_fire.push(prev_entry);
-                        }
-                    } else if let Some(prev) = entry.as_mut() {
-                        prev.release_when_unleased = true;
-                        let readers = pool_guard.as_ref().map_or(0, |p| p.slot_reader_count(idx));
-                        if readers == 0
-                            && let Some(done) = entry.take()
-                        {
-                            to_fire.push(done);
-                        }
+            let mut releases = self.slot_releases.lock().map_err(|_| {
+                SurfaceBridgeError::NativeGpu("slot releases mutex poisoned".into())
+            })?;
+            for (idx, entry) in releases.iter_mut().enumerate() {
+                if idx == slot_id {
+                    // Slot `slot_id` has 0 active readers (guaranteed while `pool` remains locked).
+                    if let Some(prev_entry) = std::mem::replace(
+                        entry,
+                        on_producer_release.take().map(SlotProducerRelease::new),
+                    ) {
+                        to_fire.push(prev_entry);
+                    }
+                } else if let Some(prev) = entry.as_mut() {
+                    prev.release_when_unleased = true;
+                    if pool.slot_reader_count(idx) == 0
+                        && let Some(done) = entry.take()
+                    {
+                        to_fire.push(done);
                     }
                 }
             }
-        }
+            slot_id
+        };
         // Fire Mach IPC producer releases OUTSIDE both mutexes.
         for mut entry in to_fire {
             entry.fire_once();
@@ -758,10 +784,10 @@ impl MetalIosurfaceBridge {
     pub fn retire_slot_when_unleased(&self, slot_id: usize) {
         let to_fire = {
             // Fixed global lock order: ALWAYS `lease_pool` first, `slot_releases` second!
-            let pool_guard = self.lease_pool.lock().ok();
-            let readers = pool_guard
-                .as_ref()
-                .map_or(0, |p| p.slot_reader_count(slot_id));
+            let Ok(pool_guard) = self.lease_pool.lock() else {
+                return;
+            };
+            let readers = pool_guard.slot_reader_count(slot_id);
             if let Ok(mut releases) = self.slot_releases.lock()
                 && let Some(slot_entry) = releases.get_mut(slot_id)
                 && let Some(entry) = slot_entry.as_mut()
@@ -777,6 +803,34 @@ impl MetalIosurfaceBridge {
             }
         };
         if let Some(mut entry) = to_fire {
+            entry.fire_once();
+        }
+    }
+
+    /// Mark every slot in the bridge retired-when-unleased (e.g. on view close or mode switch),
+    /// immediately releasing unleased slots and deferring active GPU-sampled slots to their
+    /// final [`SurfaceLeaseGuard`] drop (`CON-004`).
+    pub fn retire_all_slots_when_unleased(&self) {
+        let mut to_fire = Vec::new();
+        {
+            let Ok(pool_guard) = self.lease_pool.lock() else {
+                return;
+            };
+            let Ok(mut releases) = self.slot_releases.lock() else {
+                return;
+            };
+            for (slot_id, slot_entry) in releases.iter_mut().enumerate() {
+                if let Some(entry) = slot_entry.as_mut() {
+                    entry.release_when_unleased = true;
+                    if pool_guard.slot_reader_count(slot_id) == 0
+                        && let Some(done) = slot_entry.take()
+                    {
+                        to_fire.push(done);
+                    }
+                }
+            }
+        }
+        for mut entry in to_fire {
             entry.fire_once();
         }
     }
@@ -902,7 +956,7 @@ impl MetalIosurfaceBridge {
 
     /// Composite a caller-acquired [`ReaderLeaseToken`] on the real Apple Metal GPU.
     /// When `release_on_gpu_completion` is `true`, the lease is released strictly
-    /// inside `MTLCommandBuffer::addCompletedHandler`.
+    /// inside `MTLCommandBuffer::addCompletedHandler` (or immediately on early setup error).
     pub fn composite_with_existing_lease(
         &self,
         lease_token: ReaderLeaseToken,
@@ -910,6 +964,27 @@ impl MetalIosurfaceBridge {
         request: GpuCompositeRequest,
         release_on_gpu_completion: bool,
     ) -> Result<GpuCompositeResult, SurfaceBridgeError> {
+        // RAII guard ensures `lease_token` is never leaked if any setup step fails before `addCompletedHandler`.
+        let auto_release_guard = release_on_gpu_completion.then(|| {
+            SurfaceLeaseGuard::new(
+                self.lease_pool.clone(),
+                self.slot_releases.clone(),
+                lease_token,
+            )
+        });
+
+        if request.target_width == 0
+            || request.target_height == 0
+            || request.target_width > MAX_SURFACE_DIMENSION
+            || request.target_height > MAX_SURFACE_DIMENSION
+        {
+            return Err(FrameImportError::InvalidDimensions {
+                width: request.target_width,
+                height: request.target_height,
+            }
+            .into());
+        }
+
         let backing = self
             .slot_surfaces
             .get(lease_token.slot_id)
@@ -1011,8 +1086,6 @@ impl MetalIosurfaceBridge {
                 (descriptor.physical_width as f32 / backing.width.max(1) as f32).clamp(0.0, 1.0),
                 (descriptor.physical_height as f32 / backing.height.max(1) as f32).clamp(0.0, 1.0),
             ],
-            device_scale: descriptor.device_scale,
-            _pad: 0.0,
         };
 
         encoder.setRenderPipelineState(&self.pipeline);
@@ -1039,18 +1112,15 @@ impl MetalIosurfaceBridge {
         // release callback right here (strictly once, after GPU sampling finishes!).
         let completed_flag = Arc::new(AtomicBool::new(false));
         let completed_for_block = completed_flag.clone();
-        let pool_for_block = self.lease_pool.clone();
-        let releases_for_block = self.slot_releases.clone();
         let retained_cv = Mutex::new(Some(cv_texture));
+        let guard_for_block = Mutex::new(auto_release_guard);
         let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             // Drop CVMetalTexture wrapper only after GPU finishes sampling.
             let _ = retained_cv.lock().map(|mut guard| guard.take());
-            if release_on_gpu_completion {
-                let _ = release_reader_and_fire_if_retired(
-                    &pool_for_block,
-                    &releases_for_block,
-                    lease_token,
-                );
+            if let Ok(mut g) = guard_for_block.lock()
+                && let Some(guard) = g.take()
+            {
+                let _ = guard.release_now();
             }
             completed_for_block.store(true, Ordering::SeqCst);
         });

@@ -109,9 +109,6 @@ pub enum BrowserInputEvent {
     SelectElementText {
         css: String,
     },
-    SetClipboard {
-        text: String,
-    },
 }
 
 /// Result of a real browser action executed on Ladybird.
@@ -208,63 +205,72 @@ impl LadybirdSupervisor {
         self.child = Some(child);
         self.process_generation = self.process_generation.next();
 
-        // Wait for `/status` readiness.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status_url = format!("http://127.0.0.1:{port}/status");
-        loop {
-            if !self.is_child_alive() {
-                return Err(LadybirdDriverError::ProcessCrashed(
-                    "ladybird-driver exited during startup".into(),
-                ));
+        let startup_res = async {
+            // Wait for `/status` readiness.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status_url = format!("http://127.0.0.1:{port}/status");
+            loop {
+                if !self.is_child_alive() {
+                    return Err(LadybirdDriverError::ProcessCrashed(
+                        "ladybird-driver exited during startup".into(),
+                    ));
+                }
+                if let Ok(resp) = self.http.get(&status_url).send().await
+                    && resp.status().is_success()
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(LadybirdDriverError::StartupTimeout(status_url));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if let Ok(resp) = self.http.get(&status_url).send().await
-                && resp.status().is_success()
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(LadybirdDriverError::StartupTimeout(status_url));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Open a real WebDriver session.
+            let resp = self
+                .wd_request(
+                    reqwest::Method::POST,
+                    "/session",
+                    Some(json!({ "capabilities": {} })),
+                )
+                .await?;
+            let sid = resp
+                .pointer("/value/sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| LadybirdDriverError::WebDriverProtocol {
+                    status: 500,
+                    body: format!("missing sessionId in response: {resp}"),
+                })?
+                .to_string();
+
+            let (w, h) = self.config.initial_viewport;
+            let _ = self
+                .wd_request(
+                    reqwest::Method::POST,
+                    &format!("/session/{sid}/window/rect"),
+                    Some(json!({ "width": w, "height": h })),
+                )
+                .await;
+
+            self.page = Some(LivePageHandle {
+                session_id: BrowserSessionId::new(format!("lb-session-{port}")),
+                page_id: BrowserPageId::new(format!("lb-page-{}", self.process_generation.value())),
+                partition_id: self.config.partition_id.clone(),
+                webdriver_session_id: sid,
+                navigation_generation: NavigationGeneration(1),
+                resize_generation: ResizeGeneration(1),
+                view_generation: ViewGeneration(1),
+                process_generation: self.process_generation,
+                frame_seq: 0,
+            });
+            Ok(())
         }
+        .await;
 
-        // Open a real WebDriver session.
-        let resp = self
-            .wd_request(
-                reqwest::Method::POST,
-                "/session",
-                Some(json!({ "capabilities": {} })),
-            )
-            .await?;
-        let sid = resp
-            .pointer("/value/sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| LadybirdDriverError::WebDriverProtocol {
-                status: 500,
-                body: format!("missing sessionId in response: {resp}"),
-            })?
-            .to_string();
-
-        let (w, h) = self.config.initial_viewport;
-        let _ = self
-            .wd_request(
-                reqwest::Method::POST,
-                &format!("/session/{sid}/window/rect"),
-                Some(json!({ "width": w, "height": h })),
-            )
-            .await;
-
-        self.page = Some(LivePageHandle {
-            session_id: BrowserSessionId::new(format!("lb-session-{port}")),
-            page_id: BrowserPageId::new(format!("lb-page-{}", self.process_generation.value())),
-            partition_id: self.config.partition_id.clone(),
-            webdriver_session_id: sid,
-            navigation_generation: NavigationGeneration(1),
-            resize_generation: ResizeGeneration(1),
-            view_generation: ViewGeneration(1),
-            process_generation: self.process_generation,
-            frame_seq: 0,
-        });
+        if let Err(err) = startup_res {
+            self.shutdown_child();
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -314,8 +320,7 @@ impl LadybirdSupervisor {
         &mut self,
         url: &str,
     ) -> Result<BrowserActionResult, LadybirdDriverError> {
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        if !platinum_core::browser::is_allowed_browser_http_url(url) {
             return Err(LadybirdDriverError::OriginRefused(url.to_string()));
         }
         let sid = self.active_sid()?;
@@ -409,7 +414,7 @@ impl LadybirdSupervisor {
             }
             BrowserInputEvent::FocusSelector { css } => {
                 self.execute_js(
-                    "const el = document.querySelector(arguments[0]); if (!el) return 'missing'; el.focus(); return el.id || el.tagName;",
+                    "let el = null; try { if (arguments[0]) el = document.querySelector(arguments[0]); } catch (_) {} if (!el) return 'missing'; el.focus(); return el.id || el.tagName;",
                     vec![json!(css)],
                 )
                 .await
@@ -432,7 +437,8 @@ impl LadybirdSupervisor {
                 // Dispatch real DOM CompositionEvent (`compositionstart`, `compositionupdate`, `compositionend`)
                 // and commit text onto the focused input/textarea.
                 let script = r#"
-                    const el = document.querySelector(arguments[0]);
+                    let el = null;
+                    try { if (arguments[0]) el = document.querySelector(arguments[0]); } catch (_) {}
                     if (!el) return "missing";
                     el.focus();
                     el.dispatchEvent(new CompositionEvent("compositionstart", { data: arguments[1] }));
@@ -455,7 +461,8 @@ impl LadybirdSupervisor {
             }
             BrowserInputEvent::SelectElementText { css } => {
                 let script = r#"
-                    const el = document.querySelector(arguments[0]);
+                    let el = null;
+                    try { if (arguments[0]) el = document.querySelector(arguments[0]); } catch (_) {}
                     if (!el) return "";
                     const range = document.createRange();
                     range.selectNodeContents(el);
@@ -465,13 +472,6 @@ impl LadybirdSupervisor {
                     return sel.toString();
                 "#;
                 self.execute_js(script, vec![json!(css)]).await
-            }
-            BrowserInputEvent::SetClipboard { text } => {
-                self.execute_js(
-                    "window.__platinumClipboard = arguments[0]; return window.__platinumClipboard;",
-                    vec![json!(text)],
-                )
-                .await
             }
         }
     }
@@ -508,7 +508,7 @@ impl LadybirdSupervisor {
             .to_string();
         let text_content = self
             .execute_js(
-                "const el = document.querySelector(arguments[0]); return el ? (el.textContent || '').trim() : '';",
+                "let el = null; try { if (arguments[0]) el = document.querySelector(arguments[0]); } catch (_) {} return el ? (el.textContent || '').trim() : '';",
                 vec![json!(css)],
             )
             .await?;
@@ -634,7 +634,7 @@ impl LadybirdSupervisor {
             .await?;
         let text = if selected.is_empty() {
             self.execute_js(
-                "const el = document.querySelector(arguments[0]); return el ? (el.textContent || '').trim() : document.body.innerText.trim().slice(0, 400);",
+                "let el = null; try { if (arguments[0]) el = document.querySelector(arguments[0]); } catch (_) {} const body = document.body ? (document.body.innerText || '').trim().slice(0, 400) : ''; return el ? (el.textContent || '').trim() : body;",
                 vec![json!(fallback_css)],
             )
             .await?

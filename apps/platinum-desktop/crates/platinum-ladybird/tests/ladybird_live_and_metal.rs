@@ -498,6 +498,28 @@ async fn ptl_at_04_05_11_14_real_ladybird_navigation_input_a11y_continuity_and_c
         .expect("real DOM selection");
     assert!(selected.contains("SharedImageBuffer"));
 
+    // Empty fallback_css with cleared selection must fall back to body text instead of throwing JS SyntaxError.
+    supervisor
+        .execute_js("window.getSelection().removeAllRanges();", vec![])
+        .await
+        .expect("clear selection");
+    let keep_fallback = supervisor
+        .capture_keep_provenance("", 1_045)
+        .await
+        .expect("capture_keep_provenance with empty fallback_css");
+    assert!(
+        keep_fallback.selected_text.contains("Ladybird Hub IPC"),
+        "expected body fallback text, got {:?}",
+        keep_fallback.selected_text
+    );
+    // Restore selection on #passage for downstream detach continuity check.
+    supervisor
+        .send_input(BrowserInputEvent::SelectElementText {
+            css: "#passage".into(),
+        })
+        .await
+        .expect("re-select passage");
+
     // Stale agent dispatch MUST be rejected after human takeover!
     cobrowse.set_mode(
         CoBrowseMode::Pair,
@@ -1090,4 +1112,214 @@ fn ptl_at_03_surface_lease_guard_cross_thread_drop_and_presented_rect() {
         1,
         "retired slot 0 producer release MUST fire strictly once on final Surface::release drop"
     );
+
+    // Also verify `retire_all_slots_when_unleased()` retires the last active slot on close
+    // without waiting for another superseding frame!
+    let final_releases = Arc::new(AtomicUsize::new(0));
+    let final_rel_clone = final_releases.clone();
+    let final_backing = platinum_ladybird::IosurfaceBacking::from_bgra_pixels(64, 64, &next_pixels)
+        .expect("final backing");
+    let final_desc = FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new("guard-test-page"),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: ColorSpace::Srgb,
+        physical_width: 64,
+        physical_height: 64,
+        device_scale: 2.0,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 3,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry::default(),
+    };
+    bridge
+        .publish_zero_copy_iosurface_with_release(
+            final_desc,
+            final_backing,
+            Some(Box::new(move || {
+                final_rel_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .expect("publish final slot");
+    let final_leased = bridge
+        .acquire_leased_cv_pixel_buffer(PresentationId::new("gpui-pane"))
+        .expect("lease final");
+    bridge.retire_all_slots_when_unleased();
+    assert_eq!(
+        final_releases.load(Ordering::SeqCst),
+        0,
+        "retire_all_slots_when_unleased must defer active reader until guard drops"
+    );
+    drop(final_leased);
+    assert_eq!(
+        final_releases.load(Ordering::SeqCst),
+        1,
+        "retire_all_slots_when_unleased must release final slot when its last guard drops"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_composite_error_releases_lease_and_slack_padded_iosurface_and_p3_work() {
+    let mut bridge = MetalIosurfaceBridge::new(1).expect("metal bridge");
+    let padded_w = 320u32;
+    let padded_h = 320u32;
+    let active_w = 64u32;
+    let active_h = 64u32;
+    let mut pixels = vec![0u8; (padded_w * padded_h * 4) as usize];
+    for y in 0..padded_h {
+        for x in 0..padded_w {
+            let idx = ((y * padded_w + x) * 4) as usize;
+            if x < active_w && y < active_h {
+                // Active 64x64 top-left: Display-P3 saturated orange-red (B=26, G=51, R=204, A=255)
+                pixels[idx] = 26;
+                pixels[idx + 1] = 51;
+                pixels[idx + 2] = 204;
+                pixels[idx + 3] = 255;
+            } else {
+                // +256px resize slack: pure GREEN (B=0, G=255, R=0, A=255)
+                pixels[idx] = 0;
+                pixels[idx + 1] = 255;
+                pixels[idx + 2] = 0;
+                pixels[idx + 3] = 255;
+            }
+        }
+    }
+
+    let make_desc = |cs: ColorSpace, seq: u64| FrameSurfaceDescriptor {
+        page_id: BrowserPageId::new("slack-p3-page"),
+        format: PixelFormat::Bgra8Premultiplied,
+        alpha: AlphaMode::Premultiplied,
+        orientation: FrameOrientation::TopDown,
+        color_space: cs,
+        physical_width: active_w,
+        physical_height: active_h,
+        device_scale: 2.0,
+        generation: FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: seq,
+        },
+        producer_state: ProducerState::Ready,
+        telemetry: FrameTransferTelemetry::default(),
+    };
+
+    let backing_srgb =
+        platinum_ladybird::IosurfaceBacking::from_bgra_pixels(padded_w, padded_h, &pixels)
+            .expect("padded backing");
+    bridge
+        .publish_zero_copy_iosurface(make_desc(ColorSpace::Srgb, 1), backing_srgb)
+        .expect("publish srgb");
+
+    // 1. Invalid 0-width target MUST fail cleanly AND release its reader lease (0 leaked readers!).
+    assert!(
+        bridge
+            .composite_leased_frame_on_gpu(
+                PresentationId::new("pane"),
+                GpuCompositeRequest {
+                    target_width: 0,
+                    target_height: 64,
+                    corner_radius_px: 0.0,
+                    background_rgba: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(
+        bridge.lease_pool().lock().unwrap().total_active_readers(),
+        0,
+        "failed composite_leased_frame_on_gpu must not leak reader lease"
+    );
+
+    // 2. Valid composite onto 64x64 MUST crop out +256px green slack even at bottom-right (63, 63)!
+    let srgb_out = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("pane"),
+            GpuCompositeRequest {
+                target_width: 64,
+                target_height: 64,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("composite srgb");
+    let br_srgb = &srgb_out.readback_bgra[((63 * 64 + 63) * 4)..((63 * 64 + 63) * 4 + 4)];
+    assert!(
+        br_srgb[2] >= 190 && br_srgb[1] <= 70,
+        "bottom-right (63,63) must sample active rect (red) not +256px green slack, got {:?}",
+        br_srgb
+    );
+
+    // 3. DisplayP3 conversion MUST produce higher sRGB red channel than pass-through Srgb!
+    let backing_p3 =
+        platinum_ladybird::IosurfaceBacking::from_bgra_pixels(padded_w, padded_h, &pixels)
+            .expect("padded backing p3");
+    bridge
+        .publish_zero_copy_iosurface(make_desc(ColorSpace::DisplayP3, 2), backing_p3)
+        .expect("publish p3");
+    let p3_out = bridge
+        .composite_leased_frame_on_gpu(
+            PresentationId::new("pane"),
+            GpuCompositeRequest {
+                target_width: 64,
+                target_height: 64,
+                corner_radius_px: 0.0,
+                background_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("composite p3");
+    let br_p3 = &p3_out.readback_bgra[((63 * 64 + 63) * 4)..((63 * 64 + 63) * 4 + 4)];
+    assert!(
+        br_p3[2] > br_srgb[2] + 5,
+        "DisplayP3 -> sRGB gamut conversion must boost saturated red ({:?} vs sRGB {:?})",
+        br_p3,
+        br_srgb
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hub_60fps_animated_page_settles_without_15s_coalesce_starvation() {
+    use platinum_ladybird::LadybirdHubClient;
+    use std::time::{Duration, Instant};
+
+    let hub_path = LadybirdHubClient::default_hub_path();
+    assert!(hub_path.exists());
+    let mut hub =
+        LadybirdHubClient::spawn(Some(&hub_path), Duration::from_secs(10)).expect("spawn hub");
+    let view_id = hub
+        .create_view(240, 160, 2.0, Duration::from_secs(10))
+        .expect("create view");
+    hub.load_html(
+        view_id,
+        r#"<!doctype html><html><body style="margin:0;width:100vw;height:100vh;background:#108040">
+        <script>
+        let n = 0;
+        function tick() {
+          n = (n + 1) % 40;
+          document.body.style.background = `rgb(${16 + n}, 140, 64)`;
+          requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+        </script></body></html>"#,
+    )
+    .expect("load animated html");
+
+    let start = Instant::now();
+    let frame = hub
+        .recv_next_presented_frame(view_id, true, Duration::from_secs(6))
+        .expect("receive animated frame");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "60fps animated page must settle within fixed coalesce window (<3s), took {elapsed:?}"
+    );
+    drop(frame);
+    hub.close_view(view_id);
 }

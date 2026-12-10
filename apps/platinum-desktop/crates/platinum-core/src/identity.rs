@@ -6,63 +6,11 @@
 //! a specific page/PTY rather than locking shared conversations.
 
 use crate::ids::{
-    EmptyIdError, EnvironmentId, Epoch, ModelId, PlacementId, ResourceRef, RunId, TenantId,
+    EnvironmentId, Epoch, ModelId, PlacementId, ResourceRef, RunId, TenantId, string_id,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-
-macro_rules! domain_id {
-    ($(#[$meta:meta])* $name:ident) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(transparent)]
-        pub struct $name(String);
-
-        impl $name {
-            /// Construct a validated non-empty identifier.
-            pub fn try_new(value: impl Into<String>) -> Result<Self, EmptyIdError> {
-                let raw = value.into();
-                if raw.trim().is_empty() {
-                    return Err(EmptyIdError {
-                        kind: stringify!($name),
-                    });
-                }
-                Ok(Self(raw))
-            }
-
-            /// Construct an identifier from a trusted internal value.
-            pub fn new(value: impl Into<String>) -> Self {
-                let raw = value.into();
-                debug_assert!(!raw.trim().is_empty(), "{} must not be empty", stringify!($name));
-                Self(raw)
-            }
-
-            /// Borrow the raw string identifier.
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-
-        impl From<&str> for $name {
-            fn from(value: &str) -> Self {
-                Self::new(value)
-            }
-        }
-
-        impl From<String> for $name {
-            fn from(value: String) -> Self {
-                Self::new(value)
-            }
-        }
-    };
-}
 
 macro_rules! generation_counter {
     ($(#[$meta:meta])* $name:ident) => {
@@ -89,35 +37,35 @@ macro_rules! generation_counter {
     };
 }
 
-domain_id!(
+string_id!(
     /// Canonical agent identity, stable across model, run, and renderer bindings.
     AgentId
 );
-domain_id!(
+string_id!(
     /// Authored programmable form/behavior definition identifier.
     ProgramId
 );
-domain_id!(
+string_id!(
     /// Runtime instance identifier for a single live execution of an authored program.
     ProgramRuntimeId
 );
-domain_id!(
+string_id!(
     /// Local presentation or native window identifier (distinct from AgentId/RunId).
     PresentationId
 );
-domain_id!(
+string_id!(
     /// Isolated browser session identifier owning one profile/process lifecycle.
     BrowserSessionId
 );
-domain_id!(
+string_id!(
     /// Live browser page identity preserved across pane-to-detached moves.
     BrowserPageId
 );
-domain_id!(
+string_id!(
     /// Storage/cookie/origin partition identifier for browser isolation.
     BrowserPartitionId
 );
-domain_id!(
+string_id!(
     /// Canonical durable responsibility identifier owned by Theorem.
     ResponsibilityId
 );
@@ -295,6 +243,8 @@ pub struct AgentIdentityProjection {
 
 /// Maximum tracked canonical agents in a local desktop projection (`DOD-007`).
 pub const MAX_TRACKED_AGENTS: usize = 64;
+/// Maximum bound resource references retained per canonical agent (`DOD-007`).
+pub const MAX_BOUND_RESOURCES_PER_AGENT: usize = 128;
 
 /// Errors returned by [`AgentIdentityProjection`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -303,6 +253,13 @@ pub enum IdentityError {
     CapacityExceeded,
     #[error("agent `{0}` not found")]
     AgentNotFound(AgentId),
+    #[error("tenant mismatch for agent: expected `{expected}`, got `{actual}`")]
+    TenantMismatch {
+        expected: TenantId,
+        actual: TenantId,
+    },
+    #[error("agent bound resources capacity reached ({MAX_BOUND_RESOURCES_PER_AGENT})")]
+    ResourceBindingsExceeded,
 }
 
 impl AgentIdentityProjection {
@@ -316,6 +273,14 @@ impl AgentIdentityProjection {
         model_id: Option<ModelId>,
         now_ms: u64,
     ) -> Result<&CanonicalAgentRecord, IdentityError> {
+        if let Some(existing) = self.agents.get(&agent_id)
+            && existing.tenant_id != tenant_id
+        {
+            return Err(IdentityError::TenantMismatch {
+                expected: existing.tenant_id.clone(),
+                actual: tenant_id,
+            });
+        }
         if !self.agents.contains_key(&agent_id) && self.agents.len() >= MAX_TRACKED_AGENTS {
             return Err(IdentityError::CapacityExceeded);
         }
@@ -338,12 +303,24 @@ impl AgentIdentityProjection {
 
     /// Attach an additional presentation/window to an EXISTING canonical agent.
     ///
-    /// Never creates a second agent or run (`TR-PTL-04`).
+    /// Never creates a second agent or run (`TR-PTL-04`). If `presentation_id`
+    /// was previously attached to another agent, detaches it cleanly first.
     pub fn attach_presentation(
         &mut self,
         agent_id: &AgentId,
         presentation_id: PresentationId,
     ) -> Result<usize, IdentityError> {
+        if !self.agents.contains_key(agent_id) {
+            return Err(IdentityError::AgentNotFound(agent_id.clone()));
+        }
+        if let Some(prior_agent) = self.presentation_to_agent.get(&presentation_id).cloned()
+            && &prior_agent != agent_id
+            && let Some(prior_record) = self.agents.get_mut(&prior_agent)
+        {
+            prior_record
+                .attached_presentations
+                .retain(|id| id != &presentation_id);
+        }
         let record = self
             .agents
             .get_mut(agent_id)
@@ -416,6 +393,12 @@ impl AgentIdentityProjection {
             .agents
             .get_mut(&expression.agent_id)
             .ok_or_else(|| IdentityError::AgentNotFound(expression.agent_id.clone()))?;
+        if record.tenant_id != expression.tenant_id {
+            return Err(IdentityError::TenantMismatch {
+                expected: record.tenant_id.clone(),
+                actual: expression.tenant_id,
+            });
+        }
         record.expression = expression;
         Ok(())
     }
@@ -464,6 +447,9 @@ impl AgentIdentityProjection {
             .get_mut(agent_id)
             .ok_or_else(|| IdentityError::AgentNotFound(agent_id.clone()))?;
         if !record.bound_resources.contains(&resource) {
+            if record.bound_resources.len() >= MAX_BOUND_RESOURCES_PER_AGENT {
+                return Err(IdentityError::ResourceBindingsExceeded);
+            }
             record.bound_resources.push(resource);
         }
         Ok(())
@@ -556,5 +542,66 @@ mod tests {
         assert_eq!(updated.agent_id, theo);
         assert_eq!(updated.active_model, Some(ModelId::new("model-b")));
         assert_eq!(updated.expression, expr);
+    }
+
+    #[test]
+    fn reattaching_presentation_cleans_prior_agent_and_enforces_tenant_isolation() {
+        let mut reg = AgentIdentityProjection::default();
+        let agent_a = AgentId::new("agent-a");
+        let agent_b = AgentId::new("agent-b");
+        reg.register_agent(
+            TenantId::new("tenant-1"),
+            agent_a.clone(),
+            "Agent A",
+            EnvironmentId::new("local"),
+            None,
+            100,
+        )
+        .expect("reg a");
+        reg.register_agent(
+            TenantId::new("tenant-1"),
+            agent_b.clone(),
+            "Agent B",
+            EnvironmentId::new("local"),
+            None,
+            100,
+        )
+        .expect("reg b");
+
+        let pres = PresentationId::new("shared-pane");
+        reg.attach_presentation(&agent_a, pres.clone())
+            .expect("attach a");
+        reg.attach_presentation(&agent_b, pres.clone())
+            .expect("reattach b");
+        assert!(
+            reg.get(&agent_a)
+                .expect("a")
+                .attached_presentations
+                .is_empty(),
+            "reattaching presentation to agent B must remove it from agent A"
+        );
+        assert_eq!(
+            reg.get(&agent_b).expect("b").attached_presentations,
+            vec![pres]
+        );
+
+        let cross_tenant_expr =
+            FigureExpressionRecord::neutral(TenantId::new("tenant-other"), agent_a.clone(), 200);
+        assert!(
+            reg.apply_accepted_expression(cross_tenant_expr).is_err(),
+            "cross-tenant expression update must be rejected"
+        );
+        assert!(
+            reg.register_agent(
+                TenantId::new("tenant-other"),
+                agent_a,
+                "Spoof",
+                EnvironmentId::new("local"),
+                None,
+                250,
+            )
+            .is_err(),
+            "cross-tenant re-registration must be rejected"
+        );
     }
 }

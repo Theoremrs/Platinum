@@ -89,14 +89,47 @@ pub fn decode_png_to_bgra(
     png_bytes: &[u8],
 ) -> Result<(u32, u32, Vec<u8>, u64), SurfaceBridgeError> {
     let start = std::time::Instant::now();
-    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    // Validate IHDR dimensions immediately before scanning ancillary/IDAT chunks or allocating buffers.
+    {
+        let hdr = decoder
+            .read_header_info()
+            .map_err(|e| SurfaceBridgeError::NativeGpu(format!("png IHDR decode failed: {e}")))?;
+        if hdr.width == 0
+            || hdr.height == 0
+            || hdr.width > MAX_SURFACE_DIMENSION
+            || hdr.height > MAX_SURFACE_DIMENSION
+        {
+            return Err(FrameImportError::InvalidDimensions {
+                width: hdr.width,
+                height: hdr.height,
+            }
+            .into());
+        }
+    }
+    // Normalize 16-bit and palette/sub-byte images to 8-bit channels cleanly.
+    decoder.set_transformations(png::Transformations::STRIP_16 | png::Transformations::EXPAND);
     let mut reader = decoder
         .read_info()
         .map_err(|e| SurfaceBridgeError::NativeGpu(format!("png header decode failed: {e}")))?;
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| SurfaceBridgeError::NativeGpu("png output buffer size overflow".into()))?;
+    let mut buf = vec![0u8; output_len];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| SurfaceBridgeError::NativeGpu(format!("png frame decode failed: {e}")))?;
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_SURFACE_DIMENSION
+        || info.height > MAX_SURFACE_DIMENSION
+    {
+        return Err(FrameImportError::InvalidDimensions {
+            width: info.width,
+            height: info.height,
+        }
+        .into());
+    }
     let bytes = &buf[..info.buffer_size()];
     let pixel_count = (info.width as usize) * (info.height as usize);
     let mut bgra = Vec::with_capacity(pixel_count * 4);
@@ -723,5 +756,54 @@ mod linux_contract_tests {
         coord
             .publish_transport(dmabuf, frame_gen(1, 1, 2, 99))
             .expect("publish into recycled slot");
+    }
+
+    #[test]
+    fn decode_png_rejects_oversized_header_before_alloc_and_handles_16bit_rgba() {
+        let mut oversized_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(
+                &mut oversized_png,
+                MAX_SURFACE_DIMENSION + 100,
+                MAX_SURFACE_DIMENSION + 100,
+            );
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("header");
+            // Tiny 1-pixel bogus payload or drop before full image: dimension validation MUST reject IHDR first!
+            let _ = writer.write_image_data(&[0; 4]);
+        }
+        assert!(
+            matches!(
+                decode_png_to_bgra(&oversized_png),
+                Err(SurfaceBridgeError::Contract(
+                    FrameImportError::InvalidDimensions { .. }
+                ))
+            ),
+            "oversized PNG IHDR must be rejected with InvalidDimensions before frame buffer allocation"
+        );
+
+        let mut png16 = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png16, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut writer = enc.write_header().expect("16-bit header");
+            // 4 pixels of 16-bit big-endian RGBA pure red: R=0xFFFF, G=0, B=0, A=0xFFFF
+            let px16 = [0xFFu8, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF];
+            let mut raw = Vec::with_capacity(32);
+            for _ in 0..4 {
+                raw.extend_from_slice(&px16);
+            }
+            writer.write_image_data(&raw).expect("write 16-bit rgba");
+        }
+        let (w, h, bgra, _) = decode_png_to_bgra(&png16).expect("decode 16-bit PNG");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            bgra.len(),
+            16,
+            "16-bit PNG must strip to 8-bit BGRA (4 bytes/px)"
+        );
+        assert_eq!(&bgra[0..4], &[0, 0, 255, 255]);
     }
 }

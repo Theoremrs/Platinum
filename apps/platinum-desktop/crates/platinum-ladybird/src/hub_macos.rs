@@ -67,6 +67,8 @@ const PORT_DESCRIPTOR_SIZE: usize = 12;
 const OOL_DESCRIPTOR_SIZE: usize = 16;
 const INLINE_PAYLOAD_HEADER_SIZE: usize = 4;
 const INLINE_MESSAGE_MAX_SIZE: usize = 4096;
+const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BACKING_STORES_PER_MESSAGE: u32 = 64;
 const BOOTSTRAP_REQUEST_SIZE: usize = HEADER_SIZE + BODY_SIZE + PORT_DESCRIPTOR_SIZE;
 const AUDIT_TRAILER_SIZE: usize = 52;
 const TRAILER_SIZE: usize = 8;
@@ -354,6 +356,189 @@ fn send_ipc_payload(dest: &OwnedMachPort, payload: &[u8]) -> Result<(), SurfaceB
     Ok(())
 }
 
+fn decode_received_mach_frame(
+    buf: &mut AlignedBuf,
+    destroy_on_unconsumed: bool,
+) -> Result<Option<ReceivedMachFrame>, SurfaceBridgeError> {
+    let maybe_destroy = |b: &mut AlignedBuf| {
+        if destroy_on_unconsumed {
+            // SAFETY: Releases any kernel rights or OOL memory in an unconsumed received Mach message.
+            unsafe { mach_msg_destroy(b.as_mut_ptr()) };
+        }
+    };
+
+    let (bits, size, id) = {
+        let bytes = buf.as_bytes();
+        (
+            read_u32(bytes, 0).unwrap_or(0),
+            read_u32(bytes, 4).unwrap_or(0) as usize,
+            read_u32(bytes, 20).unwrap_or(0) as i32,
+        )
+    };
+    if size < HEADER_SIZE || size > buf.len_bytes() {
+        maybe_destroy(buf);
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "malformed Mach message header size {size} (buf={})",
+            buf.len_bytes()
+        )));
+    }
+    if id != IPC_DATA_MESSAGE_ID && id != IPC_INLINE_DATA_MESSAGE_ID {
+        // Skip kernel notifications / wakeups.
+        maybe_destroy(buf);
+        return Ok(None);
+    }
+
+    // Validate full descriptor layout BEFORE adopting any ports so `mach_msg_destroy`
+    // can safely clean up the untouched message on malformed input (`RUST-004`).
+    let is_complex = (bits & MACH_MSGH_BITS_COMPLEX) != 0;
+    let mut port_count = 0usize;
+    if is_complex {
+        if size < HEADER_SIZE + BODY_SIZE {
+            maybe_destroy(buf);
+            return Err(SurfaceBridgeError::NativeGpu(
+                "truncated complex Mach message body".into(),
+            ));
+        }
+        let desc_count = read_u32(buf.as_bytes(), HEADER_SIZE).unwrap_or(0) as usize;
+        if desc_count > (MAX_BACKING_STORES_PER_MESSAGE as usize) + 1 {
+            maybe_destroy(buf);
+            return Err(SurfaceBridgeError::NativeGpu(format!(
+                "Mach descriptor count {desc_count} exceeds maximum"
+            )));
+        }
+        if id == IPC_DATA_MESSAGE_ID {
+            if desc_count == 0 {
+                maybe_destroy(buf);
+                return Err(SurfaceBridgeError::NativeGpu(
+                    "IPC_DATA_MESSAGE_ID complex frame missing OOL descriptor".into(),
+                ));
+            }
+            port_count = desc_count - 1;
+            let required =
+                HEADER_SIZE + BODY_SIZE + port_count * PORT_DESCRIPTOR_SIZE + OOL_DESCRIPTOR_SIZE;
+            if size < required {
+                maybe_destroy(buf);
+                return Err(SurfaceBridgeError::NativeGpu(format!(
+                    "truncated OOL Mach message: size {size} < required {required}"
+                )));
+            }
+        } else {
+            port_count = desc_count;
+            let required = HEADER_SIZE
+                + BODY_SIZE
+                + port_count * PORT_DESCRIPTOR_SIZE
+                + INLINE_PAYLOAD_HEADER_SIZE;
+            if size < required {
+                maybe_destroy(buf);
+                return Err(SurfaceBridgeError::NativeGpu(format!(
+                    "truncated complex inline Mach message: size {size} < required {required}"
+                )));
+            }
+        }
+
+        let bytes = buf.as_bytes();
+        let mut check_off = HEADER_SIZE + BODY_SIZE;
+        for _ in 0..port_count {
+            let desc_type = ((read_u32(bytes, check_off + 8).unwrap_or(0) >> 24) & 0xff) as u8;
+            if desc_type != MACH_MSG_PORT_DESCRIPTOR {
+                maybe_destroy(buf);
+                return Err(SurfaceBridgeError::NativeGpu(format!(
+                    "unexpected Mach descriptor type {desc_type} in port list"
+                )));
+            }
+            check_off += PORT_DESCRIPTOR_SIZE;
+        }
+        if id == IPC_DATA_MESSAGE_ID {
+            let desc_type = ((read_u32(bytes, check_off + 8).unwrap_or(0) >> 24) & 0xff) as u8;
+            let ool_len = read_u32(bytes, check_off + 12).unwrap_or(0) as usize;
+            if desc_type != MACH_MSG_OOL_DESCRIPTOR || ool_len > MAX_IPC_FRAME_BYTES {
+                maybe_destroy(buf);
+                return Err(SurfaceBridgeError::NativeGpu(format!(
+                    "invalid OOL Mach descriptor (type={desc_type}, len={ool_len})"
+                )));
+            }
+        }
+    } else if id == IPC_DATA_MESSAGE_ID {
+        maybe_destroy(buf);
+        return Err(SurfaceBridgeError::NativeGpu(
+            "IPC_DATA_MESSAGE_ID received without MACH_MSGH_BITS_COMPLEX".into(),
+        ));
+    } else if size < HEADER_SIZE + INLINE_PAYLOAD_HEADER_SIZE {
+        maybe_destroy(buf);
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "truncated inline Mach message: size {size} < {}",
+            HEADER_SIZE + INLINE_PAYLOAD_HEADER_SIZE
+        )));
+    }
+
+    let bytes = buf.as_bytes_mut();
+    // Reclaim any send / send-once right transferred in `msgh_remote_port`.
+    let remote_port = read_u32(bytes, 8).unwrap_or(MACH_PORT_NULL);
+    let remote_disp = bits & 0x1f;
+    if is_valid_port(remote_port) {
+        match remote_disp {
+            MACH_MSG_TYPE_MOVE_SEND => {
+                drop(OwnedMachPort::adopt(remote_port, PortRight::Send));
+                write_u32(bytes, 8, MACH_PORT_NULL);
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                drop(OwnedMachPort::adopt(remote_port, PortRight::SendOnce));
+                write_u32(bytes, 8, MACH_PORT_NULL);
+            }
+            _ => {}
+        }
+    }
+
+    let mut ports = Vec::with_capacity(port_count);
+    let mut off = HEADER_SIZE;
+    let mut ool_region: Option<(usize, usize)> = None;
+    if is_complex {
+        off += BODY_SIZE;
+        for _ in 0..port_count {
+            let name = read_u32(bytes, off).unwrap_or(MACH_PORT_NULL);
+            let desc_bits = read_u32(bytes, off + 8).unwrap_or(0);
+            let disp = (desc_bits >> 16) & 0xff;
+            let right = match disp {
+                MACH_MSG_TYPE_MOVE_RECEIVE => PortRight::Receive,
+                MACH_MSG_TYPE_MOVE_SEND_ONCE => PortRight::SendOnce,
+                _ => PortRight::Send,
+            };
+            ports.push(OwnedMachPort::adopt(name, right));
+            write_u32(bytes, off, MACH_PORT_NULL);
+            off += PORT_DESCRIPTOR_SIZE;
+        }
+        if id == IPC_DATA_MESSAGE_ID {
+            let addr =
+                u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap_or_default()) as usize;
+            let ool_len = read_u32(bytes, off + 12).unwrap_or(0) as usize;
+            ool_region = Some((addr, ool_len));
+        }
+    }
+
+    let payload = if let Some((addr, len)) = ool_region {
+        if addr != 0 && len > 0 {
+            // SAFETY: Kernel mapped `len` readable bytes at `addr` for this validated OOL descriptor.
+            let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+            let copied = slice.to_vec();
+            // SAFETY: Release kernel-mapped OOL region once copied into owned bytes.
+            unsafe {
+                vm_deallocate(task_self(), addr, len);
+            }
+            copied
+        } else {
+            Vec::new()
+        }
+    } else {
+        let payload_len = read_u32(bytes, off).unwrap_or(0) as usize;
+        off += INLINE_PAYLOAD_HEADER_SIZE;
+        let avail = size.min(bytes.len()).saturating_sub(off);
+        let take = payload_len.min(avail);
+        bytes[off..off + take].to_vec()
+    };
+
+    Ok(Some(ReceivedMachFrame { payload, ports }))
+}
+
 fn recv_ipc_frame(
     recv_port: &OwnedMachPort,
     timeout_ms: u32,
@@ -367,7 +552,7 @@ fn recv_ipc_frame(
                 buf.as_mut_ptr(),
                 MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT,
                 0,
-                buf.len_bytes() as u32,
+                u32::try_from(buf.len_bytes()).unwrap_or(u32::MAX),
                 recv_port.name(),
                 timeout_ms,
                 MACH_PORT_NULL,
@@ -377,8 +562,16 @@ fn recv_ipc_frame(
             return Ok(None);
         }
         if kr == MACH_RCV_TOO_LARGE {
-            let needed = read_u32(buf.as_bytes(), 4).unwrap_or(0) as usize + TRAILER_SIZE + 64;
-            cap = needed.max(cap * 2);
+            let msg_len = read_u32(buf.as_bytes(), 4).unwrap_or(0) as usize;
+            let needed = msg_len
+                .checked_add(TRAILER_SIZE + 64)
+                .filter(|&n| n <= MAX_IPC_FRAME_BYTES)
+                .ok_or_else(|| {
+                    SurfaceBridgeError::NativeGpu(format!(
+                        "incoming Mach message size {msg_len} exceeds {MAX_IPC_FRAME_BYTES} byte limit"
+                    ))
+                })?;
+            cap = needed.max(cap.saturating_mul(2)).min(MAX_IPC_FRAME_BYTES);
             continue;
         }
         if kr != MACH_MSG_SUCCESS {
@@ -387,70 +580,7 @@ fn recv_ipc_frame(
             )));
         }
 
-        let bytes = buf.as_bytes_mut();
-        let bits = read_u32(bytes, 0).unwrap_or(0);
-        let size = read_u32(bytes, 4).unwrap_or(0) as usize;
-        let id = read_u32(bytes, 20).unwrap_or(0) as i32;
-        if id != IPC_DATA_MESSAGE_ID && id != IPC_INLINE_DATA_MESSAGE_ID {
-            // Skip kernel notifications / wakeups.
-            // SAFETY: Destroy any unconsumed descriptors in non-data messages.
-            unsafe { mach_msg_destroy(buf.as_mut_ptr()) };
-            return Ok(None);
-        }
-
-        let mut ports = Vec::new();
-        let mut off = HEADER_SIZE;
-        let mut ool_region: Option<(usize, usize)> = None;
-        if bits & MACH_MSGH_BITS_COMPLEX != 0 {
-            let desc_count = read_u32(bytes, off).unwrap_or(0) as usize;
-            off += BODY_SIZE;
-            let port_count = if id == IPC_DATA_MESSAGE_ID {
-                desc_count.saturating_sub(1)
-            } else {
-                desc_count
-            };
-            for _ in 0..port_count {
-                let name = read_u32(bytes, off).unwrap_or(MACH_PORT_NULL);
-                let desc_bits = read_u32(bytes, off + 8).unwrap_or(0);
-                let disp = (desc_bits >> 16) & 0xff;
-                let right = match disp {
-                    MACH_MSG_TYPE_MOVE_RECEIVE => PortRight::Receive,
-                    MACH_MSG_TYPE_MOVE_SEND_ONCE => PortRight::SendOnce,
-                    _ => PortRight::Send,
-                };
-                ports.push(OwnedMachPort::adopt(name, right));
-                write_u32(bytes, off, MACH_PORT_NULL);
-                off += PORT_DESCRIPTOR_SIZE;
-            }
-            if id == IPC_DATA_MESSAGE_ID {
-                let addr =
-                    u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap_or_default()) as usize;
-                let ool_len = read_u32(bytes, off + 12).unwrap_or(0) as usize;
-                ool_region = Some((addr, ool_len));
-            }
-        }
-
-        let payload = if let Some((addr, len)) = ool_region {
-            if addr != 0 && len > 0 {
-                // SAFETY: Kernel mapped `len` readable bytes at `addr` for this message.
-                let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-                let copied = slice.to_vec();
-                // SAFETY: Release kernel-mapped OOL region once copied into owned bytes.
-                unsafe {
-                    vm_deallocate(task_self(), addr, len);
-                }
-                copied
-            } else {
-                Vec::new()
-            }
-        } else {
-            let payload_len = read_u32(bytes, off).unwrap_or(0) as usize;
-            off += INLINE_PAYLOAD_HEADER_SIZE;
-            let end = (off + payload_len).min(size.min(bytes.len()));
-            bytes[off..end].to_vec()
-        };
-
-        return Ok(Some(ReceivedMachFrame { payload, ports }));
+        return decode_received_mach_frame(&mut buf, true);
     }
 }
 
@@ -753,14 +883,15 @@ impl LadybirdHubClient {
             })?;
 
         // Wait for ladybird-hub's Mach bootstrap request and answer with a paired transport.
-        let (local_recv, remote_send) = match accept_bootstrap_handshake(&bootstrap_recv, timeout) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-        };
+        let (local_recv, remote_send) =
+            match accept_bootstrap_handshake(&bootstrap_recv, &mut child, timeout) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+            };
 
         let mut client = Self {
             child,
@@ -793,11 +924,16 @@ impl LadybirdHubClient {
         }
     }
 
+    fn ensure_child_alive(&mut self) -> Result<(), SurfaceBridgeError> {
+        check_hub_child_alive(&mut self.child)
+    }
+
     fn initialize(&mut self, timeout: Duration) -> Result<(), SurfaceBridgeError> {
         let req = IpcWriter::new(HUB_SERVER_MAGIC, MSG_HUB_SERVER_INITIALIZE);
         self.send_channel.send_payload(&req.bytes)?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
+            self.ensure_child_alive()?;
             if let Some(frame) = recv_ipc_frame(&self.local_recv, 100)? {
                 let mut r = IpcReader::new(&frame.payload);
                 if let (Some(magic), Some(msg_id)) = (r.u32(), r.i32())
@@ -841,6 +977,7 @@ impl LadybirdHubClient {
         let deadline = Instant::now() + timeout;
         let mut view_id = None;
         while Instant::now() < deadline {
+            self.ensure_child_alive()?;
             if let Some(frame) = recv_ipc_frame(&self.local_recv, 100)? {
                 let mut r = IpcReader::new(&frame.payload);
                 if let (Some(magic), Some(msg_id)) = (r.u32(), r.i32()) {
@@ -975,14 +1112,18 @@ impl LadybirdHubClient {
         let mut saw_load_finish = !wait_for_load_finish;
         let mut load_finish_at: Option<Instant> = None;
         let mut latest_pending: Option<PresentedHubFrame> = None;
-        let mut latest_post_load: Option<(PresentedHubFrame, Instant)> = None;
+        let mut first_post_load_at: Option<Instant> = None;
+        let mut latest_post_load: Option<PresentedHubFrame> = None;
 
         while Instant::now() < deadline {
+            self.ensure_child_alive()?;
             let now = Instant::now();
-            let poll_ms = if let Some((_, received_at)) = &latest_post_load {
-                let settle_deadline = (*received_at + POST_LOAD_COALESCE_WINDOW).min(deadline);
+            let poll_ms = if let Some(first_at) = first_post_load_at
+                && latest_post_load.is_some()
+            {
+                let settle_deadline = (first_at + POST_LOAD_COALESCE_WINDOW).min(deadline);
                 if now >= settle_deadline {
-                    if let Some((presented, _)) = latest_post_load.take() {
+                    if let Some(presented) = latest_post_load.take() {
                         return Ok(presented);
                     }
                     break;
@@ -1058,7 +1199,14 @@ impl LadybirdHubClient {
                             if saw_load_finish {
                                 // Drop any superseded pre-load or earlier post-load frame (RAII lease releases once cleanly).
                                 drop(latest_pending.take());
-                                latest_post_load = Some((presented, Instant::now()));
+                                let first_at = *first_post_load_at.get_or_insert_with(Instant::now);
+                                latest_post_load = Some(presented);
+                                if Instant::now()
+                                    >= (first_at + POST_LOAD_COALESCE_WINDOW).min(deadline)
+                                    && let Some(settled) = latest_post_load.take()
+                                {
+                                    return Ok(settled);
+                                }
                             } else {
                                 // Replacing `latest_pending` automatically drops the older pre-load frame's
                                 // RAII lease, releasing it cleanly once back to `ladybird-hub`!
@@ -1074,11 +1222,11 @@ impl LadybirdHubClient {
                     continue;
                 }
                 self.handle_client_message(magic, msg_id, &frame.payload, frame.ports)?;
-            } else if let Some((presented, received_at)) = latest_post_load.take() {
-                if Instant::now() >= received_at + POST_LOAD_COALESCE_WINDOW {
-                    return Ok(presented);
-                }
-                latest_post_load = Some((presented, received_at));
+            } else if let Some(first_at) = first_post_load_at
+                && Instant::now() >= first_at + POST_LOAD_COALESCE_WINDOW
+                && let Some(presented) = latest_post_load.take()
+            {
+                return Ok(presented);
             } else if saw_load_finish
                 && let Some(finished_at) = load_finish_at
                 && Instant::now() >= finished_at + POST_LOAD_PENDING_GRACE
@@ -1088,7 +1236,7 @@ impl LadybirdHubClient {
             }
         }
 
-        if let Some((presented, _)) = latest_post_load.take() {
+        if let Some(presented) = latest_post_load.take() {
             return Ok(presented);
         }
         // Fall back to latest presented backing store if load_finish arrived after paint.
@@ -1123,15 +1271,7 @@ impl LadybirdHubClient {
                     return Ok(());
                 };
                 self.view_pages.insert(view_id, page_id);
-                let Some(id_count) = r.u32() else {
-                    return Ok(());
-                };
-                let mut ids = Vec::with_capacity(id_count as usize);
-                for _ in 0..id_count {
-                    if let Some(bid) = r.i32() {
-                        ids.push(bid);
-                    }
-                }
+                let ids = decode_backing_store_ids(&mut r)?;
                 let _store_count = r.u32().unwrap_or(0);
                 for (bid, port) in ids.into_iter().zip(ports) {
                     if is_valid_port(port.name()) {
@@ -1146,15 +1286,7 @@ impl LadybirdHubClient {
                 let Some(view_id) = r.u64() else {
                     return Ok(());
                 };
-                let Some(id_count) = r.u32() else {
-                    return Ok(());
-                };
-                let mut ids = Vec::with_capacity(id_count as usize);
-                for _ in 0..id_count {
-                    if let Some(bid) = r.i32() {
-                        ids.push(bid);
-                    }
-                }
+                let ids = decode_backing_store_ids(&mut r)?;
                 let Some(&page_id) = self.view_pages.get(&view_id) else {
                     return Ok(());
                 };
@@ -1170,15 +1302,12 @@ impl LadybirdHubClient {
                 let _ = (r.u32(), r.i32());
                 let view_id = r.u64();
                 let target_page = view_id.and_then(|vid| self.view_pages.get(&vid).copied());
-                if let Some(count) = r.u32() {
-                    for _ in 0..count {
-                        if let Some(bid) = r.i32() {
-                            if let Some(pid) = target_page {
-                                self.backing_stores.remove(&(pid, bid));
-                            } else {
-                                self.backing_stores.retain(|(_, id), _| *id != bid);
-                            }
-                        }
+                let ids = decode_backing_store_ids(&mut r)?;
+                for bid in ids {
+                    if let Some(pid) = target_page {
+                        self.backing_stores.remove(&(pid, bid));
+                    } else {
+                        self.backing_stores.retain(|(_, id), _| *id != bid);
                     }
                 }
             }
@@ -1203,12 +1332,47 @@ impl Drop for LadybirdHubClient {
     }
 }
 
+fn decode_backing_store_ids(r: &mut IpcReader<'_>) -> Result<Vec<i32>, SurfaceBridgeError> {
+    let Some(id_count) = r.u32() else {
+        return Ok(Vec::new());
+    };
+    if id_count > MAX_BACKING_STORES_PER_MESSAGE {
+        return Err(SurfaceBridgeError::NativeGpu(format!(
+            "backing store count {id_count} exceeds maximum {MAX_BACKING_STORES_PER_MESSAGE}"
+        )));
+    }
+    let mut ids = Vec::with_capacity(id_count as usize);
+    for _ in 0..id_count {
+        let Some(bid) = r.i32() else {
+            return Err(SurfaceBridgeError::NativeGpu(
+                "truncated backing store ID vector in HubClient message".into(),
+            ));
+        };
+        ids.push(bid);
+    }
+    Ok(ids)
+}
+
+fn check_hub_child_alive(child: &mut Child) -> Result<(), SurfaceBridgeError> {
+    match child.try_wait() {
+        Ok(Some(status)) => Err(SurfaceBridgeError::NativeGpu(format!(
+            "ladybird-hub exited unexpectedly with status {status}"
+        ))),
+        Ok(None) => Ok(()),
+        Err(e) => Err(SurfaceBridgeError::NativeGpu(format!(
+            "failed to poll ladybird-hub child status: {e}"
+        ))),
+    }
+}
+
 fn accept_bootstrap_handshake(
     bootstrap_recv: &OwnedMachPort,
+    child: &mut Child,
     timeout: Duration,
 ) -> Result<(OwnedMachPort, OwnedMachPort), SurfaceBridgeError> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        check_hub_child_alive(child)?;
         let mut buf = AlignedBuf::new(BOOTSTRAP_REQUEST_SIZE + AUDIT_TRAILER_SIZE);
         // SAFETY: Receives Ladybird's bootstrap Mach message on our registered receive port.
         let kr = unsafe {
@@ -1300,8 +1464,12 @@ fn accept_bootstrap_handshake(
             )
         };
         if send_kr != MACH_MSG_SUCCESS {
-            // SAFETY: Reclaim rights if send failed before transfer.
-            unsafe { mach_msg_destroy(reply.as_mut_ptr()) };
+            // Only pseudo-received unsent messages (`MACH_SEND_TIMED_OUT` / `MACH_SEND_INTERRUPTED`)
+            // leave unconsumed rights in the user-space buffer (`RUST-004`).
+            if send_kr == 0x1000_0004 || send_kr == 0x1000_0007 {
+                // SAFETY: Reclaim pseudo-received rights when send timed out or was interrupted.
+                unsafe { mach_msg_destroy(reply.as_mut_ptr()) };
+            }
             return Err(SurfaceBridgeError::NativeGpu(format!(
                 "bootstrap reply send failed: 0x{send_kr:08x}"
             )));
@@ -1312,4 +1480,75 @@ fn accept_bootstrap_handshake(
     Err(SurfaceBridgeError::NativeGpu(
         "timed out waiting for ladybird-hub Mach bootstrap connection".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_mach_frames_and_oversized_backing_store_counts_reject_without_panic_or_ub() {
+        // 1. Truncated inline message (`size == 24`, missing 4-byte payload length header)
+        let mut inline_24 = AlignedBuf::new(64);
+        write_header(
+            inline_24.as_bytes_mut(),
+            0,
+            HEADER_SIZE,
+            MACH_PORT_NULL,
+            IPC_INLINE_DATA_MESSAGE_ID,
+        );
+        assert!(decode_received_mach_frame(&mut inline_24, false).is_err());
+
+        // 2. Complex OOL message with `desc_count == 0`
+        let mut complex_zero = AlignedBuf::new(64);
+        write_header(
+            complex_zero.as_bytes_mut(),
+            MACH_MSGH_BITS_COMPLEX,
+            HEADER_SIZE + BODY_SIZE + OOL_DESCRIPTOR_SIZE,
+            MACH_PORT_NULL,
+            IPC_DATA_MESSAGE_ID,
+        );
+        write_u32(complex_zero.as_bytes_mut(), HEADER_SIZE, 0);
+        assert!(decode_received_mach_frame(&mut complex_zero, false).is_err());
+
+        // 3. Complex OOL message whose descriptor type byte is PORT instead of OOL
+        let mut complex_bad_desc = AlignedBuf::new(64);
+        write_header(
+            complex_bad_desc.as_bytes_mut(),
+            MACH_MSGH_BITS_COMPLEX,
+            HEADER_SIZE + BODY_SIZE + OOL_DESCRIPTOR_SIZE,
+            MACH_PORT_NULL,
+            IPC_DATA_MESSAGE_ID,
+        );
+        write_u32(complex_bad_desc.as_bytes_mut(), HEADER_SIZE, 1);
+        write_u32(
+            complex_bad_desc.as_bytes_mut(),
+            HEADER_SIZE + BODY_SIZE + 8,
+            u32::from(MACH_MSG_PORT_DESCRIPTOR) << 24,
+        );
+        assert!(decode_received_mach_frame(&mut complex_bad_desc, false).is_err());
+
+        // 4. Valid inline message decodes cleanly
+        let mut valid_inline = AlignedBuf::new(64);
+        let msg_len = HEADER_SIZE + INLINE_PAYLOAD_HEADER_SIZE + 4;
+        write_header(
+            valid_inline.as_bytes_mut(),
+            0,
+            msg_len,
+            MACH_PORT_NULL,
+            IPC_INLINE_DATA_MESSAGE_ID,
+        );
+        write_u32(valid_inline.as_bytes_mut(), HEADER_SIZE, 4);
+        valid_inline.as_bytes_mut()[HEADER_SIZE + 4..HEADER_SIZE + 8]
+            .copy_from_slice(&[1, 2, 3, 4]);
+        let decoded = decode_received_mach_frame(&mut valid_inline, false)
+            .expect("valid inline")
+            .expect("some frame");
+        assert_eq!(decoded.payload, vec![1, 2, 3, 4]);
+
+        // 5. `u32::MAX` backing-store count rejected immediately without 16 GiB allocation or spin
+        let malicious = u32::MAX.to_ne_bytes();
+        let mut reader = IpcReader::new(&malicious);
+        assert!(decode_backing_store_ids(&mut reader).is_err());
+    }
 }
