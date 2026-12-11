@@ -758,3 +758,213 @@ fn ptl_at_03_mounted_presence_view_zero_copy_hub_lease_guard_lifetime(cx: &mut T
 
     hub.close_view(view_id);
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn mounted_zero_copy_hub_url_interactive_controls_approval_gate_and_rune_owner_round_trip(
+    cx: &mut TestAppContext,
+) {
+    let fixture = LocalFixtureServer::start(WITNESS_HTML);
+    let profile_dir = TempDir::new().expect("profile dir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let server = rt
+        .block_on(LocalTheoremServer::start(
+            "tenant-local",
+            "travis",
+            "tok-hub-ui",
+            None,
+            LocalProviderMode::default(),
+        ))
+        .expect("start LocalTheoremServer");
+    let server_url = server.base_url();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_keys_and_menus(cx);
+    });
+    let controller = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopController::load_with_credentials(
+                DesktopLaunchConfig {
+                    profile_dir: profile_dir.path().to_path_buf(),
+                    legacy_profile_dir: None,
+                    workspace_roots: vec![],
+                },
+                Arc::new(MemoryCredentialStore::new()),
+            )
+            .expect("load controller")
+        })
+    });
+    let (handle, workbench) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1360.0), px(860.0)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| WorkbenchView::new(controller.clone(), window, cx)),
+        )
+        .expect("open window")
+    });
+    let presence = workbench.read_with(cx, |wb, _| wb.presence_browser());
+
+    // 1. Default DirectGpuiSurface mode MUST open real HTTP URLs over zero-copy LadybirdHubClient (0 CPU / 0 GPU copies!).
+    presence.update(cx, |view, cx| {
+        assert_eq!(
+            view.presentation_mode,
+            BrowserPresentationMode::DirectGpuiSurface
+        );
+        view.bind_theorem_owner(server_url.clone(), "tok-hub-ui", cx);
+        view.open_live_ladybird_page(&fixture.url, cx)
+            .expect("open live HTTP URL on zero-copy Hub");
+
+        assert_eq!(view.page_title, "Ladybird 2026.49 Release Notes");
+        assert!(view.direct_pane_surface().is_some());
+        let e2e = view
+            .end_to_end_telemetry
+            .as_ref()
+            .expect("zero-copy e2e telemetry");
+        assert_eq!(e2e.mode, BrowserPresentationMode::DirectGpuiSurface);
+        assert!(
+            e2e.zero_copy,
+            "default macOS DirectGpuiSurface path must be genuinely zero-copy (0 CPU / 0 GPU copies), got {e2e:?}"
+        );
+        assert_eq!(e2e.total_cpu_copies, 0);
+        assert_eq!(e2e.total_gpu_copies, 0);
+
+        // 2. Fileport AX + live click + live Keep without hardcoded #passage selector!
+        let a11y = view
+            .inspect_accessibility("#expand-btn", cx)
+            .expect("fileport AX query");
+        assert_eq!(a11y.role, "button");
+        assert_eq!(a11y.label, "Expand compatibility matrix");
+
+        view.cobrowse.set_mode(
+            CoBrowseMode::Pair,
+            Some((AgentId::new("theo-primary"), Some(RunId::new("run-hub-1")))),
+            PresentationId::new("gpui-pane"),
+            2_000,
+        );
+        let rcpt = view
+            .agent_observe_telegraph_and_click(
+                "#expand-btn",
+                "Expanding compatibility matrix",
+                false,
+                cx,
+            )
+            .expect("zero-copy Hub click");
+        assert_eq!(rcpt.outcome, ReceiptOutcome::Succeeded);
+
+        let kept = view
+            .keep_selection_to_theorem("", cx)
+            .expect("Keep live selection without fallback CSS");
+        assert_eq!(kept.object.revision, ObjectRevision(1));
+        assert!(kept.object.body.contains("SharedImageBuffer"));
+
+        // 3. Custom authored form with requires_approval: true action button MUST gate until approved!
+        let custom_js = r#"
+        export default defineForm({
+          title: "Custom Approval Form",
+          subtitle: "Interactive GPUI controls + approval gate",
+          declared_capabilities: ["update_bound_object", "post_xanadu_finding"],
+          initial_state: { custom_rationale: "Initial rationale", strict_mode: true, tier: "medium", weight: 0.7 },
+          controls: [
+            { kind: "toggle", control_id: "strict_mode", label: "Strict", value: true },
+            { kind: "select", control_id: "tier", label: "Tier", options: ["low", "medium", "high"], selected: "medium" },
+            { kind: "slider", control_id: "weight", label: "Weight", min: 0.0, max: 1.0, step: 0.1, value: 0.7 },
+            { kind: "text_note", control_id: "custom_rationale", label: "Rationale", text: "Initial rationale" },
+            { kind: "action_button", control_id: "gated_finding", label: "Publish Gated Finding", operation: "post_xanadu_finding", requires_approval: true }
+          ]
+        });
+        "#;
+        let form_id = ProgramId::new("custom-approval-form");
+        view.load_authored_form(
+            form_id.clone(),
+            custom_js,
+            BTreeSet::from([
+                ProgramCapability::UpdateBoundObject,
+                ProgramCapability::PostXanaduFinding,
+            ]),
+            vec![kept.object.resource_ref],
+            cx,
+        )
+        .expect("load custom form");
+
+        view.apply_authored_control(form_id, "gated_finding", FormControlValue::Trigger, cx)
+            .expect("trigger gated_finding");
+        assert!(
+            view.xanadu_findings.is_empty(),
+            "requires_approval: true must not execute before human approval"
+        );
+        assert!(view.pending_form_approval().is_some());
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render frame with pending form approval and interactive controls");
+
+    presence.update(cx, |view, cx| {
+        // Approve gated operation -> executes against LocalTheoremServer!
+        view.decide_pending_form_approval(true, cx);
+        assert!(view.pending_form_approval().is_none());
+        assert_eq!(view.xanadu_findings.len(), 1);
+
+        // 4. Standalone apps/theo-rune @platinum/host operation round-trip through PresenceBrowserView!
+        let _ = view
+            .connect_standalone_rune_companion(None, profile_dir.path(), true, cx)
+            .expect("connect standalone theo-rune");
+        let rune_prog = ProgramId::new("custom-approval-form");
+        let rune_op_js = r#"
+        const ui = require("@rune/ui");
+        const host = require("@platinum/host");
+        let requested = false;
+        let lastReceipt = null;
+        host.onReceipt.Connect((r) => { lastReceipt = r; });
+        function render() {
+          if (!requested) {
+            requested = true;
+            host.requestOperation("update_bound_object", "Rune companion save", "Saved from standalone Rune companion");
+          }
+          return ui.col({ pad: 8 }, [ui.text("Rune host test")]);
+        }
+        function snapshotState() { return { requested, lastReceipt }; }
+        module.exports = { render, snapshotState, onHostReceipt(r) { lastReceipt = r; } };
+        "#;
+        let applied = view
+            .hot_reload_rune_companion(
+                &rune_prog,
+                vec!["update_bound_object".into()],
+                rune_op_js,
+                cx,
+            )
+            .expect("reload rune_op_js");
+        assert!(matches!(applied, RuneBridgeResponse::Applied { .. }));
+
+        let drained = view
+            .pump_rune_companion_operations(cx)
+            .expect("pump rune companion operations");
+        assert_eq!(drained, 1);
+        assert_eq!(
+            view.shared_object.as_ref().unwrap().revision,
+            ObjectRevision(2)
+        );
+        assert_eq!(
+            view.shared_object.as_ref().unwrap().body,
+            "Saved from standalone Rune companion"
+        );
+        view.disconnect_rune_companion(cx);
+
+        // 5. Escape dismissal closes the presence panel cleanly.
+        assert!(view.open);
+        view.dismiss_on_escape(cx);
+        assert!(!view.open);
+    });
+}

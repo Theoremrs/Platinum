@@ -220,6 +220,13 @@ struct PersistedOwnerState {
     #[serde(default)]
     xanadu_findings: Vec<XanaduFinding>,
     #[serde(default)]
+    xanadu_annotations: BTreeMap<String, crate::resources::TheoremXanaduAnnotation>,
+    #[serde(default)]
+    xanadu_idempotency: BTreeMap<
+        String,
+        crate::resources::TheoremXanaduMutation<crate::resources::TheoremXanaduAnnotation>,
+    >,
+    #[serde(default)]
     responsibilities: BTreeMap<String, MaintainedResponsibility>,
 }
 
@@ -1194,6 +1201,10 @@ impl LocalTheoremServer {
                 "/v1/theorem/agent/stream/{run_id}/commands",
                 post(handle_run_command),
             )
+            .route(
+                "/api/resources/v1/providers",
+                get(handle_list_resource_providers),
+            )
             .route("/api/resources/v1/resolve", post(handle_resolve_resource))
             .route("/api/resources/v1/keep", post(handle_keep_resource))
             .route(
@@ -1207,6 +1218,14 @@ impl LocalTheoremServer {
             .route(
                 "/api/xanadu/v1/annotations",
                 get(handle_list_xanadu_findings).post(handle_post_xanadu_finding),
+            )
+            .route(
+                "/api/xanadu/v1/annotations/inbound",
+                post(handle_inbound_xanadu_annotations),
+            )
+            .route(
+                "/api/xanadu/v1/annotations/{annotation_id}",
+                get(handle_get_xanadu_annotation),
             )
             .route(
                 "/api/responsibilities/v1",
@@ -3306,16 +3325,40 @@ fn tool_result_fetch(script: &mut ScriptedPatternLanguage, request: &Value) -> R
     )
 }
 
-async fn handle_resolve_resource(
+async fn handle_list_resource_providers(
     State(state): State<Arc<Mutex<ServerInner>>>,
     headers: HeaderMap,
-    Json(body): Json<ResolveResourceBody>,
 ) -> Response {
     let guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
-    if let TypedResourceRef::GraphObject { object_id, .. } = &body.resource {
+    Json(crate::resources::TheoremProviderCatalog {
+        contract: crate::resources::RESOURCE_REFERENCE_CONTRACT.into(),
+        providers: vec![crate::resources::TheoremProviderDescriptor {
+            provider: "theorem-core".into(),
+            kinds: vec![
+                "graph-object".into(),
+                "conversation".into(),
+                "message".into(),
+                "file".into(),
+                "artifact".into(),
+            ],
+            operations: vec!["resolve".into(), "keep".into()],
+            revisions: Some("monotonic".into()),
+            change_notifications: true,
+            limitations: vec![],
+        }],
+        connectors: vec![],
+    })
+    .into_response()
+}
+
+fn resolve_single_typed_resource(
+    guard: &ServerInner,
+    resource: &TypedResourceRef,
+) -> ResolvedResource {
+    if let TypedResourceRef::GraphObject { object_id, .. } = resource {
         if let Some(obj) = guard.state.canonical_objects.get(object_id) {
             let mut preview = Map::new();
             preview.insert(
@@ -3327,23 +3370,21 @@ async fn handle_resolve_resource(
             if let Some(prov) = &obj.provenance {
                 preview.insert("sourceUrl".into(), Value::String(prov.url.clone()));
             }
-            return Json(ResolvedResource {
+            return ResolvedResource {
                 identity_key: format!("graph-object:{object_id}"),
                 state: ResourceState::Available,
                 title: Some(obj.title.clone()),
                 preview: Some(Value::Object(preview)),
-            })
-            .into_response();
+            };
         }
-        return Json(ResolvedResource {
+        return ResolvedResource {
             identity_key: format!("graph-object:{object_id}"),
             state: ResourceState::NotFound,
             title: None,
             preview: None,
-        })
-        .into_response();
+        };
     }
-    let key = match &body.resource {
+    let key = match resource {
         TypedResourceRef::File { workspace_id, path } => format!("file:{workspace_id}:{path}"),
         TypedResourceRef::Artifact { artifact_id, .. } => format!("artifact:{artifact_id}"),
         TypedResourceRef::Message {
@@ -3370,13 +3411,65 @@ async fn handle_resolve_resource(
         "resolvedBy".into(),
         Value::String("theorem-resources".into()),
     );
-    Json(ResolvedResource {
+    ResolvedResource {
         identity_key: key,
         state: ResourceState::Available,
         title: Some("Resolved Theorem Resource".into()),
         preview: Some(Value::Object(preview)),
-    })
-    .into_response()
+    }
+}
+
+async fn handle_resolve_resource(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    if let Some(refs_val) = payload.get("references") {
+        let locations: Vec<crate::resources::TheoremResourceLocation> =
+            match serde_json::from_value(refs_val.clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    return problem(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_references",
+                        &err.to_string(),
+                    );
+                }
+            };
+        let results = locations
+            .iter()
+            .enumerate()
+            .map(|(ix, loc)| {
+                let single = resolve_single_typed_resource(&guard, &loc.resource);
+                crate::resources::TheoremResolveResult {
+                    index: ix as u32,
+                    resolved: serde_json::to_value(&single).ok(),
+                    state: single.state,
+                }
+            })
+            .collect();
+        return Json(crate::resources::TheoremResolveResponse {
+            contract: crate::resources::RESOURCE_REFERENCE_CONTRACT.into(),
+            results,
+        })
+        .into_response();
+    }
+
+    let body: ResolveResourceBody = match serde_json::from_value(payload) {
+        Ok(b) => b,
+        Err(err) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_resolve_body",
+                &err.to_string(),
+            );
+        }
+    };
+    Json(resolve_single_typed_resource(&guard, &body.resource)).into_response()
 }
 
 async fn handle_keep_resource(
@@ -3511,6 +3604,26 @@ async fn handle_put_figure_expression(
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
+    if expr.tenant_id.as_str() != guard.tenant_id {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "tenant_mismatch",
+            &format!(
+                "Figure expression tenant `{}` does not match authenticated tenant `{}`.",
+                expr.tenant_id, guard.tenant_id
+            ),
+        );
+    }
+    if expr.agent_id.as_str() != agent_id {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "agent_mismatch",
+            &format!(
+                "Figure expression agent `{}` does not match route agent `{agent_id}`.",
+                expr.agent_id
+            ),
+        );
+    }
     let key = format!("{}:{agent_id}", guard.tenant_id);
     guard.state.figure_expressions.insert(key, expr.clone());
     guard.flush();
@@ -3545,15 +3658,145 @@ struct ListFindingsQuery {
 async fn handle_post_xanadu_finding(
     State(state): State<Arc<Mutex<ServerInner>>>,
     headers: HeaderMap,
-    Json(finding): Json<XanaduFinding>,
+    Json(payload): Json<Value>,
 ) -> Response {
     let mut guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
+    if payload.get("bodies").is_some() && payload.get("targets").is_some() {
+        let create: crate::resources::TheoremXanaduCreate = match serde_json::from_value(payload) {
+            Ok(c) => c,
+            Err(err) => {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_xanadu_create",
+                    &err.to_string(),
+                );
+            }
+        };
+        let idem_key = headers
+            .get("Idempotency-Key")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if let Some(ref k) = idem_key
+            && let Some(mut existing) = guard.state.xanadu_idempotency.get(k).cloned()
+        {
+            existing.receipt.reused = true;
+            return Json(existing).into_response();
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_000);
+        let ann_id = format!("xan-ann-{}", uuid::Uuid::new_v4().simple());
+        let record = crate::resources::TheoremXanaduAnnotation {
+            schema: crate::resources::XANADU_CONTRACT.into(),
+            annotation_id: ann_id.clone(),
+            tenant_id: guard.tenant_id.clone(),
+            author: create.author,
+            motivation: Value::String(create.motivation),
+            bodies: create.bodies,
+            targets: create.targets,
+            visibility: create.visibility,
+            lifecycle: crate::resources::TheoremXanaduLifecycle::Active,
+            revision: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let mutation = crate::resources::TheoremXanaduMutation {
+            record: record.clone(),
+            receipt: crate::resources::TheoremXanaduReceipt {
+                receipt_id: format!("xan-rcpt-{}", uuid::Uuid::new_v4().simple()),
+                operation: "create_annotation".into(),
+                target_id: ann_id.clone(),
+                revision: 1,
+                reused: false,
+                committed_at_ms: now_ms,
+            },
+        };
+        guard.state.xanadu_annotations.insert(ann_id, record);
+        if let Some(k) = idem_key {
+            guard.state.xanadu_idempotency.insert(k, mutation.clone());
+        }
+        guard.flush();
+        return Json(mutation).into_response();
+    }
+
+    let finding: XanaduFinding = match serde_json::from_value(payload) {
+        Ok(f) => f,
+        Err(err) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_xanadu_finding",
+                &err.to_string(),
+            );
+        }
+    };
     guard.state.xanadu_findings.push(finding.clone());
     guard.flush();
     Json(finding).into_response()
+}
+
+async fn handle_get_xanadu_annotation(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Path(annotation_id): Path<String>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    match guard.state.xanadu_annotations.get(&annotation_id) {
+        Some(ann) => Json(ann.clone()).into_response(),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            "annotation_not_found",
+            &format!("Xanadu annotation `{annotation_id}` not found."),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboundXanaduQuery {
+    location: crate::resources::TheoremResourceLocation,
+    #[serde(default)]
+    include_retracted: bool,
+}
+
+async fn handle_inbound_xanadu_annotations(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(query): Json<InboundXanaduQuery>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let items: Vec<crate::resources::TheoremXanaduAnnotation> = guard
+        .state
+        .xanadu_annotations
+        .values()
+        .filter(|ann| {
+            let active_ok = query.include_retracted
+                || matches!(
+                    ann.lifecycle,
+                    crate::resources::TheoremXanaduLifecycle::Active
+                );
+            active_ok
+                && ann
+                    .targets
+                    .iter()
+                    .any(|t| t.location.resource == query.location.resource)
+        })
+        .cloned()
+        .collect();
+    Json(crate::resources::TheoremXanaduAnnotationPage {
+        items,
+        next_cursor: None,
+    })
+    .into_response()
 }
 
 async fn handle_list_xanadu_findings(

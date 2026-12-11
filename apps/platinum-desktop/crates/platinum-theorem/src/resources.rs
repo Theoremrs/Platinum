@@ -2,6 +2,8 @@
 //! `/api/xanadu/v1`, and `/api/responsibilities/v1` client contracts
 //! (`PTD-009`, `PTD-025`, `TR-PTL-14`, `TR-PTL-20`–`TR-PTL-22`).
 
+use std::time::Duration;
+
 use platinum_core::browser::KeepProvenanceRecord;
 use platinum_core::identity::{AgentId, FigureExpressionRecord, ObjectRevision, ResponsibilityId};
 use platinum_core::ids::{RequestId, ResourceRef, ThreadId};
@@ -415,14 +417,33 @@ pub struct TheoremResourcesClient {
 }
 
 impl TheoremResourcesClient {
-    /// Create a resource & canonical owner client bound to a Theorem server.
+    /// Create a resource & canonical owner client bound to a Theorem server
+    /// with bounded connect (5s) and request (15s) deadlines (`CON-001`).
     pub fn new(base_url: impl Into<String>, bearer_token: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             bearer_token: bearer_token.into(),
             csrf_token: None,
         }
+    }
+
+    /// Override connect and per-request HTTP deadlines (`CON-001`).
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, request_timeout: Duration) -> Self {
+        if let Ok(http) = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .build()
+        {
+            self.http = http;
+        }
+        self
     }
 
     /// Attach a bootstrap `X-CSRF-Token` required by native Theorem `origin/main` mutations.
@@ -433,10 +454,15 @@ impl TheoremResourcesClient {
     }
 
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.bearer_token.is_empty() {
+        let req = if self.bearer_token.is_empty() {
             req
         } else {
             req.bearer_auth(&self.bearer_token)
+        };
+        if let Some(ref csrf) = self.csrf_token {
+            req.header("X-CSRF-Token", csrf)
+        } else {
+            req
         }
     }
 
@@ -449,9 +475,6 @@ impl TheoremResourcesClient {
         let mut req = self
             .apply_auth(req)
             .header("Idempotency-Key", idempotency_key);
-        if let Some(ref csrf) = self.csrf_token {
-            req = req.header("X-CSRF-Token", csrf);
-        }
         if let Some(rev) = expected_revision {
             req = req.header("If-Match", format!("\"{rev}\""));
         }

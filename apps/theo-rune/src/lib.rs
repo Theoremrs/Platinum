@@ -259,16 +259,28 @@ impl TheoCompanion {
                     source_js,
                     reply,
                 } => {
-                    let outcome = self.apply_validated_reload(source_js);
-                    if outcome.is_ok() {
+                    let prev_caps = {
                         let mut g = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                        g.last_epoch = g.last_epoch.max(epoch);
-                        g.installed_revision = revision;
-                        g.reloads_applied = g.reloads_applied.saturating_add(1);
-                        g.granted_capabilities = declared_capabilities.into_iter().collect();
-                        g.attachment.active_form_id = Some(program_id);
-                        g.attachment.program_revision = revision;
-                        g.attachment.epoch = g.last_epoch;
+                        std::mem::replace(
+                            &mut g.granted_capabilities,
+                            declared_capabilities.into_iter().collect(),
+                        )
+                    };
+                    let outcome = self.apply_validated_reload(source_js);
+                    match &outcome {
+                        Ok(_) => {
+                            let mut g = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                            g.last_epoch = g.last_epoch.max(epoch);
+                            g.installed_revision = revision;
+                            g.reloads_applied = g.reloads_applied.saturating_add(1);
+                            g.attachment.active_form_id = Some(program_id);
+                            g.attachment.program_revision = revision;
+                            g.attachment.epoch = g.last_epoch;
+                        }
+                        Err(_) => {
+                            let mut g = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                            g.granted_capabilities = prev_caps;
+                        }
                     }
                     let _ = reply.send(outcome);
                 }
