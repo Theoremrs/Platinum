@@ -6290,6 +6290,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "theo",
+ "theo-bridge-protocol",
  "thiserror 2.0.21",
 ]
 
@@ -8133,6 +8134,14 @@ dependencies = [
 [[package]]
 name = "theo"
 version = "0.1.0"
+
+[[package]]
+name = "theo-bridge-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "theorem-design-language"

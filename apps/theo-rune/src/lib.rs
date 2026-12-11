@@ -2,8 +2,9 @@
 //!
 //! Combines:
 //! - Authentic `crates/theo` + `crates/companion` + `crates/presence` face & overlapping activities
-//! - Live `rune-psychoscript` `@rune/ui` authored functional instruments (hot-reloaded in place
-//!   with transactional compile + render + hot-state verification and last-good preservation)
+//! - Live `rune-psychoscript` `@rune/ui` + `@platinum/host` authored functional instruments
+//!   (hot-reloaded in place with transactional compile + render + hot-state verification,
+//!   last-good preservation, and real Theorem owner operation round-trips)
 //! - Hardened `platinum.theo-rune-bridge/1` Unix-domain socket IPC anchoring to GPUI Platinum.
 
 pub mod bridge;
@@ -16,7 +17,8 @@ use companion::Companion;
 use presence::{Activity, Phase, Standing};
 use rune::tok::TextStyle;
 use rune::{AppSpec, Color, Cx, El, Tx, Waker, canvas, col, row, spacer, text};
-use rune_psychoscript::{Script, Sources};
+use rune_psychoscript::{Data, Script, ScriptOptions, Sources, Val};
+use serde_json::json;
 use theo::engine::FaceOptions;
 
 use crate::bridge::{AnchoredRuneAttachment, RuntimeCommand, SharedBridgeState};
@@ -26,6 +28,72 @@ pub const WINDOW_SIZE: (f32, f32) = (480.0, 356.0);
 
 pub fn default_instrument_sources() -> Sources {
     Sources::new().with("init.js", include_str!("../scripts/instrument/init.js"))
+}
+
+fn build_instrument_script(bridge: Arc<Mutex<SharedBridgeState>>) -> Script {
+    let options = ScriptOptions::new().setup(move |host| {
+        let receipt_signal = host.signal("receipt")?;
+        let bridge_for_req = bridge.clone();
+        let bridge_for_receipt = bridge.clone();
+        let bridge_for_session = bridge.clone();
+
+        let ctx = host.ctx();
+        let mod_obj = ctx.new_object(4);
+
+        let request_op_fn = ctx.new_local_fn("requestOperation", move |ctx, args| {
+            let op_name = ctx.as_str(args.get(0)).unwrap_or_default();
+            let summary = ctx.as_str(args.get(1)).unwrap_or_default();
+            let body = ctx.as_str(args.get(2)).unwrap_or_default();
+            let result = bridge_for_req
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue_operation_from_script(&op_name, &summary, &body);
+            Ok(Data::from_json(&result).to_val(ctx))
+        });
+
+        let latest_receipt_fn = ctx.new_local_fn("latestReceipt", move |ctx, _| {
+            let latest = bridge_for_receipt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_receipt
+                .clone();
+            match latest {
+                Some(r) => {
+                    let val = serde_json::to_value(&r).unwrap_or(serde_json::Value::Null);
+                    Ok(Data::from_json(&val).to_val(ctx))
+                }
+                None => Ok(Val::NULL),
+            }
+        });
+
+        let session_info_fn = ctx.new_local_fn("sessionInfo", move |ctx, _| {
+            let info = {
+                let g = bridge_for_session.lock().unwrap_or_else(|e| e.into_inner());
+                json!({
+                    "connected": g.attachment.native_rune_window_connected,
+                    "agent_id": g.attachment.agent_id,
+                    "tenant_id": g.attachment.tenant_id,
+                    "anchored_page_id": g.attachment.anchored_page_id,
+                    "bound_resources": g.attachment.bound_resources,
+                    "epoch": g.last_epoch,
+                    "capabilities": g.granted_capabilities.iter().cloned().collect::<Vec<_>>(),
+                })
+            };
+            Ok(Data::from_json(&info).to_val(ctx))
+        });
+
+        ctx.obj_set_str(mod_obj, "requestOperation", request_op_fn);
+        ctx.obj_set_str(mod_obj, "latestReceipt", latest_receipt_fn);
+        ctx.obj_set_str(mod_obj, "sessionInfo", session_info_fn);
+        ctx.obj_set_str(mod_obj, "onReceipt", receipt_signal);
+        host.register_module("@platinum/host", mod_obj);
+        Ok(())
+    });
+    Script::with_options(
+        "dependency-evidence-compare",
+        default_instrument_sources(),
+        options,
+    )
 }
 
 pub struct TheoCompanion {
@@ -44,17 +112,8 @@ impl TheoCompanion {
         cmd_rx: Option<mpsc::Receiver<RuntimeCommand>>,
     ) -> Self {
         let mut companion = Companion::new(FaceOptions::default());
-        // Seed ongoing boombox activity (unmetered, matching PTL-AT-10 honest hardware contract).
-        let mut boombox = Activity::new("audio.playback", 1);
-        boombox.revision = 1;
-        boombox.agent = Some("theo-primary".into());
-        boombox.phase = Phase::Active;
-        boombox.standing = Standing::Ordinary;
-        boombox.preferred_form = Some("boombox".into());
-        companion.update(boombox);
-
         let face_frame = FaceFrame::of(&mut companion, 1_000.0, true);
-        let script = Script::new("dependency-evidence-compare", default_instrument_sources());
+        let script = build_instrument_script(bridge.clone());
         let mut this = Self {
             companion,
             face_frame,
@@ -78,6 +137,32 @@ impl TheoCompanion {
             .unwrap_or_else(|e| e.into_inner())
             .attachment
             .clone()
+    }
+
+    /// Start ongoing unmetered audio boombox activity explicitly (never fabricated on idle startup).
+    pub fn start_audio_boombox(&mut self, now_ms: f64) {
+        let mut boombox = Activity::new("audio.playback", 1);
+        boombox.revision = 1;
+        boombox.agent = Some("theo-primary".into());
+        boombox.phase = Phase::Active;
+        boombox.standing = Standing::Ordinary;
+        boombox.preferred_form = Some("boombox".into());
+        self.companion.update(boombox);
+        self.face_frame = FaceFrame::of(&mut self.companion, now_ms, true);
+        self.sync_activity_label();
+    }
+
+    /// Complete ongoing audio boombox playback cleanly.
+    pub fn stop_audio_boombox(&mut self, now_ms: f64) {
+        let mut boombox = Activity::new("audio.playback", 1);
+        boombox.revision = 2;
+        boombox.agent = Some("theo-primary".into());
+        boombox.phase = Phase::Completed;
+        boombox.standing = Standing::Ordinary;
+        boombox.preferred_form = Some("boombox".into());
+        self.companion.update(boombox);
+        self.face_frame = FaceFrame::of(&mut self.companion, now_ms, true);
+        self.sync_activity_label();
     }
 
     pub fn start_brief_capture(&mut self, now_ms: f64) {
@@ -124,9 +209,6 @@ impl TheoCompanion {
             return Err(err.message);
         }
 
-        // Probe render inside the live VM and inspect BOTH `script.error()` AND newly
-        // logged `LogLevel::Error` entries (since `rune-psychoscript` turns render-time
-        // throws and time-slice timeouts into an error card + error log entry).
         let log_before = self.script.log().len();
         let _ = self.script.render_uncached::<TheoCompanion>("render", true);
         if let Some(err) = self.script.error() {
@@ -170,10 +252,31 @@ impl TheoCompanion {
         for cmd in commands {
             match cmd {
                 RuntimeCommand::ApplyReload {
-                    source_js, reply, ..
+                    program_id,
+                    revision,
+                    epoch,
+                    declared_capabilities,
+                    source_js,
+                    reply,
                 } => {
                     let outcome = self.apply_validated_reload(source_js);
+                    if outcome.is_ok() {
+                        let mut g = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                        g.last_epoch = g.last_epoch.max(epoch);
+                        g.installed_revision = revision;
+                        g.reloads_applied = g.reloads_applied.saturating_add(1);
+                        g.granted_capabilities = declared_capabilities.into_iter().collect();
+                        g.attachment.active_form_id = Some(program_id);
+                        g.attachment.program_revision = revision;
+                        g.attachment.epoch = g.last_epoch;
+                    }
                     let _ = reply.send(outcome);
+                }
+                RuntimeCommand::DeliverReceipt { receipt } => {
+                    let val = serde_json::to_value(&receipt).unwrap_or(serde_json::Value::Null);
+                    let data = Data::from_json(&val);
+                    let _ = self.script.fire("receipt", [data.clone()]);
+                    let _ = self.script.query("onHostReceipt", [data]);
                 }
                 RuntimeCommand::QuerySnapshot { reply } => {
                     let snap = self
@@ -192,7 +295,17 @@ impl TheoCompanion {
         self.clock_ms = 1_000.0 + now_sec * 1_000.0;
         self.face_frame = FaceFrame::of(&mut self.companion, self.clock_ms, true);
         let bridge_changed = self.process_bridge_commands();
-        self.script.poll(now_sec, tx) || bridge_changed
+        let script_changed = self.script.poll(now_sec, tx);
+        if self
+            .bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_requested
+        {
+            tx.quit();
+            return true;
+        }
+        script_changed || bridge_changed
     }
 }
 
@@ -301,26 +414,43 @@ pub fn view(s: &TheoCompanion, cx: &mut Cx<TheoCompanion>) -> El {
 }
 
 fn setup(s: &mut TheoCompanion, waker: Waker) {
-    s.script.set_waker(waker);
+    s.script.set_waker(waker.clone());
+    s.bridge
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_waker(waker);
 }
 
 fn poll(s: &mut TheoCompanion, now: f64, tx: &mut Tx) -> bool {
     s.poll(now, tx)
 }
 
-/// Build the Rune `AppSpec` optionally listening on `PLATINUM_THEO_RUNE_SOCKET`.
-pub fn spec(socket_path: Option<PathBuf>, auth_token: Option<String>) -> AppSpec<TheoCompanion> {
-    let (shared, cmd_rx) = SharedBridgeState::with_runtime(auth_token);
+/// Build the Rune `AppSpec` fail-closed when listening on `PLATINUM_THEO_RUNE_SOCKET`.
+pub fn try_spec(
+    socket_path: Option<PathBuf>,
+    auth_token: Option<String>,
+) -> Result<AppSpec<TheoCompanion>, String> {
+    let (shared, cmd_rx) = SharedBridgeState::try_with_runtime(auth_token)?;
     #[cfg(unix)]
     if let Some(path) = socket_path {
-        let _ = bridge::spawn_bridge_listener(path, shared.clone());
+        bridge::spawn_bridge_listener(path, shared.clone())
+            .map_err(|e| format!("failed to bind platinum.theo-rune-bridge/1 socket: {e}"))?;
     }
-    let _ = INIT_SLOT.set(Mutex::new(Some((shared, cmd_rx))));
-    AppSpec {
+    if let Some(slot) = INIT_SLOT.get() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((shared, cmd_rx));
+    } else {
+        let _ = INIT_SLOT.set(Mutex::new(Some((shared, cmd_rx))));
+    }
+    Ok(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::new("Theo (Rune)", WINDOW_SIZE, init_from_slot, view)
-    }
+    })
+}
+
+/// Build the Rune `AppSpec` optionally listening on `PLATINUM_THEO_RUNE_SOCKET`.
+pub fn spec(socket_path: Option<PathBuf>, auth_token: Option<String>) -> AppSpec<TheoCompanion> {
+    try_spec(socket_path, auth_token).expect("Theo (Rune) AppSpec bridge initialization failed")
 }
 
 type InitSlotPayload = (

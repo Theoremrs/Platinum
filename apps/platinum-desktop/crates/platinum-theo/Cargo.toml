@@ -17,6 +17,7 @@ psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "9586f
 serde.workspace = true
 serde_json.workspace = true
 theo = { path = "../../../../crates/theo" }
+theo-bridge-protocol = { path = "../../../../crates/theo-bridge-protocol" }
 thiserror.workspace = true
 
 [dev-dependencies]

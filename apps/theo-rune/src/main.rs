@@ -10,15 +10,13 @@ fn main() {
 
     if std::env::args().any(|a| a == "--bridge-daemon") {
         let sock = socket.expect("PLATINUM_THEO_RUNE_SOCKET must be set for --bridge-daemon");
-        let (shared, cmd_rx) = theo_rune::bridge::SharedBridgeState::with_runtime(auth_token);
+        let (shared, cmd_rx) = theo_rune::bridge::SharedBridgeState::try_with_runtime(auth_token)
+            .expect("invalid PLATINUM_THEO_RUNE_TOKEN (fail-closed)");
 
         #[cfg(unix)]
         let listener_handle = theo_rune::bridge::spawn_bridge_listener(sock, shared.clone())
             .expect("start hardened platinum.theo-rune-bridge/1 Unix socket");
 
-        // Run the real headless Rune + `rune-psychoscript` TheoCompanion runtime on the
-        // owner thread so every `HotReloadInstrument` compiles, initializes, migrates
-        // hot state, and renders cleanly before acknowledging `Applied`.
         let mut rt = Runtime::new(
             theo_rune::TheoCompanion::new(shared.clone(), Some(cmd_rx)),
             theo_rune::view,
@@ -28,16 +26,17 @@ fn main() {
         let started = Instant::now();
         rt.frame(1.0 / 60.0);
 
-        loop {
+        while rt.shell_request != Some(rune::Shell::Quit) {
             let now = started.elapsed().as_secs_f64();
             let changed = rt.update_if(|s, tx| s.poll(now, tx));
             if changed {
                 rt.frame(1.0 / 60.0);
             }
-            if shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .shutdown_requested
+            if rt.shell_request == Some(rune::Shell::Quit)
+                || shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .shutdown_requested
             {
                 break;
             }
@@ -49,5 +48,7 @@ fn main() {
         return;
     }
 
-    rune::App::new(theo_rune::spec(socket, auth_token)).run();
+    let app_spec = theo_rune::try_spec(socket, auth_token)
+        .expect("failed to initialize Theo (Rune) companion");
+    rune::App::new(app_spec).run();
 }

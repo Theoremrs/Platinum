@@ -12,8 +12,9 @@ pub mod runtime;
 pub mod session;
 
 pub use bridge_ipc::{
-    MAX_BRIDGE_FRAME_BYTES, RUNE_BRIDGE_PROTOCOL_VERSION, RuneBridgeClient, RuneBridgeRequest,
-    RuneBridgeResponse, RuneCompanionManager, WireRuneAttachment,
+    BridgeOperationKind, BridgeOperationReceipt, BridgeOperationRequest, MAX_BRIDGE_FRAME_BYTES,
+    RUNE_BRIDGE_PROTOCOL_VERSION, RuneBridgeClient, RuneBridgeRequest, RuneBridgeResponse,
+    RuneCompanionManager, WireRuneAttachment,
 };
 
 pub use runtime::{
