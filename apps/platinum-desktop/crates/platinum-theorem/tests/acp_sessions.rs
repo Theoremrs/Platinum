@@ -143,7 +143,7 @@ async fn ensuring_a_session_starts_one_and_reuses_the_stored_one() {
     let project = ProjectId::new(PROJECT);
 
     let started = broker
-        .ensure(&fx.client, &key, "codex", &project, None)
+        .ensure(&fx.client, &key, "codex", &project, None, None)
         .await
         .expect("started");
     assert_eq!(fx.server.acp_session_posts(), 1);
@@ -151,7 +151,14 @@ async fn ensuring_a_session_starts_one_and_reuses_the_stored_one() {
 
     // A later send passes the stored binding: nothing is listed or posted again.
     let again = broker
-        .ensure(&fx.client, &key, "codex", &project, Some(started.clone()))
+        .ensure(
+            &fx.client,
+            &key,
+            "codex",
+            &project,
+            None,
+            Some(started.clone()),
+        )
         .await
         .expect("reused");
     assert_eq!(again, started);
@@ -159,7 +166,7 @@ async fn ensuring_a_session_starts_one_and_reuses_the_stored_one() {
 
     // Even with no stored binding the broker remembers what it ensured.
     let remembered = broker
-        .ensure(&fx.client, &key, "codex", &project, None)
+        .ensure(&fx.client, &key, "codex", &project, None, None)
         .await
         .expect("remembered");
     assert_eq!(remembered, started);
@@ -180,7 +187,11 @@ async fn concurrent_sends_share_one_session_start() {
             key.clone(),
             project.clone(),
         );
-        tokio::spawn(async move { broker.ensure(&client, &key, "codex", &project, None).await })
+        tokio::spawn(async move {
+            broker
+                .ensure(&client, &key, "codex", &project, None, None)
+                .await
+        })
     });
     let bindings: Vec<AcpSessionBinding> = futures::future::join_all(starts)
         .await
@@ -218,7 +229,14 @@ async fn an_available_session_already_on_the_thread_is_adopted_not_replaced() {
     }));
 
     let adopted = AcpSessionBroker::default()
-        .ensure(&fx.client, &key, "codex", &ProjectId::new(PROJECT), None)
+        .ensure(
+            &fx.client,
+            &key,
+            "codex",
+            &ProjectId::new(PROJECT),
+            None,
+            None,
+        )
         .await
         .expect("adopted");
     assert_eq!(
@@ -233,7 +251,14 @@ async fn an_available_session_already_on_the_thread_is_adopted_not_replaced() {
     // A thread with no session of its own gets a new one rather than another thread's.
     let (fresh, _, _) = fx.thread("fresh").await;
     let started = AcpSessionBroker::default()
-        .ensure(&fx.client, &fresh, "codex", &ProjectId::new(PROJECT), None)
+        .ensure(
+            &fx.client,
+            &fresh,
+            "codex",
+            &ProjectId::new(PROJECT),
+            None,
+            None,
+        )
         .await
         .expect("started");
     assert_ne!(started.session_id, "sess-other");
@@ -249,13 +274,13 @@ async fn a_failed_start_is_not_remembered_and_the_next_send_starts_again() {
     fx.server.fail_acp_session_start(true);
     assert!(
         broker
-            .ensure(&fx.client, &key, "codex", &project, None)
+            .ensure(&fx.client, &key, "codex", &project, None, None)
             .await
             .is_err()
     );
     fx.server.fail_acp_session_start(false);
     broker
-        .ensure(&fx.client, &key, "codex", &project, None)
+        .ensure(&fx.client, &key, "codex", &project, None, None)
         .await
         .expect("started on the next send");
     assert_eq!(fx.server.acp_session_posts(), 1);
@@ -266,7 +291,14 @@ async fn the_owner_admits_an_agent_turn_only_in_its_session_and_workspace() {
     let fx = Fixture::start().await;
     let (key, branch, revision) = fx.thread("agent thread").await;
     let session = AcpSessionBroker::default()
-        .ensure(&fx.client, &key, "codex", &ProjectId::new(PROJECT), None)
+        .ensure(
+            &fx.client,
+            &key,
+            "codex",
+            &ProjectId::new(PROJECT),
+            None,
+            None,
+        )
         .await
         .expect("session");
     let binding = |session_id: &str, workspace_id: &str| AcpTurnBinding {
@@ -333,7 +365,14 @@ async fn a_closed_session_leaves_the_list_and_an_unknown_one_is_refused() {
     let fx = Fixture::start().await;
     let (key, _, _) = fx.thread("closing").await;
     let session = AcpSessionBroker::default()
-        .ensure(&fx.client, &key, "codex", &ProjectId::new(PROJECT), None)
+        .ensure(
+            &fx.client,
+            &key,
+            "codex",
+            &ProjectId::new(PROJECT),
+            None,
+            None,
+        )
         .await
         .expect("session");
     let listed = |sessions: Vec<platinum_theorem::chat_client::WireAcpSession>| {
@@ -356,4 +395,80 @@ async fn a_closed_session_leaves_the_list_and_an_unknown_one_is_refused() {
         ),
         "chat_acp_session_not_found"
     );
+}
+
+#[tokio::test]
+async fn a_session_start_sends_the_thread_folder_as_cwd_and_omits_it_when_none() {
+    let fx = Fixture::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (with_folder, _, _) = fx.thread("repo thread").await;
+    let (without_folder, _, _) = fx.thread("plain thread").await;
+    let project = ProjectId::new(PROJECT);
+
+    AcpSessionBroker::default()
+        .ensure(
+            &fx.client,
+            &with_folder,
+            "codex",
+            &project,
+            Some(dir.path()),
+            None,
+        )
+        .await
+        .expect("started in the folder");
+    AcpSessionBroker::default()
+        .ensure(&fx.client, &without_folder, "codex", &project, None, None)
+        .await
+        .expect("started in the owner workspace");
+
+    let bodies = fx.server.acp_session_requests();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0]["cwd"],
+        json!(dir.path()),
+        "the folder is sent: {}",
+        bodies[0]
+    );
+    assert_eq!(bodies[0]["agentId"], "codex");
+    assert_eq!(bodies[0]["projectId"], PROJECT);
+    assert!(
+        bodies[1].get("cwd").is_none(),
+        "no folder means no `cwd` key at all: {}",
+        bodies[1]
+    );
+    let sessions = fx.client.list_acp_sessions().await.expect("sessions");
+    let listed = |cwd: Option<&std::path::Path>| {
+        sessions
+            .iter()
+            .filter(|session| session.workspace.as_deref() == cwd.and_then(|p| p.to_str()))
+            .count()
+    };
+    assert_eq!(
+        listed(Some(dir.path())),
+        1,
+        "the owner records the folder on the session"
+    );
+    assert_eq!(listed(None), 1);
+}
+
+#[tokio::test]
+async fn the_owner_refuses_a_relative_or_missing_folder_with_workspace_unavailable() {
+    let fx = Fixture::start().await;
+    let (key, _, _) = fx.thread("agent thread").await;
+    let project = ProjectId::new(PROJECT);
+    let missing = std::env::temp_dir().join(format!("no-such-dir-{}", uuid::Uuid::new_v4()));
+    for folder in [std::path::Path::new("relative/dir"), missing.as_path()] {
+        let error = AcpSessionBroker::default()
+            .ensure(&fx.client, &key, "codex", &project, Some(folder), None)
+            .await
+            .expect_err("refused");
+        match error {
+            TheoremChatError::Problem { code, status, .. } => {
+                assert_eq!(code, "workspace_unavailable", "{folder:?}");
+                assert_eq!(status, 422);
+            }
+            other => panic!("expected an owner problem, got {other:?}"),
+        }
+    }
+    assert_eq!(fx.server.acp_session_posts(), 0, "nothing was started");
 }

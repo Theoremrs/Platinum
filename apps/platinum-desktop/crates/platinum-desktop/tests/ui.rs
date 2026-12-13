@@ -6214,6 +6214,185 @@ fn concurrent_agent_sends_start_one_session_and_admit_one_turn(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn the_folder_control_is_offered_for_agent_runtimes_and_not_for_theorem(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-folder-ui");
+    let (agent_thread, _) = connect_agent_server(cx, &controller, &server, "tok-agent-folder-ui");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).expect("repo dir");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.select_thread(agent_thread.clone(), cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("platinum-composer-agent").is_some(),
+            "the agent selector is mounted"
+        );
+        assert!(
+            window.try_find("platinum-composer-folder").is_none(),
+            "a Theorem thread has no folder control"
+        );
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("platinum-composer-folder").is_some(),
+            "a Codex thread offers the folder control"
+        );
+    })
+    .unwrap();
+
+    // Once a session runs in the folder, the control stays but can no longer change it.
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_folder(&agent_thread, Some(repo.clone()), cx)
+                .expect("folder chosen");
+            ctrl.send_prompt_for_thread(&agent_thread, Some("hi".into()), cx)
+                .expect("agent turn");
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("platinum-composer-folder").is_some());
+    })
+    .unwrap();
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, None, cx)
+                .expect("back to Theorem");
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("platinum-composer-folder").is_none(),
+            "Theorem threads show no folder control, even with a fixed folder on file"
+        );
+    })
+    .unwrap();
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn a_chosen_folder_is_sent_as_cwd_then_fixed_for_the_thread(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-folder");
+    let (agent_thread, plain_thread) =
+        connect_agent_server(cx, &controller, &server, "tok-agent-folder");
+    let repo = tmp.path().join("my-repo");
+    std::fs::create_dir(&repo).expect("repo dir");
+    // Admitting a root canonicalizes it (macOS temp dirs sit under /private).
+    let repo = std::fs::canonicalize(&repo).expect("canonical repo dir");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.admit_file_root(
+                EnvironmentId::new("local"),
+                platinum_core::file_context::FileRootDomain::PersonalFolder,
+                "My repo",
+                repo.clone(),
+                false,
+                cx,
+            );
+            let choices = ctrl.local_folder_choices();
+            assert_eq!(choices.len(), 1);
+            assert_eq!(choices[0].label, "My repo");
+            assert_eq!(choices[0].path, repo);
+
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+            assert_eq!(ctrl.thread_folder(&agent_thread), None);
+            ctrl.set_thread_folder(&agent_thread, Some(repo.clone()), cx)
+                .expect("a thread with no session can choose");
+            assert_eq!(ctrl.thread_folder(&agent_thread), Some(repo.as_path()));
+            assert_eq!(
+                ctrl.thread_folder_label(&agent_thread).as_deref(),
+                Some("My repo")
+            );
+            assert_eq!(ctrl.thread_folder(&plain_thread), None, "per thread");
+            assert!(!ctrl.thread_folder_locked(&agent_thread));
+
+            ctrl.send_prompt_for_thread(&agent_thread, Some("look".into()), cx)
+                .expect("agent turn");
+            assert!(ctrl.thread_folder_locked(&agent_thread));
+            let refusal = ctrl
+                .set_thread_folder(&agent_thread, None, cx)
+                .expect_err("fixed once a session exists");
+            assert!(
+                refusal.to_string().contains("can no longer change"),
+                "{refusal}"
+            );
+            assert_eq!(ctrl.thread_folder(&agent_thread), Some(repo.as_path()));
+        });
+    });
+
+    let requests = server.acp_session_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["cwd"], json!(repo));
+    let reopened = platinum_core::connections::WorkspaceConnectionsStore::open(
+        tmp.path().join("connections.json"),
+    );
+    assert_eq!(reopened.thread_folder(&agent_thread), Some(repo.as_path()));
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn a_folder_the_owner_refuses_is_explained_and_the_draft_and_choice_are_kept(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-folder-refused");
+    let (agent_thread, _) =
+        connect_agent_server(cx, &controller, &server, "tok-agent-folder-refused");
+    let gone = tmp.path().join("deleted-since");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+            ctrl.set_thread_folder(&agent_thread, Some(gone.clone()), cx)
+                .expect("chosen");
+            ctrl.drafts.set_text(&agent_thread, "keep me");
+            ctrl.send_prompt_for_thread(&agent_thread, Some("keep me".into()), cx)
+                .expect_err("the owner refuses the folder");
+            let shown = ctrl.last_error.clone().expect("the person is told");
+            assert!(shown.contains("Could not start a Codex session"), "{shown}");
+            assert!(shown.contains("workspace_unavailable"), "{shown}");
+            assert_eq!(
+                ctrl.drafts.draft(&agent_thread).expect("draft").text,
+                "keep me"
+            );
+            assert!(
+                !ctrl.thread_folder_locked(&agent_thread),
+                "no session, so still changeable"
+            );
+            ctrl.set_thread_folder(&agent_thread, None, cx)
+                .expect("the person can pick another");
+        });
+    });
+    assert_eq!(server.acp_session_posts(), 0);
+    server.shutdown();
+}
+
+#[gpui_kit::test]
 fn an_agent_run_shows_its_plan_reasoning_tools_and_option_approval(cx: &mut TestAppContext) {
     let tmp = TempDir::new().expect("temp dir");
     let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());

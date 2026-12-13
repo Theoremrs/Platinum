@@ -1,6 +1,7 @@
 //! A real Codex turn through the desktop's own client against a running
 //! Theorem node in local-host ACP mode. Ignored by default; run with
-//! `THEOREM_LIVE_URL`, `THEOREM_LIVE_TOKEN` and `THEOREM_LIVE_PROJECT` set:
+//! `THEOREM_LIVE_URL`, `THEOREM_LIVE_TOKEN` and `THEOREM_LIVE_PROJECT` set, and optionally
+//! `THEOREM_LIVE_FOLDER` (a folder inside the node's `THEOREM_ACP_LOCAL_ROOTS`) as the thread's folder:
 //! `cargo test --locked -p platinum-theorem --test live_acp -- --ignored --nocapture`.
 
 use platinum_core::connections::{AcpTurnBinding, TurnAdmission};
@@ -49,8 +50,12 @@ async fn a_real_codex_turn_runs_through_the_desktop_client() {
         .await
         .expect("thread");
     let key = ScopedThreadKey::new(env, ThreadId::new(created.record.thread_id.clone()));
+    // The thread's folder, as the desktop sends it: canonical, as admitting a root makes it.
+    let folder = std::env::var("THEOREM_LIVE_FOLDER")
+        .ok()
+        .map(|f| std::fs::canonicalize(f).expect("THEOREM_LIVE_FOLDER exists"));
     let session = AcpSessionBroker::default()
-        .ensure(&client, &key, "codex", &project, None)
+        .ensure(&client, &key, "codex", &project, folder.as_deref(), None)
         .await
         .expect("session");
 
@@ -148,5 +153,12 @@ async fn a_real_codex_turn_runs_through_the_desktop_client() {
         text.contains(workspace),
         "pwd is not the bound workspace {workspace}: {text}"
     );
+    if let Some(folder) = &folder {
+        assert_eq!(
+            workspace,
+            folder.to_str().expect("utf-8 folder"),
+            "the session did not run in the thread's folder"
+        );
+    }
     closed.expect("session closed");
 }

@@ -23,6 +23,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -478,6 +479,18 @@ pub struct WireAcpAgent {
     pub unavailable_reason: Option<String>,
 }
 
+/// The `POST /api/chat/v1/acp/sessions` body; `cwd` is present only when a folder was chosen.
+fn create_acp_session_body(agent_id: &str, project: &ProjectId, cwd: Option<&Path>) -> Value {
+    let mut body = serde_json::json!({
+        "agentId": agent_id,
+        "projectId": project.as_str(),
+    });
+    if let Some(cwd) = cwd {
+        body["cwd"] = Value::String(cwd.to_string_lossy().into_owned());
+    }
+    body
+}
+
 /// An agent session from `/api/chat/v1/acp/sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -494,6 +507,10 @@ pub struct WireAcpSession {
     /// `{runtime, version, host, workspaceKind, workspace, agentSessionId}`, as the owner names it.
     #[serde(default)]
     pub runtime: Option<Value>,
+    /// The effective folder the session runs in; the owner reports it for a
+    /// local host only (top-level `workspace`, as `GET /acp/sessions` names it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Wire project record from `/api/chat/v1/projects`.
@@ -1403,10 +1420,15 @@ impl TheoremChatClient {
     }
 
     /// Start an agent session in `project` via `POST /api/chat/v1/acp/sessions`.
+    ///
+    /// `cwd` is the absolute folder the agent runs in; `None` omits the key, so the owner
+    /// uses its own workspace. The owner may refuse it (`workspace_selection_requires_local_host`,
+    /// `workspace_outside_local_roots`, `workspace_unavailable`).
     pub async fn create_acp_session(
         &self,
         agent_id: &str,
         project: &ProjectId,
+        cwd: Option<&Path>,
         idempotency_key: &IdempotencyKey,
     ) -> Result<WireAcpSession, TheoremChatError> {
         let path = "/api/chat/v1/acp/sessions";
@@ -1417,10 +1439,7 @@ impl TheoremChatClient {
             .post(format!("{}{path}", self.config.base_url))
             .headers(headers)
             .header(CONTENT_TYPE, "application/json")
-            .json(&serde_json::json!({
-                "agentId": agent_id,
-                "projectId": project.as_str(),
-            }))
+            .json(&create_acp_session_body(agent_id, project, cwd))
             .send()
             .await?;
         Self::decode_or_problem(resp).await

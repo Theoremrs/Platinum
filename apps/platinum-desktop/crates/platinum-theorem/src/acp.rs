@@ -9,6 +9,7 @@ use crate::chat_client::{TheoremChatClient, TheoremChatError, WireAcpSession};
 use platinum_core::connections::AcpSessionBinding;
 use platinum_core::ids::{IdempotencyKey, ProjectId, ScopedThreadKey};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Why a runtime cannot be used, in plain words, from the owner's reason code.
@@ -53,7 +54,8 @@ impl AcpSessionBroker {
     ///
     /// In order: the binding the caller already holds, then one this broker settled, then
     /// an available session the owner lists for this thread and runtime, and only then a
-    /// new session in `project`. Concurrent calls for the same thread and runtime wait for
+    /// new session in `project` run in `folder` (`None` is the owner's own workspace; it is
+    /// sent only when a new session starts). Concurrent calls for the same thread and runtime wait for
     /// the first and share its outcome. A failed start is not remembered.
     pub async fn ensure(
         &self,
@@ -61,6 +63,7 @@ impl AcpSessionBroker {
         thread: &ScopedThreadKey,
         agent_id: &str,
         project: &ProjectId,
+        folder: Option<&Path>,
         stored: Option<AcpSessionBinding>,
     ) -> Result<AcpSessionBinding, TheoremChatError> {
         let slot = {
@@ -93,7 +96,7 @@ impl AcpSessionBroker {
                     .get_or_insert_with(|| format!("acp-session-{}", uuid::Uuid::new_v4()))
                     .clone();
                 let session = client
-                    .create_acp_session(agent_id, project, &IdempotencyKey::new(key))
+                    .create_acp_session(agent_id, project, folder, &IdempotencyKey::new(key))
                     .await?;
                 binding_of(&session)
             }

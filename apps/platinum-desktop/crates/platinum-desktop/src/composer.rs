@@ -3,7 +3,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::speech::{SpeechButton, SpeechEvent, SpeechState, SpeechWaveform};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Window, div,
@@ -487,6 +489,23 @@ impl Render for ComposerView {
                     .map_or_else(|| id.clone(), |choice| choice.label.clone())
             },
         );
+        // Where the agent runs. Only an external runtime has a folder; a Theorem thread has no
+        // control. It is chosen before the thread's first session and read-only after.
+        let folder_visible = selected_agent.is_some() && active_thread.is_some();
+        let folder_choices = ctrl.local_folder_choices();
+        let folder_locked = active_thread
+            .as_ref()
+            .is_some_and(|key| ctrl.thread_folder_locked(key));
+        let selected_folder = active_thread
+            .as_ref()
+            .and_then(|key| ctrl.thread_folder(key))
+            .map(std::path::Path::to_path_buf);
+        let folder_label = active_thread
+            .as_ref()
+            .and_then(|key| ctrl.thread_folder_label(key))
+            .unwrap_or_else(|| "Theorem workspace".to_string());
+        let ctrl_folder = self.controller.clone();
+        let thread_for_folder = active_thread.clone();
         let ctrl_agent = self.controller.clone();
         let thread_for_agent = active_thread.clone();
         let ctrl_model = self.controller.clone();
@@ -941,6 +960,70 @@ impl Render for ComposerView {
                                                         menu
                                                     },
                                                 ),
+                                        )
+                                    })
+                                    // The folder the agent runs in: the Theorem workspace or an
+                                    // admitted local folder. Fixed once a session exists.
+                                    .when(folder_visible, |row| {
+                                        let button = Button::new("platinum-composer-folder")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(app_icon_name(AppIcon::Folder))
+                                            .label(folder_label);
+                                        if folder_locked {
+                                            return row.child(button.disabled(true).tooltip(
+                                                "This thread's agent already runs in this folder",
+                                            ));
+                                        }
+                                        row.child(
+                                            button.tooltip("Folder for this thread's agent").dropdown_menu_with_anchor(
+                                                Anchor::BottomLeft,
+                                                move |mut menu, _, _| {
+                                                    menu = menu.label("Folder");
+                                                    let c = ctrl_folder.clone();
+                                                    let t = thread_for_folder.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new("Theorem workspace")
+                                                            .checked(selected_folder.is_none())
+                                                            .on_click(move |_, _, cx| {
+                                                                if let Some(key) = &t {
+                                                                    c.update(cx, |ctrl, cx| {
+                                                                        let _ = ctrl
+                                                                            .set_thread_folder(
+                                                                                key, None, cx,
+                                                                            );
+                                                                    });
+                                                                }
+                                                            }),
+                                                    );
+                                                    for choice in &folder_choices {
+                                                        let c = ctrl_folder.clone();
+                                                        let t = thread_for_folder.clone();
+                                                        let path = choice.path.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(choice.label.clone())
+                                                                .checked(
+                                                                    selected_folder.as_deref()
+                                                                        == Some(choice.path.as_path()),
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    if let Some(key) = &t {
+                                                                        let path = path.clone();
+                                                                        c.update(cx, |ctrl, cx| {
+                                                                            let _ = ctrl
+                                                                                .set_thread_folder(
+                                                                                    key,
+                                                                                    Some(path),
+                                                                                    cx,
+                                                                                );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            ),
                                         )
                                     })
                                     .child(

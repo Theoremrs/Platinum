@@ -95,7 +95,49 @@ pub struct ThreadAgentState {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions: BTreeMap<String, AcpSessionBinding>,
+    /// The folder the thread's agent sessions run in, shared by every runtime of the thread.
+    /// `None` runs in the owner's own workspace. Fixed once any session is bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
+
+impl ThreadAgentState {
+    /// Choose the folder. Refused once any runtime holds a session, because a session runs
+    /// in the folder it was started with and cannot be moved.
+    pub fn set_folder(&mut self, folder: Option<PathBuf>) -> Result<(), ThreadFolderError> {
+        if !self.sessions.is_empty() {
+            return Err(ThreadFolderError::Locked);
+        }
+        self.folder = folder;
+        Ok(())
+    }
+}
+
+/// Why a thread's agent folder was not changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadFolderError {
+    /// A session already runs in the thread's folder, so it can no longer change.
+    Locked,
+    /// The choice could not be saved.
+    NotSaved { reason: String },
+}
+
+impl std::fmt::Display for ThreadFolderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locked => f.write_str(
+                "This thread's agent session already runs in its folder, so the folder can no \
+                 longer change.",
+            ),
+            Self::NotSaved { reason } => write!(
+                f,
+                "The folder choice could not be saved ({reason}); it will be forgotten after a relaunch."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ThreadFolderError {}
 
 /// Why a turn was not admitted. Either way it is not sent and nothing new is on file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +387,39 @@ impl WorkspaceConnectionsStore {
         self.flush()
     }
 
+    /// The folder the thread's agent sessions run in; `None` is the owner's own workspace.
+    pub fn thread_folder(&self, thread_key: &ScopedThreadKey) -> Option<&Path> {
+        self.state
+            .thread_agents
+            .get(&scoped_thread_storage_key(thread_key))
+            .and_then(|state| state.folder.as_deref())
+    }
+
+    /// Whether the thread holds an agent session for any runtime, which fixes its folder.
+    pub fn thread_has_session(&self, thread_key: &ScopedThreadKey) -> bool {
+        self.state
+            .thread_agents
+            .get(&scoped_thread_storage_key(thread_key))
+            .is_some_and(|state| !state.sessions.is_empty())
+    }
+
+    /// Choose the thread's folder (`None` is the owner's workspace). Allowed only while the
+    /// thread holds no session for any runtime; afterwards it is refused and unchanged.
+    pub fn set_thread_folder(
+        &mut self,
+        thread_key: &ScopedThreadKey,
+        folder: Option<PathBuf>,
+    ) -> Result<(), ThreadFolderError> {
+        self.state
+            .thread_agents
+            .entry(scoped_thread_storage_key(thread_key))
+            .or_default()
+            .set_folder(folder)?;
+        self.flush().map_err(|err| ThreadFolderError::NotSaved {
+            reason: err.to_string(),
+        })
+    }
+
     /// The session the thread holds for `agent_id`.
     pub fn acp_session(
         &self,
@@ -557,6 +632,86 @@ mod tests {
         assert!(store.quarantined().is_none());
         let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
         assert_eq!(store.thread_agent(&thread_key), None);
+    }
+
+    #[test]
+    fn a_thread_folder_can_be_set_only_until_the_thread_holds_a_session() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let mut store = WorkspaceConnectionsStore::open(&path);
+        assert_eq!(store.thread_folder(&thread_key), None);
+
+        store
+            .set_thread_folder(&thread_key, Some(PathBuf::from("/work/a")))
+            .expect("free while no session");
+        store
+            .set_thread_folder(&thread_key, Some(PathBuf::from("/work/b")))
+            .expect("changeable while no session");
+        assert_eq!(store.thread_folder(&thread_key), Some(Path::new("/work/b")));
+
+        // Any runtime's session fixes the folder for the whole thread.
+        store
+            .record_acp_session(
+                &thread_key,
+                "claude",
+                AcpSessionBinding {
+                    session_id: "acp-1".into(),
+                    workspace_id: "ws-1".into(),
+                },
+            )
+            .expect("saved");
+        assert_eq!(
+            store.set_thread_folder(&thread_key, Some(PathBuf::from("/work/c"))),
+            Err(ThreadFolderError::Locked)
+        );
+        assert_eq!(
+            store.set_thread_folder(&thread_key, None),
+            Err(ThreadFolderError::Locked)
+        );
+        assert_eq!(
+            store.thread_folder(&thread_key),
+            Some(Path::new("/work/b")),
+            "a refused change leaves the folder as it was"
+        );
+
+        // The fixed folder survives a relaunch; closing the session frees it again.
+        let mut reopened = WorkspaceConnectionsStore::open(&path);
+        assert_eq!(
+            reopened.thread_folder(&thread_key),
+            Some(Path::new("/work/b"))
+        );
+        reopened
+            .forget_acp_session(&thread_key, "claude")
+            .expect("saved");
+        reopened
+            .set_thread_folder(&thread_key, None)
+            .expect("free again once no session is bound");
+        assert_eq!(reopened.thread_folder(&thread_key), None);
+    }
+
+    #[test]
+    fn a_saved_state_from_before_thread_folders_still_opens_with_no_folder() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        fs::write(
+            &path,
+            r#"{"schema_version":1,"thread_agents":{"local::thr-1":{"agent_id":"codex","sessions":{"codex":{"session_id":"acp-1","workspace_id":"ws-1"}}}}}"#,
+        )
+        .expect("write");
+        let store = WorkspaceConnectionsStore::open(&path);
+        assert!(store.quarantined().is_none());
+        let state = store
+            .state()
+            .thread_agents
+            .get("local::thr-1")
+            .expect("thread agent state loaded");
+        assert_eq!(state.folder, None);
+        assert_eq!(state.agent_id.as_deref(), Some("codex"));
+        assert!(state.sessions.contains_key("codex"));
+        // An unset folder is not written back.
+        store.flush().expect("flush");
+        assert!(!fs::read_to_string(&path).expect("read").contains("folder"));
     }
 
     #[test]

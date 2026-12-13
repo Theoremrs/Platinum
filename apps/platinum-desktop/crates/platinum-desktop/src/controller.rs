@@ -11,7 +11,7 @@ use platinum_core::appearance::{
 };
 use platinum_core::connections::{
     AcpSessionBinding, AcpTurnBinding, ActiveRunAttachment, AdmissionRefused,
-    SavedEnvironmentDescriptor, TurnAdmission, WorkspaceConnectionsStore,
+    SavedEnvironmentDescriptor, ThreadFolderError, TurnAdmission, WorkspaceConnectionsStore,
 };
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
@@ -125,6 +125,13 @@ pub struct EnvironmentClientEntry {
     /// The external agent runtimes the owner offers beside Theorem, each with why it is
     /// unavailable when it is. Empty when the owner offers none.
     pub agent_runtimes: Vec<AgentRuntimeChoice>,
+}
+
+/// A folder on this machine a thread's agent can run in: an admitted local file root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFolderChoice {
+    pub label: String,
+    pub path: PathBuf,
 }
 
 /// One external agent runtime (Codex, Claude) a thread can talk to instead of Theorem.
@@ -633,6 +640,74 @@ impl DesktopController {
         Ok(())
     }
 
+    /// The folder the thread's agent sessions run in; `None` is the owner's own workspace.
+    pub fn thread_folder(&self, target: &ScopedThreadKey) -> Option<&Path> {
+        self.connections.thread_folder(target)
+    }
+
+    /// Whether the thread's folder is fixed because an agent session already runs in it.
+    pub fn thread_folder_locked(&self, target: &ScopedThreadKey) -> bool {
+        self.connections.thread_has_session(target)
+    }
+
+    /// The name shown for the thread's folder: the admitted root's label, else its last
+    /// path component.
+    pub fn thread_folder_label(&self, target: &ScopedThreadKey) -> Option<String> {
+        let folder = self.thread_folder(target)?;
+        let admitted = self
+            .files
+            .catalog
+            .active_roots()
+            .into_iter()
+            .find(|root| root.root_path == folder)
+            .map(|root| root.label.clone());
+        Some(admitted.unwrap_or_else(|| {
+            folder.file_name().map_or_else(
+                || folder.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            )
+        }))
+    }
+
+    /// The folders on this machine a thread's agent can be pointed at: each admitted local
+    /// file root.
+    pub fn local_folder_choices(&self) -> Vec<LocalFolderChoice> {
+        self.files
+            .catalog
+            .active_roots()
+            .into_iter()
+            .filter(|root| root.environment_id.as_str() == "local")
+            .map(|root| LocalFolderChoice {
+                label: root.label.clone(),
+                path: root.root_path.clone(),
+            })
+            .collect()
+    }
+
+    /// Choose the folder the thread's agent sessions run in (`None` is the owner's own
+    /// workspace). Refused, with the reason shown, once any session exists for the thread.
+    pub fn set_thread_folder(
+        &mut self,
+        target: &ScopedThreadKey,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        match self.connections.set_thread_folder(target, folder) {
+            Ok(()) => {}
+            Err(ThreadFolderError::NotSaved { reason }) => {
+                self.report_unsaved(
+                    "this thread's folder will be forgotten after a relaunch",
+                    Err(std::io::Error::other(reason)),
+                );
+            }
+            Err(locked @ ThreadFolderError::Locked) => {
+                return Err(self.refuse_send(anyhow!(locked.to_string()), cx));
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
     /// Check an agent thread's runtime before a send: it must still be offered and
     /// available. Returns the runtime to ensure a session for, or `None` for a Theorem thread.
     /// Nothing is started or admitted here, and a refusal leaves the draft as it was.
@@ -679,6 +754,10 @@ impl DesktopController {
         Ok(Some(AgentSend {
             client: self.connected_client(&target.environment_id)?,
             stored: self.connections.acp_session(target, &agent_id).cloned(),
+            folder: self
+                .connections
+                .thread_folder(target)
+                .map(Path::to_path_buf),
             project_id: thread.project_id,
             agent_id,
             label,
@@ -726,16 +805,24 @@ impl DesktopController {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.runtime.spawn({
             let broker = Arc::clone(&self.acp_sessions);
-            let (client, thread, agent_id, project_id, stored) = (
+            let (client, thread, agent_id, project_id, folder, stored) = (
                 send.client.clone(),
                 target.clone(),
                 send.agent_id.clone(),
                 send.project_id.clone(),
+                send.folder.clone(),
                 send.stored.clone(),
             );
             async move {
                 let ensured = broker
-                    .ensure(&client, &thread, &agent_id, &project_id, stored)
+                    .ensure(
+                        &client,
+                        &thread,
+                        &agent_id,
+                        &project_id,
+                        folder.as_deref(),
+                        stored,
+                    )
                     .await;
                 let _ = done_tx.send(ensured);
             }
@@ -2472,6 +2559,7 @@ impl DesktopController {
                     target,
                     &send.agent_id,
                     &send.project_id,
+                    send.folder.as_deref(),
                     send.stored.clone(),
                 ));
                 match ensured {
@@ -5320,6 +5408,8 @@ impl DesktopController {
 /// A send to an external agent runtime, checked and ready to ensure a session for.
 struct AgentSend {
     client: TheoremChatClient,
+    /// The folder the session starts in; `None` is the owner's own workspace.
+    folder: Option<PathBuf>,
     agent_id: String,
     label: String,
     project_id: ProjectId,

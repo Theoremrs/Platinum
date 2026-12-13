@@ -214,6 +214,9 @@ struct PersistedOwnerState {
     acp_sessions: Vec<Value>,
     #[serde(default)]
     acp_session_posts: u64,
+    /// Bodies of the session starts the owner accepted, as received.
+    #[serde(default)]
+    acp_session_requests: Vec<Value>,
     /// Request bodies of the turns admitted into an agent session, as received.
     #[serde(default)]
     admitted_acp_turns: Vec<Value>,
@@ -909,6 +912,16 @@ impl LocalTheoremServer {
             .acp_session_posts
     }
 
+    /// The request bodies of the session starts the owner accepted.
+    pub fn acp_session_requests(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .expect("server lock poisoned")
+            .state
+            .acp_session_requests
+            .clone()
+    }
+
     /// Refuse (or stop refusing) session starts.
     pub fn fail_acp_session_start(&self, fail: bool) {
         self.update_faults(|faults| faults.fail_acp_session_start = fail);
@@ -1236,9 +1249,27 @@ async fn handle_create_acp_session(
             "That agent runtime is not available.",
         );
     }
+    // The owner runs the agent in the folder the person chose, which must be an absolute path
+    // to an existing directory. Omitted, it uses its own workspace.
+    let cwd = match body.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path))
+            if std::path::Path::new(path).is_absolute() && std::path::Path::new(path).is_dir() =>
+        {
+            Some(path.clone())
+        }
+        Some(_) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "workspace_unavailable",
+                "cwd must be an absolute path to an existing directory.",
+            );
+        }
+    };
     guard.state.acp_session_posts += 1;
+    guard.state.acp_session_requests.push(body.clone());
     let n = guard.state.acp_session_posts;
-    let session = json!({
+    let mut session = json!({
         "agentId": agent_id,
         "sessionId": format!("acp-sess-{n}-{}", uuid::Uuid::new_v4().simple()),
         "available": true,
@@ -1253,6 +1284,10 @@ async fn handle_create_acp_session(
             "agentSessionId": format!("native-{n}"),
         },
     });
+    if let Some(cwd) = cwd {
+        session["workspace"] = json!(cwd);
+        session["runtime"]["workspace"] = json!(cwd);
+    }
     guard.state.acp_sessions.push(session.clone());
     guard
         .state
