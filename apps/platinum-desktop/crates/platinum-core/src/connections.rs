@@ -64,6 +64,37 @@ pub struct TurnAdmission {
     /// File context exactly as admitted, including the text sent as each excerpt.
     pub context_receipts: Vec<AdmittedContextReceipt>,
     pub upload_ids: Vec<String>,
+    /// The external agent runtime session this turn runs in (Codex or Claude), sealed with
+    /// the turn so a replay posts the same `regime`, `acpBinding` and `workspaceId`.
+    /// `None` is an ordinary Theorem turn, whose request body is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpTurnBinding>,
+}
+
+/// The agent runtime session an admitted turn is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpTurnBinding {
+    pub agent_id: String,
+    pub session_id: String,
+    pub workspace_id: String,
+}
+
+/// One owner agent session a thread has started or adopted for a runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpSessionBinding {
+    pub session_id: String,
+    pub workspace_id: String,
+}
+
+/// A thread's agent runtime choice and the sessions it holds, kept per runtime.
+///
+/// `agent_id` is `None` for Theorem, the default; a thread that never chose has no entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadAgentState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, AcpSessionBinding>,
 }
 
 /// Why a turn was not admitted. Either way it is not sent and nothing new is on file.
@@ -124,6 +155,9 @@ pub struct SavedWorkspaceState {
     pub pending_sends: BTreeMap<String, TurnAdmission>,
     #[serde(default)]
     pub active_runs: BTreeMap<String, ActiveRunAttachment>,
+    /// Per-thread agent runtime choice and its owner sessions, keyed like `pending_sends`.
+    #[serde(default)]
+    pub thread_agents: BTreeMap<String, ThreadAgentState>,
 }
 
 impl Default for SavedWorkspaceState {
@@ -136,6 +170,7 @@ impl Default for SavedWorkspaceState {
             active_thread: None,
             pending_sends: BTreeMap::new(),
             active_runs: BTreeMap::new(),
+            thread_agents: BTreeMap::new(),
         }
     }
 }
@@ -287,6 +322,76 @@ impl WorkspaceConnectionsStore {
         }
     }
 
+    /// The runtime the thread talks to: an external agent id, or `None` for Theorem.
+    pub fn thread_agent(&self, thread_key: &ScopedThreadKey) -> Option<&str> {
+        self.state
+            .thread_agents
+            .get(&scoped_thread_storage_key(thread_key))
+            .and_then(|state| state.agent_id.as_deref())
+    }
+
+    /// Choose the thread's runtime (`None` is Theorem). Sessions already started stay on
+    /// file, so choosing the runtime again resumes its session.
+    pub fn set_thread_agent(
+        &mut self,
+        thread_key: &ScopedThreadKey,
+        agent_id: Option<String>,
+    ) -> io::Result<()> {
+        self.state
+            .thread_agents
+            .entry(scoped_thread_storage_key(thread_key))
+            .or_default()
+            .agent_id = agent_id;
+        self.flush()
+    }
+
+    /// The session the thread holds for `agent_id`.
+    pub fn acp_session(
+        &self,
+        thread_key: &ScopedThreadKey,
+        agent_id: &str,
+    ) -> Option<&AcpSessionBinding> {
+        self.state
+            .thread_agents
+            .get(&scoped_thread_storage_key(thread_key))
+            .and_then(|state| state.sessions.get(agent_id))
+    }
+
+    /// Remember the session the thread runs `agent_id` in, so later turns reuse it.
+    pub fn record_acp_session(
+        &mut self,
+        thread_key: &ScopedThreadKey,
+        agent_id: &str,
+        session: AcpSessionBinding,
+    ) -> io::Result<()> {
+        self.state
+            .thread_agents
+            .entry(scoped_thread_storage_key(thread_key))
+            .or_default()
+            .sessions
+            .insert(agent_id.to_string(), session);
+        self.flush()
+    }
+
+    /// Drop the session the thread holds for `agent_id`, as when the owner closed it.
+    pub fn forget_acp_session(
+        &mut self,
+        thread_key: &ScopedThreadKey,
+        agent_id: &str,
+    ) -> io::Result<()> {
+        let Some(state) = self
+            .state
+            .thread_agents
+            .get_mut(&scoped_thread_storage_key(thread_key))
+        else {
+            return Ok(());
+        };
+        match state.sessions.remove(agent_id) {
+            Some(_) => self.flush(),
+            None => Ok(()),
+        }
+    }
+
     /// Save the whole state. An in-memory store has nothing to save.
     pub fn flush(&self) -> io::Result<()> {
         let Some(path) = &self.storage_path else {
@@ -389,7 +494,69 @@ mod tests {
                 admitted_text: "pub fn a() {}".into(),
             }],
             upload_ids: vec!["up-1".into()],
+            acp: None,
         }
+    }
+
+    #[test]
+    fn a_thread_keeps_its_agent_choice_and_sessions_across_a_relaunch() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        let other = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-2"));
+
+        let mut store = WorkspaceConnectionsStore::open(&path);
+        assert_eq!(store.thread_agent(&thread_key), None, "Theorem by default");
+        store
+            .set_thread_agent(&thread_key, Some("codex".into()))
+            .expect("saved");
+        store
+            .record_acp_session(
+                &thread_key,
+                "codex",
+                AcpSessionBinding {
+                    session_id: "acp-1".into(),
+                    workspace_id: "ws-1".into(),
+                },
+            )
+            .expect("saved");
+        // Going back to Theorem keeps the Codex session for when the thread returns to it.
+        store.set_thread_agent(&thread_key, None).expect("saved");
+
+        let mut reopened = WorkspaceConnectionsStore::open(&path);
+        assert_eq!(reopened.thread_agent(&thread_key), None);
+        assert_eq!(reopened.thread_agent(&other), None);
+        assert_eq!(
+            reopened.acp_session(&thread_key, "codex"),
+            Some(&AcpSessionBinding {
+                session_id: "acp-1".into(),
+                workspace_id: "ws-1".into()
+            })
+        );
+        assert_eq!(reopened.acp_session(&thread_key, "claude"), None);
+        assert_eq!(reopened.acp_session(&other, "codex"), None);
+        reopened
+            .set_thread_agent(&thread_key, Some("codex".into()))
+            .expect("saved");
+        assert_eq!(
+            WorkspaceConnectionsStore::open(&path).thread_agent(&thread_key),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn a_saved_state_from_before_agent_runtimes_still_opens_with_theorem() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("connections.json");
+        fs::write(
+            &path,
+            r#"{"schema_version":1,"environments":{},"pending_sends":{},"active_runs":{}}"#,
+        )
+        .expect("write");
+        let store = WorkspaceConnectionsStore::open(&path);
+        assert!(store.quarantined().is_none());
+        let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
+        assert_eq!(store.thread_agent(&thread_key), None);
     }
 
     #[test]
@@ -397,13 +564,22 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("connections.json");
         let thread_key = ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-1"));
-        let admitted = admission(&thread_key, "idem-1");
+        let mut admitted = admission(&thread_key, "idem-1");
+        admitted.acp = Some(AcpTurnBinding {
+            agent_id: "codex".into(),
+            session_id: "acp-1".into(),
+            workspace_id: "ws-1".into(),
+        });
 
         let mut store = WorkspaceConnectionsStore::open(&path);
         store.record_pending_send(admitted.clone()).expect("admit");
 
         let reopened = WorkspaceConnectionsStore::open(&path);
-        assert_eq!(reopened.pending_send(&thread_key), Some(&admitted));
+        assert_eq!(
+            reopened.pending_send(&thread_key),
+            Some(&admitted),
+            "the agent session binding is sealed with the turn"
+        );
     }
 
     #[test]

@@ -8,6 +8,12 @@
 //! `X-Theorem-Expected-Principal` fences, combined message+run admission, and real
 //! SSE `after_seq` / `Last-Event-ID` streaming.
 
+/// What the owner reports instead of a mutation's idempotency key.
+fn key_hash(key: impl AsRef<str>) -> String {
+    use sha2::Digest;
+    format!("sha256:{:x}", sha2::Sha256::digest(key.as_ref().as_bytes()))
+}
+
 use crate::auth::DeviceCodeChallenge;
 use crate::chat_client::{
     THEOREM_CHAT_SCHEMA, WireBootstrapResponse, WireChatBranch, WireChatMessage, WireChatMutation,
@@ -20,7 +26,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::{StreamExt, stream};
 use platinum_core::settings::atomic_write;
@@ -132,6 +138,8 @@ pub struct LocalServerFaults {
     pub drop_send_response_after_admit: bool,
     /// Fail `GET /api/chat/v1/models` with 503, as when the owner's model directory is down.
     pub models_unavailable: bool,
+    /// Refuse `POST /api/chat/v1/acp/sessions` with 503, as when the agent host is down.
+    pub fail_acp_session_start: bool,
 }
 
 /// Authoritative owner record of an admitted decision (`P4-AT-01..04`).
@@ -198,6 +206,20 @@ struct PersistedOwnerState {
     admitted_approvals: Vec<AdmittedDecisionRecord>,
     #[serde(default)]
     model_catalog: LocalModelCatalog,
+    /// `GET /api/chat/v1/acp/agents` rows, as the owner projects them.
+    #[serde(default)]
+    acp_agents: Vec<Value>,
+    /// `AcpSession` rows; a closed session stays listed with `closed: true`.
+    #[serde(default)]
+    acp_sessions: Vec<Value>,
+    #[serde(default)]
+    acp_session_posts: u64,
+    /// Request bodies of the turns admitted into an agent session, as received.
+    #[serde(default)]
+    admitted_acp_turns: Vec<Value>,
+    /// Parts an admitted agent turn streams after its text (plan, tool calls, and so on).
+    #[serde(default)]
+    acp_turn_parts: Vec<Value>,
 }
 
 struct ServerInner {
@@ -496,6 +518,15 @@ impl LocalTheoremServer {
             .route("/oauth/device/token", post(handle_oauth_device_token))
             .route("/api/chat/v1/bootstrap", get(handle_bootstrap))
             .route("/api/chat/v1/models", get(handle_models))
+            .route("/api/chat/v1/acp/agents", get(handle_acp_agents))
+            .route(
+                "/api/chat/v1/acp/sessions",
+                get(handle_acp_sessions).post(handle_create_acp_session),
+            )
+            .route(
+                "/api/chat/v1/acp/sessions/{session_id}",
+                delete(handle_close_acp_session),
+            )
             .route(
                 "/api/chat/v1/projects",
                 get(handle_list_projects).post(handle_create_project),
@@ -853,6 +884,53 @@ impl LocalTheoremServer {
         }
     }
 
+    /// The runtimes `GET /api/chat/v1/acp/agents` lists (`{agentId, label, available,
+    /// unavailableReason?}`).
+    pub fn set_acp_agents(&self, agents: Vec<Value>) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.state.acp_agents = agents;
+        guard.flush();
+    }
+
+    /// Add an `AcpSession` row (`{agentId, sessionId, available, projectId, workspaceId,
+    /// threadId?, runtime?}`) as the owner would already hold it.
+    pub fn seed_acp_session(&self, session: Value) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.state.acp_sessions.push(session);
+        guard.flush();
+    }
+
+    /// How many `POST /api/chat/v1/acp/sessions` starts the owner has done.
+    pub fn acp_session_posts(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("server lock poisoned")
+            .state
+            .acp_session_posts
+    }
+
+    /// Refuse (or stop refusing) session starts.
+    pub fn fail_acp_session_start(&self, fail: bool) {
+        self.update_faults(|faults| faults.fail_acp_session_start = fail);
+    }
+
+    /// The request bodies of the turns admitted into an agent session.
+    pub fn admitted_acp_turns(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .expect("server lock poisoned")
+            .state
+            .admitted_acp_turns
+            .clone()
+    }
+
+    /// Parts every admitted agent turn streams after its text, as live `part` objects.
+    pub fn set_acp_turn_parts(&self, parts: Vec<Value>) {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        guard.state.acp_turn_parts = parts;
+        guard.flush();
+    }
+
     /// Gracefully shut down the loopback server.
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -1040,6 +1118,150 @@ async fn handle_models(
     Json(body).into_response()
 }
 
+async fn handle_acp_agents(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(json!({ "agents": guard.state.acp_agents })).into_response()
+}
+
+fn open_acp_sessions(state: &PersistedOwnerState) -> Vec<Value> {
+    state
+        .acp_sessions
+        .iter()
+        .filter(|session| session.get("closed") != Some(&json!(true)))
+        .cloned()
+        .collect()
+}
+
+async fn handle_close_acp_session(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, true) {
+        return resp;
+    }
+    let found = guard.state.acp_sessions.iter_mut().find(|session| {
+        session.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str())
+            && session.get("closed") != Some(&json!(true))
+    });
+    let Some(session) = found else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "chat_acp_session_not_found",
+            "No open agent session has that id.",
+        );
+    };
+    session["closed"] = json!(true);
+    session["available"] = json!(false);
+    guard.flush();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_acp_sessions(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(json!({ "sessions": open_acp_sessions(&guard.state) })).into_response()
+}
+
+async fn handle_create_acp_session(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    // Yield once so concurrent starts interleave, as they would over a real network.
+    tokio::task::yield_now().await;
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, true) {
+        return resp;
+    }
+    let Some(idem) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+    else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "Idempotency-Key required.",
+        );
+    };
+    if guard.faults.fail_acp_session_start {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agent_binary_unavailable",
+            "The agent host is not available.",
+        );
+    }
+    let request_sig = serde_json::to_string(&body).unwrap_or_default();
+    if let Some((prev_sig, cached)) = guard.state.idempotency_receipts.get(&idem) {
+        if prev_sig == &request_sig {
+            return (StatusCode::CREATED, Json(cached.clone())).into_response();
+        }
+        return problem(
+            StatusCode::CONFLICT,
+            "chat_idempotency_conflict",
+            "Idempotency-Key reused with different payload.",
+        );
+    }
+    let field = |key: &str| body.get(key).and_then(Value::as_str);
+    let (Some(agent_id), Some(project_id)) = (field("agentId"), field("projectId")) else {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_chat_request",
+            "agentId and projectId are required.",
+        );
+    };
+    let listed = guard
+        .state
+        .acp_agents
+        .iter()
+        .find(|agent| agent.get("agentId").and_then(Value::as_str) == Some(agent_id));
+    if listed.is_none_or(|agent| agent.get("available") != Some(&json!(true))) {
+        return problem(
+            StatusCode::CONFLICT,
+            "agent_unavailable",
+            "That agent runtime is not available.",
+        );
+    }
+    guard.state.acp_session_posts += 1;
+    let n = guard.state.acp_session_posts;
+    let session = json!({
+        "agentId": agent_id,
+        "sessionId": format!("acp-sess-{n}-{}", uuid::Uuid::new_v4().simple()),
+        "available": true,
+        "projectId": project_id,
+        "workspaceId": format!("acp-ws-{n}-{}", uuid::Uuid::new_v4().simple()),
+        "runtime": {
+            "runtime": agent_id,
+            "version": "1.0.0",
+            "host": "local",
+            "workspaceKind": "checkout",
+            "workspace": "/work/repo",
+            "agentSessionId": format!("native-{n}"),
+        },
+    });
+    guard.state.acp_sessions.push(session.clone());
+    guard
+        .state
+        .idempotency_receipts
+        .insert(idem, (request_sig, session.clone()));
+    guard.flush();
+    (StatusCode::CREATED, Json(session)).into_response()
+}
+
 async fn handle_list_projects(
     State(state): State<Arc<Mutex<ServerInner>>>,
     headers: HeaderMap,
@@ -1101,7 +1323,7 @@ async fn handle_create_project(
             record: proj,
             receipt: WireMutationReceipt {
                 receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
-                idempotency_key: idem.to_string(),
+                idempotency_key_hash: Some(key_hash(idem)),
                 reused: false,
             },
         }),
@@ -1212,7 +1434,7 @@ async fn handle_create_thread(
             record: thread,
             receipt: WireMutationReceipt {
                 receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
-                idempotency_key: idem.to_string(),
+                idempotency_key_hash: Some(key_hash(idem)),
                 reused: false,
             },
         }),
@@ -1309,7 +1531,7 @@ async fn handle_delete_thread(
             record,
             receipt: WireMutationReceipt {
                 receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
-                idempotency_key: idem.to_string(),
+                idempotency_key_hash: Some(key_hash(idem)),
                 reused: false,
             },
         })
@@ -1320,7 +1542,7 @@ async fn handle_delete_thread(
         record,
         receipt: WireMutationReceipt {
             receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
-            idempotency_key: idem.to_string(),
+            idempotency_key_hash: Some(key_hash(idem)),
             reused: true,
         },
     })
@@ -1443,11 +1665,59 @@ async fn handle_post_message(
         );
     }
 
+    // An agent turn runs in the session it names and the workspace that session holds.
+    let acp_session = match (&turn.regime, &turn.binding) {
+        (None, None) => None,
+        (Some(regime), Some((agent_id, session_id))) if regime == "acp" => {
+            if turn.model.is_some() {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "chat_acp_selection_mismatch",
+                    "An ACP run uses the bound ACP agent and session, not a model or plan selection",
+                );
+            }
+            let found = open_acp_sessions(&guard.state).into_iter().find(|session| {
+                session.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                    && session.get("agentId").and_then(Value::as_str) == Some(agent_id)
+                    && session.get("available") == Some(&json!(true))
+            });
+            let Some(session) = found else {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "chat_acp_binding_mismatch",
+                    "The binding names no open session of that agent.",
+                );
+            };
+            if turn.workspace_id.as_deref() != session.get("workspaceId").and_then(Value::as_str) {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "chat_acp_workspace_required",
+                    "An agent turn must name its session's workspace.",
+                );
+            }
+            Some(session)
+        }
+        _ => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "chat_acp_binding_mismatch",
+                "regime acp and acpBinding must be sent together.",
+            );
+        }
+    };
+    if turn.regime.is_none() && turn.workspace_id.is_some() {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "chat_acp_binding_mismatch",
+            "workspaceId belongs to an agent turn.",
+        );
+    }
     let OwnerTurn {
         branch_id,
         text,
         model,
         context_references,
+        ..
     } = turn;
     let user_msg_id = format!("msg-u-{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
@@ -1503,7 +1773,20 @@ async fn handle_post_message(
         LocalProviderMode::ChunkedReply(chunks) => (chunks, true),
         LocalProviderMode::HeldActiveRun { partial_text } => (vec![partial_text], false),
     };
-    guard.append_event(&run_id, "run", "RUN.CREATED", json!({}), Some(&idem));
+    let created = match &acp_session {
+        Some(session) => json!({ "scope": { "acp_runtime": session["runtime"] } }),
+        None => json!({}),
+    };
+    if let Some(session) = &acp_session {
+        let session_id = session["sessionId"].clone();
+        for stored in &mut guard.state.acp_sessions {
+            if stored["sessionId"] == session_id {
+                stored["threadId"] = json!(thread_id);
+            }
+        }
+        guard.state.admitted_acp_turns.push(body.clone());
+    }
+    guard.append_event(&run_id, "run", "RUN.CREATED", created, Some(&idem));
     let part_id = run_text_part_id(&run_id);
     let mut streamed = String::new();
     for chunk in &chunks {
@@ -1517,6 +1800,17 @@ async fn handle_post_message(
             Some(&idem),
         );
     }
+    if acp_session.is_some() {
+        for part in guard.state.acp_turn_parts.clone() {
+            guard.append_event(
+                &run_id,
+                "message",
+                "CHAT.MESSAGE.PART",
+                json!({ "part": part }),
+                Some(&idem),
+            );
+        }
+    }
     if completes {
         guard.close_run(&run_id, Some(&idem));
     }
@@ -1525,7 +1819,7 @@ async fn handle_post_message(
         record: user_message,
         receipt: WireMutationReceipt {
             receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
-            idempotency_key: idem.clone(),
+            idempotency_key_hash: Some(key_hash(idem.clone())),
             reused: false,
         },
         run: WireStartRunResponse {
@@ -1574,6 +1868,10 @@ struct OwnerTurn {
     /// `provider/model` from the owner's `ChatResolvedModel`.
     model: Option<String>,
     context_references: Vec<Value>,
+    /// `regime`, `acpBinding.agentId`, `acpBinding.sessionId` and `workspaceId`, as sent.
+    regime: Option<String>,
+    binding: Option<(String, String)>,
+    workspace_id: Option<String>,
 }
 
 impl OwnerTurn {
@@ -1624,7 +1922,17 @@ impl OwnerTurn {
             .filter(|branch| !branch.is_empty())
             .ok_or_else(|| invalid("branchId is required".into()))?
             .to_string();
+        let text_field = |value: Option<&Value>| value.and_then(Value::as_str).map(String::from);
+        let binding = fields.get("acpBinding").map(|binding| {
+            (
+                text_field(binding.get("agentId")).unwrap_or_default(),
+                text_field(binding.get("sessionId")).unwrap_or_default(),
+            )
+        });
         Ok(Self {
+            regime: text_field(fields.get("regime")),
+            binding,
+            workspace_id: text_field(fields.get("workspaceId")),
             branch_id,
             text: fields
                 .get("text")
@@ -2374,6 +2682,7 @@ mod tests {
             permission_mode: ExecutionPermissionMode::Supervised,
             context_receipts: Vec::new(),
             upload_ids: Vec::new(),
+            acp: None,
         };
 
         // Inject reordered + duplicated + early-dropped delivery on first stream pass.

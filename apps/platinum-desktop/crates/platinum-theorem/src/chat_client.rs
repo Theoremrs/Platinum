@@ -16,8 +16,8 @@ use platinum_core::ids::{
     RequestId, Revision, RunId, TenantId, ThreadId,
 };
 use platinum_core::stream::{
-    DecisionOption, MessagePart, MessageRole, RequestDeliveryState, RunPhase, StreamChunkEvent,
-    StreamEventKind, ThreadMessage, ThreadRecord, UnknownRichPart,
+    DecisionOption, MessagePart, MessageRole, PlanStep, PlanStepStatus, RequestDeliveryState,
+    RunPhase, StreamChunkEvent, StreamEventKind, ThreadMessage, ThreadRecord, UnknownRichPart,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -299,11 +299,27 @@ impl WireStoredPart {
                     .payload
                     .get("detail")
                     .or_else(|| self.payload.get("summary"))
+                    .or_else(|| self.payload.pointer("/safeOutput/text"))
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
             },
             "tool_approval" => self.into_decision_part(),
+            "plan" => MessagePart::Plan {
+                part_id: PartId::new(self.part_id),
+                title: self
+                    .payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Plan")
+                    .to_string(),
+                steps: self
+                    .payload
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(|entries| entries.iter().filter_map(plan_step).collect())
+                    .unwrap_or_default(),
+            },
             "error" => MessagePart::ErrorNotice {
                 part_id: PartId::new(self.part_id),
                 code: self
@@ -414,6 +430,22 @@ impl WireStoredPart {
     }
 }
 
+/// One owner plan entry `{content, priority, status}`; an entry with no content is dropped.
+fn plan_step(entry: &Value) -> Option<PlanStep> {
+    let content = entry.get("content")?.as_str()?.to_string();
+    Some(PlanStep {
+        content,
+        priority: entry
+            .get("priority")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        status: entry
+            .get("status")
+            .and_then(Value::as_str)
+            .map_or(PlanStepStatus::Pending, PlanStepStatus::from_wire),
+    })
+}
+
 /// One owner ACP option `{optionId, kind, name}`; an option without an id cannot be answered.
 fn decision_option(offered: &Value) -> Option<DecisionOption> {
     let option_id = offered.get("optionId")?.as_str()?.to_string();
@@ -430,6 +462,38 @@ fn decision_option(offered: &Value) -> Option<DecisionOption> {
             .and_then(Value::as_str)
             .map(ToString::to_string),
     })
+}
+
+/// One external agent runtime from `GET /api/chat/v1/acp/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireAcpAgent {
+    pub agent_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub available: bool,
+    /// The owner's code for why it is unavailable, such as `agent_binary_unavailable`.
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+}
+
+/// An agent session from `/api/chat/v1/acp/sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireAcpSession {
+    pub agent_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub project_id: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// `{runtime, version, host, workspaceKind, workspace, agentSessionId}`, as the owner names it.
+    #[serde(default)]
+    pub runtime: Option<Value>,
 }
 
 /// Wire project record from `/api/chat/v1/projects`.
@@ -566,6 +630,9 @@ pub struct WireChatBranch {
 pub struct WireChatMessage {
     pub message_id: String,
     pub thread_id: String,
+    /// The owner's `ChatMessage` names the branch a message was written on
+    /// `originBranchId`.
+    #[serde(alias = "originBranchId")]
     pub branch_id: String,
     pub role: String,
     #[serde(default)]
@@ -645,7 +712,9 @@ impl WireThreadView {
 #[serde(rename_all = "camelCase")]
 pub struct WireMutationReceipt {
     pub receipt_id: String,
-    pub idempotency_key: String,
+    /// The owner reports a hash of the idempotency key, never the key.
+    #[serde(default)]
+    pub idempotency_key_hash: Option<String>,
     #[serde(default)]
     pub reused: bool,
 }
@@ -904,7 +973,9 @@ pub fn turn_request_body(admission: &TurnAdmission) -> Value {
             ),
         );
     }
-    if let Some(model) = resolved_model(&admission.model_id) {
+    // An agent turn runs on its bound session's runtime; the owner refuses a
+    // model selection there (`chat_acp_selection_mismatch`).
+    if let (None, Some(model)) = (&admission.acp, resolved_model(&admission.model_id)) {
         body.insert("model".into(), model);
     }
     body.insert(
@@ -923,6 +994,17 @@ pub fn turn_request_body(admission: &TurnAdmission) -> Value {
             ),
         );
     }
+    if let Some(acp) = &admission.acp {
+        body.insert("regime".into(), Value::String("acp".into()));
+        body.insert(
+            "acpBinding".into(),
+            serde_json::json!({ "agentId": acp.agent_id, "sessionId": acp.session_id }),
+        );
+        body.insert(
+            "workspaceId".into(),
+            Value::String(acp.workspace_id.clone()),
+        );
+    }
     Value::Object(body)
 }
 
@@ -934,6 +1016,9 @@ pub struct EnvironmentSnapshot {
     /// The model directory, or why it could not be read.
     pub catalog: Result<WireModelCatalog, TheoremChatError>,
     pub threads: Vec<ThreadRecord>,
+    /// The external agent runtimes the owner offers; empty when it offers none or predates
+    /// them, in which case a thread can only talk to Theorem.
+    pub acp_agents: Vec<WireAcpAgent>,
 }
 
 /// Pull-based run snapshot from `GET /api/chat/v1/runs/:run_id`.
@@ -1272,11 +1357,95 @@ impl TheoremChatClient {
                 });
             }
         }
+        let acp_agents = self.list_acp_agents().await.unwrap_or_default();
         Ok(EnvironmentSnapshot {
             bootstrap,
             catalog,
             threads,
+            acp_agents,
         })
+    }
+
+    /// The external agent runtimes the owner offers, via `GET /api/chat/v1/acp/agents`.
+    pub async fn list_acp_agents(&self) -> Result<Vec<WireAcpAgent>, TheoremChatError> {
+        #[derive(Deserialize)]
+        struct Agents {
+            agents: Vec<WireAcpAgent>,
+        }
+        let path = "/api/chat/v1/acp/agents";
+        self.record_path(path);
+        let headers = self.common_headers(None, None, false)?;
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .send()
+            .await?;
+        Ok(Self::decode_or_problem::<Agents>(resp).await?.agents)
+    }
+
+    /// The agent sessions the owner holds, via `GET /api/chat/v1/acp/sessions`.
+    pub async fn list_acp_sessions(&self) -> Result<Vec<WireAcpSession>, TheoremChatError> {
+        #[derive(Deserialize)]
+        struct Sessions {
+            sessions: Vec<WireAcpSession>,
+        }
+        let path = "/api/chat/v1/acp/sessions";
+        self.record_path(path);
+        let headers = self.common_headers(None, None, false)?;
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .send()
+            .await?;
+        Ok(Self::decode_or_problem::<Sessions>(resp).await?.sessions)
+    }
+
+    /// Start an agent session in `project` via `POST /api/chat/v1/acp/sessions`.
+    pub async fn create_acp_session(
+        &self,
+        agent_id: &str,
+        project: &ProjectId,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<WireAcpSession, TheoremChatError> {
+        let path = "/api/chat/v1/acp/sessions";
+        self.record_path(path);
+        let headers = self.common_headers(Some(idempotency_key), None, true)?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&serde_json::json!({
+                "agentId": agent_id,
+                "projectId": project.as_str(),
+            }))
+            .send()
+            .await?;
+        Self::decode_or_problem(resp).await
+    }
+
+    /// Close an agent session via `DELETE /api/chat/v1/acp/sessions/:session_id`.
+    /// A closed session is never resumed; the owner answers 204.
+    pub async fn close_acp_session(
+        &self,
+        session_id: &str,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<(), TheoremChatError> {
+        let path = format!("/api/chat/v1/acp/sessions/{session_id}");
+        self.record_path("/api/chat/v1/acp/sessions/:session_id");
+        let headers = self.common_headers(Some(idempotency_key), None, true)?;
+        let resp = self
+            .http
+            .delete(format!("{}{path}", self.config.base_url))
+            .headers(headers)
+            .send()
+            .await?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Self::decode_or_problem::<Value>(resp).await.map(|_| ())
     }
 
     /// Read the owner's model catalog via `GET /api/chat/v1/models`.

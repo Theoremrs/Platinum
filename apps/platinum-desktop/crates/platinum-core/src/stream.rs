@@ -166,6 +166,82 @@ impl DecisionOption {
     }
 }
 
+/// Where one step of an agent's plan stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl PlanStepStatus {
+    /// Read an owner status; one this build does not know is shown as not started.
+    #[must_use]
+    pub fn from_wire(status: &str) -> Self {
+        match status {
+            "in_progress" => Self::InProgress,
+            "completed" => Self::Completed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// One step of an agent's plan. A plain string, as older saved parts hold, reads as a
+/// pending step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PlanStepRepr")]
+pub struct PlanStep {
+    pub content: String,
+    /// The agent's own `high`/`medium`/`low`, kept as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    pub status: PlanStepStatus,
+}
+
+impl PlanStep {
+    /// A step that has not started.
+    #[must_use]
+    pub fn pending(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            priority: None,
+            status: PlanStepStatus::Pending,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PlanStepRepr {
+    Text(String),
+    Entry {
+        content: String,
+        #[serde(default)]
+        priority: Option<String>,
+        #[serde(default)]
+        status: PlanStepStatus,
+    },
+}
+
+impl From<PlanStepRepr> for PlanStep {
+    fn from(repr: PlanStepRepr) -> Self {
+        match repr {
+            PlanStepRepr::Text(content) => Self::pending(content),
+            PlanStepRepr::Entry {
+                content,
+                priority,
+                status,
+            } => Self {
+                content,
+                priority,
+                status,
+            },
+        }
+    }
+}
+
 /// Typed message parts supporting both T3-derived workflows and forward-compatible Theorem parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -200,7 +276,7 @@ pub enum MessagePart {
     Plan {
         part_id: PartId,
         title: String,
-        steps: Vec<String>,
+        steps: Vec<PlanStep>,
     },
     Question {
         part_id: PartId,

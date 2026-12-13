@@ -16,7 +16,8 @@ use gpui_kit::{
 use platinum_core::ids::{EnvironmentId, RequestId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+    MessagePart, MessageRole, PlanStepStatus, RequestDeliveryState, RunPhase, ThreadMessage,
+    UnknownRichPart,
 };
 use platinum_theorem::auth::AuthFlowState;
 use platinum_theorem::chat_client::DecisionChoice;
@@ -1524,11 +1525,46 @@ fn render_message_part(
                     .text_color(theme.muted_foreground)
                     .child(title.clone()),
             )
-            .children(steps.iter().enumerate().map(|(ix, step)| {
-                div()
+            .children(steps.iter().map(|step| {
+                let (marker, text_color) = match step.status {
+                    PlanStepStatus::Completed => (
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(theme.muted_foreground)
+                            .into_any_element(),
+                        theme.muted_foreground,
+                    ),
+                    PlanStepStatus::InProgress => (
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .bg(theme.primary)
+                            .into_any_element(),
+                        theme.foreground,
+                    ),
+                    PlanStepStatus::Pending => (
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.muted_foreground)
+                            .into_any_element(),
+                        theme.foreground,
+                    ),
+                };
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .text_xs()
-                    .text_color(theme.foreground)
-                    .child(format!("{}. {step}", ix + 1))
+                    .text_color(text_color)
+                    .when(step.status == PlanStepStatus::InProgress, |row| {
+                        row.font_semibold()
+                    })
+                    .when(step.status == PlanStepStatus::Completed, |row| {
+                        row.line_through()
+                    })
+                    .child(div().w(px(12.0)).flex().justify_center().child(marker))
+                    .child(div().child(step.content.clone()))
             }))
             .into_any_element(),
 

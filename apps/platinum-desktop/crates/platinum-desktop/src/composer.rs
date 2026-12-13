@@ -416,6 +416,7 @@ impl Render for ComposerView {
             .map(|k| k.environment_id.clone())
             .or_else(|| ctrl.active_environment.clone());
 
+        let env_for_agent = active_env_id.clone();
         let (
             model_label,
             model_unavailable,
@@ -468,6 +469,26 @@ impl Render for ComposerView {
             "Choose model and provider account"
         };
 
+        // The agent this thread talks to: Theorem, or an external runtime the owner offers.
+        let agent_choices = env_for_agent
+            .as_ref()
+            .map(|env_id| ctrl.agent_runtime_choices(env_id).to_vec())
+            .unwrap_or_default();
+        let selected_agent = active_thread
+            .as_ref()
+            .and_then(|key| ctrl.thread_agent(key))
+            .map(str::to_string);
+        let agent_label = selected_agent.as_ref().map_or_else(
+            || "Theorem".to_string(),
+            |id| {
+                agent_choices
+                    .iter()
+                    .find(|choice| &choice.agent_id == id)
+                    .map_or_else(|| id.clone(), |choice| choice.label.clone())
+            },
+        );
+        let ctrl_agent = self.controller.clone();
+        let thread_for_agent = active_thread.clone();
         let ctrl_model = self.controller.clone();
         let ctrl_effort = self.controller.clone();
         let ctrl_mode = self.controller.clone();
@@ -840,11 +861,88 @@ impl Render for ComposerView {
                             .flex_wrap()
                             .gap(px(d.control_gap_px))
                             .child(
-                                // Left pickers: Model (+ account), Effort, Permission Mode, Runtime, Attach
+                                // Left pickers: Agent, Model (+ account), Effort, Permission Mode, Runtime, Attach
                                 h_flex()
                                     .gap_1()
                                     .items_center()
                                     .flex_wrap()
+                                    // Which agent answers this thread: Theorem, or Codex / Claude
+                                    // when the owner offers them. An unavailable one is listed
+                                    // disabled with its reason.
+                                    .when(!agent_choices.is_empty(), |row| {
+                                        row.child(
+                                            Button::new("platinum-composer-agent")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(app_icon_name(AppIcon::Sparkles))
+                                                .label(agent_label)
+                                                .tooltip("Agent for this thread")
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::BottomLeft,
+                                                    move |mut menu, _, _| {
+                                                        menu = menu.label("Agent");
+                                                        let c = ctrl_agent.clone();
+                                                        let t = thread_for_agent.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new("Theorem")
+                                                                .checked(selected_agent.is_none())
+                                                                .on_click(move |_, _, cx| {
+                                                                    if let Some(key) = &t {
+                                                                        c.update(cx, |ctrl, cx| {
+                                                                            let _ = ctrl
+                                                                                .set_thread_agent(
+                                                                                    key, None, cx,
+                                                                                );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        );
+                                                        for choice in &agent_choices {
+                                                            let c = ctrl_agent.clone();
+                                                            let t = thread_for_agent.clone();
+                                                            let agent_id = choice.agent_id.clone();
+                                                            let title = choice
+                                                                .unavailable
+                                                                .clone()
+                                                                .unwrap_or_else(|| {
+                                                                    choice.label.clone()
+                                                                });
+                                                            menu = menu.item(
+                                                                PopupMenuItem::new(title)
+                                                                    .checked(
+                                                                        selected_agent.as_deref()
+                                                                            == Some(
+                                                                                choice
+                                                                                    .agent_id
+                                                                                    .as_str(),
+                                                                            ),
+                                                                    )
+                                                                    .disabled(
+                                                                        choice
+                                                                            .unavailable
+                                                                            .is_some(),
+                                                                    )
+                                                                    .on_click(move |_, _, cx| {
+                                                                        if let Some(key) = &t {
+                                                                            let agent_id =
+                                                                                agent_id.clone();
+                                                                            c.update(cx, |ctrl, cx| {
+                                                                                let _ = ctrl
+                                                                                    .set_thread_agent(
+                                                                                        key,
+                                                                                        Some(agent_id),
+                                                                                        cx,
+                                                                                    );
+                                                                            });
+                                                                        }
+                                                                    }),
+                                                            );
+                                                        }
+                                                        menu
+                                                    },
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         Button::new("platinum-composer-model")
                                             .ghost()

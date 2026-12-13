@@ -10,8 +10,8 @@ use platinum_core::appearance::{
     ThemeImportOutcome, builtin_preset_for_side,
 };
 use platinum_core::connections::{
-    ActiveRunAttachment, AdmissionRefused, SavedEnvironmentDescriptor, TurnAdmission,
-    WorkspaceConnectionsStore,
+    AcpSessionBinding, AcpTurnBinding, ActiveRunAttachment, AdmissionRefused,
+    SavedEnvironmentDescriptor, TurnAdmission, WorkspaceConnectionsStore,
 };
 use platinum_core::drafts::{
     DraftAttachment, DraftStore, ExecutionPermissionMode, QueuedPrompt, TextSelection,
@@ -44,6 +44,7 @@ use platinum_core::topology::{
     RouteVerification, RuntimeNode, RuntimeNodeKind, TopologyEdge, TopologyEdgeKind, TopologyGraph,
     TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
+use platinum_theorem::acp::AcpSessionBroker;
 use platinum_theorem::auth::{
     AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, TheoremAuthClient,
 };
@@ -121,6 +122,36 @@ pub struct EnvironmentClientEntry {
     pub selected_account: AccountId,
     pub selected_provider: ProviderDriverId,
     pub reasoning_effort: ReasoningEffort,
+    /// The external agent runtimes the owner offers beside Theorem, each with why it is
+    /// unavailable when it is. Empty when the owner offers none.
+    pub agent_runtimes: Vec<AgentRuntimeChoice>,
+}
+
+/// One external agent runtime (Codex, Claude) a thread can talk to instead of Theorem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRuntimeChoice {
+    pub agent_id: String,
+    pub label: String,
+    /// Why it cannot be used, in plain words; `None` when it can.
+    pub unavailable: Option<String>,
+}
+
+impl AgentRuntimeChoice {
+    fn from_wire(agent: &platinum_theorem::chat_client::WireAcpAgent) -> Self {
+        let label = if agent.label.trim().is_empty() {
+            agent.agent_id.clone()
+        } else {
+            agent.label.clone()
+        };
+        let unavailable = (!agent.available).then(|| {
+            platinum_theorem::acp::unavailable_in_words(&label, agent.unavailable_reason.as_deref())
+        });
+        Self {
+            agent_id: agent.agent_id.clone(),
+            label,
+            unavailable,
+        }
+    }
 }
 
 /// Configuration for initializing [`DesktopController`].
@@ -277,6 +308,9 @@ pub struct DesktopController {
     pub last_export_path: Option<PathBuf>,
 
     settings_fail_once_reason: Option<String>,
+
+    /// Starts each thread's agent session once, however many sends ask for it.
+    acp_sessions: Arc<AcpSessionBroker>,
 }
 
 impl DesktopController {
@@ -453,6 +487,7 @@ impl DesktopController {
             last_bulk_report: None,
             last_export_path: None,
             settings_fail_once_reason: None,
+            acp_sessions: Arc::new(AcpSessionBroker::default()),
         };
 
         if !config.workspace_roots.is_empty() {
@@ -547,6 +582,229 @@ impl DesktopController {
         }
     }
 
+    /// The agent runtimes `environment_id` offers beside Theorem, with why any is unavailable.
+    pub fn agent_runtime_choices(&self, environment_id: &EnvironmentId) -> &[AgentRuntimeChoice] {
+        self.environments
+            .get(environment_id)
+            .map_or(&[], |env| env.agent_runtimes.as_slice())
+    }
+
+    /// The agent runtime the thread talks to (`None` is Theorem).
+    pub fn thread_agent(&self, target: &ScopedThreadKey) -> Option<&str> {
+        self.connections.thread_agent(target)
+    }
+
+    /// Choose the runtime a thread talks to; `None` is Theorem. A runtime the owner reports
+    /// unavailable cannot be chosen, and the refusal says why.
+    pub fn set_thread_agent(
+        &mut self,
+        target: &ScopedThreadKey,
+        agent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if let Some(agent_id) = &agent_id {
+            let choice = self
+                .agent_runtime_choices(&target.environment_id)
+                .iter()
+                .find(|choice| &choice.agent_id == agent_id);
+            match choice {
+                None => {
+                    return Err(self.refuse_send(
+                        anyhow!("This environment does not offer the `{agent_id}` agent."),
+                        cx,
+                    ));
+                }
+                Some(AgentRuntimeChoice {
+                    unavailable: Some(reason),
+                    ..
+                }) => {
+                    let reason = reason.clone();
+                    return Err(self.refuse_send(anyhow!(reason), cx));
+                }
+                Some(_) => {}
+            }
+        }
+        let saved = self.connections.set_thread_agent(target, agent_id);
+        self.report_unsaved(
+            "this thread will talk to Theorem again after a relaunch",
+            saved,
+        );
+        cx.notify();
+        Ok(())
+    }
+
+    /// Check an agent thread's runtime before a send: it must still be offered and
+    /// available. Returns the runtime to ensure a session for, or `None` for a Theorem thread.
+    /// Nothing is started or admitted here, and a refusal leaves the draft as it was.
+    fn agent_for_send(
+        &mut self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<AgentSend>> {
+        let Some(agent_id) = self.connections.thread_agent(target).map(str::to_string) else {
+            return Ok(None);
+        };
+        let (_, thread, _) = self.validate_send(target, explicit_text.map(str::to_string), cx)?;
+        let choice = self
+            .agent_runtime_choices(&target.environment_id)
+            .iter()
+            .find(|choice| choice.agent_id == agent_id)
+            .cloned();
+        let label = match choice {
+            Some(AgentRuntimeChoice {
+                unavailable: None,
+                label,
+                ..
+            }) => label,
+            Some(AgentRuntimeChoice {
+                unavailable: Some(reason),
+                ..
+            }) => {
+                return Err(self.refuse_send(
+                    anyhow!("{reason} Choose another agent, or send this with Theorem."),
+                    cx,
+                ));
+            }
+            None => {
+                return Err(self.refuse_send(
+                    anyhow!(
+                        "The `{agent_id}` agent is no longer offered here. Choose another agent, \
+                         or send this with Theorem."
+                    ),
+                    cx,
+                ));
+            }
+        };
+        Ok(Some(AgentSend {
+            client: self.connected_client(&target.environment_id)?,
+            stored: self.connections.acp_session(target, &agent_id).cloned(),
+            project_id: thread.project_id,
+            agent_id,
+            label,
+        }))
+    }
+
+    /// The thread's session is ready: remember it with the thread and admit the turn in it.
+    fn admit_agent_turn(
+        &mut self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+        send: &AgentSend,
+        session: AcpSessionBinding,
+        cx: &mut Context<Self>,
+    ) -> Result<TurnAdmission> {
+        let saved = self
+            .connections
+            .record_acp_session(target, &send.agent_id, session.clone());
+        self.report_unsaved(
+            &format!(
+                "a relaunch will look for this thread's {} session again",
+                send.label
+            ),
+            saved,
+        );
+        let binding = AcpTurnBinding {
+            agent_id: send.agent_id.clone(),
+            session_id: session.session_id,
+            workspace_id: session.workspace_id,
+        };
+        self.admit_turn(target, explicit_text, Some(binding), cx)
+    }
+
+    /// Ensure the thread's agent session on the Tokio runtime and admit the turn once it is
+    /// there, so the UI thread never waits on the owner.
+    fn send_agent_turn_async(
+        &mut self,
+        target: ScopedThreadKey,
+        explicit_text: Option<String>,
+        send: AgentSend,
+        cx: &mut Context<Self>,
+    ) {
+        // The runtime hands its answer over a channel the UI task polls, as run updates do:
+        // waking a UI task from a runtime thread is not allowed.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.runtime.spawn({
+            let broker = Arc::clone(&self.acp_sessions);
+            let (client, thread, agent_id, project_id, stored) = (
+                send.client.clone(),
+                target.clone(),
+                send.agent_id.clone(),
+                send.project_id.clone(),
+                send.stored.clone(),
+            );
+            async move {
+                let ensured = broker
+                    .ensure(&client, &thread, &agent_id, &project_id, stored)
+                    .await;
+                let _ = done_tx.send(ensured);
+            }
+        });
+        self.last_notice = Some(format!("Starting a {} session…", send.label));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ensured = loop {
+                match done_rx.try_recv() {
+                    Ok(ensured) => break Some(ensured),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                }
+            };
+            let _ = this.update(cx, |ctrl, cx| {
+                ctrl.last_notice = None;
+                match ensured {
+                    Some(Ok(session)) => {
+                        let admitted =
+                            ctrl.admit_agent_turn(&target, explicit_text, &send, session, cx);
+                        if let Ok(admission) = admitted {
+                            let _ = ctrl.spawn_turn(admission, cx);
+                        }
+                    }
+                    Some(Err(err)) => ctrl.agent_session_failed(&target, &send, &err, cx),
+                    None => {
+                        ctrl.last_error = Some(format!(
+                            "Starting the {} session stopped before it finished.",
+                            send.label
+                        ));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The thread's session could not be started or found: nothing was sent, the draft stays.
+    fn agent_session_failed(
+        &mut self,
+        target: &ScopedThreadKey,
+        send: &AgentSend,
+        err: &TheoremChatError,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_chat_error(&target.environment_id, err);
+        self.last_error = Some(format!(
+            "Could not start a {} session, so the message was not sent: {err}",
+            send.label
+        ));
+        cx.notify();
+    }
+
+    /// The owner refused an agent turn because the session was closed: forget it, so the
+    /// next send finds or starts another.
+    fn forget_closed_agent_session(&mut self, target: &ScopedThreadKey, agent_id: &str) {
+        let saved = self.connections.forget_acp_session(target, agent_id);
+        self.acp_sessions.forget(target, agent_id);
+        self.report_unsaved(
+            "the closed session may be looked for again after a relaunch",
+            saved,
+        );
+    }
+
     /// Directly select reasoning effort (`Low` / `Medium` / `High`) from the picker.
     pub fn select_reasoning_effort(&mut self, effort: ReasoningEffort, cx: &mut Context<Self>) {
         if let Some(ref env_id) = self.active_environment
@@ -638,6 +896,7 @@ impl DesktopController {
             bootstrap: resp,
             catalog,
             threads: fetched_threads,
+            acp_agents,
         } = snapshot;
         let tenant = TenantId::new(resp.tenant_id.clone());
         let principal = PrincipalId::new(resp.principal_id.clone());
@@ -714,6 +973,10 @@ impl DesktopController {
             selected_account,
             selected_provider: driver,
             reasoning_effort: ReasoningEffort::Medium,
+            agent_runtimes: acp_agents
+                .iter()
+                .map(AgentRuntimeChoice::from_wire)
+                .collect(),
         };
         self.environments.insert(environment_id.clone(), entry);
         self.persist_environment_descriptor(&environment_id);
@@ -919,6 +1182,7 @@ impl DesktopController {
                                 .unwrap_or_else(|| AccountId::new("unauthenticated")),
                             selected_provider: ProviderDriverId::new("theorem"),
                             reasoning_effort: ReasoningEffort::Medium,
+                            agent_runtimes: Vec::new(),
                         };
                         ctrl.environments.insert(environment_id.clone(), entry);
                         ctrl.last_error = Some(err.to_string());
@@ -1068,6 +1332,7 @@ impl DesktopController {
                     selected_account: AccountId::new("unauthenticated"),
                     selected_provider: ProviderDriverId::new("theorem"),
                     reasoning_effort: ReasoningEffort::Medium,
+                    agent_runtimes: Vec::new(),
                 };
                 self.environments.insert(environment_id.clone(), entry);
                 if self.active_environment.is_none() {
@@ -1701,8 +1966,16 @@ impl DesktopController {
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let admission = self.admit_turn(&target, explicit_text, cx)?;
-        self.spawn_turn(admission, cx)
+        match self.agent_for_send(&target, explicit_text.as_deref(), cx)? {
+            None => {
+                let admission = self.admit_turn(&target, explicit_text, None, cx)?;
+                self.spawn_turn(admission, cx)
+            }
+            Some(send) => {
+                self.send_agent_turn_async(target, explicit_text, send, cx);
+                Ok(())
+            }
+        }
     }
 
     /// Resend a turn whose outcome is unknown with exactly the envelope it was admitted
@@ -1728,8 +2001,56 @@ impl DesktopController {
         &mut self,
         target: &ScopedThreadKey,
         explicit_text: Option<String>,
+        acp: Option<AcpTurnBinding>,
         cx: &mut Context<Self>,
     ) -> Result<TurnAdmission> {
+        let (text, thread, branch_id) = self.validate_send(target, explicit_text, cx)?;
+        let env = self
+            .environments
+            .get(&target.environment_id)
+            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
+        let (account_id, model_id, effort) = (
+            env.selected_account.clone(),
+            env.selected_model.clone(),
+            env.reasoning_effort,
+        );
+        // Revision-bound file context, resolved strictly against the thread's environment
+        // (`P3-08`, `P3-AT-18`, `P3-AT-20`: mismatched environments and revoked roots refuse).
+        let context_receipts = self
+            .resolve_draft_file_context_receipts(target)
+            .map_err(|err| self.refuse_send(err, cx))?;
+        let admission = TurnAdmission {
+            thread_key: target.clone(),
+            idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
+                .as_str()
+                .to_string(),
+            branch_id,
+            prompt_text: text,
+            expected_revision: thread.revision.0,
+            account_id,
+            model_id,
+            effort,
+            permission_mode: thread
+                .permission_mode
+                .clamp_to_ceiling(self.permission_mode_ceiling),
+            context_receipts,
+            upload_ids: Vec::new(),
+            acp,
+        };
+        self.connections
+            .record_pending_send(admission.clone())
+            .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
+        Ok(admission)
+    }
+
+    /// What a send needs before anything is sealed or started: the text, the thread, and the
+    /// owner branch the turn extends. A refusal is shown and leaves the draft as it was.
+    fn validate_send(
+        &mut self,
+        target: &ScopedThreadKey,
+        explicit_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, ThreadRecord, String)> {
         if let Some(draft) = self.drafts.draft(target)
             && draft.ime_preedit.is_some()
         {
@@ -1768,41 +2089,7 @@ impl DesktopController {
                 cx,
             ));
         };
-        let env = self
-            .environments
-            .get(&target.environment_id)
-            .ok_or_else(|| anyhow!("environment `{}` not connected", target.environment_id))?;
-        let (account_id, model_id, effort) = (
-            env.selected_account.clone(),
-            env.selected_model.clone(),
-            env.reasoning_effort,
-        );
-        // Revision-bound file context, resolved strictly against the thread's environment
-        // (`P3-08`, `P3-AT-18`, `P3-AT-20`: mismatched environments and revoked roots refuse).
-        let context_receipts = self
-            .resolve_draft_file_context_receipts(target)
-            .map_err(|err| self.refuse_send(err, cx))?;
-        let admission = TurnAdmission {
-            thread_key: target.clone(),
-            idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
-                .as_str()
-                .to_string(),
-            branch_id,
-            prompt_text: text,
-            expected_revision: thread.revision.0,
-            account_id,
-            model_id,
-            effort,
-            permission_mode: thread
-                .permission_mode
-                .clamp_to_ceiling(self.permission_mode_ceiling),
-            context_receipts,
-            upload_ids: Vec::new(),
-        };
-        self.connections
-            .record_pending_send(admission.clone())
-            .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
-        Ok(admission)
+        Ok((text, thread, branch_id))
     }
 
     /// The thread's admitted turn was refused: drop its record (see [`Self::pending_send_resolved`]).
@@ -2120,6 +2407,16 @@ impl DesktopController {
             }
             StreamUpdateMsg::SendFailed { err } => {
                 self.handle_chat_error(&target.environment_id, &err);
+                if let TheoremChatError::Problem { code, .. } = &err
+                    && code.contains("session_closed")
+                    && let Some(agent_id) = self
+                        .connections
+                        .pending_send(&target)
+                        .and_then(|admitted| admitted.acp.as_ref())
+                        .map(|acp| acp.agent_id.clone())
+                {
+                    self.forget_closed_agent_session(&target, &agent_id);
+                }
                 // Whether the owner admitted the turn is unknown: keep the admission so a
                 // retry replays it exactly (`P4-AT-26`). An idempotency conflict means the
                 // key is already bound on the owner, so the record must stay too.
@@ -2167,7 +2464,27 @@ impl DesktopController {
         explicit_text: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<RunId> {
-        let admission = self.admit_turn(target, explicit_text, cx)?;
+        let admission = match self.agent_for_send(target, explicit_text.as_deref(), cx)? {
+            None => self.admit_turn(target, explicit_text, None, cx)?,
+            Some(send) => {
+                let ensured = self.runtime.block_on(self.acp_sessions.ensure(
+                    &send.client,
+                    target,
+                    &send.agent_id,
+                    &send.project_id,
+                    send.stored.clone(),
+                ));
+                match ensured {
+                    Ok(session) => {
+                        self.admit_agent_turn(target, explicit_text, &send, session, cx)?
+                    }
+                    Err(err) => {
+                        self.agent_session_failed(target, &send, &err, cx);
+                        return Err(err.into());
+                    }
+                }
+            }
+        };
         let client = self.connected_client(&target.environment_id)?;
         self.mark_turn_accepted(target);
         let (updates, rx) = self.stream_updates(target);
@@ -4998,6 +5315,16 @@ impl DesktopController {
     pub fn all_terminal_snapshots(&self) -> Vec<TerminalSessionSnapshot> {
         self.terminals.list()
     }
+}
+
+/// A send to an external agent runtime, checked and ready to ensure a session for.
+struct AgentSend {
+    client: TheoremChatClient,
+    agent_id: String,
+    label: String,
+    project_id: ProjectId,
+    /// The session this thread already holds for the runtime, if any.
+    stored: Option<AcpSessionBinding>,
 }
 
 /// One update from a background run task, with the authority it speaks for.

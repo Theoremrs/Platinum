@@ -5977,3 +5977,302 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
     })
     .unwrap();
 }
+
+/// A local owner offering Codex (available) and Claude (not signed in on the host).
+fn start_agent_server(rt: &tokio::runtime::Handle, token: &str) -> LocalTheoremServer {
+    let server = start_local_server(
+        rt,
+        token,
+        LocalProviderMode::FixedReply("Done with the agent.".to_string()),
+    );
+    server.set_acp_agents(vec![
+        json!({"agentId": "codex", "label": "Codex", "available": true}),
+        json!({"agentId": "claude", "label": "Claude", "available": false,
+               "unavailableReason": "provider_login_unavailable_on_host"}),
+    ]);
+    server
+}
+
+fn connect_agent_server(
+    cx: &mut TestAppContext,
+    controller: &Entity<DesktopController>,
+    server: &LocalTheoremServer,
+    token: &str,
+) -> (
+    platinum_core::ids::ScopedThreadKey,
+    platinum_core::ids::ScopedThreadKey,
+) {
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some(token.to_string()),
+                cx,
+            )
+            .expect("connect");
+            let agent_thread = ctrl
+                .create_thread(Some("Agent thread".to_string()), cx)
+                .expect("agent thread");
+            let plain_thread = ctrl
+                .create_thread(Some("Theorem thread".to_string()), cx)
+                .expect("plain thread");
+            (agent_thread, plain_thread)
+        })
+    })
+}
+
+#[gpui_kit::test]
+fn a_thread_chooses_its_agent_runtime_and_an_unavailable_one_cannot_be_chosen(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-choice");
+    let (agent_thread, plain_thread) =
+        connect_agent_server(cx, &controller, &server, "tok-agent-choice");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            assert_eq!(ctrl.thread_agent(&agent_thread), None, "Theorem by default");
+            let choices: Vec<(String, bool)> = ctrl
+                .agent_runtime_choices(&agent_thread.environment_id)
+                .iter()
+                .map(|choice| (choice.agent_id.clone(), choice.unavailable.is_none()))
+                .collect();
+            assert_eq!(
+                choices,
+                vec![("codex".to_string(), true), ("claude".to_string(), false)]
+            );
+
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("codex is available");
+            let refusal = ctrl
+                .set_thread_agent(&agent_thread, Some("claude".into()), cx)
+                .expect_err("an unavailable runtime cannot be chosen");
+            assert!(
+                refusal.to_string().contains("not signed in"),
+                "the server's reason, in plain words: {refusal}"
+            );
+            assert_eq!(ctrl.thread_agent(&agent_thread), Some("codex"));
+            assert_eq!(
+                ctrl.thread_agent(&plain_thread),
+                None,
+                "the choice is per thread"
+            );
+        });
+    });
+
+    // The choice survives a relaunch of the same profile.
+    let reopened = platinum_core::connections::WorkspaceConnectionsStore::open(
+        tmp.path().join("connections.json"),
+    );
+    assert_eq!(reopened.thread_agent(&agent_thread), Some("codex"));
+    assert_eq!(reopened.thread_agent(&plain_thread), None);
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn agent_turns_share_one_session_and_carry_its_binding_while_theorem_turns_do_not(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-send");
+    let (agent_thread, plain_thread) =
+        connect_agent_server(cx, &controller, &server, "tok-agent-send");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+            ctrl.send_prompt_for_thread(&agent_thread, Some("first".into()), cx)
+                .expect("first agent turn");
+            ctrl.send_prompt_for_thread(&agent_thread, Some("second".into()), cx)
+                .expect("second agent turn");
+            ctrl.send_prompt_for_thread(&plain_thread, Some("plain".into()), cx)
+                .expect("a Theorem turn");
+        });
+    });
+
+    assert_eq!(server.acp_session_posts(), 1, "one session for the thread");
+    let turns = server.admitted_acp_turns();
+    assert_eq!(turns.len(), 2, "the Theorem turn is not an agent turn");
+    assert_eq!(turns[0]["text"], "first");
+    assert_eq!(turns[1]["text"], "second");
+    assert_eq!(turns[0]["acpBinding"], turns[1]["acpBinding"]);
+    assert_eq!(turns[0]["workspaceId"], turns[1]["workspaceId"]);
+    assert_eq!(turns[0]["regime"], "acp");
+
+    // The session is on file with the thread, so a relaunch reuses it.
+    let reopened = platinum_core::connections::WorkspaceConnectionsStore::open(
+        tmp.path().join("connections.json"),
+    );
+    let stored = reopened
+        .acp_session(&agent_thread, "codex")
+        .expect("the thread's session is persisted");
+    assert_eq!(turns[0]["acpBinding"]["sessionId"], stored.session_id);
+    assert_eq!(turns[0]["workspaceId"], stored.workspace_id);
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn a_send_to_a_runtime_that_became_unavailable_is_blocked_and_the_draft_kept(
+    cx: &mut TestAppContext,
+) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-down");
+    let (agent_thread, _) = connect_agent_server(cx, &controller, &server, "tok-agent-down");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+        });
+    });
+    // The host loses Codex; the owner is read again.
+    server.set_acp_agents(vec![json!({
+        "agentId": "codex", "label": "Codex", "available": false,
+        "unavailableReason": "agent_binary_unavailable"
+    })]);
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("tok-agent-down".to_string()),
+                cx,
+            )
+            .expect("reconnect");
+            ctrl.drafts.set_text(&agent_thread, "keep me");
+            let refusal = ctrl
+                .send_prompt_for_thread(&agent_thread, Some("keep me".into()), cx)
+                .expect_err("blocked");
+            assert!(refusal.to_string().contains("not installed"), "{refusal}");
+            assert_eq!(
+                ctrl.last_error.as_deref(),
+                Some(refusal.to_string().as_str()),
+                "the user is told why"
+            );
+            assert_eq!(
+                ctrl.drafts.draft(&agent_thread).expect("draft").text,
+                "keep me"
+            );
+            assert!(ctrl.connections.pending_send(&agent_thread).is_none());
+        });
+    });
+    assert_eq!(
+        server.acp_session_posts(),
+        0,
+        "no session is started for a blocked send"
+    );
+    assert_eq!(
+        server
+            .read_owner_state(Some(agent_thread.thread_id.as_str()))
+            .send_count,
+        0
+    );
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn concurrent_agent_sends_start_one_session_and_admit_one_turn(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-race");
+    let (agent_thread, _) = connect_agent_server(cx, &controller, &server, "tok-agent-race");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+            ctrl.send_prompt_async(agent_thread.clone(), Some("one".into()), cx)
+                .expect("first send");
+            ctrl.send_prompt_async(agent_thread.clone(), Some("two".into()), cx)
+                .expect("second send");
+        });
+    });
+    pump_gpui_until(cx, Duration::from_secs(6), |cx| {
+        cx.update(|cx| {
+            controller_phase(&controller, &agent_thread, cx) == Some(RunPhase::Completed)
+        })
+    });
+    assert_eq!(server.acp_session_posts(), 1, "both sends shared one start");
+    assert_eq!(
+        server.admitted_acp_turns().len(),
+        1,
+        "the thread admits one unresolved turn at a time"
+    );
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn an_agent_run_shows_its_plan_reasoning_tools_and_option_approval(cx: &mut TestAppContext) {
+    let tmp = TempDir::new().expect("temp dir");
+    let (_window, _view, controller) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let mut server = start_agent_server(&rt, "tok-agent-parts");
+    server.set_acp_turn_parts(vec![
+        json!({"type": "reasoning", "partId": "r-1", "text": "Reading the parser"}),
+        json!({"type": "plan", "partId": "plan-1", "entries": [
+            {"content": "Read the failing test", "priority": "high", "status": "completed"},
+            {"content": "Fix the parser", "priority": "medium", "status": "in_progress"},
+            {"content": "Run the suite", "priority": "low", "status": "pending"}]}),
+        json!({"type": "tool_call", "partId": "tc-1", "toolCallId": "c1", "toolName": "shell", "status": "running"}),
+        json!({"type": "tool_result", "partId": "tr-1", "toolCallId": "c1", "toolName": "shell",
+               "status": "complete", "safeOutput": {"text": "3 files changed"}}),
+    ]);
+    let (agent_thread, _) = connect_agent_server(cx, &controller, &server, "tok-agent-parts");
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.set_thread_agent(&agent_thread, Some("codex".into()), cx)
+                .expect("choose codex");
+            ctrl.send_prompt_for_thread(&agent_thread, Some("fix it".into()), cx)
+                .expect("agent turn");
+        });
+    });
+    let parts: Vec<MessagePart> = cx.update(|cx| {
+        controller
+            .read(cx)
+            .catalog
+            .thread(&agent_thread)
+            .expect("thread")
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::Assistant)
+            .flat_map(|message| message.parts.clone())
+            .collect()
+    });
+    let plan = parts
+        .iter()
+        .find_map(|part| match part {
+            MessagePart::Plan { steps, .. } => Some(steps.clone()),
+            _ => None,
+        })
+        .expect("the plan is shown");
+    assert_eq!(plan.len(), 3);
+    assert_eq!(
+        plan.iter().map(|step| step.status).collect::<Vec<_>>(),
+        vec![
+            platinum_core::stream::PlanStepStatus::Completed,
+            platinum_core::stream::PlanStepStatus::InProgress,
+            platinum_core::stream::PlanStepStatus::Pending
+        ]
+    );
+    assert!(parts.iter().any(
+        |part| matches!(part, MessagePart::Reasoning { text, .. } if text == "Reading the parser")
+    ));
+    assert!(parts.iter().any(|part| matches!(
+        part,
+        MessagePart::ToolActivity { detail, .. } if detail == "3 files changed"
+    )));
+    server.shutdown();
+}

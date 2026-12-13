@@ -15,13 +15,13 @@
 //! shapes are asserted against [`LocalTheoremServer`] so the fault-injection
 //! server cannot drift from the owner it stands in for.
 
-use platinum_core::connections::TurnAdmission;
+use platinum_core::connections::{AcpTurnBinding, TurnAdmission};
 use platinum_core::drafts::{ExecutionPermissionMode, ReasoningEffort};
 use platinum_core::file_context::{
     AdmittedContextReceipt, FileContextMode, FileLineRange, FileRootDomain, RootId,
 };
 use platinum_core::ids::{AccountId, EnvironmentId, ModelId, ScopedThreadKey, ThreadId};
-use platinum_core::stream::{MessagePart, RequestDeliveryState, StreamEventKind};
+use platinum_core::stream::{MessagePart, PlanStepStatus, RequestDeliveryState, StreamEventKind};
 use platinum_theorem::chat_client::{
     DecisionChoice, DecisionReceipt, WireModelCatalog, WireProjectedEvent, WireStoredPart,
     approval_command_body, turn_request_body,
@@ -357,6 +357,7 @@ fn admission(thread: &ThreadId, branch: &str, revision: u64, model: &str) -> Tur
         permission_mode: ExecutionPermissionMode::FullAccess,
         context_receipts: vec![receipt()],
         upload_ids: Vec::new(),
+        acp: None,
     }
 }
 
@@ -404,6 +405,167 @@ fn turn_body_uses_only_owner_keys_and_typed_model_and_file_references() {
         reference["location"]["range"],
         json!({"start": {"line": 2, "character": 0}, "end": {"line": 7, "character": 0}, "unit": "utf8"})
     );
+}
+
+/// A Theorem turn with every optional field empty: the body the owner has always received.
+#[test]
+fn a_theorem_turn_body_is_byte_identical_to_the_one_sent_before_agent_runtimes() {
+    let mut plain = admission(&ThreadId::new("thr-1"), "br-1", 4, "theorem/default");
+    plain.context_receipts.clear();
+    assert_eq!(plain.acp, None);
+    // Equal as a whole value: any extra key, such as an agent field, would differ. (Key order
+    // is serde_json's and varies with the features a build unifies, so it is not compared.)
+    assert_eq!(
+        turn_request_body(&plain),
+        json!({
+            "branchId": "br-1",
+            "effort": "high",
+            "model": {"model": "default", "provider": "theorem"},
+            "text": "Review this"
+        })
+    );
+    let body = turn_request_body(&admission(
+        &ThreadId::new("thr-1"),
+        "br-1",
+        4,
+        "theorem/default",
+    ));
+    for key in ["regime", "acpBinding", "workspaceId"] {
+        assert!(body.get(key).is_none(), "a Theorem turn carries no `{key}`");
+    }
+}
+
+#[test]
+fn an_agent_turn_body_names_the_regime_the_session_and_its_workspace() {
+    let mut turn = admission(&ThreadId::new("thr-1"), "br-1", 4, "theorem/default");
+    turn.acp = Some(AcpTurnBinding {
+        agent_id: "codex".into(),
+        session_id: "acp-7".into(),
+        workspace_id: "ws-3".into(),
+    });
+    let body = turn_request_body(&turn);
+    for key in body.as_object().expect("object").keys() {
+        assert!(
+            OWNER_TURN_KEYS.contains(&key.as_str()),
+            "owner refuses `{key}`"
+        );
+    }
+    assert_eq!(body["regime"], "acp");
+    assert_eq!(
+        body["acpBinding"],
+        json!({"agentId": "codex", "sessionId": "acp-7"})
+    );
+    assert_eq!(body["workspaceId"], "ws-3");
+    // Live node: `chat_acp_selection_mismatch` — an ACP run uses its bound
+    // agent and session, never a model or plan selection.
+    assert!(
+        body.get("model").is_none(),
+        "an agent turn carries no model: {body}"
+    );
+    assert!(
+        body.get("plan").is_none(),
+        "an agent turn carries no plan: {body}"
+    );
+    assert_eq!(
+        body["text"], "Review this",
+        "the rest of the turn is as before"
+    );
+}
+
+#[test]
+fn an_agent_plan_reads_back_as_a_checklist_with_each_entrys_status() {
+    let part = stored(json!({
+        "type": "plan",
+        "partId": "plan-1",
+        "entries": [
+            {"content": "Read the failing test", "priority": "high", "status": "completed"},
+            {"content": "Fix the parser", "priority": "medium", "status": "in_progress"},
+            {"content": "Run the suite", "priority": "low", "status": "pending"},
+            {"content": "Odd", "priority": "low", "status": "somehow_new"}
+        ]
+    }))
+    .into_domain_part();
+    let MessagePart::Plan { steps, .. } = &part else {
+        panic!("a plan part is a Plan, got {part:?}");
+    };
+    let read: Vec<(&str, PlanStepStatus)> = steps
+        .iter()
+        .map(|step| (step.content.as_str(), step.status))
+        .collect();
+    assert_eq!(
+        read,
+        vec![
+            ("Read the failing test", PlanStepStatus::Completed),
+            ("Fix the parser", PlanStepStatus::InProgress),
+            ("Run the suite", PlanStepStatus::Pending),
+            ("Odd", PlanStepStatus::Pending),
+        ]
+    );
+    assert_eq!(steps[0].priority.as_deref(), Some("high"));
+}
+
+#[test]
+fn a_live_plan_event_upserts_the_plan_part() {
+    let event = projected(
+        9,
+        "CHAT.MESSAGE.PART",
+        json!({"part": {"type": "plan", "partId": "plan-1", "entries": [
+            {"content": "Fix it", "priority": "high", "status": "in_progress"}]}}),
+    )
+    .into_stream_chunk();
+    let StreamEventKind::PartUpserted { part_id, part } = event.kind else {
+        panic!("a plan event is a part upsert");
+    };
+    assert_eq!(part_id.as_str(), "plan-1");
+    assert!(matches!(*part, MessagePart::Plan { .. }));
+}
+
+#[test]
+fn an_agent_tool_result_shows_its_safe_output_text() {
+    let result = stored(json!({
+        "type": "tool_result",
+        "partId": "res-1",
+        "toolCallId": "call-1",
+        "toolName": "shell",
+        "status": "complete",
+        "safeOutput": {"text": "3 files changed"}
+    }))
+    .into_domain_part();
+    let MessagePart::ToolActivity {
+        tool_name, detail, ..
+    } = result
+    else {
+        panic!("a tool result renders as tool activity");
+    };
+    assert_eq!(tool_name, "shell");
+    assert_eq!(detail, "3 files changed");
+}
+
+#[test]
+fn an_agent_reasoning_part_keeps_its_text() {
+    let part = stored(json!({
+        "type": "reasoning", "partId": "r-1", "text": "Checking the parser first"
+    }))
+    .into_domain_part();
+    let MessagePart::Reasoning { text, .. } = part else {
+        panic!("reasoning");
+    };
+    assert_eq!(text, "Checking the parser first");
+}
+
+#[test]
+fn a_later_plan_part_replaces_the_earlier_one_by_its_part_id() {
+    // The agent re-sends its whole plan on every change; the owner replaces by partId.
+    let first = stored(json!({"type":"plan","partId":"plan-1","entries":[
+        {"content":"a","priority":"high","status":"in_progress"}]}))
+    .into_domain_part();
+    let second = stored(json!({"type":"plan","partId":"plan-1","entries":[
+        {"content":"a","priority":"high","status":"completed"}]}))
+    .into_domain_part();
+    let MessagePart::Plan { steps, .. } = first.fold(second) else {
+        panic!("plan");
+    };
+    assert_eq!(steps[0].status, PlanStepStatus::Completed);
 }
 
 #[test]
@@ -921,4 +1083,33 @@ mod local_server_fidelity {
             "a terminal run ends its stream"
         );
     }
+}
+
+/// The receipt a real Theorem node returns (captured 2026-12-13 from
+/// `POST /api/chat/v1/projects/:id/threads`): the owner reports a hash of the
+/// idempotency key, never the key itself.
+#[test]
+fn a_mutation_receipt_from_the_real_owner_decodes() {
+    let receipt: platinum_theorem::chat_client::WireMutationReceipt =
+        serde_json::from_value(serde_json::json!({
+            "receiptId": "chatreceipt_sha256:df4c7bbf488bfc0bec8e0e3af",
+            "schema": "theorem-chat/1",
+            "operation": "thread.create",
+            "requestHash": "sha256:3c030d55ac5fd165ccc07d7c2ccc7872211b9144d0ebb5eb0b7a83f0bfe6be91",
+            "idempotencyKeyHash": "sha256:df4c7bbf488bfc0bec8e0e3afb1ef3191efe52982977367ea9af6975ff7f5ccc",
+            "resourceId": "chatthread_sha256:fe8ad9b02bf4c0187c0fa61c8",
+            "revision": 1,
+            "createdAtMs": 1797191752540u64,
+            "reused": false
+        }))
+        .expect("the owner's receipt decodes");
+    assert_eq!(
+        receipt.receipt_id,
+        "chatreceipt_sha256:df4c7bbf488bfc0bec8e0e3af"
+    );
+    assert_eq!(
+        receipt.idempotency_key_hash.as_deref(),
+        Some("sha256:df4c7bbf488bfc0bec8e0e3afb1ef3191efe52982977367ea9af6975ff7f5ccc")
+    );
+    assert!(!receipt.reused);
 }
