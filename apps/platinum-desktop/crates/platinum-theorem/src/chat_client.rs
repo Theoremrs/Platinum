@@ -1203,6 +1203,40 @@ impl TheoremChatClient {
         &self.config
     }
 
+    /// Where this connection's terminals are (D10, PUW-045): the product server's
+    /// `/api/environment/v1/workspaces` routes, which it forwards to the tenant's
+    /// configured Theorem IDE host, presented with this client's own admission
+    /// (bearer, expected tenant and principal, CSRF). Bootstraps first when no
+    /// CSRF token is held. The server, not this client, chooses the host.
+    pub async fn environment_terminal_endpoint(
+        &self,
+        workspace: &str,
+    ) -> Result<crate::environment_terminal::EnvironmentEndpoint, TheoremChatError> {
+        if self
+            .csrf_token
+            .lock()
+            .expect("csrf lock poisoned")
+            .is_none()
+        {
+            self.bootstrap().await?;
+        }
+        let headers = self
+            .common_headers(None, None, true)?
+            .iter()
+            // Each request names its own id; the endpoint keeps only the admission.
+            .filter(|(name, _)| name.as_str() != "x-request-id")
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+            })
+            .collect();
+        Ok(crate::environment_terminal::EnvironmentEndpoint {
+            base_url: self.config.base_url.clone(),
+            workspace: workspace.to_owned(),
+            headers,
+            open_workspace: true,
+        })
+    }
+
     /// Snapshot the transport audit log for verification (`PTD-AT-02`).
     pub fn audit_snapshot(&self) -> TransportAuditSnapshot {
         self.audit.lock().expect("audit lock poisoned").clone()

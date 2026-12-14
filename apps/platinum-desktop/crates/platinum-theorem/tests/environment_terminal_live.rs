@@ -378,3 +378,178 @@ fn a_shell_opens_runs_resizes_detaches_reattaches_and_ends_through_the_real_host
     rig.owner.shutdown();
     drop(host);
 }
+
+/// Open a native shell in `workspace` and return the completion, so a caller can
+/// assert either the answer or the refusal.
+fn open_native(rig: &mut Rig, workspace: &str, operation: &str) -> Completion {
+    let open = rig.effect(
+        ResourceRef::Workspace {
+            workspace: workspace.into(),
+        },
+        EffectBody::TerminalOpen(TerminalOpen {
+            backend: TerminalBackend::Native,
+            argv: None,
+            name: None,
+            cols: 80,
+            rows: 24,
+            attachment: Some(format!("{operation}.view")),
+            operation: Some(operation.into()),
+        }),
+    );
+    rig.completion(open)
+}
+
+fn rig_for(endpoint: EnvironmentEndpoint, runtime: &tokio::runtime::Runtime, nonce: &str) -> Rig {
+    let (send, inbound) = mpsc::channel();
+    let owner = EnvironmentTerminal::start(endpoint, runtime.handle().clone(), nonce, move |m| {
+        let _ = send.send(m);
+    });
+    Rig {
+        owner,
+        inbound,
+        seen: Vec::new(),
+        next: 0,
+    }
+}
+
+/// PUW-045: the product path. Platinum reaches the IDE host through its existing
+/// Theorem connection — the chat client's admitted session (bearer, expected
+/// identity, CSRF) against the Theorem server, which forwards the environment
+/// workspace routes to the tenant's bound host. The local Theorem server here is
+/// the loopback fixture; the IDE host and its PTY are real.
+#[test]
+#[ignore = "needs PLATINUM_IDE_HOST_BIN: a built theorem-ide-host"]
+fn a_shell_runs_through_the_theorem_connection_and_refuses_without_admission() {
+    use platinum_core::ids::EnvironmentId;
+    use platinum_theorem::chat_client::{TheoremChatClient, TheoremChatConfig};
+    use platinum_theorem::environment_terminal::project_workspace;
+    use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
+
+    const BEARER: &str = "platinum-product-bearer";
+    let binary = std::env::var("PLATINUM_IDE_HOST_BIN")
+        .expect("PLATINUM_IDE_HOST_BIN names a built theorem-ide-host");
+    let host_token = format!("platinum-host-{}", uuid::Uuid::new_v4());
+    let host = start_host(&binary, &host_token);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let start = |principal: &str| {
+        runtime
+            .block_on(LocalTheoremServer::start(
+                TENANT,
+                principal,
+                BEARER,
+                None,
+                LocalProviderMode::default(),
+            ))
+            .expect("local theorem server")
+    };
+    let endpoint_for = |server: &LocalTheoremServer, workspace: &str| {
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-product"),
+            server.base_url(),
+            BEARER,
+        ))
+        .expect("client");
+        runtime
+            .block_on(client.environment_terminal_endpoint(workspace))
+            .expect("an admitted environment endpoint")
+    };
+    let workspace = project_workspace("proj-default");
+
+    // Positive: the bound server forwards, and the shell's output comes back.
+    let server = start("principal-product");
+    server.bind_environment_host(format!("http://{}", host.address), host_token);
+    let endpoint = endpoint_for(&server, &workspace);
+    assert_eq!(
+        endpoint.base_url,
+        server.base_url(),
+        "the Theorem server, not the host"
+    );
+    assert!(
+        !format!("{endpoint:?}").contains(BEARER),
+        "the endpoint never prints its credential"
+    );
+    let mut rig = rig_for(endpoint.clone(), &runtime, "product");
+    let profiles = rig.wait_for("the terminal list", |message| match message {
+        Inbound::Host(HostMessage::TerminalSessions { profiles, .. })
+            if profiles.iter().any(|p| p.available) =>
+        {
+            Some(profiles.clone())
+        }
+        _ => None,
+    });
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.backend == TerminalBackend::Native && p.available),
+        "{profiles:#?}"
+    );
+    let first = opened(&open_native(&mut rig, &workspace, "product.op1"));
+    let session = first.session.clone();
+    let claim = TerminalClaim {
+        attachment: first.attachment.clone().expect("attachment"),
+        epoch: first.epoch,
+    };
+    let input = rig.effect(
+        ResourceRef::Terminal {
+            workspace: workspace.clone(),
+            session: session.clone(),
+        },
+        EffectBody::TerminalInput(TerminalInput {
+            bytes: "echo forwarded-$((6*7))\r".into(),
+            kind: InputKind::Human,
+            input_id: "product.in1".into(),
+            claim,
+        }),
+    );
+    assert_eq!(rig.completion(input).outcome, Outcome::Accepted);
+    rig.wait_for_text(&session, "forwarded-42");
+    let end = rig.effect(
+        ResourceRef::Terminal {
+            workspace: workspace.clone(),
+            session: session.clone(),
+        },
+        EffectBody::TerminalEnd,
+    );
+    assert_eq!(rig.completion(end).outcome, Outcome::Accepted);
+    rig.owner.shutdown();
+
+    // Failure control: the same admitted session minus its CSRF token. Reads are
+    // admitted; the open is refused by the Theorem server and nothing reaches the host.
+    let mut unadmitted = endpoint;
+    unadmitted
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("x-csrf-token"));
+    let mut rig = rig_for(unadmitted, &runtime, "no-csrf");
+    // The core's word for an answer it does not recognise is Failed (wire.ts); what
+    // matters is that it is not accepted, not left uncertain, and says why.
+    let refused = open_native(&mut rig, &workspace, "product.op2");
+    assert!(
+        matches!(&refused.outcome, Outcome::Failed { reason } if reason.contains("csrf_token_refused")),
+        "{refused:#?}"
+    );
+    rig.owner.shutdown();
+
+    // Failure control: a Theorem server with no host bound for the tenant. Nothing
+    // is offered, and an open fails, naming why, rather than running anywhere else.
+    let unbound = start("principal-unbound");
+    let mut rig = rig_for(endpoint_for(&unbound, &workspace), &runtime, "unbound");
+    let profiles = rig.wait_for("the terminal list", |message| match message {
+        Inbound::Host(HostMessage::TerminalSessions { profiles, .. }) => Some(profiles.clone()),
+        _ => None,
+    });
+    assert!(
+        profiles.iter().all(|p| !p.available),
+        "no host, nothing to start: {profiles:#?}"
+    );
+    let refused = open_native(&mut rig, &workspace, "product.op3");
+    assert!(
+        matches!(&refused.outcome, Outcome::Failed { reason } if reason.contains("environment_unavailable")),
+        "{refused:#?}"
+    );
+    rig.owner.shutdown();
+    drop(host);
+}

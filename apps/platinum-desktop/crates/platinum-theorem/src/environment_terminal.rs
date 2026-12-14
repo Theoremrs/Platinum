@@ -111,6 +111,24 @@ impl fmt::Debug for EnvironmentEndpoint {
     }
 }
 
+/// The environment workspace a Theorem project's terminals live in: the product
+/// server's own normalization of a project id (`project_workspace` in
+/// rustyred-thg-server `theorem_environment.rs` at Theorem 2397ef6b).
+#[must_use]
+pub fn project_workspace(project: &str) -> String {
+    project
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect()
+}
+
 /// Percent-encodes one path segment (RFC 3986 unreserved characters pass).
 fn encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
@@ -299,11 +317,16 @@ impl Transport {
         if status.is_success() {
             return Ok(body);
         }
-        let message = body
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("The host answered {status}"));
+        // The host's own words when it gave them; otherwise the problem document a
+        // forwarding Theorem server answers with (RFC 7807 `detail` and `code`), so a
+        // refusal before the host is never reported as the host's.
+        let word = |key: &str| body.get(key).and_then(Value::as_str);
+        let message = match (word("message"), word("detail"), word("code")) {
+            (Some(message), _, _) => message.to_owned(),
+            (None, Some(detail), Some(code)) => format!("{detail} ({code}, {status})"),
+            (None, Some(detail), None) => format!("{detail} ({status})"),
+            (None, None, _) => format!("The environment answered {status}"),
+        };
         Err(HostError {
             status: Some(status.as_u16()),
             body,
@@ -326,6 +349,7 @@ impl Transport {
         let url = format!("{}/api/environment/v1/workspaces", self.endpoint.base_url);
         self.json(
             self.request(reqwest::Method::POST, url)
+                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
                 .json(&json!({"workspace_id": self.endpoint.workspace})),
         )
         .await
@@ -2831,6 +2855,12 @@ mod tests {
             binding.claim::<()>(Some(&own)).unwrap(),
             (Some("other".into()), Some(1))
         );
+    }
+
+    #[test]
+    fn a_project_maps_to_the_workspace_the_product_server_forwards() {
+        assert_eq!(project_workspace("proj_01J/abc def"), "proj_01J-abc-def");
+        assert_eq!(project_workspace(&"x".repeat(100)).len(), 80);
     }
 
     #[test]

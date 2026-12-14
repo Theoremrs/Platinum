@@ -23,7 +23,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures::{StreamExt, stream};
 use platinum_core::browser::KeepProvenanceRecord;
@@ -244,6 +244,10 @@ struct ServerInner {
     /// Bumped after every run event append; open SSE streams wait on it.
     events_changed: watch::Sender<u64>,
     pattern_language: ScriptedPatternLanguage,
+    /// The tenant's Theorem IDE host, as the product server's hosts file binds it:
+    /// its URL and its own credential. `None` answers the environment workspace
+    /// routes unavailable, as a store with no host binding does.
+    environment_host: Option<(String, String)>,
 }
 
 /// What the local owner answers for Theorem's Pattern Language tool: the revisions it holds,
@@ -1171,6 +1175,7 @@ impl LocalTheoremServer {
             device_code_polls: BTreeMap::new(),
             events_changed: watch::Sender::new(0),
             pattern_language: ScriptedPatternLanguage::default(),
+            environment_host: None,
         }));
 
         let router = Router::new()
@@ -1243,6 +1248,14 @@ impl LocalTheoremServer {
                 "/api/environment/v1/tools/{name}/call",
                 post(handle_native_tool_call),
             )
+            .route(
+                "/api/environment/v1/workspaces",
+                any(handle_environment_forward),
+            )
+            .route(
+                "/api/environment/v1/workspaces/{*rest}",
+                any(handle_environment_forward),
+            )
             .with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1266,6 +1279,16 @@ impl LocalTheoremServer {
     /// Base HTTP URL (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Bind the tenant's Theorem IDE host, as the product server's hosts file does:
+    /// the environment workspace routes are then admitted here and forwarded there
+    /// with the host's own credential.
+    pub fn bind_environment_host(&self, url: impl Into<String>, token: impl Into<String>) {
+        self.inner
+            .lock()
+            .expect("server lock poisoned")
+            .environment_host = Some((url.into().trim_end_matches('/').to_owned(), token.into()));
     }
 
     /// Update deterministic provider response behavior.
@@ -1884,6 +1907,109 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
         HeaderValue::from_static("application/problem+json"),
     );
     resp
+}
+
+/// `/api/environment/v1/workspaces[/...]`: product admission (bearer, expected
+/// identity, and CSRF plus an idempotency key on a mutation), then forwarded to the
+/// bound host with its credential, tenant and actor, as rustyred-thg-server's
+/// `theorem_environment::forward_admitted` does at Theorem 2397ef6b. The live
+/// stream is passed through as it arrives.
+async fn handle_environment_forward(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let mutation = method != axum::http::Method::GET;
+    let (host, tenant, actor) = {
+        let guard = state.lock().expect("server lock poisoned");
+        if let Err(refused) = check_auth(&headers, &guard, mutation) {
+            return refused;
+        }
+        let Some(host) = guard.environment_host.clone() else {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment_unavailable",
+                "No execution host is bound to this tenant.",
+            );
+        };
+        (host, guard.tenant_id.clone(), guard.principal_id.clone())
+    };
+    if mutation && headers.get("idempotency-key").is_none() {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "A mutation needs an Idempotency-Key.",
+        );
+    }
+    let path = uri.path();
+    let rest = path
+        .strip_prefix("/api/environment/v1/workspaces/")
+        .unwrap_or("");
+    let mut segments = rest.split('/').skip(1);
+    let supervisor = matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some("checkout" | "debug-adapter"), None, None)
+            | (Some("workers"), Some(_), Some("crash"))
+    ) || rest.ends_with("/operations/terminal.settle_run");
+    if supervisor {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "environment_supervisor_only",
+            "This environment operation belongs to the host supervisor",
+        );
+    }
+    let live = method == axum::http::Method::GET && path.ends_with("/live");
+    let target = format!(
+        "{}{}",
+        host.0,
+        uri.path_and_query().map_or(path, |p| p.as_str())
+    );
+    let mut builder =
+        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    if !live {
+        builder = builder.timeout(std::time::Duration::from_secs(120));
+    }
+    let Ok(client) = builder.build() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment_unavailable",
+            "No client.",
+        );
+    };
+    let mut upstream = client
+        .request(method, target)
+        .bearer_auth(&host.1)
+        .header("x-theorem-tenant", tenant)
+        .header("x-theorem-actor", actor)
+        .header("content-type", "application/json");
+    if let Some(cursor) = headers.get("last-event-id") {
+        upstream = upstream.header("last-event-id", cursor.clone());
+    }
+    let Ok(upstream) = upstream.body(body).send().await else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment_unavailable",
+            "The execution host did not answer.",
+        );
+    };
+    let status = upstream.status();
+    if live && status.is_success() {
+        let mut response = Response::new(axum::body::Body::from_stream(upstream.bytes_stream()));
+        response.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        return response;
+    }
+    let bytes = upstream.bytes().await.unwrap_or_default();
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    response
 }
 
 fn check_auth(
