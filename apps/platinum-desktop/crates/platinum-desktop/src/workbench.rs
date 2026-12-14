@@ -20,9 +20,8 @@ use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 use crate::actions::{
     CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
     OpenCommandPalette, OpenDesignLab, OpenDevices, OpenHome, OpenSettings, OpenWorkbench, Quit,
-    RefreshWorkspace,
-    SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel, ToggleSidebar,
-    ToggleTerminalPanel, ToggleThemeMode,
+    RefreshWorkspace, SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel,
+    ToggleSidebar, ToggleTerminalPanel, ToggleThemeMode,
 };
 use crate::command_palette::CommandPaletteView;
 use crate::composer::ComposerView;
