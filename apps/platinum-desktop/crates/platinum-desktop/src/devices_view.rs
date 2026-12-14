@@ -751,25 +751,37 @@ fn render_inspector(
         )
         .when_some(node.environment_id.clone(), |el, eid| {
             let c_use = controller.clone();
-            el.child(if is_active_target {
-                Tag::info()
-                    .outline()
-                    .xsmall()
-                    .child("Selected target for new threads")
-                    .into_any_element()
-            } else {
-                Button::new("platinum-topo-use-for-new")
-                    .primary()
-                    .xsmall()
-                    .label("Use for new threads")
-                    .on_click(move |_, _, cx| {
-                        let env = eid.clone();
-                        c_use.update(cx, |ctrl, cx| {
-                            ctrl.select_environment_for_new_work(env, cx);
-                        });
+            el.child(
+                v_flex()
+                    .gap_1()
+                    .child(if is_active_target {
+                        Tag::info()
+                            .outline()
+                            .xsmall()
+                            .child("Default computer for future runs")
+                            .into_any_element()
+                    } else {
+                        Button::new("platinum-topo-use-for-new")
+                            .primary()
+                            .xsmall()
+                            .label("Use this computer for future runs")
+                            .on_click(move |_, _, cx| {
+                                let env = eid.clone();
+                                c_use.update(cx, |ctrl, cx| {
+                                    ctrl.select_environment_for_new_work(env, cx);
+                                });
+                            })
+                            .into_any_element()
                     })
-                    .into_any_element()
-            })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Existing running work keeps its current computer; moving cards only arranges this map.",
+                            ),
+                    ),
+            )
         })
         .child(render_kind_section(node, &node_id, controller, cx))
         .when(!node.routes.is_empty(), |el| {

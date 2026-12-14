@@ -1634,6 +1634,137 @@ impl LocalTheoremServer {
         guard.flush();
     }
 
+    /// Apply any undelivered `CHAT.MESSAGE.INBOUND` steering instructions on a live held run
+    /// at its next checkpoint (`CHAT.MESSAGE.DELIVERED`), then optionally stream resulting
+    /// output chunks and close the run (`GWB-MM-T03`, matching Theorem's `take_inbound`).
+    ///
+    /// Returns `(message_id, text)` pairs that were delivered in this checkpoint.
+    pub fn apply_inbound_to_held_run(
+        &self,
+        run_id: &str,
+        result_chunks: &[&str],
+        complete: bool,
+    ) -> Vec<(String, String)> {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let pending: Vec<(String, String)> = {
+            let Some(run) = guard.state.runs.get(run_id) else {
+                return Vec::new();
+            };
+            if run.terminal {
+                return Vec::new();
+            }
+            let delivered: BTreeSet<String> = run
+                .events
+                .iter()
+                .filter(|e| e.source_event_type == "CHAT.MESSAGE.DELIVERED")
+                .filter_map(|e| {
+                    e.payload
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            run.events
+                .iter()
+                .filter(|e| e.source_event_type == "CHAT.MESSAGE.INBOUND")
+                .filter_map(|e| {
+                    let id = e.payload.get("messageId")?.as_str()?.to_string();
+                    if delivered.contains(&id) {
+                        return None;
+                    }
+                    let text = e.payload.get("text")?.as_str()?.to_string();
+                    Some((id, text))
+                })
+                .collect()
+        };
+
+        for (id, _) in &pending {
+            guard.append_event(
+                run_id,
+                "message",
+                "CHAT.MESSAGE.DELIVERED",
+                json!({ "messageId": id }),
+                Some(&format!("inbound-delivered:{id}")),
+            );
+        }
+
+        if !result_chunks.is_empty()
+            && let Some(mut text) = guard
+                .state
+                .runs
+                .get(run_id)
+                .map(|run| run_text(&run.events))
+        {
+            let part_id = run_text_part_id(run_id);
+            for chunk in result_chunks {
+                text.push_str(chunk);
+                let payload = text_delta_payload(&part_id, &text, chunk);
+                guard.append_event(run_id, "message", "CHAT.MESSAGE.PART", payload, None);
+            }
+        }
+        if complete {
+            guard.close_run(run_id, None);
+        }
+        guard.flush();
+        pending
+    }
+
+    /// Record an explicitly correlated owner effect/artifact attributed to `message_id` on `run_id`.
+    pub fn emit_correlated_steering_effect(
+        &self,
+        run_id: &str,
+        message_id: &str,
+        correlation_ref: &str,
+        summary: &str,
+    ) -> Option<u64> {
+        let mut guard = self.inner.lock().expect("server lock poisoned");
+        let seq = guard.append_event(
+            run_id,
+            "effect",
+            "CHAT.STEERING.EFFECT",
+            json!({
+                "messageId": message_id,
+                "correlationRef": correlation_ref,
+                "summary": summary,
+            }),
+            None,
+        );
+        guard.flush();
+        seq
+    }
+
+    /// Independent owner readback of accepted `CHAT.MESSAGE.INBOUND` records on `run_id`.
+    pub fn inbound_messages(&self, run_id: &str) -> Vec<(String, String, u64)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        let Some(run) = guard.state.runs.get(run_id) else {
+            return Vec::new();
+        };
+        run.events
+            .iter()
+            .filter(|e| e.source_event_type == "CHAT.MESSAGE.INBOUND")
+            .filter_map(|e| {
+                Some((
+                    e.payload.get("messageId")?.as_str()?.to_string(),
+                    e.payload.get("text")?.as_str()?.to_string(),
+                    e.seq,
+                ))
+            })
+            .collect()
+    }
+
+    /// Independent owner readback of applied `CHAT.MESSAGE.DELIVERED` records on `run_id`.
+    pub fn delivered_messages(&self, run_id: &str) -> Vec<(String, u64)> {
+        let guard = self.inner.lock().expect("server lock poisoned");
+        let Some(run) = guard.state.runs.get(run_id) else {
+            return Vec::new();
+        };
+        run.events
+            .iter()
+            .filter(|e| e.source_event_type == "CHAT.MESSAGE.DELIVERED")
+            .filter_map(|e| Some((e.payload.get("messageId")?.as_str()?.to_string(), e.seq)))
+            .collect()
+    }
+
     /// Independently read authoritative owner state directly from the server store.
     pub fn read_owner_state(&self, thread_id: Option<&str>) -> OwnerConversationReadback {
         let guard = self.inner.lock().expect("server lock poisoned");
@@ -2739,7 +2870,7 @@ struct OwnerRunCommand {
     #[serde(default, rename = "receipt")]
     _receipt: Option<Value>,
     #[serde(default, rename = "text")]
-    _text: Option<String>,
+    text: Option<String>,
 }
 
 /// A decision as the owner records it; equality includes the reason (`ApprovalDecision`).
@@ -2948,12 +3079,10 @@ fn decided_outcome(
 }
 
 /// Commands the owner implements that this server does not model.
-const UNMODELLED_OWNER_COMMANDS: &[&str] = &[
-    "message",
-    "cancel",
-    "workspace-receipt",
-    "client-operation-receipt",
-];
+const UNMODELLED_OWNER_COMMANDS: &[&str] =
+    &["cancel", "workspace-receipt", "client-operation-receipt"];
+
+const RUN_MESSAGE_BYTE_LIMIT: usize = 64 * 1024;
 
 async fn handle_run_command(
     State(state): State<Arc<Mutex<ServerInner>>>,
@@ -3059,6 +3188,10 @@ fn answer_on_run(
         return Err(CommandRefusal::NotFound.into_response());
     };
     admit_command_name(&command.command)?;
+    if matches!(command.command.as_str(), "message" | "input") {
+        let terminal = run.terminal;
+        return record_inbound_message(inner, run_id, idem, command.text.as_deref(), terminal);
+    }
     let asked = [&command.approval_id, &command.tool_call_id]
         .into_iter()
         .flatten()
@@ -3083,11 +3216,65 @@ fn answer_on_run(
     }
 }
 
-/// Only the approval arms are modelled: the owner's other commands are not implemented
-/// here, and any other name is unknown.
+/// The owner's `message`/`input` arm: accept a steering instruction for a live run as
+/// `CHAT.MESSAGE.INBOUND`, delivered at the run's next checkpoint (`GWB-MM-T03`).
+///
+/// Matches Theorem's `chat_id("inbound", idempotency_key)` message id and its
+/// `"chat-command:{idem}"` event token (`theorem_agent_stream.rs:5596-5599`).
+fn record_inbound_message(
+    inner: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    text: Option<&str>,
+    run_ended: bool,
+) -> Result<Value, Response> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err(CommandRefusal::Invalid("chat_message_text_required").into_response());
+    };
+    if text.len() > RUN_MESSAGE_BYTE_LIMIT {
+        return Err(CommandRefusal::Invalid("chat_message_too_large").into_response());
+    }
+    if run_ended {
+        return Err(CommandRefusal::Conflict("chat_run_ended").into_response());
+    }
+    let digest = {
+        use sha2::{Digest as _, Sha256};
+        let hash = Sha256::digest(format!("{run_id}:{idem}").as_bytes());
+        let mut hex = String::with_capacity(24);
+        for b in &hash[..12] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    };
+    let message_id = format!("inbound_{digest}");
+    let command_token = format!("chat-command:{idem}");
+    let seq = inner
+        .append_event(
+            run_id,
+            "message",
+            "CHAT.MESSAGE.INBOUND",
+            json!({
+                "messageId": message_id,
+                "text": text,
+            }),
+            Some(&command_token),
+        )
+        .expect("verified run exists");
+    let event = inner.state.runs[run_id]
+        .events
+        .iter()
+        .find(|event| event.seq == seq)
+        .cloned()
+        .expect("inbound event was just appended");
+    Ok(serde_json::to_value(&event).unwrap_or(Value::Null))
+}
+
+/// Only the message and approval arms are modelled: the owner's other commands are not
+/// implemented here, and any other name is unknown.
 fn admit_command_name(name: &str) -> Result<(), Response> {
     match name {
-        "approval" | "permission-response" => Ok(()),
+        "message" | "input" | "approval" | "permission-response" => Ok(()),
         known if UNMODELLED_OWNER_COMMANDS.contains(&known) => Err(problem(
             StatusCode::NOT_IMPLEMENTED,
             "local_command_unmodelled",
@@ -3122,7 +3309,7 @@ fn record_decision(
             "tool-call",
             "CHAT.APPROVAL.DECIDED",
             payload,
-            Some(idem),
+            Some(&format!("chat-command:{idem}")),
         )
         .expect("verified run exists");
     inner.state.admitted_approvals.push(AdmittedDecisionRecord {

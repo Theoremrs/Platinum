@@ -19,7 +19,8 @@ use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 
 use crate::actions::{
     CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
-    OpenCommandPalette, OpenDesignLab, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
+    OpenCommandPalette, OpenDesignLab, OpenDevices, OpenHome, OpenSettings, OpenWorkbench, Quit,
+    RefreshWorkspace,
     SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel, ToggleSidebar,
     ToggleTerminalPanel, ToggleThemeMode,
 };
@@ -30,6 +31,7 @@ use crate::design_lab::DesignLabView;
 use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
+use crate::graph_workbench_view::GraphWorkbenchView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
 #[cfg(feature = "ladybird-presence")]
 use crate::presence_browser::PresenceBrowserView;
@@ -52,7 +54,9 @@ pub struct WorkbenchView {
     focus_handle: FocusHandle,
     controller: Entity<DesktopController>,
     sidebar: Entity<SidebarView>,
+    composer: Entity<ComposerView>,
     thread_workspace: Entity<ThreadWorkspaceView>,
+    graph_workbench_view: Entity<GraphWorkbenchView>,
     devices_view: Entity<DevicesView>,
     settings_view: Entity<SettingsView>,
     design_lab: Entity<DesignLabView>,
@@ -85,8 +89,11 @@ impl WorkbenchView {
         Self::apply_active_appearance(&controller, window, cx);
 
         let sidebar = cx.new(|cx| SidebarView::new(controller.clone(), window, cx));
+        let composer = cx.new(|cx| ComposerView::new(controller.clone(), window, cx));
         let thread_workspace =
-            cx.new(|cx| ThreadWorkspaceView::new(controller.clone(), window, cx));
+            cx.new(|cx| ThreadWorkspaceView::new(controller.clone(), composer.clone(), window, cx));
+        let graph_workbench_view =
+            cx.new(|cx| GraphWorkbenchView::new(controller.clone(), composer.clone(), window, cx));
         let devices_view = cx.new(|cx| DevicesView::new(controller.clone(), window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let design_lab = cx.new(|cx| DesignLabView::new(controller.clone(), window, cx));
@@ -136,7 +143,9 @@ impl WorkbenchView {
             focus_handle: cx.focus_handle(),
             controller,
             sidebar,
+            composer,
             thread_workspace,
+            graph_workbench_view,
             devices_view,
             settings_view,
             design_lab,
@@ -174,8 +183,12 @@ impl WorkbenchView {
         self.controller.clone()
     }
 
-    pub fn composer(&self, cx: &App) -> Entity<ComposerView> {
-        self.thread_workspace.read(cx).composer()
+    pub fn composer(&self, _cx: &App) -> Entity<ComposerView> {
+        self.composer.clone()
+    }
+
+    pub fn graph_workbench_view(&self) -> Entity<GraphWorkbenchView> {
+        self.graph_workbench_view.clone()
     }
 
     pub fn settings_view(&self) -> Entity<SettingsView> {
@@ -361,6 +374,12 @@ impl WorkbenchView {
         });
     }
 
+    fn on_open_workbench(&mut self, _: &OpenWorkbench, _: &mut Window, cx: &mut Context<Self>) {
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.open_workbench(cx);
+        });
+    }
+
     fn on_toggle_theme(
         &mut self,
         _: &ToggleThemeMode,
@@ -423,6 +442,17 @@ impl WorkbenchView {
             } else if ctrl.files_panel_open {
                 ctrl.files_panel_open = false;
                 cx.notify();
+            } else if ctrl.active_surface == ActiveSurface::Workbench {
+                if ctrl.active_workbench_canvas.is_some() {
+                    ctrl.close_workbench_canvas(cx);
+                } else {
+                    ctrl.active_surface = if ctrl.active_thread.is_some() {
+                        ActiveSurface::Thread
+                    } else {
+                        ActiveSurface::Home
+                    };
+                    cx.notify();
+                }
             } else if matches!(
                 ctrl.active_surface,
                 ActiveSurface::Settings | ActiveSurface::Devices | ActiveSurface::DesignLab
@@ -507,6 +537,7 @@ impl Render for WorkbenchView {
             ActiveSurface::Settings => self.settings_view.clone().into_any_element(),
             ActiveSurface::DesignLab => self.design_lab.clone().into_any_element(),
             ActiveSurface::Devices => self.devices_view.clone().into_any_element(),
+            ActiveSurface::Workbench => self.graph_workbench_view.clone().into_any_element(),
             _ => self.thread_workspace.clone().into_any_element(),
         };
 
@@ -588,6 +619,38 @@ impl Render for WorkbenchView {
                     .into_any_element(),
                 None,
             ),
+            ActiveSurface::Workbench => {
+                let canvas_title = ctrl
+                    .active_workbench_canvas
+                    .as_ref()
+                    .and_then(|cid| ctrl.workbench.canvas(cid))
+                    .map(|c| c.title.clone());
+                (
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(app_icon(AppIcon::Workbench).small())
+                        .child(div().text_sm().font_medium().child("Graph Workbench"))
+                        .when_some(canvas_title, |row, title| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("/"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .truncate()
+                                    .max_w(rems(18.0))
+                                    .child(title),
+                            )
+                        })
+                        .into_any_element(),
+                    None,
+                )
+            }
             ActiveSurface::Onboarding => (
                 h_flex()
                     .gap_2()
@@ -1186,6 +1249,7 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_open_design_lab))
             .on_action(cx.listener(Self::on_open_home))
             .on_action(cx.listener(Self::on_open_devices))
+            .on_action(cx.listener(Self::on_open_workbench))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_save_active_file))

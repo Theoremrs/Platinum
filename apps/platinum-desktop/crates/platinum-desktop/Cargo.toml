@@ -19,6 +19,8 @@ ladybird-presence = ["dep:platinum-ladybird", "dep:platinum-theo", "dep:image"]
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
+gpui-graph-canvas.workspace = true
+gpui-graph-workbench.workspace = true
 gpui-kit.workspace = true
 image = { version = "0.25.10", default-features = false, optional = true }
 open.workspace = true
@@ -31,6 +33,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 # Design Lab GPU specimens (GPU-001..GPU-008): the Metal side of the vendored
 # custom-pass contract and the objects the passes encode with. These are the
@@ -87,5 +90,12 @@ name = "presence_screenshots"
 # Real Retina Metal offscreen screenshots for opt-in Ladybird + Theo presence (`PTL-AT-19`).
 # Run with: cargo test -p platinum-desktop --features ladybird-presence --test presence_screenshots
 required-features = ["ladybird-presence"]
+test = false
+harness = false
+
+[[test]]
+name = "workbench_screenshots"
+# Uses GPUI Kit's real Metal/Vulkan WGPU offscreen renderer to capture Graph Workbench states.
+# Run explicitly with: PLATINUM_SCREENSHOT_DIR=/path/to/out cargo test --locked -p platinum-desktop --test workbench_screenshots
 test = false
 harness = false

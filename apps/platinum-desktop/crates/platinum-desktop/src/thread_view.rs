@@ -47,10 +47,10 @@ pub struct ThreadWorkspaceView {
 impl ThreadWorkspaceView {
     pub fn new(
         controller: Entity<DesktopController>,
+        composer: Entity<ComposerView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| ComposerView::new(controller.clone(), window, cx));
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread…"));
         let onboard_url_input = cx.new(|cx| {
@@ -107,9 +107,10 @@ impl Render for ThreadWorkspaceView {
             ActiveSurface::Home => self.render_home(cx).into_any_element(),
             ActiveSurface::Onboarding => self.render_onboarding(cx).into_any_element(),
             ActiveSurface::Thread => self.render_thread(cx).into_any_element(),
-            ActiveSurface::Devices | ActiveSurface::Settings | ActiveSurface::DesignLab => {
-                div().into_any_element()
-            }
+            ActiveSurface::Devices
+            | ActiveSurface::Settings
+            | ActiveSurface::DesignLab
+            | ActiveSurface::Workbench => div().into_any_element(),
         }
     }
 }
