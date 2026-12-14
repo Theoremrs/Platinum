@@ -1193,12 +1193,29 @@ mod local_server_fidelity {
             .command("run-missing", Some("k-run"), decision("ap-t", "allow"))
             .await;
         assert_eq!(code(&missing_run), (404, Some("chat_resource_not_found")));
-        for name in [
-            "message",
-            "cancel",
-            "workspace-receipt",
-            "client-operation-receipt",
-        ] {
+        // `message` is modelled (steering, GWB-MM-T03): without text it is a
+        // validation refusal, never the unmodelled answer; with text it is
+        // recorded on the run. Both in this fixture, so the refusal is not a
+        // property of an empty run.
+        let blank = fx
+            .command(
+                "run-n",
+                Some("k-message-blank"),
+                json!({"command": "message", "approvalId": "ap-t"}),
+            )
+            .await;
+        assert_eq!(code(&blank), (422, Some("chat_message_text_required")));
+        assert!(fx.server.inbound_messages("run-n").is_empty());
+        let steered = fx
+            .command(
+                "run-n",
+                Some("k-message"),
+                json!({"command": "message", "text": "Prefer the USD budget"}),
+            )
+            .await;
+        assert_eq!(steered.0, 200, "{:?}", steered.1);
+        assert_eq!(fx.server.inbound_messages("run-n").len(), 1);
+        for name in ["cancel", "workspace-receipt", "client-operation-receipt"] {
             let unmodelled = fx
                 .command(
                     "run-n",
