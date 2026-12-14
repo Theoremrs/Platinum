@@ -6,9 +6,10 @@
 //! [`platinum_theorem::environment_terminal`] against the Theorem environment host.
 //! Platinum does not own a terminal state machine here; the pane and the host do.
 //!
-//! Until the PUW-048 cutover this mounts only when a host is configured
-//! ([`SharedTerminalConfig::from_env`]); otherwise the workbench keeps the legacy
-//! terminal view.
+//! Until the PUW-048 cutover this mounts only when a source is chosen
+//! ([`SharedTerminalSource::from_env`]): the active Theorem environment, through
+//! its admitted connection, or a directly configured host. Otherwise the
+//! workbench keeps the legacy terminal view.
 
 pub mod cells;
 pub mod keys;
@@ -44,17 +45,9 @@ pub struct SharedTerminalConfig {
 }
 
 impl SharedTerminalConfig {
-    /// `PLATINUM_ENVIRONMENT_HOST_URL` (a `theorem-ide-host --http`),
-    /// `PLATINUM_ENVIRONMENT_HOST_TOKEN_FILE`, `PLATINUM_ENVIRONMENT_HOST_TENANT` and
-    /// `PLATINUM_ENVIRONMENT_WORKSPACE`. `None` when no host URL is set; an error
-    /// names what is missing when one is.
-    pub fn from_env() -> Option<Result<Self, String>> {
-        let url = std::env::var("PLATINUM_ENVIRONMENT_HOST_URL")
-            .ok()
-            .filter(|u| !u.is_empty())?;
-        Some(Self::read(&url, |name| std::env::var(name).ok()))
-    }
-
+    /// From `PLATINUM_ENVIRONMENT_HOST_URL` (a `theorem-ide-host --http`, passed as
+    /// `url`), `PLATINUM_ENVIRONMENT_HOST_TOKEN_FILE`, `PLATINUM_ENVIRONMENT_HOST_TENANT`
+    /// and `PLATINUM_ENVIRONMENT_WORKSPACE`; an error names what is missing.
     fn read(url: &str, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let need = |name: &str| {
             var(name)
@@ -77,6 +70,39 @@ impl SharedTerminalConfig {
     }
 }
 
+/// Where the shared pane takes its host from.
+#[derive(Clone, Debug)]
+pub enum SharedTerminalSource {
+    /// `PLATINUM_SHARED_TERMINAL=environment`: the active Theorem environment's
+    /// connection, for the active project. The Theorem server forwards to the
+    /// tenant's IDE host; the pane rebinds when the environment or project changes.
+    Environment,
+    /// A directly configured `theorem-ide-host` ([`SharedTerminalConfig`]).
+    Direct(SharedTerminalConfig),
+}
+
+impl SharedTerminalSource {
+    /// `None` when nothing selects the shared pane; an error names what is wrong
+    /// when something does.
+    pub fn from_env() -> Option<Result<Self, String>> {
+        Self::read(|name| std::env::var(name).ok())
+    }
+
+    fn read(var: impl Fn(&str) -> Option<String>) -> Option<Result<Self, String>> {
+        match var("PLATINUM_SHARED_TERMINAL").as_deref().map(str::trim) {
+            Some("environment") => return Some(Ok(Self::Environment)),
+            Some("" | "direct") | None => {}
+            Some(other) => {
+                return Some(Err(format!(
+                    "PLATINUM_SHARED_TERMINAL is \"{other}\"; it takes \"environment\" or \"direct\""
+                )));
+            }
+        }
+        let url = var("PLATINUM_ENVIRONMENT_HOST_URL").filter(|u| !u.is_empty())?;
+        Some(SharedTerminalConfig::read(&url, var).map(Self::Direct))
+    }
+}
+
 /// How often the pane drains the host's messages and ticks its model: quickly
 /// while anything is happening, slowly when nothing has for a while.
 const BUSY_POLL: Duration = Duration::from_millis(16);
@@ -94,6 +120,8 @@ struct Metrics {
 pub struct SharedTerminalView {
     controller: gpui_kit::Entity<DesktopController>,
     root: SharedRoot,
+    /// The environment workspace this pane's terminals live in.
+    workspace: String,
     owner: EnvironmentTerminal,
     tokens: Tokens,
     theme: theorem_workbench_core::Theme,
@@ -108,6 +136,13 @@ pub struct SharedTerminalView {
     /// The last input or host message: the pane polls quickly for a while after it.
     last_activity: Instant,
     _pump: Task<()>,
+}
+
+impl Drop for SharedTerminalView {
+    /// A closed or rebound pane stops following its host. Its programs keep running.
+    fn drop(&mut self) {
+        self.owner.shutdown();
+    }
 }
 
 impl SharedTerminalView {
@@ -145,6 +180,7 @@ impl SharedTerminalView {
         Self {
             controller,
             root,
+            workspace,
             owner,
             theme: tokens.theme(),
             tokens,
@@ -253,6 +289,11 @@ impl SharedTerminalView {
     /// The cell grid the pane is sized to.
     pub fn grid(&self) -> (u16, u16) {
         self.root.grid()
+    }
+
+    /// The environment workspace this pane is bound to.
+    pub fn workspace(&self) -> &str {
+        &self.workspace
     }
 
     fn metrics(&mut self, window: &mut Window, cx: &App) -> Metrics {
@@ -557,6 +598,36 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing, "PLATINUM_ENVIRONMENT_HOST_TENANT is not set");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_source_is_the_environment_only_when_asked_and_a_wrong_word_is_named() {
+        let with = |choice: Option<&'static str>| {
+            move |name: &str| match name {
+                "PLATINUM_SHARED_TERMINAL" => choice.map(str::to_owned),
+                _ => None,
+            }
+        };
+        assert!(matches!(
+            SharedTerminalSource::read(with(Some("environment"))),
+            Some(Ok(SharedTerminalSource::Environment))
+        ));
+        // Nothing chosen and no host configured: the legacy pane stays.
+        assert!(SharedTerminalSource::read(with(None)).is_none());
+        assert!(SharedTerminalSource::read(with(Some("direct"))).is_none());
+        let wrong = SharedTerminalSource::read(with(Some("enviroment")))
+            .unwrap()
+            .unwrap_err();
+        assert!(wrong.contains("\"enviroment\""), "{wrong}");
+        // A direct host still selects the direct source when no word is given.
+        let direct = SharedTerminalSource::read(|name: &str| match name {
+            "PLATINUM_ENVIRONMENT_HOST_URL" => Some("http://h".into()),
+            _ => None,
+        });
+        assert_eq!(
+            direct.unwrap().unwrap_err(),
+            "PLATINUM_ENVIRONMENT_HOST_TOKEN_FILE is not set"
+        );
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

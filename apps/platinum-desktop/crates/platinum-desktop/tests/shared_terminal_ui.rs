@@ -236,3 +236,197 @@ fn the_shared_shell_pane_opens_a_host_shell_and_types_through_gpui(cx: &mut Test
     cx.run_until_parked();
     drop(host);
 }
+
+/// Pump the window until `done` holds, advancing the pane's timers.
+fn settle_until(
+    cx: &mut TestAppContext,
+    what: &str,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// PUW-045 in the workbench: with `PLATINUM_SHARED_TERMINAL=environment` the pane
+/// follows the active Theorem environment and project. It reaches the IDE host
+/// through the environment's own admitted connection (the loopback Theorem server
+/// forwarding to the real host), and a new active project rebinds it.
+#[gpui_kit::test]
+#[ignore = "needs PLATINUM_IDE_HOST_BIN: a built theorem-ide-host"]
+fn the_workbench_binds_the_shared_pane_to_the_active_environment_and_project(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::EnvironmentId;
+    use platinum_desktop::shared_terminal::SharedTerminalSource;
+    use platinum_desktop::workbench::WorkbenchView;
+    use platinum_theorem::environment_terminal::project_workspace;
+    use platinum_theorem::local_server::{LocalProviderMode, LocalTheoremServer};
+
+    const BEARER: &str = "platinum-ui-bearer";
+    let binary = std::env::var("PLATINUM_IDE_HOST_BIN")
+        .expect("PLATINUM_IDE_HOST_BIN names a built theorem-ide-host");
+    let host_token = format!("platinum-ui-{}", uuid::Uuid::new_v4());
+    let host = start_host(&binary, &host_token);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let server = runtime
+        .block_on(LocalTheoremServer::start(
+            TENANT,
+            "principal-ui",
+            BEARER,
+            None,
+            LocalProviderMode::default(),
+        ))
+        .expect("local theorem server");
+    server.bind_environment_host(format!("http://{}", host.address), host_token);
+
+    let profile = tempfile::tempdir().expect("profile");
+    cx.update(gpui_kit::init);
+    let controller = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopController::load_with_credentials(
+                DesktopLaunchConfig {
+                    profile_dir: profile.path().to_path_buf(),
+                    legacy_profile_dir: None,
+                    workspace_roots: Vec::new(),
+                },
+                Arc::new(MemoryCredentialStore::new()),
+            )
+            .expect("load controller")
+        })
+    });
+    let ctrl = controller.clone();
+    let (window, workbench) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1360.0), px(860.0)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    WorkbenchView::with_shared_terminal_source(
+                        ctrl,
+                        Some(Ok(SharedTerminalSource::Environment)),
+                        window,
+                        cx,
+                    )
+                })
+            },
+        )
+        .expect("open window")
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| workbench.read(cx).shared_terminal())
+            .is_none(),
+        "no environment yet: the legacy terminal stays"
+    );
+
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some(BEARER.to_owned()),
+                cx,
+            )
+            .expect("connect the Theorem environment");
+        })
+    });
+    settle_until(cx, "the pane to bind", |cx| {
+        cx.update(|cx| workbench.read(cx).shared_terminal())
+            .is_some()
+    });
+    let first = cx
+        .update(|cx| workbench.read(cx).shared_terminal())
+        .expect("bound");
+    assert_eq!(
+        cx.update(|cx| first.read(cx).workspace().to_owned()),
+        project_workspace("proj-default")
+    );
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.terminal_drawer_open = true;
+            cx.notify();
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        let focus = first.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    })
+    .expect("focus the pane");
+    pump_until(cx, "the host's shell profile", &first, |s| {
+        s.contains("Start Shell")
+    });
+    press(cx, window, &["enter"]);
+    pump_until(cx, "the shell prompt", &first, |s| {
+        s.lines().any(|l| l.trim_end().ends_with('$'))
+    });
+    press(
+        cx,
+        window,
+        &[
+            "e", "c", "h", "o", "space", "v", "i", "a", "space", "t", "h", "e", "o", "r", "e", "m",
+            "enter",
+        ],
+    );
+    pump_until(
+        cx,
+        "the command's output through the forward",
+        &first,
+        |s| s.lines().any(|line| line.trim() == "via theorem"),
+    );
+
+    // A new active project is a new workspace: the pane rebinds to it.
+    let project = cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.create_project("Second", cx).expect("create project")
+        })
+    });
+    let wanted = project_workspace(project.as_str());
+    assert_ne!(wanted, project_workspace("proj-default"));
+    settle_until(cx, "the pane to rebind", |cx| {
+        cx.update(|cx| {
+            workbench
+                .read(cx)
+                .shared_terminal()
+                .is_some_and(|pane| pane.read(cx).workspace() == wanted)
+        })
+    });
+    let second = cx
+        .update(|cx| workbench.read(cx).shared_terminal())
+        .expect("rebound");
+    assert_ne!(
+        second.entity_id(),
+        first.entity_id(),
+        "a new pane, not a renamed one"
+    );
+    pump_until(cx, "the new workspace's shell profile", &second, |s| {
+        s.contains("Start Shell")
+    });
+
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .expect("close");
+    drop((first, second, workbench, controller));
+    cx.run_until_parked();
+    drop(server);
+    drop(runtime);
+    drop(host);
+}

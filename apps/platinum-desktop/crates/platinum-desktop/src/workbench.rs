@@ -10,12 +10,14 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, WindowControlArea, div,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, WindowControlArea, div,
     prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::appearance::AppearanceMode;
+use platinum_core::ids::{EnvironmentId, ProjectId};
 use platinum_core::notifications::NotificationCategory;
 use platinum_core::stream::{RunPhase, ThreadLifecycleState};
+use platinum_theorem::environment_terminal::project_workspace;
 
 use crate::actions::{
     CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
@@ -35,7 +37,7 @@ use crate::icons::{AppIcon, app_icon, app_icon_name};
 #[cfg(feature = "ladybird-presence")]
 use crate::presence_browser::PresenceBrowserView;
 use crate::settings_view::SettingsView;
-use crate::shared_terminal::{SharedTerminalConfig, SharedTerminalView};
+use crate::shared_terminal::{SharedTerminalConfig, SharedTerminalSource, SharedTerminalView};
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
 use crate::theme_bridge::apply_appearance_to_theme;
@@ -65,6 +67,11 @@ pub struct WorkbenchView {
     /// configured (D10). It replaces the legacy view in the terminal split; the
     /// legacy view remains the fallback until the PUW-048 cutover.
     shared_terminal: Option<Entity<SharedTerminalView>>,
+    /// In environment mode, the (environment, project) the shared pane is bound
+    /// to, the endpoint request in flight, and the controller observation.
+    shared_binding: Option<(EnvironmentId, ProjectId)>,
+    _shared_bind: Option<Task<()>>,
+    _shared_follow: Option<Subscription>,
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
     #[cfg(feature = "ladybird-presence")]
@@ -85,8 +92,95 @@ pub struct WorkbenchView {
 }
 
 impl WorkbenchView {
+    /// Environment mode: bind the shared pane to the active environment and
+    /// project through that environment's admitted Theorem connection, which
+    /// forwards to the tenant's IDE host. A change of either rebinds: the old pane
+    /// stops following its host (its programs keep running) and a new one opens.
+    /// Until a binding answers, or when none can, the legacy terminal is shown.
+    fn bind_shared_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let controller = self.controller.read(cx);
+        let wanted = controller
+            .active_environment
+            .clone()
+            .zip(controller.active_project.clone());
+        if wanted == self.shared_binding {
+            return;
+        }
+        let Some((environment, project)) = wanted else {
+            self.shared_binding = None;
+            self.shared_terminal = None;
+            self._shared_bind = None;
+            cx.notify();
+            return;
+        };
+        // Still connecting: the next change of the controller tries again.
+        let Some(entry) = controller.environments.get(&environment) else {
+            return;
+        };
+        let client = entry.client.clone();
+        let label = entry.label.clone();
+        let runtime = controller.runtime_handle();
+        let key = (environment, project);
+        self.shared_binding = Some(key.clone());
+        self.shared_terminal = None;
+        let workspace = project_workspace(key.1.as_str());
+        // The request runs on the controller's runtime; the answer comes back over
+        // a channel this window polls, so no foreign thread wakes GPUI's executor.
+        let (send, answer) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = send.send(client.environment_terminal_endpoint(&workspace).await);
+        });
+        let controller = self.controller.clone();
+        self._shared_bind = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = loop {
+                match answer.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(25))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.shared_binding.as_ref() != Some(&key) {
+                    return;
+                }
+                match result {
+                    Ok(endpoint) => {
+                        let config = SharedTerminalConfig {
+                            endpoint,
+                            environment: Some(label),
+                        };
+                        this.shared_terminal = Some(
+                            cx.new(|cx| SharedTerminalView::new(controller, config, window, cx)),
+                        );
+                    }
+                    Err(error) => tracing::warn!(
+                        "the shared terminal could not reach the environment, so the legacy \
+                         terminal is shown: {error}"
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     pub fn new(
         controller: Entity<DesktopController>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_shared_terminal_source(controller, SharedTerminalSource::from_env(), window, cx)
+    }
+
+    /// [`Self::new`] with the shared terminal's source given rather than read from
+    /// the process environment.
+    pub fn with_shared_terminal_source(
+        controller: Entity<DesktopController>,
+        shared_source: Option<Result<SharedTerminalSource, String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -102,9 +196,14 @@ impl WorkbenchView {
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let design_lab = cx.new(|cx| DesignLabView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
-        let shared_terminal = match SharedTerminalConfig::from_env() {
-            Some(Ok(config)) => {
+        let mut follows_environment = false;
+        let shared_terminal = match shared_source {
+            Some(Ok(SharedTerminalSource::Direct(config))) => {
                 Some(cx.new(|cx| SharedTerminalView::new(controller.clone(), config, window, cx)))
+            }
+            Some(Ok(SharedTerminalSource::Environment)) => {
+                follows_environment = true;
+                None
             }
             Some(Err(reason)) => {
                 tracing::warn!(
@@ -114,6 +213,16 @@ impl WorkbenchView {
             }
             None => None,
         };
+        // In environment mode the pane follows the active environment and project:
+        // bound once now, and again whenever the controller changes either.
+        let shared_follow = follows_environment.then(|| {
+            cx.defer_in(window, |this: &mut Self, window, cx| {
+                this.bind_shared_terminal(window, cx)
+            });
+            cx.observe_in(&controller, window, |this: &mut Self, _, window, cx| {
+                this.bind_shared_terminal(window, cx)
+            })
+        });
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
         #[cfg(feature = "ladybird-presence")]
@@ -167,6 +276,9 @@ impl WorkbenchView {
             design_lab,
             terminal_view,
             shared_terminal,
+            shared_binding: None,
+            _shared_bind: None,
+            _shared_follow: shared_follow,
             files_view,
             git_review_view,
             #[cfg(feature = "ladybird-presence")]
@@ -189,6 +301,11 @@ impl WorkbenchView {
     ) {
         let active = controller.read(cx).appearance.active().clone();
         apply_appearance_to_theme(&active, Some(window), cx);
+    }
+
+    /// The shared terminal pane, when one is mounted in place of the legacy view.
+    pub fn shared_terminal(&self) -> Option<Entity<SharedTerminalView>> {
+        self.shared_terminal.clone()
     }
 
     #[cfg(feature = "ladybird-presence")]
