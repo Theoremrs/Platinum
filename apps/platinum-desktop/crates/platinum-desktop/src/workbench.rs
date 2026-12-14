@@ -441,9 +441,31 @@ impl WorkbenchView {
     fn on_toggle_terminal(
         &mut self,
         _: &ToggleTerminalPanel,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_terminal(window, cx);
+    }
+
+    /// Show or hide the terminal. With the shared pane mounted the drawer only
+    /// shows or hides it: no local PTY is opened behind it, its host programs keep
+    /// running while it is hidden, and focus moves into it on open and back to the
+    /// shown surface on close.
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(shared) = self.shared_terminal.clone() {
+            let open = self.controller.update(cx, |ctrl, cx| {
+                ctrl.terminal_drawer_open = !ctrl.terminal_drawer_open;
+                cx.notify();
+                ctrl.terminal_drawer_open
+            });
+            if open {
+                let handle = shared.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            } else {
+                self.focus_shown_surface(window, cx);
+            }
+            return;
+        }
         self.controller.update(cx, |ctrl, cx| {
             if ctrl.terminal_drawer_open {
                 let _ = ctrl.detach_terminal_pane(cx);
@@ -662,7 +684,6 @@ impl Render for WorkbenchView {
         let ctrl_find = self.controller.clone();
         let ctrl_cmd = self.controller.clone();
         let ctrl_files = self.controller.clone();
-        let ctrl_term = self.controller.clone();
         let ctrl_diff = self.controller.clone();
         let ctrl_notifs = self.controller.clone();
         let ctrl_notifs_close = self.controller.clone();
@@ -1148,24 +1169,9 @@ impl Render for WorkbenchView {
                                 .icon(app_icon_name(AppIcon::Terminal))
                                 .accessibility_label("Terminal")
                                 .tooltip_with_action("Terminal", &ToggleTerminalPanel, None)
-                                .on_click(move |_, _, cx| {
-                                    ctrl_term.update(cx, |ctrl, cx| {
-                                        if ctrl.terminal_drawer_open {
-                                            let _ = ctrl.detach_terminal_pane(cx);
-                                        } else if ctrl.active_terminal.is_some() {
-                                            let _ = ctrl.reattach_terminal_pane(cx);
-                                        } else {
-                                            let cwd = ctrl
-                                                .workspace_repos
-                                                .first()
-                                                .map(|r| r.path.clone())
-                                                .unwrap_or_else(|| {
-                                                    ctrl.profile_dir().to_path_buf()
-                                                });
-                                            let _ = ctrl.open_terminal(cwd, 24, 80, cx);
-                                        }
-                                    });
-                                }),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_terminal(window, cx)
+                                })),
                         )
                         .child(
                             Button::new("platinum-tb-diff")

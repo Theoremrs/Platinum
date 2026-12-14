@@ -266,6 +266,7 @@ fn the_workbench_binds_the_shared_pane_to_the_active_environment_and_project(
     cx: &mut TestAppContext,
 ) {
     use platinum_core::ids::EnvironmentId;
+    use platinum_desktop::actions::ToggleTerminalPanel;
     use platinum_desktop::shared_terminal::SharedTerminalSource;
     use platinum_desktop::workbench::WorkbenchView;
     use platinum_theorem::environment_terminal::project_workspace;
@@ -361,17 +362,42 @@ fn the_workbench_binds_the_shared_pane_to_the_active_environment_and_project(
         cx.update(|cx| first.read(cx).workspace().to_owned()),
         project_workspace("proj-default")
     );
-    cx.update(|cx| {
-        controller.update(cx, |ctrl, cx| {
-            ctrl.terminal_drawer_open = true;
-            cx.notify();
+    // Toggle Terminal shows the shared pane and moves focus into it; it does not
+    // start a local PTY behind it. Toggling again hides it and takes focus back.
+    let toggle = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(ToggleTerminalPanel), cx)
         })
-    });
+        .expect("toggle the terminal");
+        cx.run_until_parked();
+    };
+    let pane_focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            first.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .expect("read focus")
+    };
+    // The person is working in the workbench: its keys and menu commands reach it.
     cx.update_window(window, |_, window, cx| {
-        let focus = first.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        let handle = workbench.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
     })
-    .expect("focus the pane");
+    .expect("focus the workbench");
+    toggle(cx);
+    assert!(cx.update(|cx| controller.read(cx).terminal_drawer_open));
+    assert!(
+        pane_focused(cx),
+        "opening the terminal focuses the shared pane"
+    );
+    toggle(cx);
+    assert!(!cx.update(|cx| controller.read(cx).terminal_drawer_open));
+    assert!(!pane_focused(cx), "closing it gives focus back");
+    toggle(cx);
+    assert!(pane_focused(cx));
+    assert!(
+        cx.update(|cx| controller.read(cx).active_terminal.is_none()),
+        "no legacy PTY was opened behind the shared pane"
+    );
     pump_until(cx, "the host's shell profile", &first, |s| {
         s.contains("Start Shell")
     });
