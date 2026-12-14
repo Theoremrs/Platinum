@@ -28,8 +28,15 @@ platinum-core.workspace = true
 platinum-ladybird = { workspace = true, optional = true }
 platinum-theo = { workspace = true, optional = true }
 platinum-theorem.workspace = true
+base64.workspace = true
+keybinds.workspace = true
+ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+theorem-workbench-core.workspace = true
+theorem-workbench-dock.workspace = true
+theorem-workbench-process.workspace = true
+theorem-workbench-vt.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
