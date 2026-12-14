@@ -1584,7 +1584,22 @@ impl PresenceBrowserView {
     }
 
     /// Execute a JS probe against the live Ladybird WebDriver supervisor (used in `FallbackCpuRenderImage` tests).
+    ///
+    /// The zero-copy Hub path has no script channel: `ladybird-hub`'s IPC (2026.49.1
+    /// through 2026.50.2) offers none, and driving it through WebDriver would change
+    /// what the page sees (`navigator.webdriver`). There this is refused, naming why,
+    /// rather than reported as a crashed supervisor; read page state through
+    /// [`Self::inspect_accessibility`] instead.
     pub fn eval_live_page_js(&mut self, script: &str) -> Result<String, LadybirdDriverError> {
+        #[cfg(target_os = "macos")]
+        if self.using_zero_copy_hub() {
+            return Err(LadybirdDriverError::WebDriverProtocol {
+                status: 501,
+                body: "script evaluation is not available on the zero-copy Hub path; \
+                       read the page through its accessibility tree"
+                    .into(),
+            });
+        }
         let sup_arc = self.supervisor.clone();
         self.rt.block_on(async {
             let mut guard = sup_arc.lock().await;

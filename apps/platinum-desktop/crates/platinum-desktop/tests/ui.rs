@@ -7823,12 +7823,40 @@ mod design_lab_acceptance {
     /// identities, the human keeps the same input lease, new frames keep the page's view
     /// and process generations (no respawn), and the page is never fetched again and keeps
     /// its script state (no reload).
+    ///
+    /// The workbench page is on the zero-copy Hub, which has no script channel, so the
+    /// page's own script writes its document's `performance.timeOrigin` into the page
+    /// and the test reads it back through the Hub's accessibility tree. A new document
+    /// has a new time origin; the closing control navigates again and sees it change.
     #[cfg(feature = "ladybird-presence")]
     #[gpui_kit::test]
     fn dl_at_15_ladybird_page_and_lease_survive_design_preview_activation_and_restore(
         cx: &mut TestAppContext,
     ) {
-        const PAGE: &str = "<!doctype html><html><head><title>Design continuity</title></head><body style=\"margin:0;background:#1d4ed8;color:#fff\"><p id=\"note\">continuity</p></body></html>";
+        use platinum_desktop::presence_browser::PresenceBrowserView;
+        const PAGE: &str = "<!doctype html><html><head><title>Design continuity</title></head><body style=\"margin:0;background:#1d4ed8;color:#fff\"><p id=\"note\">continuity</p><p id=\"origin\"></p><script>window.__designContinuity = String(performance.timeOrigin); document.getElementById('origin').textContent = 'origin ' + window.__designContinuity;</script></body></html>";
+        // The page's script state as the page itself shows it: its document's time origin.
+        let script_state = |presence: &Entity<PresenceBrowserView>, cx: &mut TestAppContext| {
+            presence.update(cx, |p, cx| {
+                let snap = p
+                    .inspect_accessibility("origin", cx)
+                    .expect("read the page through the Hub's accessibility tree");
+                let shown = if snap.label.starts_with("origin ") {
+                    snap.label
+                } else {
+                    snap.text_content
+                };
+                let origin = shown
+                    .strip_prefix("origin ")
+                    .unwrap_or_else(|| panic!("the page shows its time origin, not {shown:?}"))
+                    .to_owned();
+                assert!(
+                    origin.parse::<f64>().is_ok_and(|t| t > 0.0),
+                    "a time origin: {origin:?}"
+                );
+                origin
+            })
+        };
         let tmp = TempDir::new().expect("temp dir");
         let (win, view, controller, lab) = mount_lab(cx, tmp.path());
         let page = LoopbackPage::serve(PAGE);
@@ -7837,12 +7865,18 @@ mod design_lab_acceptance {
             p.open_live_ladybird_page(&page.url, cx)
                 .expect("open a live Ladybird page")
         });
-        let origin = presence.update(cx, |p, _| {
-            p.eval_live_page_js(
-                "window.__designContinuity = String(performance.timeOrigin); return window.__designContinuity;",
-            )
-            .expect("mark the page's script state")
-        });
+        let origin = script_state(&presence, cx);
+        // The Hub has no script channel; asking for one is refused by name, not
+        // reported as a crashed browser.
+        let refused = presence.update(cx, |p, _| p.eval_live_page_js("return 1;"));
+        assert!(
+            matches!(
+                &refused,
+                Err(platinum_ladybird::LadybirdDriverError::WebDriverProtocol { status: 501, body })
+                    if body.contains("zero-copy Hub")
+            ),
+            "{refused:?}"
+        );
         let fetched = page.requests();
         assert_eq!(fetched, 1, "the page was fetched once");
 
@@ -7891,15 +7925,9 @@ mod design_lab_acceptance {
                 "{when}: new frames keep the page's view and process generations"
             );
             assert_eq!(now.4, baseline.4, "{when}: same URL and title, not crashed");
-            let script = presence.update(cx, |p, _| {
-                p.eval_live_page_js(
-                    "return String(window.__designContinuity) + '|' + String(performance.timeOrigin);",
-                )
-                .expect("read the page's script state")
-            });
             assert_eq!(
-                script,
-                format!("{origin}|{origin}"),
+                script_state(&presence, cx),
+                origin,
                 "{when}: the page was not reloaded"
             );
             assert_eq!(
@@ -7979,6 +8007,19 @@ mod design_lab_acceptance {
         })
         .unwrap();
         check(cx, "after restore");
+
+        // Control: a new document is seen. Opening the page again fetches it and gives
+        // it a new time origin, so an unchanged origin above means no reload.
+        presence.update(cx, |p, cx| {
+            p.open_live_ladybird_page(&page.url, cx)
+                .expect("open the page again")
+        });
+        assert_eq!(page.requests(), fetched + 1, "the page was fetched again");
+        assert_ne!(
+            script_state(&presence, cx),
+            origin,
+            "a new document has a new time origin"
+        );
     }
 
     fn calm_with_accent(hex: &str) -> platinum_core::design::dl::Recipe {
