@@ -1,0 +1,262 @@
+{
+  "inspection_date": "2026-12-13",
+  "method": "read-only connected GitHub comparisons and file reads; earlier conversation repository evidence and local parent archives",
+  "candidate_base": {
+    "repo": "Theoremrs/Platinum",
+    "branch": "integration/design-lab-ladybird-combined",
+    "commit": "b9b43f2002ccaebbca09fce91fea283fbb5b05d7",
+    "main": "1c488f5c8de5a53a76ff4e09b5d67fcf4993be94",
+    "ahead_of_main": 166,
+    "behind_main": 0,
+    "url": "https://github.com/Theoremrs/Platinum/tree/b9b43f2002ccaebbca09fce91fea283fbb5b05d7"
+  },
+  "graph_lane": {
+    "branch": "gemini/platinum-mental-modeling-e2e-20261210",
+    "pr": 32,
+    "last_preceding_inspection_head": "72d0758f29d74e5b28a3d57594049bcec1a2b4a8",
+    "comparison_ahead": 12,
+    "comparison_behind": 166,
+    "url": "https://github.com/Theoremrs/Platinum/pull/32",
+    "note": "Branch comparison rechecked; exact head to verify at S0."
+  },
+  "historical_t3_oracle": {
+    "repo": "pingdotgg/t3code",
+    "commit": "f6c4ee5e39181f11af4b1154c89312e40b581d75",
+    "url": "https://github.com/pingdotgg/t3code/tree/f6c4ee5e39181f11af4b1154c89312e40b581d75",
+    "current_upstream_pin": null,
+    "note": "Pin from Platinum parity inventory; new upstream inventory at S0."
+  },
+  "remote_sources": [
+    {
+      "path": "apps/platinum-desktop/crates/platinum-core/src/parity.rs",
+      "ref": "integration/design-lab-ladybird-combined",
+      "blob_sha": "369d86feb9af5a803ae80a013daa3a2387067aa8",
+      "url": "https://github.com/Theoremrs/Platinum/blob/b9b43f2002ccaebbca09fce91fea283fbb5b05d7/apps/platinum-desktop/crates/platinum-core/src/parity.rs",
+      "basis": "Original parity inventory, reference pin",
+      "inspection": "rechecked this turn"
+    },
+    {
+      "path": "apps/platinum-desktop/crates/platinum-desktop/Cargo.toml",
+      "ref": "integration/design-lab-ladybird-combined",
+      "blob_sha": "2fa5a832f57a9b12dcc674e10d9bf08d5d2bff14",
+      "url": "https://github.com/Theoremrs/Platinum/blob/b9b43f2002ccaebbca09fce91fea283fbb5b05d7/apps/platinum-desktop/crates/platinum-desktop/Cargo.toml",
+      "basis": "Current opt-in feature and GPUI dependencies",
+      "inspection": "rechecked this turn"
+    },
+    {
+      "path": "apps/platinum-desktop/README.md",
+      "ref": "integration/design-lab-ladybird-combined",
+      "blob_sha": "57cf286d14110fec9073c9add1df6805cde1d284",
+      "url": "https://github.com/Theoremrs/Platinum/blob/b9b43f2002ccaebbca09fce91fea283fbb5b05d7/apps/platinum-desktop/README.md",
+      "basis": "Existing owner seams, oracle limitation, terminal lifetime, role adoption gaps",
+      "inspection": "rechecked this turn"
+    },
+    {
+      "path": "docs/plans/design-lab/VERIFICATION-LEDGER.md",
+      "ref": "integration/design-lab-ladybird-combined",
+      "blob_sha": "5f24aebcda63f8dec9864e7f801a2b7bcfbb5869",
+      "url": "https://github.com/Theoremrs/Platinum/blob/b9b43f2002ccaebbca09fce91fea283fbb5b05d7/docs/plans/design-lab/VERIFICATION-LEDGER.md",
+      "basis": "Reported direct surface and lease evidence, active-run and onscreen gaps",
+      "inspection": "rechecked this turn"
+    },
+    {
+      "path": "docs/plans/platinum-theo-ladybird/SPEC-PLATINUM-THEO-LADYBIRD-1.0.md",
+      "ref": "integration/design-lab-ladybird-combined",
+      "url": "https://github.com/Theoremrs/Platinum/blob/integration/design-lab-ladybird-combined/docs/plans/platinum-theo-ladybird/SPEC-PLATINUM-THEO-LADYBIRD-1.0.md",
+      "basis": "Parent Pass 5 requirements",
+      "inspection": "preceding conversation repository inspection; repin at S0"
+    },
+    {
+      "path": "docs/plans/platinum-theo-ladybird/VERIFICATION-LEDGER.md",
+      "ref": "integration/design-lab-ladybird-combined",
+      "url": "https://github.com/Theoremrs/Platinum/blob/integration/design-lab-ladybird-combined/docs/plans/platinum-theo-ladybird/VERIFICATION-LEDGER.md",
+      "basis": "Earlier reported Pass 5 verification and limits",
+      "inspection": "preceding conversation repository inspection; repin at S0"
+    },
+    {
+      "path": "apps/platinum-desktop/vendor/PATCHES.md",
+      "ref": "integration/design-lab-ladybird-combined",
+      "url": "https://github.com/Theoremrs/Platinum/blob/integration/design-lab-ladybird-combined/apps/platinum-desktop/vendor/PATCHES.md",
+      "basis": "Renderer merged patch and external-surface exclusion",
+      "inspection": "preceding conversation repository inspection; repin at S0"
+    },
+    {
+      "path": "apps/platinum-desktop/crates/platinum-desktop/src/presence_browser.rs",
+      "ref": "integration/design-lab-ladybird-combined",
+      "url": "https://github.com/Theoremrs/Platinum/blob/integration/design-lab-ladybird-combined/apps/platinum-desktop/crates/platinum-desktop/src/presence_browser.rs",
+      "basis": "Actual native presentation seam",
+      "inspection": "preceding conversation repository inspection; repin at S0"
+    },
+    {
+      "path": "apps/platinum-desktop/crates/platinum-ladybird/src/lib.rs",
+      "ref": "integration/design-lab-ladybird-combined",
+      "url": "https://github.com/Theoremrs/Platinum/blob/integration/design-lab-ladybird-combined/apps/platinum-desktop/crates/platinum-ladybird/src/lib.rs",
+      "basis": "Isolated bridge and engine contracts",
+      "inspection": "preceding conversation repository inspection; repin at S0"
+    },
+    {
+      "url": "https://github.com/Theoremrs/Platinum/pull/30",
+      "basis": "Previously inspected PR metadata and reported work; not independent validation",
+      "inspection": "preceding conversation"
+    },
+    {
+      "url": "https://github.com/Theoremrs/Platinum/pull/31",
+      "basis": "Previously inspected PR metadata and reported work; not independent validation",
+      "inspection": "preceding conversation"
+    },
+    {
+      "url": "https://github.com/Theoremrs/Platinum/pull/32",
+      "basis": "Previously inspected PR metadata and reported work; not independent validation",
+      "inspection": "preceding conversation"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/crates/workbench-vt/Cargo.toml",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "e40036a6f9eddf8d1fe5ae4c8375cca3fcf9a135",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/crates/workbench-vt/Cargo.toml",
+      "basis": "Native-compatible VT dependencies",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/crates/workbench-vt/src/lib.rs",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "881cc890e2cfcef9953cd0a685d94bfc5c117eae",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/crates/workbench-vt/src/lib.rs",
+      "basis": "Browser-independent terminal interface",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/crates/workbench-vt/src/screen.rs",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "aa2f1d0f96ece358142d654af54a276cdc1633f1",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/crates/workbench-vt/src/screen.rs",
+      "basis": "Screen offsets, modes, selection/search, replies",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/crates/workbench-process/Cargo.toml",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "ecf5caa4ce80cee3182e57f6a35beb4b9248b5e9",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/crates/workbench-process/Cargo.toml",
+      "basis": "Process dependency closure starting point",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/crates/workbench-process/src/lib.rs",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "8a28237563fafd3e0607b468e020974aac3495b0",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/crates/workbench-process/src/lib.rs",
+      "basis": "Process-pane lifecycle and control actions",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/crates/workbench-process/src/panel.rs",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "7d5dc5635ffad6fbc6f9d5f8d057efbdd05573c7",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/crates/workbench-process/src/panel.rs",
+      "basis": "Panel update/view and typed effects",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/src/lib.rs",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "e35fd312a2dd23a4b170fcde5a30e2d59f49882e",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/src/lib.rs",
+      "basis": "Agent terminal DOM/WASM binding; portable extraction necessary",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "terminal/src/workbench.rs",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "09e26065e0e7df3743e114420e85f5be9d610403",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/terminal/src/workbench.rs",
+      "basis": "Rust workbench/DOM host split",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem-UI",
+      "path": "src/lib/workbench/terminal-appearance.ts",
+      "ref": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+      "blob_sha": "e9808a6d44ec5b62614dc71f436a6145c1296203",
+      "url": "https://github.com/Theoremrs/Theorem-UI/blob/fec1b704316c4cad3c9a991ec7b99083db3a25de/src/lib/workbench/terminal-appearance.ts",
+      "basis": "Terminal appearance resolution is partly TS; app/workspace/pane precedence",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Theorem",
+      "path": "apps/theorem-ide-host/src/terminal.rs",
+      "ref": "main",
+      "blob_sha": "03155e086af7337447f31211046f82d1a517cdba",
+      "url": "https://github.com/Theoremrs/Theorem/blob/main/apps/theorem-ide-host/src/terminal.rs",
+      "basis": "Existing native/Herdr terminal registry, binding, cursor and authority",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Platinum",
+      "path": "apps/platinum-desktop/crates/platinum-theorem/src/terminal.rs",
+      "ref": "b9b43f2002ccaebbca09fce91fea283fbb5b05d7",
+      "blob_sha": "ed92e05338afdac9d38577f00d57d5f946eafbeb",
+      "url": "https://github.com/Theoremrs/Platinum/blob/b9b43f2002ccaebbca09fce91fea283fbb5b05d7/apps/platinum-desktop/crates/platinum-theorem/src/terminal.rs",
+      "basis": "Legacy standalone registry and PTY",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    },
+    {
+      "repo": "Theoremrs/Platinum",
+      "path": "apps/platinum-desktop/crates/platinum-desktop/src/terminal_view.rs",
+      "ref": "integration/design-lab-ladybird-combined",
+      "blob_sha": "dae5e91c826a7249d18f0363db1f9cc5a30cc53f",
+      "url": "https://github.com/Theoremrs/Platinum/blob/integration/design-lab-ladybird-combined/apps/platinum-desktop/crates/platinum-desktop/src/terminal_view.rs",
+      "basis": "Existing native key encoder and panel",
+      "inspection": "revision 2 source inspection, 2026-12-13"
+    }
+  ],
+  "local_parent_sources": [
+    {
+      "archive": "THEOREM-T3-PRODUCT-SHELL-AND-OPERATIONS-1.0.zip",
+      "member": "theorem-product-operations-v1/SPEC-THEOREM-PRODUCT-SHELL-AND-OPERATIONS-1.0.md",
+      "sha256": "ef0b1e32a6d2e1471f57bde77b4c1adcd7c43970d88da06a531f5cea74d81422",
+      "inspection": "read in container during preparation"
+    },
+    {
+      "archive": "THEOREM-T3-PRODUCT-SHELL-AND-OPERATIONS-1.0.zip",
+      "member": "theorem-product-operations-v1/AMENDMENT-CDF-1.1-T3-PRODUCT-SCOPE.md",
+      "sha256": "18a18640099f41d2cb58a03aba95e560d5620010bb5249303be2d997028f64fa",
+      "inspection": "read in container during preparation"
+    },
+    {
+      "archive": "theorem-design-lab-handoff.zip",
+      "member": "theorem-design-lab/SPEC-THEOREM-DESIGN-LAB-1.0.md",
+      "sha256": "a056820221a2f3f8f58c7720eae984b71a824e20a1fde8a745149c58ff4e635e",
+      "inspection": "read in container during preparation"
+    },
+    {
+      "file": "SPEC-THEOREM-CODE-1.0.md",
+      "sha256": "2a1c1e2064ad106717c55e6d41cfe09a20b57096ea6cb119d9f2c8ed76968131",
+      "inspection": "supplied project context; relevant visible sections used"
+    },
+    {
+      "file": "SPEC-THEOREM-UI-SEMANTIC-DESIGN-1.1.md",
+      "sha256": "45c0f9b73f53dbea322d3624ceb73f272c75f23d1c1c85999d63214ebb8bdac0",
+      "inspection": "supplied project context; relevant visible sections used"
+    }
+  ],
+  "limits": "Source inspection and prior ledgers only. No native or live product test execution, no local worktree inspection, no new upstream T3 audit, no repository writes. Verify current pins and actual owners before editing.",
+  "revision": 2,
+  "prior_handoff_sha256": "55c51842d3d4b6433935aea61e7a87f77c7db03f2b4f8d36df457feb2fa60036",
+  "terminal_amendment": {
+    "date": "2026-12-13",
+    "theorem_ui_inspected_commit": "fec1b704316c4cad3c9a991ec7b99083db3a25de",
+    "platinum_inspected_commit": "b9b43f2002ccaebbca09fce91fea283fbb5b05d7",
+    "theorem_host_ref": "main",
+    "host_commit": "unresolved; freeze at S0",
+    "limits": "Read-only source inspection; no local worktrees, builds, live terminal or browser tests. Guessed web environment/terminal.ts path not found; resolve actual effect adapter at S0."
+  }
+}
