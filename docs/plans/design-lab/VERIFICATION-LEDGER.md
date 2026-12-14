@@ -39,6 +39,8 @@ Each row stands for what its test actually exercised, and nothing more.
 | T-CMP | Theorem, `feat/pattern-language-1.0`: `compare` reports unmeasured features with the reason instead of refusing the call | `cca338f987` |
 | T-FMT | Theorem, `feat/pattern-language-1.0`: `theorem-design-language` formatted with rustfmt (closeout step 7) | `7d061825fe` |
 | P-FMT | Platinum, `feat/design-lab-1.0`: the vendored copy and its pin moved to T-FMT | `fe08ffd` |
+| T-CLIP | Theorem, `feat/pattern-language-1.0`: the lane's three clippy findings fixed; the files the lane adds formatted, and its own hunks in three existing files (closeout step 7) | `97d4a9d8d9` |
+| T-CLI | Theorem, `feat/pattern-language-1.0`: `cli-surface.generated.json` regenerated (closeout step 7) | `1afef3de29` |
 | W | Theorem UI, `feat/design-lab-web-consumer` | `c49c0cf8` |
 | W-E2E | Theorem UI, `feat/design-lab-web-consumer`: the Settings, Appearance route mounted under Vite in Chromium, checked by computed color and painted pixel (closeout step 7) | `e0913c6a` |
 | P-TOKENS | Platinum, `feat/design-lab-1.0`: the Lab's chrome geometry from theme and rem tokens (closeout step 7) | `67a209a` |
@@ -458,29 +460,63 @@ The Lab rows come from P-PL, from `apps/platinum-desktop` as in the Design Lab s
 
 Other T-PL checks:
 
-- **Fails, predates the lane by source (not run at base):**
-  `planning_pack_content_hashes_match_canonical_payloads` shows hash drift on all five planning
-  packs. Diagnosed from source at the lane's base `ce442e7081` (merge base with `main`) and head
-  T-FMT: the test hashes payloads built by `planning_pack_payload` from string literals in
-  `theorem-harness-runtime/src/planning_packs.rs`, with `json!` and `format!` only, through
-  `theorem_harness_core::stable_value_hash` (sorted keys, so no `preserve_order` effect). Between
-  base and head, `planning_packs.rs` changed only `fresh_lazy_bring_up_lists_nine_active_packs`;
-  `state_hash.rs` is unchanged (`theorem-harness-core` gained only a CRATE.md section and the
-  `mint_agency_approval` example); `Cargo.lock` has no change to `serde_json` or `sha2`. The test
-  computes the same values at both revisions, so it fails at base too. On `main`,
-  `planning_packs.rs` last changed in `ddd3969f76` (#1120, 2026-11-23) and `state_hash.rs` in
-  `de0052de98` (#1210, 2026-11-30, which made the hash stream its encoding); which of the two
-  began the drift is not established. Running the test at base, and at `de0052de98^`, needs a
-  build the disk did not allow.
+- **Fails, predates the lane (run at head, at base and before #1210):**
+  `planning_pack_content_hashes_match_canonical_payloads` compares the `pack_content_hash`
+  constant written into each of the five planning packs with `stable_value_hash` of the pack's
+  payload without its hash fields. Run with `cargo test --offline --locked -p
+  theorem-harness-runtime --lib planning_packs` in pooled slot-2, it fails at head T-FMT, at the
+  lane's base `ce442e7081` and at `de0052de98^` (`651074463b`, 2026-11-29), and passes its other
+  six tests at each. The `left` (stored) and `right` (recomputed) hash lists it prints are
+  byte-identical at all three revisions. So the lane did not cause the drift, and neither did
+  `de0052de98` (#1210, which made the hash stream its encoding): the recomputed values are the
+  same before and after it. This clone is shallow at `ddd3969f76` (#1120, 2026-11-23), the merge
+  that brings in both `planning_packs.rs` and `state_hash.rs`; neither file, nor the `serde`,
+  `serde_json` or `sha2` lock entries, changes between it and `de0052de98^`. A run at `ddd3969f76`
+  itself was cut off when the checkout was removed during the build (outside this session), so
+  whether the test failed on the day it merged is not established. The stored constants would
+  need regenerating; that is outside the lane and was not done.
 - **Changed expectation:** `fresh_lazy_bring_up_lists_eight_active_packs` became
   `...nine...` and asserts 9. With the new pattern-language pack there are nine active packs, four
   engineering and five planning, by the lane's count.
 - **Catalog:** the checked-in catalog had 74 records while the source produced 116, because 42
   reviewed-tool descriptors were added on 2026-11-29 without a regeneration. The lane regenerated
   it; the count assertions are now 117 records (63 routed, 54 provider-only).
-- **Not run:** regenerating `cli-surface.generated.json`, which is probably stale after the registry
-  change (the theorem-cli build does not fit on the disk); the api `skill_corpus` integration test;
-  clippy.
+- **`skill_corpus`:** `cargo test --offline --locked -p api --test it skill_corpus` at T-FMT,
+  pooled slot-2: 1 passed (`skill_corpus_publish_apply_and_rank_end_to_end`), 66 filtered out; a cold
+  build of 75 min. A first attempt in slot-1 failed to build, not to test: two other sessions were
+  building in that slot, and `api`'s unit directory was removed under this build ("failed to write
+  .../build/api/.../invoked.timestamp").
+- **Clippy on the lane's crates (fixed at T-CLIP):** `cargo clippy --offline --locked --keep-going
+  --no-deps --all-targets` on the eight crates the lane changes (`theorem-pattern-language`,
+  `theorem-design-language`, `reconstruction-engine`, `theorem-harness-runtime`,
+  `theorem-harness-core`, `theorem-mcp-auth`, `api`, `rustyred-thg-server`), pooled slot-2, all
+  eight linted. Findings were matched to the lines the lane adds (`git diff -U0 ce442e7081`). At
+  T-FMT: 1233 distinct findings, 3 on lane lines, all warnings in lane tests (`type_complexity` in
+  `tests/it/lifecycle.rs`, `needless_lifetimes` in `tests/it/validation.rs`,
+  `needless_option_as_deref` in `api/src/pattern_language_tools_tests.rs`). At T-CLIP: 1230, none on lane
+  lines. The run still exits 101: 24 `disallowed_methods` errors in
+  `api/tests/it/resolve_tools_acceptance.rs`, a file the lane does not touch. Without `--no-deps`
+  the run stops earlier, at denied lints in three dependencies the lane does not touch
+  (`agpui-shell-protocol`, `agpui-contract`, `graph-linter-rules`), before seven of the eight
+  crates are linted. The repository's clippy baseline is not clean, so only the lane's lines are
+  held to it.
+- **Format (T-CLIP):** every Rust file the lane adds now equals its own rustfmt output (edition
+  2021, stdin, so no `mod` is followed); eight were not. In the three existing files the lane
+  changes and that were not formatted at the base (`capability_registry_store.rs`, `api/src/lib.rs`,
+  `router/native_tools.rs`), only the four rustfmt hunks that overlap the lane's lines were applied;
+  each file is back to its base drift (95, 2646 and 48 lines). After T-CLIP:
+  `theorem-pattern-language` and `reconstruction-engine` 70 passed; `api --lib` filtered to
+  `pattern_language` 10 passed.
+- **CLI surface (regenerated at T-CLI):** `cargo nextest run --offline --locked -p theorem --test
+  mcp_parity -E 'test(cli_surface_artifact_is_current)'` from `apps/theorem-cli`, pooled slot-2
+  (cold build 49 min). It failed at T-CLIP ("cli-surface.generated.json is stale"), then wrote the
+  file under `UPDATE_CLI_SURFACE=1`, then passed (1 passed). The regenerated surface has 307 tools
+  instead of 304, including `pattern_language` (`harness.design.pattern_language`, family
+  `design`). Not all of the change is the lane's: the artifact was last regenerated at #1188, and the
+  base `ce442e7081` already defines tools it lacks (`class_operation` in
+  `api/src/class_operations.rs`, `compute`), along with later description and effect changes. The
+  digest and counts cover the whole registry, so the file cannot be regenerated for the lane's entry
+  alone.
 
 ## Integrated witness (PL-AT-10)
 
@@ -581,8 +617,10 @@ lease as the release value (GPU-AT-03, presence pane).
   after (whitespace and commas ignored) found only 9 brace pairs added or removed around a match
   arm or closure body, in 7 files; changing one literal in a copy made it report the change.
   `check-design-language-vendor.sh` failed at the old pin and passes at T-FMT (25 files). The crate
-  and its dependents were not compiled or tested after the format: the SSD that holds every
-  build target had 812 MiB free and its APFS container none unallocated.
+  was not compiled or tested right after the format (the SSD that holds every build target had
+  812 MiB free). It has been since: at T-CLI, `cargo nextest run --offline --locked -p
+  theorem-design-language` passed 83 of 83 in pooled slot-2, clippy linted it, and its dependents
+  passed (Other T-PL checks: format).
 - Formatting elsewhere is closed. Every Rust file this branch adds or changes in Platinum
   (`tests/gpu.rs`, `src/gpu/*.rs`, `stories.rs`, `appearance.rs`, `tests/design_store.rs`, the
   profile example, and the vendored `gpui-pre`/`gpui-pre-apple` files, which were clean at their
