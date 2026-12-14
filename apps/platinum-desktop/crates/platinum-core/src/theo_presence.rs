@@ -25,6 +25,8 @@ pub const MAX_REVISIONS_PER_FORM: usize = 128;
 pub const MAX_FORM_SOURCE_BYTES: usize = 256 * 1024;
 /// Maximum namespaced capability signals in one session (`DOD-007`).
 pub const MAX_SIGNALS: usize = 256;
+/// Maximum passive participation records retained in memory (`DOD-007`).
+pub const MAX_PARTICIPATION_RECORDS: usize = 256;
 
 /// Supported authored form/behavior runtime kinds (`TR-PTL-17`).
 ///
@@ -192,6 +194,11 @@ pub enum FormCatalogError {
     CatalogFull,
     #[error("revisions capacity exceeded for `{0}` ({MAX_REVISIONS_PER_FORM})")]
     RevisionsFull(ProgramId),
+    #[error("source SHA-256 mismatch for `{program_id}` revision {}", revision.value())]
+    IntegrityMismatch {
+        program_id: ProgramId,
+        revision: ProgramRevision,
+    },
     #[error("catalog persistence I/O error: {0}")]
     Io(String),
     #[error("catalog persistence JSON error: {0}")]
@@ -298,31 +305,69 @@ impl AuthoredFormCatalog {
             if !manifest_path.exists() {
                 continue;
             }
+            if catalog.forms.len() >= MAX_AUTHORED_FORMS {
+                return Err(FormCatalogError::CatalogFull);
+            }
+            let manifest_meta =
+                fs::metadata(&manifest_path).map_err(|e| FormCatalogError::Io(e.to_string()))?;
+            if manifest_meta.len() > (MAX_FORM_SOURCE_BYTES * 4) as u64 {
+                return Err(FormCatalogError::SourceTooLarge);
+            }
             let raw = fs::read_to_string(&manifest_path)
                 .map_err(|e| FormCatalogError::Io(e.to_string()))?;
             let revisions = match serde_json::from_str::<Vec<FormRevisionRecord>>(&raw) {
                 Ok(mut native) => {
+                    if native.len() > MAX_REVISIONS_PER_FORM {
+                        return Err(FormCatalogError::RevisionsFull(program_id));
+                    }
                     for rev in &mut native {
                         let src_path = path.join(format!(
                             "{}.{}",
                             rev.revision.value(),
                             rev.runtime_kind.file_extension()
                         ));
+                        let meta = fs::metadata(&src_path).map_err(|e| {
+                            FormCatalogError::Io(format!("{}: {e}", src_path.display()))
+                        })?;
+                        if meta.len() > MAX_FORM_SOURCE_BYTES as u64 {
+                            return Err(FormCatalogError::SourceTooLarge);
+                        }
                         rev.source = fs::read_to_string(&src_path).map_err(|e| {
                             FormCatalogError::Io(format!("{}: {e}", src_path.display()))
                         })?;
+                        if rev.source.len() > MAX_FORM_SOURCE_BYTES {
+                            return Err(FormCatalogError::SourceTooLarge);
+                        }
+                        if sha256_hex(&rev.source) != rev.source_sha256 {
+                            return Err(FormCatalogError::IntegrityMismatch {
+                                program_id,
+                                revision: rev.revision,
+                            });
+                        }
                     }
                     native
                 }
                 Err(native_err) => {
                     let legacy: Vec<LegacyPr28Revision> = serde_json::from_str(&raw)
                         .map_err(|_| FormCatalogError::Json(native_err.to_string()))?;
+                    if legacy.len() > MAX_REVISIONS_PER_FORM {
+                        return Err(FormCatalogError::RevisionsFull(program_id));
+                    }
                     let mut imported = Vec::with_capacity(legacy.len());
                     for item in legacy {
                         let src_path = path.join(format!("{}.luau", item.number));
+                        let meta = fs::metadata(&src_path).map_err(|e| {
+                            FormCatalogError::Io(format!("{}: {e}", src_path.display()))
+                        })?;
+                        if meta.len() > MAX_FORM_SOURCE_BYTES as u64 {
+                            return Err(FormCatalogError::SourceTooLarge);
+                        }
                         let source = fs::read_to_string(&src_path).map_err(|e| {
                             FormCatalogError::Io(format!("{}: {e}", src_path.display()))
                         })?;
+                        if source.len() > MAX_FORM_SOURCE_BYTES {
+                            return Err(FormCatalogError::SourceTooLarge);
+                        }
                         let outcome = match item.status {
                             LegacyPr28Status::Failed(reason) => RevisionOutcome::Rejected {
                                 reason: format!("PR #28 legacy Luau failed: {reason}"),
@@ -488,6 +533,8 @@ pub enum SignalError {
     NotOwner { name: String, owner: String },
     #[error("signal registry capacity exceeded ({MAX_SIGNALS})")]
     CapacityExceeded,
+    #[error("signal measurement and lifetime values must be finite numbers")]
+    InvalidNumber,
 }
 
 #[derive(Debug, Clone)]
@@ -501,6 +548,7 @@ struct SignalEntry {
 #[derive(Debug, Clone, Default)]
 pub struct SignalRegistry {
     entries: BTreeMap<String, SignalEntry>,
+    last_observed_ms: Option<f64>,
 }
 
 fn is_valid_namespaced_signal(name: &str) -> bool {
@@ -516,6 +564,19 @@ fn is_valid_namespaced_signal(name: &str) -> bool {
 }
 
 impl SignalRegistry {
+    /// Evict signals whose latest measurement has expired as of `now_ms`.
+    pub fn prune_expired(&mut self, now_ms: f64) -> usize {
+        if !now_ms.is_finite() {
+            return 0;
+        }
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| match entry.value {
+            Some((_, at)) => now_ms < at || (now_ms - at) <= entry.lifetime_ms,
+            None => true,
+        });
+        before.saturating_sub(self.entries.len())
+    }
+
     /// Register a namespaced signal owned exclusively by `owner`.
     pub fn register(
         &mut self,
@@ -523,6 +584,9 @@ impl SignalRegistry {
         owner: &SignalOwner,
         lifetime_ms: f64,
     ) -> Result<(), SignalError> {
+        if !lifetime_ms.is_finite() || lifetime_ms <= 0.0 {
+            return Err(SignalError::InvalidNumber);
+        }
         if !is_valid_namespaced_signal(name) {
             return Err(SignalError::NotNamespaced(name.to_string()));
         }
@@ -534,6 +598,11 @@ impl SignalRegistry {
                 });
             }
             return Ok(());
+        }
+        if self.entries.len() >= MAX_SIGNALS
+            && let Some(now_ms) = self.last_observed_ms
+        {
+            self.prune_expired(now_ms);
         }
         if self.entries.len() >= MAX_SIGNALS {
             return Err(SignalError::CapacityExceeded);
@@ -557,6 +626,13 @@ impl SignalRegistry {
         value: f64,
         now_ms: f64,
     ) -> Result<(), SignalError> {
+        if !value.is_finite() || !now_ms.is_finite() {
+            return Err(SignalError::InvalidNumber);
+        }
+        self.last_observed_ms = Some(
+            self.last_observed_ms
+                .map_or(now_ms, |prev| prev.max(now_ms)),
+        );
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(SignalError::NotOwner {
                 name: name.to_string(),
@@ -576,6 +652,9 @@ impl SignalRegistry {
     /// Read a fresh measurement, returning `None` once expired (`now_ms - at > lifetime_ms`).
     #[must_use]
     pub fn read(&self, name: &str, now_ms: f64) -> Option<f64> {
+        if !now_ms.is_finite() {
+            return None;
+        }
         let entry = self.entries.get(name)?;
         let (value, at) = entry.value?;
         if now_ms >= at && (now_ms - at) <= entry.lifetime_ms {
@@ -588,6 +667,9 @@ impl SignalRegistry {
     /// Snapshot all currently fresh signals.
     #[must_use]
     pub fn snapshot_fresh(&self, now_ms: f64) -> BTreeMap<String, f64> {
+        if !now_ms.is_finite() {
+            return BTreeMap::new();
+        }
         self.entries
             .iter()
             .filter_map(|(k, entry)| {
@@ -672,6 +754,18 @@ impl Default for QuietPresenceController {
 }
 
 impl QuietPresenceController {
+    fn push_bounded_record(&mut self, record: ParticipationRecord) {
+        if self.records.len() >= MAX_PARTICIPATION_RECORDS
+            && let Some(evict_idx) = self
+                .records
+                .iter()
+                .position(|r| !matches!(r, ParticipationRecord::AcceptedResponsibility { .. }))
+        {
+            self.records.remove(evict_idx);
+        }
+        self.records.push(record);
+    }
+
     /// Record a permissioned observation quietly: NEVER increments model calls
     /// or unsolicited interventions.
     pub fn record_observation(
@@ -681,13 +775,12 @@ impl QuietPresenceController {
         summary: impl Into<String>,
         now_ms: u64,
     ) {
-        self.records
-            .push(ParticipationRecord::PermissionedObservation {
-                observation_id: observation_id.into(),
-                source_label: source_label.into(),
-                summary: summary.into(),
-                recorded_at_ms: now_ms,
-            });
+        self.push_bounded_record(ParticipationRecord::PermissionedObservation {
+            observation_id: observation_id.into(),
+            source_label: source_label.into(),
+            summary: summary.into(),
+            recorded_at_ms: now_ms,
+        });
     }
 
     /// Record an inferred procedure without executing it.
@@ -696,7 +789,7 @@ impl QuietPresenceController {
         procedure_id: impl Into<String>,
         description: impl Into<String>,
     ) {
-        self.records.push(ParticipationRecord::InferredProcedure {
+        self.push_bounded_record(ParticipationRecord::InferredProcedure {
             procedure_id: procedure_id.into(),
             description: description.into(),
             requires_user_confirmation: true,
@@ -705,7 +798,7 @@ impl QuietPresenceController {
 
     /// Offer delegation without auto-accepting it.
     pub fn offer_delegation(&mut self, offer_id: impl Into<String>, prompt: impl Into<String>) {
-        self.records.push(ParticipationRecord::DelegationOffer {
+        self.push_bounded_record(ParticipationRecord::DelegationOffer {
             offer_id: offer_id.into(),
             prompt: prompt.into(),
             accepted: false,
@@ -719,12 +812,11 @@ impl QuietPresenceController {
         agent_id: AgentId,
         summary: impl Into<String>,
     ) {
-        self.records
-            .push(ParticipationRecord::AcceptedResponsibility {
-                responsibility_id: responsibility_id.into(),
-                agent_id,
-                summary: summary.into(),
-            });
+        self.push_bounded_record(ParticipationRecord::AcceptedResponsibility {
+            responsibility_id: responsibility_id.into(),
+            agent_id,
+            summary: summary.into(),
+        });
     }
 }
 
@@ -892,5 +984,93 @@ mod tests {
         assert_eq!(quiet.model_calls_triggered, 0);
         assert_eq!(quiet.unsolicited_interventions, 0);
         assert_eq!(quiet.records.len(), 4);
+    }
+
+    #[test]
+    fn catalog_open_verifies_sha256_integrity_and_size_bounds() {
+        let dir = TempDir::new().expect("tempdir");
+        let prog = ProgramId::new("integrity-check");
+        {
+            let mut catalog = AuthoredFormCatalog::open(dir.path()).expect("open");
+            catalog
+                .record_revision(
+                    prog.clone(),
+                    FormRuntimeKind::PsychoScriptJs,
+                    "theo",
+                    "v1",
+                    "export const ok = true;",
+                    BTreeSet::new(),
+                    vec![],
+                    RevisionOutcome::Active,
+                    100,
+                )
+                .expect("record");
+        }
+
+        let src_file = dir.path().join(prog.as_str()).join("1.js");
+        fs::write(&src_file, "export const ok = false; // tampered").expect("tamper");
+        assert!(
+            AuthoredFormCatalog::open(dir.path()).is_err(),
+            "tampered source with mismatched sha256 must fail on open"
+        );
+
+        let oversized = "x".repeat(MAX_FORM_SOURCE_BYTES + 16);
+        fs::write(&src_file, &oversized).expect("write oversized");
+        assert!(
+            matches!(
+                AuthoredFormCatalog::open(dir.path()),
+                Err(FormCatalogError::SourceTooLarge)
+            ),
+            "oversized source on disk must fail with SourceTooLarge"
+        );
+    }
+
+    #[test]
+    fn signal_registry_rejects_non_finite_numbers_and_reclaims_expired_slots() {
+        let mut reg = SignalRegistry::default();
+        let owner = SignalOwner("sensor".into());
+        assert!(reg.register("sensor.bad", &owner, f64::NAN).is_err());
+        assert!(reg.register("sensor.bad", &owner, f64::INFINITY).is_err());
+
+        for idx in 0..MAX_SIGNALS {
+            let name = format!("sensor.sig-{idx}");
+            reg.register(&name, &owner, 50.0).expect("reg");
+            reg.set(&name, &owner, 1.0, 10.0).expect("set");
+        }
+        assert!(reg.set("sensor.sig-0", &owner, f64::NAN, 20.0).is_err());
+        assert!(reg.set("sensor.sig-0", &owner, 1.0, f64::INFINITY).is_err());
+
+        // Advance observed clock past 10.0 + 50.0 so prior entries are expired.
+        reg.set("sensor.sig-0", &owner, 2.0, 200.0)
+            .expect("advance clock");
+        reg.register("sensor.reclaimed", &owner, 50.0)
+            .expect("expired signal slots must be reclaimed instead of wedging registry");
+    }
+
+    #[test]
+    fn quiet_presence_controller_bounds_passive_observations_while_preserving_accepted_responsibilities()
+     {
+        let mut quiet = QuietPresenceController::default();
+        quiet.accept_responsibility(
+            "resp-keep",
+            AgentId::new("theo"),
+            "Monitor security advisories",
+        );
+        for idx in 0..400 {
+            quiet.record_observation(format!("obs-{idx}"), "Ladybird", "Passive scroll", idx);
+        }
+        assert!(
+            quiet.records.len() <= 256,
+            "passive observation log must stay bounded, got {}",
+            quiet.records.len()
+        );
+        assert!(
+            quiet.records.iter().any(|r| matches!(
+                r,
+                ParticipationRecord::AcceptedResponsibility { responsibility_id, .. }
+                    if responsibility_id == "resp-keep"
+            )),
+            "accepted responsibilities must never be silently evicted"
+        );
     }
 }

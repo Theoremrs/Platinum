@@ -33,8 +33,17 @@ use serde_json::{Map, Value, json};
 const FORBIDDEN_SANDBOX_TOKENS: &[&str] = &[
     "require(\"fs\")",
     "require('fs')",
+    "require(`fs`)",
+    "require(\"node:fs\")",
+    "require('node:fs')",
     "require(\"child_process\")",
     "require('child_process')",
+    "require(\"net\")",
+    "require('net')",
+    "require(\"http\")",
+    "require('http')",
+    "require(\"https\")",
+    "require('https')",
     "process.env",
     "Deno.",
     "Bun.",
@@ -43,7 +52,7 @@ const FORBIDDEN_SANDBOX_TOKENS: &[&str] = &[
     "io.open",
     "fetch(",
     "XMLHttpRequest",
-    "WebSocket(",
+    "WebSocket",
     "eval(",
     "Function(",
 ];
@@ -81,6 +90,8 @@ pub enum AuthoredOperationRequest {
 pub enum HostCommand {
     /// Request a canonical Theorem owner operation (requires matching `ProgramCapability`).
     InvokeOwner(AuthoredOperationRequest),
+    /// Queue a consequential owner operation for explicit human approval (`requires_approval: true`).
+    RequireApproval(AuthoredOperationRequest),
     /// Emit a face performance notice (`crates/theo` book name or notice kind).
     FaceNotice { notice: String, weight: f64 },
     /// Refused command recorded honestly with reason.
@@ -110,6 +121,8 @@ pub enum FormRuntimeError {
     SecurityViolation(String),
     #[error("capability denied: form requested `{0:?}` which was not granted")]
     CapabilityDenied(ProgramCapability),
+    #[error("unbound resource: operation `{0}` requires at least one bound Theorem resource")]
+    UnboundResource(String),
     #[error("execution budget exceeded: {0}")]
     BudgetExceeded(String),
     #[error("authored form `{0}` is not currently active")]
@@ -135,6 +148,8 @@ struct AuthoredFormSpec {
     title: String,
     #[serde(default)]
     subtitle: String,
+    #[serde(default)]
+    body_field: Option<String>,
     #[serde(default)]
     declared_capabilities: Vec<ProgramCapability>,
     #[serde(default)]
@@ -454,8 +469,12 @@ fn parse_and_validate_authored_source(
     budget: ExecutionBudget,
 ) -> Result<LoadedAuthoredForm, FormRuntimeError> {
     let start = Instant::now();
+    let compact: String = source
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     for forbidden in FORBIDDEN_SANDBOX_TOKENS {
-        if source.contains(forbidden) {
+        if source.contains(forbidden) || compact.contains(forbidden) {
             return Err(FormRuntimeError::SecurityViolation(
                 (*forbidden).to_string(),
             ));
@@ -765,7 +784,7 @@ impl ProgrammableFormHost {
         }
 
         let mut commands = Vec::new();
-        let mut matched_action: Option<String> = None;
+        let mut matched_action: Option<(String, bool)> = None;
 
         for ctrl in &mut inst.spec.controls {
             match (ctrl, &envelope.value) {
@@ -819,11 +838,12 @@ impl ProgrammableFormHost {
                     FormControlSpec::ActionButton {
                         control_id,
                         operation,
+                        requires_approval,
                         ..
                     },
                     FormControlValue::Trigger,
                 ) if control_id == &envelope.control_id => {
-                    matched_action = Some(operation.clone());
+                    matched_action = Some((operation.clone(), *requires_approval));
                 }
                 _ => {}
             }
@@ -857,27 +877,46 @@ impl ProgrammableFormHost {
             }
         }
 
-        if let Some(op_name) = matched_action {
+        if let Some((op_name, requires_approval)) = matched_action {
             if inst.commands_emitted >= inst.budget.max_host_commands {
                 return Err(FormRuntimeError::BudgetExceeded(format!(
                     "host command budget {} exceeded",
                     inst.budget.max_host_commands
                 )));
             }
-            let target_ref = inst
-                .bound_resources
-                .first()
-                .cloned()
-                .unwrap_or_else(|| ResourceRef::new("object:unbound"));
             let note_body = inst
-                .state
-                .get("evidence_note")
-                .and_then(Value::as_str)
+                .spec
+                .body_field
+                .as_deref()
+                .and_then(|field| inst.state.get(field).and_then(Value::as_str))
+                .or_else(|| {
+                    inst.spec.controls.iter().find_map(|ctrl| match ctrl {
+                        FormControlSpec::TextNote {
+                            control_id, text, ..
+                        } => inst
+                            .state
+                            .get(control_id)
+                            .and_then(Value::as_str)
+                            .or(Some(text.as_str())),
+                        _ => None,
+                    })
+                })
                 .unwrap_or("")
                 .to_string();
 
+            let wrap_owner_cmd = |req: AuthoredOperationRequest| {
+                if requires_approval {
+                    HostCommand::RequireApproval(req)
+                } else {
+                    HostCommand::InvokeOwner(req)
+                }
+            };
+
             match op_name.as_str() {
                 "update_bound_object" => {
+                    let Some(target_ref) = inst.bound_resources.first().cloned() else {
+                        return Err(FormRuntimeError::UnboundResource(op_name));
+                    };
                     if !inst
                         .granted_capabilities
                         .contains(&ProgramCapability::UpdateBoundObject)
@@ -890,7 +929,7 @@ impl ProgrammableFormHost {
                         ));
                     }
                     inst.commands_emitted += 1;
-                    commands.push(HostCommand::InvokeOwner(
+                    commands.push(wrap_owner_cmd(
                         AuthoredOperationRequest::UpdateBoundObject {
                             request_id: next_req_id,
                             resource_ref: target_ref,
@@ -899,12 +938,17 @@ impl ProgrammableFormHost {
                             parameters: Value::Object(inst.state.clone()),
                         },
                     ));
-                    commands.push(HostCommand::FaceNotice {
-                        notice: "authored.update_object".into(),
-                        weight: 0.6,
-                    });
+                    if !requires_approval {
+                        commands.push(HostCommand::FaceNotice {
+                            notice: "authored.update_object".into(),
+                            weight: 0.6,
+                        });
+                    }
                 }
                 "post_xanadu_finding" => {
+                    let Some(target_ref) = inst.bound_resources.first().cloned() else {
+                        return Err(FormRuntimeError::UnboundResource(op_name));
+                    };
                     if !inst
                         .granted_capabilities
                         .contains(&ProgramCapability::PostXanaduFinding)
@@ -914,7 +958,7 @@ impl ProgrammableFormHost {
                         ));
                     }
                     inst.commands_emitted += 1;
-                    commands.push(HostCommand::InvokeOwner(
+                    commands.push(wrap_owner_cmd(
                         AuthoredOperationRequest::PostXanaduFinding {
                             request_id: next_req_id,
                             resource_ref: target_ref,
@@ -923,6 +967,9 @@ impl ProgrammableFormHost {
                     ));
                 }
                 "request_responsibility" => {
+                    let Some(target_ref) = inst.bound_resources.first().cloned() else {
+                        return Err(FormRuntimeError::UnboundResource(op_name));
+                    };
                     if !inst
                         .granted_capabilities
                         .contains(&ProgramCapability::RequestResponsibility)
@@ -932,7 +979,7 @@ impl ProgrammableFormHost {
                         ));
                     }
                     inst.commands_emitted += 1;
-                    commands.push(HostCommand::InvokeOwner(
+                    commands.push(wrap_owner_cmd(
                         AuthoredOperationRequest::RequestResponsibility {
                             request_id: next_req_id,
                             subject_resource: target_ref,
@@ -949,6 +996,44 @@ impl ProgrammableFormHost {
         }
 
         Ok((inst.projection(), commands))
+    }
+
+    /// Promote a previously gated [`HostCommand::RequireApproval`] request into an
+    /// executable [`HostCommand::InvokeOwner`] command after explicit user approval,
+    /// re-checking that `program_id` remains active, bound, and capability-authorized.
+    pub fn approve_pending_operation(
+        &self,
+        program_id: &ProgramId,
+        request: AuthoredOperationRequest,
+    ) -> Result<HostCommand, FormRuntimeError> {
+        let inst = self
+            .active
+            .get(program_id)
+            .ok_or_else(|| FormRuntimeError::FormNotActive(program_id.clone()))?;
+        let (required_cap, target_ref) = match &request {
+            AuthoredOperationRequest::UpdateBoundObject { resource_ref, .. } => {
+                (ProgramCapability::UpdateBoundObject, Some(resource_ref))
+            }
+            AuthoredOperationRequest::PostXanaduFinding { resource_ref, .. } => {
+                (ProgramCapability::PostXanaduFinding, Some(resource_ref))
+            }
+            AuthoredOperationRequest::RequestResponsibility {
+                subject_resource, ..
+            } => (
+                ProgramCapability::RequestResponsibility,
+                Some(subject_resource),
+            ),
+            AuthoredOperationRequest::ObservePage { .. } => (ProgramCapability::ObservePage, None),
+        };
+        if !inst.granted_capabilities.contains(&required_cap) {
+            return Err(FormRuntimeError::CapabilityDenied(required_cap));
+        }
+        if let Some(target) = target_ref
+            && !inst.bound_resources.contains(target)
+        {
+            return Err(FormRuntimeError::UnboundResource(target.to_string()));
+        }
+        Ok(HostCommand::InvokeOwner(request))
     }
 
     /// Advance one deterministic poll-clock frame for an active authored form.
@@ -1009,6 +1094,7 @@ impl ProgrammableFormHost {
     /// Deterministically replay a [`ReplayCapture`] from a clean reset state (`TR-PTL-18`).
     pub fn replay(capture: &ReplayCapture) -> Result<ReplayTrace, FormRuntimeError> {
         let mut host = Self::new(AuthoredFormCatalog::in_memory(), ExecutionBudget::default());
+        host.next_request_seq = u64::from(capture.seed).saturating_mul(1_000).max(1);
         let proj = host.author_or_revise(
             capture.program_id.clone(),
             capture.runtime_kind,

@@ -54,9 +54,14 @@ fn standalone_rune_theo_face_psychoscript_hot_reload_and_overlapping_activities(
         rt.state.face_frame.drawn_grains() > 100,
         "expected Theo face grains rendered via crates/theo"
     );
+    assert_eq!(
+        rt.state.primary_activity_label, "idle",
+        "companion must start idle until real audio playback starts"
+    );
+    rt.state.start_audio_boombox(1_050.0);
     assert!(
         rt.state.primary_activity_label.contains("boombox"),
-        "expected ongoing boombox activity"
+        "expected ongoing boombox activity after start_audio_boombox"
     );
     assert!(
         rt.state.script.error().is_none(),
@@ -534,4 +539,179 @@ fn two_process_hardened_ipc_validation_confinement_concurrency_and_crash_reconne
     ));
     let status = restarted.wait().expect("wait theo-rune exit");
     assert!(status.success(), "theo-rune daemon exited cleanly");
+}
+
+#[cfg(unix)]
+#[test]
+fn windowed_bridge_wakes_shutdown_fails_closed_token_and_round_trips_owner_receipts() {
+    use theo_bridge_protocol::{BridgeOperationKind, BridgeOperationReceipt};
+
+    // 1. Empty or whitespace token MUST fail closed rather than silently disabling auth.
+    assert!(SharedBridgeState::try_with_runtime(Some(String::new())).is_err());
+    assert!(SharedBridgeState::try_with_runtime(Some("   \t ".into())).is_err());
+
+    let dir = TempDir::new().expect("tempdir");
+    let sock = dir.path().join("windowed.sock");
+    let token = "windowed-secret-token".to_string();
+    let app_spec =
+        theo_rune::try_spec(Some(sock.clone()), Some(token.clone())).expect("valid app spec");
+    let mut rt = rune::App::new(app_spec).headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+    rt.frame(FRAME);
+
+    // 2. Clicking "save-object" while unattached MUST NOT fake-increment saves!
+    let (sx, sy) = rt.find("save-object").expect("save-object button");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(FRAME);
+    let snap_unattached = rt
+        .state
+        .script
+        .query("snapshotState", [])
+        .expect("snapshot unattached")
+        .to_json();
+    assert_eq!(snap_unattached["saves"], 0);
+
+    // 3. Sync canonical attachment + grant capabilities via hot reload (simulating windowed poll loop on background thread or stepped poll).
+    let ack = send_bridge_request(
+        &sock,
+        &BridgeRequest::SyncAttachment {
+            protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+            auth_token: Some(token.clone()),
+            attachment: AnchoredRuneAttachment {
+                protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+                presentation_id: "rune-standalone".into(),
+                agent_id: "theo-primary".into(),
+                tenant_id: "tenant-local".into(),
+                environment_id: "local".into(),
+                anchored_page_id: Some("lb-hub-view-1".into()),
+                active_form_id: Some("dependency-evidence-compare".into()),
+                program_revision: 1,
+                epoch: 1,
+                bound_resources: vec!["object:ladybird-zero-copy".into()],
+                native_rune_window_connected: false,
+                status_note: "Synced".into(),
+            },
+        },
+    )
+    .expect("sync");
+    assert!(matches!(ack, BridgeResponse::Ack { epoch: 1, .. }));
+
+    // Grant `update_bound_object` and `post_xanadu_finding` explicitly on SharedBridgeState
+    // (or via a reload drained while polling). Let's test post-Queued reload reconciliation too:
+    // Send reload on a thread while UI thread waits briefly, or send with short timeout / normal poll!
+    let sock_reload = sock.clone();
+    let tok_reload = token.clone();
+    let reload_thread = std::thread::spawn(move || {
+        send_bridge_request(
+            &sock_reload,
+            &BridgeRequest::HotReloadInstrument {
+                protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+                auth_token: Some(tok_reload),
+                tenant_id: "tenant-local".into(),
+                agent_id: "theo-primary".into(),
+                program_id: "dependency-evidence-compare".into(),
+                revision: 2,
+                epoch: 1,
+                declared_capabilities: vec![
+                    "update_bound_object".into(),
+                    "post_xanadu_finding".into(),
+                ],
+                source_js: include_str!("../scripts/instrument/init.js").to_string(),
+            },
+        )
+        .expect("reload")
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !reload_thread.is_finished() && Instant::now() < deadline {
+        if rt.update_if(|s, tx| s.poll(0.05, tx)) {
+            rt.frame(FRAME);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reload_resp = reload_thread.join().expect("join reload");
+    assert!(matches!(
+        reload_resp,
+        BridgeResponse::Applied { revision: 2, .. }
+    ));
+
+    // 4. Now click "save-object" -> queues real outbound operation, saves stays 0 until receipt arrives!
+    let (sx, sy) = rt.find("save-object").expect("save-object after reload");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(FRAME);
+
+    let snap_pending = rt
+        .state
+        .script
+        .query("snapshotState", [])
+        .expect("snapshot pending")
+        .to_json();
+    assert_eq!(
+        snap_pending["saves"], 0,
+        "saves must remain 0 until owner receipt arrives"
+    );
+
+    let drained = send_bridge_request(
+        &sock,
+        &BridgeRequest::DrainPendingOperations {
+            protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+            auth_token: Some(token.clone()),
+        },
+    )
+    .expect("drain pending operations");
+    let ops = match drained {
+        BridgeResponse::PendingOperations { operations, .. } => operations,
+        other => panic!("expected PendingOperations, got {other:?}"),
+    };
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].operation, BridgeOperationKind::UpdateBoundObject);
+    assert_eq!(ops[0].resource_ref, "object:ladybird-zero-copy");
+
+    // Deliver authoritative owner receipt -> saves advances to 1!
+    let receipt_ack = send_bridge_request(
+        &sock,
+        &BridgeRequest::DeliverOperationReceipt {
+            protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+            auth_token: Some(token.clone()),
+            receipt: BridgeOperationReceipt {
+                request_id: ops[0].request_id.clone(),
+                outcome: "applied".into(),
+                summary: "Updated object:ladybird-zero-copy".into(),
+                detail: "revision 4 persisted".into(),
+                resource_ref: Some("object:ladybird-zero-copy".into()),
+                epoch: 1,
+            },
+        },
+    )
+    .expect("deliver receipt");
+    assert!(matches!(receipt_ack, BridgeResponse::Ack { .. }));
+
+    rt.update_if(|s, tx| s.poll(0.10, tx));
+    rt.frame(FRAME);
+
+    let snap_confirmed = rt
+        .state
+        .script
+        .query("snapshotState", [])
+        .expect("snapshot confirmed")
+        .to_json();
+    assert_eq!(snap_confirmed["saves"], 1);
+    assert_eq!(snap_confirmed["lastReceipt"]["outcome"], "applied");
+
+    // 5. Shutdown over IPC MUST cause `poll` to invoke `tx.quit()` on windowed/Runtime loops!
+    assert_eq!(rt.shell_request, None);
+    let _ = send_bridge_request(
+        &sock,
+        &BridgeRequest::Shutdown {
+            protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+            auth_token: Some(token),
+        },
+    )
+    .expect("shutdown");
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.shell_request,
+        Some(rune::Shell::Quit),
+        "IPC Shutdown must trigger tx.quit() (Shell::Quit) on Rune App Runtime"
+    );
 }

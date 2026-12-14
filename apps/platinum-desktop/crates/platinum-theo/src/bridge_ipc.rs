@@ -2,148 +2,41 @@
 //! (`platinum.theo-rune-bridge/1`) connecting GPUI Platinum (`platinum-theo`) to the
 //! standalone native Rune Theo companion (`apps/theo-rune`).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use platinum_core::identity::{PresentationId, ProgramId};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use theo_bridge_protocol::{
+    BRIDGE_PROTOCOL_VERSION as RUNE_BRIDGE_PROTOCOL_VERSION, BridgeOperationKind,
+    BridgeOperationReceipt, BridgeOperationRequest, BridgeRequest as RuneBridgeRequest,
+    BridgeResponse as RuneBridgeResponse, MAX_IPC_FRAME_BYTES as MAX_BRIDGE_FRAME_BYTES,
+    WireRuneAttachment, send_bridge_request,
+};
 
 use crate::session::{AnchoredRuneAttachment, TheoParticipantSession};
 
-/// Wire protocol version shared between GPUI Platinum (`platinum-theo`) and
-/// the standalone native Rune companion (`apps/theo-rune`).
-pub const RUNE_BRIDGE_PROTOCOL_VERSION: &str = "platinum.theo-rune-bridge/1";
-pub const MAX_BRIDGE_FRAME_BYTES: usize = 128 * 1024;
-const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Wire-serialized form of [`AnchoredRuneAttachment`] sent to `apps/theo-rune`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WireRuneAttachment {
-    pub protocol_version: String,
-    pub presentation_id: String,
-    pub agent_id: String,
-    pub tenant_id: String,
-    pub environment_id: String,
-    pub anchored_page_id: Option<String>,
-    pub active_form_id: Option<String>,
-    pub program_revision: u64,
-    pub epoch: u64,
-    pub bound_resources: Vec<String>,
-    pub native_rune_window_connected: bool,
-    pub status_note: String,
-}
-
-impl From<&AnchoredRuneAttachment> for WireRuneAttachment {
-    fn from(a: &AnchoredRuneAttachment) -> Self {
-        Self {
-            protocol_version: a.protocol_version.clone(),
-            presentation_id: a.presentation_id.to_string(),
-            agent_id: a.agent_id.to_string(),
-            tenant_id: a.tenant_id.to_string(),
-            environment_id: a.environment_id.to_string(),
-            anchored_page_id: a.anchored_page_id.as_ref().map(ToString::to_string),
-            active_form_id: a.active_form_id.as_ref().map(ToString::to_string),
-            program_revision: a.program_revision,
-            epoch: a.epoch,
-            bound_resources: a.bound_resources.iter().map(ToString::to_string).collect(),
-            native_rune_window_connected: a.native_rune_window_connected,
-            status_note: a.status_note.clone(),
-        }
+/// Convert [`AnchoredRuneAttachment`] into the shared wire representation.
+#[must_use]
+pub fn wire_attachment_from(a: &AnchoredRuneAttachment) -> WireRuneAttachment {
+    WireRuneAttachment {
+        protocol_version: a.protocol_version.clone(),
+        presentation_id: a.presentation_id.to_string(),
+        agent_id: a.agent_id.to_string(),
+        tenant_id: a.tenant_id.to_string(),
+        environment_id: a.environment_id.to_string(),
+        anchored_page_id: a.anchored_page_id.as_ref().map(ToString::to_string),
+        active_form_id: a.active_form_id.as_ref().map(ToString::to_string),
+        program_revision: a.program_revision,
+        epoch: a.epoch,
+        bound_resources: a.bound_resources.iter().map(ToString::to_string).collect(),
+        native_rune_window_connected: a.native_rune_window_connected,
+        status_note: a.status_note.clone(),
     }
-}
-
-/// Request message sent over `platinum.theo-rune-bridge/1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RuneBridgeRequest {
-    Ping {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
-    QueryState {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
-    SyncAttachment {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-        attachment: WireRuneAttachment,
-    },
-    HotReloadInstrument {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-        tenant_id: String,
-        agent_id: String,
-        program_id: String,
-        revision: u64,
-        epoch: u64,
-        #[serde(default)]
-        declared_capabilities: Vec<String>,
-        source_js: String,
-    },
-    Shutdown {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
-}
-
-/// Truthful structured acknowledgement returned by the standalone Rune Theo companion.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RuneBridgeResponse {
-    Ack {
-        protocol_version: String,
-        pid: u32,
-        tenant_id: String,
-        agent_id: String,
-        anchored_page_id: Option<String>,
-        active_form_id: Option<String>,
-        installed_revision: u64,
-        epoch: u64,
-        native_rune_window_connected: bool,
-        reloads_applied: u64,
-        #[serde(default)]
-        snapshot_state: Option<Value>,
-    },
-    Queued {
-        protocol_version: String,
-        pid: u32,
-        program_id: String,
-        revision: u64,
-        epoch: u64,
-        preserved_revision: u64,
-    },
-    Applied {
-        protocol_version: String,
-        pid: u32,
-        tenant_id: String,
-        agent_id: String,
-        program_id: String,
-        revision: u64,
-        epoch: u64,
-        reloads_applied: u64,
-        #[serde(default)]
-        snapshot_state: Option<Value>,
-    },
-    Rejected {
-        protocol_version: String,
-        code: String,
-        message: String,
-        preserved_revision: u64,
-        epoch: u64,
-    },
 }
 
 /// Low-level bounded, authenticated Unix-domain socket client for `platinum.theo-rune-bridge/1`.
@@ -185,37 +78,7 @@ impl RuneBridgeClient {
     /// decode the companion's structured response.
     #[cfg(unix)]
     pub fn send(&self, request: &RuneBridgeRequest) -> std::io::Result<RuneBridgeResponse> {
-        let mut stream = UnixStream::connect(&self.socket_path)?;
-        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-
-        let line = serde_json::to_string(request).map_err(std::io::Error::other)?;
-        if line.len() + 1 > MAX_BRIDGE_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("IPC request exceeds max frame size ({MAX_BRIDGE_FRAME_BYTES} bytes)"),
-            ));
-        }
-        writeln!(stream, "{line}")?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream);
-        let mut buf = Vec::new();
-        let mut limited = (&mut reader).take((MAX_BRIDGE_FRAME_BYTES + 1) as u64);
-        let n = limited.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "companion closed socket without response",
-            ));
-        }
-        if buf.len() > MAX_BRIDGE_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "companion response exceeded max frame size",
-            ));
-        }
-        serde_json::from_slice(&buf).map_err(std::io::Error::other)
+        send_bridge_request(&self.socket_path, request)
     }
 
     /// Check liveness of the standalone Rune Theo companion.
@@ -246,7 +109,7 @@ impl RuneBridgeClient {
         self.send(&RuneBridgeRequest::SyncAttachment {
             protocol_version: RUNE_BRIDGE_PROTOCOL_VERSION.into(),
             auth_token: self.auth_token.clone(),
-            attachment: WireRuneAttachment::from(attachment),
+            attachment: wire_attachment_from(attachment),
         })
     }
 
@@ -276,6 +139,39 @@ impl RuneBridgeClient {
         })
     }
 
+    /// Drain outbound Theorem owner operations queued by the interactive Rune instrument.
+    #[cfg(unix)]
+    pub fn drain_pending_operations(&self) -> std::io::Result<Vec<BridgeOperationRequest>> {
+        let resp = self.send(&RuneBridgeRequest::DrainPendingOperations {
+            protocol_version: RUNE_BRIDGE_PROTOCOL_VERSION.into(),
+            auth_token: self.auth_token.clone(),
+        })?;
+        match resp {
+            RuneBridgeResponse::PendingOperations { operations, .. } => Ok(operations),
+            RuneBridgeResponse::Rejected { code, message, .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{code}: {message}"),
+            )),
+            other => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected DrainPendingOperations response: {other:?}"),
+            )),
+        }
+    }
+
+    /// Deliver an authoritative Theorem owner receipt back to the Rune companion VM.
+    #[cfg(unix)]
+    pub fn deliver_operation_receipt(
+        &self,
+        receipt: BridgeOperationReceipt,
+    ) -> std::io::Result<RuneBridgeResponse> {
+        self.send(&RuneBridgeRequest::DeliverOperationReceipt {
+            protocol_version: RUNE_BRIDGE_PROTOCOL_VERSION.into(),
+            auth_token: self.auth_token.clone(),
+            receipt,
+        })
+    }
+
     /// Ask the standalone Rune companion daemon to shut down cleanly.
     #[cfg(unix)]
     pub fn shutdown(&self) -> std::io::Result<RuneBridgeResponse> {
@@ -302,12 +198,6 @@ fn generate_session_token() -> std::io::Result<String> {
 
 /// Owned lifecycle manager for an opt-in standalone native Rune Theo companion
 /// process anchored beside GPUI Platinum (`platinum.theo-rune-bridge/1`).
-///
-/// Shares the exact canonical [`TheoParticipantSession`] identity (`tenant_id`,
-/// `agent_id`, `environment_id`, `anchored_page_id`, `active_form_id`, `bound_resources`),
-/// enforces monotonic epochs & per-session authentication tokens, manages private `0700`
-/// runtime socket directories, and handles launch, sync, validated hot reload, crash
-/// detection, reconnect, and clean shutdown without creating a duplicate agent session.
 pub struct RuneCompanionManager {
     binary_path: PathBuf,
     daemon_mode: bool,
@@ -553,6 +443,21 @@ impl RuneCompanionManager {
         Ok(resp)
     }
 
+    /// Drain outbound Theorem owner operations queued by the interactive Rune instrument.
+    #[cfg(unix)]
+    pub fn drain_pending_operations(&self) -> std::io::Result<Vec<BridgeOperationRequest>> {
+        self.client().drain_pending_operations()
+    }
+
+    /// Deliver a canonical Theorem owner receipt back to the standalone Rune companion.
+    #[cfg(unix)]
+    pub fn deliver_operation_receipt(
+        &self,
+        receipt: BridgeOperationReceipt,
+    ) -> std::io::Result<RuneBridgeResponse> {
+        self.client().deliver_operation_receipt(receipt)
+    }
+
     /// Query live companion state & VM snapshot.
     #[cfg(unix)]
     pub fn query_state(&mut self) -> std::io::Result<RuneBridgeResponse> {
@@ -641,6 +546,7 @@ impl Drop for RuneCompanionManager {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
     use platinum_core::identity::{AgentId, BrowserPageId, PresentationId, ProgramId};
@@ -731,11 +637,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires prebuilt apps/theo-rune binary; executed via --include-ignored in full verification"]
     fn gpui_platinum_theo_manager_launches_reloads_rejects_bad_js_and_recovers_crash_live() {
-        let Some(bin) = RuneCompanionManager::discover_binary() else {
-            // Standalone apps/theo-rune workspace is built independently.
-            return;
-        };
+        let bin = RuneCompanionManager::discover_binary()
+            .expect("apps/theo-rune binary must be built before running --include-ignored witness");
         let dir = tempfile::tempdir().expect("tempdir");
 
         let mut session = TheoParticipantSession::new(

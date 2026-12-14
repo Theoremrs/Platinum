@@ -293,6 +293,9 @@ impl ScmService {
     }
 
     /// Write a file strictly contained inside `repo_root` (`PTD-AT-14`).
+    ///
+    /// Rejects `..`, root/prefix components, and symlinks escaping `repo_root`
+    /// BEFORE creating any directories or touching disk.
     pub fn write_contained_file(
         &self,
         repo_root: &Path,
@@ -301,7 +304,47 @@ impl ScmService {
     ) -> Result<PathBuf, ScmError> {
         let canonical_root =
             fs::canonicalize(repo_root).map_err(|err| ScmError::Io(err.to_string()))?;
-        let candidate = canonical_root.join(rel_path);
+        let mut normal_segments = Vec::new();
+        for comp in Path::new(rel_path).components() {
+            match comp {
+                std::path::Component::Normal(seg) => normal_segments.push(seg),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(ScmError::PathEscape {
+                        path: rel_path.to_string(),
+                        root: canonical_root.display().to_string(),
+                    });
+                }
+            }
+        }
+        if normal_segments.is_empty() {
+            return Err(ScmError::PathEscape {
+                path: rel_path.to_string(),
+                root: canonical_root.display().to_string(),
+            });
+        }
+
+        let mut candidate = canonical_root.clone();
+        for seg in &normal_segments {
+            candidate.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let resolved = fs::canonicalize(&candidate).map_err(|_| ScmError::PathEscape {
+                    path: rel_path.to_string(),
+                    root: canonical_root.display().to_string(),
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(ScmError::PathEscape {
+                        path: rel_path.to_string(),
+                        root: canonical_root.display().to_string(),
+                    });
+                }
+            }
+        }
+
         if let Some(parent) = candidate.parent() {
             fs::create_dir_all(parent).map_err(|err| ScmError::Io(err.to_string()))?;
         }

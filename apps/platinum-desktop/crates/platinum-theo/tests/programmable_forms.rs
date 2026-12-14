@@ -152,6 +152,17 @@ fn ptl_at_07_and_08_newly_authored_form_hot_replace_luau_preservation_and_replay
     let round_tripped = serde_json::from_str(&json).expect("deserialize capture");
     let trace_after = ProgrammableFormHost::replay(&round_tripped).expect("replay after json");
     assert_eq!(trace_before, trace_after);
+    assert_eq!(trace_before.frames_executed, 1);
+    assert_eq!(trace_before.final_state["confidence_tier"], "high");
+    assert_eq!(
+        trace_before.final_state["evidence_note"],
+        "Replay verified note"
+    );
+    assert!(trace_before.commands.iter().any(|c| matches!(
+        c,
+        HostCommand::InvokeOwner(AuthoredOperationRequest::UpdateBoundObject { body, .. })
+            if body == "Replay verified note"
+    )));
 
     // Hot-revise the form to v3 (updated subtitle) -> MUST preserve hot state (0.95 & edited note)!
     let v3_source = DEPENDENCY_EVIDENCE_COMPARE_JS.replace(
@@ -497,5 +508,130 @@ fn ptl_at_10_overlapping_boombox_and_brief_capture_returns_to_audio_and_never_fa
     assert_eq!(
         session.primary_activity(),
         Some(("audio.playback".into(), "boombox".into()))
+    );
+}
+
+#[test]
+fn authored_form_uses_generic_text_field_refuses_unbound_and_gates_requires_approval() {
+    let custom_js = r#"
+    export default defineForm({
+      title: "Custom Audit Instrument",
+      subtitle: "Uses custom_rationale instead of evidence_note",
+      declared_capabilities: ["update_bound_object", "post_xanadu_finding"],
+      initial_state: { custom_rationale: "Custom authored body" },
+      controls: [
+        {
+          kind: "text_note",
+          control_id: "custom_rationale",
+          label: "Audit Rationale",
+          text: "Custom authored body"
+        },
+        {
+          kind: "action_button",
+          control_id: "save_custom",
+          label: "Save Rationale",
+          operation: "update_bound_object",
+          requires_approval: false
+        },
+        {
+          kind: "action_button",
+          control_id: "gated_finding",
+          label: "Publish Gated Finding",
+          operation: "post_xanadu_finding",
+          requires_approval: true
+        }
+      ]
+    });
+    "#;
+
+    let caps = BTreeSet::from([
+        ProgramCapability::UpdateBoundObject,
+        ProgramCapability::PostXanaduFinding,
+    ]);
+    let mut host =
+        ProgrammableFormHost::new(AuthoredFormCatalog::in_memory(), ExecutionBudget::default());
+
+    // 1. Unbound form (`bound_resources = []`) MUST refuse mutation instead of fabricating `object:unbound`.
+    let unbound_id = ProgramId::new("custom-unbound");
+    let unbound_proj = host
+        .author_or_revise(
+            unbound_id.clone(),
+            FormRuntimeKind::PsychoScriptJs,
+            "theo",
+            "Unbound",
+            custom_js,
+            caps.clone(),
+            vec![],
+            100,
+        )
+        .expect("load unbound");
+    let unbound_res = host.dispatch_control(CallbackEnvelope {
+        program_id: unbound_id,
+        revision: unbound_proj.revision,
+        runtime_id: unbound_proj.runtime_id,
+        epoch: unbound_proj.epoch,
+        control_id: "save_custom".into(),
+        value: FormControlValue::Trigger,
+        at_ms: 110.0,
+    });
+    assert!(
+        unbound_res.is_err(),
+        "expected unbound form mutation to fail instead of fabricating object:unbound, got {unbound_res:?}"
+    );
+
+    // 2. Bound form MUST read `custom_rationale` (not hardcoded `evidence_note`) and gate `requires_approval: true`.
+    let bound_id = ProgramId::new("custom-bound");
+    let bound_proj = host
+        .author_or_revise(
+            bound_id.clone(),
+            FormRuntimeKind::PsychoScriptJs,
+            "theo",
+            "Bound",
+            custom_js,
+            caps,
+            vec![ResourceRef::new("object:real-42")],
+            200,
+        )
+        .expect("load bound");
+
+    let (_, save_cmds) = host
+        .dispatch_control(CallbackEnvelope {
+            program_id: bound_id.clone(),
+            revision: bound_proj.revision,
+            runtime_id: bound_proj.runtime_id.clone(),
+            epoch: bound_proj.epoch,
+            control_id: "save_custom".into(),
+            value: FormControlValue::Trigger,
+            at_ms: 210.0,
+        })
+        .expect("save_custom");
+    assert!(
+        save_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::InvokeOwner(AuthoredOperationRequest::UpdateBoundObject {
+                resource_ref,
+                body,
+                ..
+            }) if resource_ref.as_str() == "object:real-42" && body == "Custom authored body"
+        )),
+        "expected custom_rationale body, got {save_cmds:?}"
+    );
+
+    let (_, gated_cmds) = host
+        .dispatch_control(CallbackEnvelope {
+            program_id: bound_id,
+            revision: bound_proj.revision,
+            runtime_id: bound_proj.runtime_id,
+            epoch: bound_proj.epoch,
+            control_id: "gated_finding".into(),
+            value: FormControlValue::Trigger,
+            at_ms: 220.0,
+        })
+        .expect("gated_finding");
+    assert!(
+        !gated_cmds
+            .iter()
+            .any(|c| matches!(c, HostCommand::InvokeOwner(_))),
+        "requires_approval: true must not immediately emit InvokeOwner: {gated_cmds:?}"
     );
 }

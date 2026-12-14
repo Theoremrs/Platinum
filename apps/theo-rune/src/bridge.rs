@@ -1,173 +1,29 @@
 //! Hardened cross-process Unix-domain socket IPC bridge (`platinum.theo-rune-bridge/1`)
 //! anchoring the standalone native Rune Theo companion beside GPUI Platinum.
-//!
-//! Security & correctness invariants:
-//! - Private user-owned socket directory (`0700`) and socket file (`0600`); refuses
-//!   symlinks and non-socket existing files instead of blindly unlinking arbitrary paths.
-//! - Verifies peer effective UID (`getpeereid` on macOS/BSD, `SO_PEERCRED` on Linux)
-//!   and optional per-session bearer token (`PLATINUM_THEO_RUNE_TOKEN`) with constant-time
-//!   comparison.
-//! - Bounded framed line I/O (`MAX_IPC_FRAME_BYTES = 128 KiB`), per-socket read/write
-//!   timeouts, and bounded concurrent client handlers (`MAX_CONCURRENT_CLIENTS = 8`).
-//! - Strict protocol version, session identity (`tenant_id`, `agent_id`), monotonic
-//!   `epoch`, and strictly advancing `revision` validation.
-//! - Truthful `Queued` vs `Applied` vs `Rejected` responses: `HotReloadInstrument` is
-//!   ONLY acknowledged as `Applied` after the Rune `Script` thread compiles, initializes,
-//!   migrates hot state, and verifies render/state cleanly; failures preserve last-good.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{BufReader, Write};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+pub use theo_bridge_protocol::{
+    ALLOWED_CAPABILITY_NAMES, AuthTokenPolicy, BRIDGE_PROTOCOL_VERSION, BridgeOperationKind,
+    BridgeOperationReceipt, BridgeOperationRequest, BridgeRequest, BridgeResponse, FrameReadError,
+    MAX_CONCURRENT_CLIENTS, MAX_IPC_FRAME_BYTES, MAX_PENDING_OPERATIONS, MAX_SOURCE_BYTES,
+    SOCKET_IO_TIMEOUT, WireRuneAttachment as AnchoredRuneAttachment, prepare_secure_socket_path,
+    read_bounded_line, send_bridge_request, validate_declared_capabilities,
+    validate_instrument_source, verify_peer_same_uid,
+};
 
-pub const BRIDGE_PROTOCOL_VERSION: &str = "platinum.theo-rune-bridge/1";
-pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024;
-pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
-pub const MAX_CONCURRENT_CLIENTS: usize = 8;
-const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const RELOAD_APPLY_TIMEOUT: Duration = Duration::from_millis(1_500);
-
-/// Wire-compatible attachment descriptor sent by GPUI Platinum (`platinum-theo`).
-///
-/// Defaults to an honestly disconnected state (never fabricates a connected fixture).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnchoredRuneAttachment {
-    pub protocol_version: String,
-    pub presentation_id: String,
-    pub agent_id: String,
-    pub tenant_id: String,
-    pub environment_id: String,
-    pub anchored_page_id: Option<String>,
-    pub active_form_id: Option<String>,
-    #[serde(default)]
-    pub program_revision: u64,
-    #[serde(default)]
-    pub epoch: u64,
-    pub bound_resources: Vec<String>,
-    pub native_rune_window_connected: bool,
-    pub status_note: String,
-}
-
-impl Default for AnchoredRuneAttachment {
-    fn default() -> Self {
-        Self {
-            protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
-            presentation_id: "rune-standalone".into(),
-            agent_id: String::new(),
-            tenant_id: String::new(),
-            environment_id: String::new(),
-            anchored_page_id: None,
-            active_form_id: None,
-            program_revision: 0,
-            epoch: 0,
-            bound_resources: Vec::new(),
-            native_rune_window_connected: false,
-            status_note: "Disconnected; awaiting authenticated Platinum session sync".into(),
-        }
-    }
-}
-
-/// Request messages sent from GPUI Platinum to the standalone Rune companion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BridgeRequest {
-    Ping {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
-    QueryState {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
-    SyncAttachment {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-        attachment: AnchoredRuneAttachment,
-    },
-    HotReloadInstrument {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-        tenant_id: String,
-        agent_id: String,
-        program_id: String,
-        revision: u64,
-        epoch: u64,
-        #[serde(default)]
-        declared_capabilities: Vec<String>,
-        source_js: String,
-    },
-    Shutdown {
-        protocol_version: String,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
-}
-
-/// Truthful structured responses returned by the standalone Rune companion.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BridgeResponse {
-    /// Session sync / ping / query / shutdown acknowledgement.
-    Ack {
-        protocol_version: String,
-        pid: u32,
-        tenant_id: String,
-        agent_id: String,
-        anchored_page_id: Option<String>,
-        active_form_id: Option<String>,
-        installed_revision: u64,
-        epoch: u64,
-        native_rune_window_connected: bool,
-        reloads_applied: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        snapshot_state: Option<Value>,
-    },
-    /// Hot reload was handed to the Rune UI thread but has not yet finished installing.
-    Queued {
-        protocol_version: String,
-        pid: u32,
-        program_id: String,
-        revision: u64,
-        epoch: u64,
-        preserved_revision: u64,
-    },
-    /// Hot reload compiled, initialized, migrated hot state, and rendered cleanly on the live VM.
-    Applied {
-        protocol_version: String,
-        pid: u32,
-        tenant_id: String,
-        agent_id: String,
-        program_id: String,
-        revision: u64,
-        epoch: u64,
-        reloads_applied: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        snapshot_state: Option<Value>,
-    },
-    /// Explicit refusal or failed reload; last-good active state & revision are preserved.
-    Rejected {
-        protocol_version: String,
-        code: String,
-        message: String,
-        preserved_revision: u64,
-        epoch: u64,
-    },
-}
 
 /// Command delivered from an IPC client handler to the Rune VM owner thread.
 pub enum RuntimeCommand {
@@ -175,8 +31,12 @@ pub enum RuntimeCommand {
         program_id: String,
         revision: u64,
         epoch: u64,
+        declared_capabilities: Vec<String>,
         source_js: String,
         reply: mpsc::SyncSender<Result<Option<Value>, String>>,
+    },
+    DeliverReceipt {
+        receipt: BridgeOperationReceipt,
     },
     QuerySnapshot {
         reply: mpsc::SyncSender<Option<Value>>,
@@ -186,13 +46,18 @@ pub enum RuntimeCommand {
 /// Shared state coordinated between the Unix socket bridge and the Rune UI runtime.
 pub struct SharedBridgeState {
     pub attachment: AnchoredRuneAttachment,
-    pub expected_auth_token: Option<String>,
+    pub auth_policy: AuthTokenPolicy,
     pub bound_tenant_id: Option<String>,
     pub bound_agent_id: Option<String>,
     pub last_epoch: u64,
     pub installed_revision: u64,
     pub reloads_applied: u64,
+    pub granted_capabilities: BTreeSet<String>,
+    pub pending_operations: VecDeque<BridgeOperationRequest>,
+    pub last_receipt: Option<BridgeOperationReceipt>,
+    pub next_operation_seq: u64,
     pub shutdown_requested: bool,
+    waker: Option<rune::Waker>,
     cmd_tx: Option<mpsc::SyncSender<RuntimeCommand>>,
 }
 
@@ -200,252 +65,136 @@ impl Default for SharedBridgeState {
     fn default() -> Self {
         Self {
             attachment: AnchoredRuneAttachment::default(),
-            expected_auth_token: None,
+            auth_policy: AuthTokenPolicy::UnauthenticatedLocalDev,
             bound_tenant_id: None,
             bound_agent_id: None,
             last_epoch: 0,
             installed_revision: 1,
             reloads_applied: 0,
+            granted_capabilities: BTreeSet::new(),
+            pending_operations: VecDeque::new(),
+            last_receipt: None,
+            next_operation_seq: 0,
             shutdown_requested: false,
+            waker: None,
             cmd_tx: None,
         }
     }
 }
 
 impl SharedBridgeState {
-    /// Construct bridge state wired to a bounded Rune VM command channel and optional auth token.
+    /// Construct bridge state wired to a bounded Rune VM command channel with fail-closed
+    /// validation of `expected_auth_token`.
+    pub fn try_with_runtime(
+        expected_auth_token: Option<String>,
+    ) -> Result<(Arc<Mutex<Self>>, mpsc::Receiver<RuntimeCommand>), String> {
+        let auth_policy = AuthTokenPolicy::from_optional_env(expected_auth_token)?;
+        let (tx, rx) = mpsc::sync_channel(16);
+        let state = Self {
+            auth_policy,
+            cmd_tx: Some(tx),
+            ..Self::default()
+        };
+        Ok((Arc::new(Mutex::new(state)), rx))
+    }
+
+    /// Construct bridge state wired to a bounded Rune VM command channel, panicking fail-closed
+    /// if an empty/whitespace auth token was supplied.
     #[must_use]
     pub fn with_runtime(
         expected_auth_token: Option<String>,
     ) -> (Arc<Mutex<Self>>, mpsc::Receiver<RuntimeCommand>) {
-        let (tx, rx) = mpsc::sync_channel(16);
-        let state = Self {
-            expected_auth_token: expected_auth_token.filter(|t| !t.trim().is_empty()),
-            cmd_tx: Some(tx),
-            ..Self::default()
-        };
-        (Arc::new(Mutex::new(state)), rx)
+        Self::try_with_runtime(expected_auth_token)
+            .expect("invalid PLATINUM_THEO_RUNE_TOKEN configuration")
     }
 
     pub fn attach_command_sender(&mut self, tx: mpsc::SyncSender<RuntimeCommand>) {
         self.cmd_tx = Some(tx);
     }
 
-    fn verify_token(&self, provided: Option<&str>) -> bool {
-        match (&self.expected_auth_token, provided) {
-            (None, _) => true,
-            (Some(expected), Some(actual)) => {
-                constant_time_eq(expected.as_bytes(), actual.as_bytes())
-            }
-            (Some(_), None) => false,
+    pub fn set_waker(&mut self, waker: rune::Waker) {
+        self.waker = Some(waker);
+    }
+
+    pub fn wake(&self) {
+        if let Some(ref waker) = self.waker {
+            waker();
         }
     }
-}
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Static confinement check ensuring hot-reloaded UI instrument scripts never attempt
-/// host/filesystem/process/network escapes (paired with `rune-psychoscript`'s zero-IO VM).
-pub fn validate_instrument_source(source_js: &str) -> Result<(), String> {
-    if source_js.trim().is_empty() {
-        return Err("instrument source must not be empty".into());
-    }
-    if source_js.len() > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "instrument source exceeds max size ({} > {MAX_SOURCE_BYTES} bytes)",
-            source_js.len()
-        ));
-    }
-    const FORBIDDEN_PATTERNS: &[(&str, &str)] = &[
-        ("require(\"fs\")", "filesystem module escape forbidden"),
-        ("require('fs')", "filesystem module escape forbidden"),
-        (
-            "require(\"child_process\")",
-            "process spawn escape forbidden",
-        ),
-        ("require('child_process')", "process spawn escape forbidden"),
-        ("require(\"net\")", "network socket escape forbidden"),
-        ("require('net')", "network socket escape forbidden"),
-        ("require(\"http\")", "network http escape forbidden"),
-        ("require('http')", "network http escape forbidden"),
-        ("process.env", "host environment access forbidden"),
-        ("XMLHttpRequest", "untrusted network access forbidden"),
-        ("WebSocket", "untrusted network access forbidden"),
-        ("fetch(", "untrusted network fetch forbidden"),
-    ];
-    for (pat, reason) in FORBIDDEN_PATTERNS {
-        if source_js.contains(pat) {
-            return Err(format!("confinement refused script: {reason} (`{pat}`)"));
+    /// Queue a capability- and attachment-gated Theorem owner operation requested by `@platinum/host`.
+    pub fn queue_operation_from_script(
+        &mut self,
+        op_name: &str,
+        summary: &str,
+        body: &str,
+    ) -> Value {
+        let Some(kind) = BridgeOperationKind::from_wire_name(op_name) else {
+            return json!({
+                "accepted": false,
+                "code": "unknown_operation",
+                "message": format!("unsupported host operation `{op_name}`"),
+            });
+        };
+        if self.bound_tenant_id.is_none() || !self.attachment.native_rune_window_connected {
+            return json!({
+                "accepted": false,
+                "code": "unattached_session",
+                "message": "companion must be synced with GPUI Platinum before invoking Theorem operations",
+            });
         }
+        let Some(resource_ref) = self.attachment.bound_resources.first().cloned() else {
+            return json!({
+                "accepted": false,
+                "code": "unbound_resource",
+                "message": "no Theorem resource is bound to the active companion session",
+            });
+        };
+        let req_cap = kind.required_capability();
+        if !self.granted_capabilities.contains(req_cap) {
+            return json!({
+                "accepted": false,
+                "code": "capability_denied",
+                "message": format!("capability `{req_cap}` is not granted to this instrument"),
+            });
+        }
+        if self.pending_operations.len() >= MAX_PENDING_OPERATIONS {
+            return json!({
+                "accepted": false,
+                "code": "queue_full",
+                "message": "outbound operation queue is full",
+            });
+        }
+
+        self.next_operation_seq = self.next_operation_seq.saturating_add(1);
+        let request_id = format!("rune-op-{}-{}", self.last_epoch, self.next_operation_seq);
+        let op = BridgeOperationRequest {
+            request_id: request_id.clone(),
+            operation: kind,
+            resource_ref: resource_ref.clone(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            epoch: self.last_epoch,
+        };
+        self.pending_operations.push_back(op);
+        self.wake();
+        json!({
+            "accepted": true,
+            "request_id": request_id,
+            "resource_ref": resource_ref,
+            "epoch": self.last_epoch,
+        })
     }
-    Ok(())
 }
 
 #[cfg(unix)]
-fn current_euid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid()` is a standard POSIX query with no preconditions.
-    unsafe { geteuid() }
-}
+struct ClientSlotGuard(Arc<AtomicUsize>);
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-fn verify_peer_same_uid(stream: &UnixStream) -> std::io::Result<()> {
-    unsafe extern "C" {
-        fn getpeereid(fd: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
-    }
-    let mut peer_uid = u32::MAX;
-    let mut peer_gid = u32::MAX;
-    // SAFETY: `stream` holds a valid connected Unix domain socket FD and out pointers are stack-allocated.
-    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mine = current_euid();
-    if peer_uid != mine {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("peer UID {peer_uid} does not match owner UID {mine}"),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn verify_peer_same_uid(stream: &UnixStream) -> std::io::Result<()> {
-    const SOL_SOCKET: std::ffi::c_int = 1;
-    const SO_PEERCRED: std::ffi::c_int = 17;
-    #[repr(C)]
-    struct UCred {
-        pid: i32,
-        uid: u32,
-        gid: u32,
-    }
-    unsafe extern "C" {
-        fn getsockopt(
-            sockfd: std::ffi::c_int,
-            level: std::ffi::c_int,
-            optname: std::ffi::c_int,
-            optval: *mut std::ffi::c_void,
-            optlen: *mut u32,
-        ) -> std::ffi::c_int;
-    }
-    let mut cred = UCred {
-        pid: -1,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<UCred>() as u32;
-    // SAFETY: `stream` is a valid connected Unix socket FD and `cred` matches Linux `struct ucred`.
-    let rc = unsafe {
-        getsockopt(
-            stream.as_raw_fd(),
-            SOL_SOCKET,
-            SO_PEERCRED,
-            (&mut cred as *mut UCred).cast::<std::ffi::c_void>(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mine = current_euid();
-    if cred.uid != mine {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("peer UID {} does not match owner UID {mine}", cred.uid),
-        ));
-    }
-    Ok(())
-}
-
-/// Safely prepare a private `0700` parent directory and validate that `socket_path`
-/// is NOT a symlink or regular file owned by someone else before binding.
 #[cfg(unix)]
-fn prepare_secure_socket_path(socket_path: &Path) -> std::io::Result<()> {
-    let my_uid = current_euid();
-    if let Some(parent) = socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if parent.exists() {
-            let meta = std::fs::symlink_metadata(parent)?;
-            if meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing to bind Unix socket under symlink directory",
-                ));
-            }
-            if meta.uid() != my_uid {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing to bind Unix socket under directory not owned by current user",
-                ));
-            }
-        } else {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
-
-    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to unlink symlink at Unix socket path",
-            ));
-        }
-        if !meta.file_type().is_socket() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to unlink non-socket file at Unix socket path",
-            ));
-        }
-        if meta.uid() != my_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to unlink Unix socket owned by another user",
-            ));
-        }
-        std::fs::remove_file(socket_path)?;
-    }
-    Ok(())
-}
-
-/// Read a single newline-delimited frame bounded strictly to `max_bytes`.
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> std::io::Result<Option<String>> {
-    let mut buf = Vec::new();
-    let mut limited = reader.take((max_bytes + 1) as u64);
-    let n = limited.read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("IPC frame exceeds maximum allowed size ({max_bytes} bytes)"),
-        ));
-    }
-    let line = String::from_utf8(buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(Some(line))
 }
 
 /// Starts a hardened local Unix-domain socket listener for `platinum.theo-rune-bridge/1`.
@@ -467,9 +216,13 @@ pub fn spawn_bridge_listener(
             while !stop_flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS/BSD inherit O_NONBLOCK from the listening socket onto accepted
+                        // streams; restore blocking mode so SO_RCVTIMEO/SO_SNDTIMEO govern framing.
+                        let _ = stream.set_nonblocking(false);
                         let current = active_clients.fetch_add(1, Ordering::AcqRel);
+                        let slot_guard = ClientSlotGuard(active_clients.clone());
                         if current >= MAX_CONCURRENT_CLIENTS {
-                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                            drop(slot_guard);
                             let mut s = stream;
                             let _ = write_response(
                                 &mut s,
@@ -485,15 +238,14 @@ pub fn spawn_bridge_listener(
                         }
                         let shared_c = shared.clone();
                         let stop_c = stop_flag.clone();
-                        let active_c = active_clients.clone();
                         let _ = thread::Builder::new()
                             .name("theo-rune-bridge-client".into())
                             .spawn(move || {
+                                let _slot = slot_guard;
                                 let should_stop = handle_client(stream, &shared_c);
                                 if should_stop {
                                     stop_c.store(true, Ordering::Release);
                                 }
-                                active_c.fetch_sub(1, Ordering::AcqRel);
                             });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -562,7 +314,7 @@ fn handle_client(mut stream: UnixStream, shared: &Arc<Mutex<SharedBridgeState>>)
                     &mut stream,
                     &BridgeResponse::Rejected {
                         protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
-                        code: "frame_too_large".into(),
+                        code: err.wire_code().into(),
                         message: err.to_string(),
                         preserved_revision: rev,
                         epoch,
@@ -616,30 +368,7 @@ fn process_request(
         epoch: g.last_epoch,
     };
 
-    let (proto, token) = match &req {
-        BridgeRequest::Ping {
-            protocol_version,
-            auth_token,
-        }
-        | BridgeRequest::QueryState {
-            protocol_version,
-            auth_token,
-        }
-        | BridgeRequest::SyncAttachment {
-            protocol_version,
-            auth_token,
-            ..
-        }
-        | BridgeRequest::HotReloadInstrument {
-            protocol_version,
-            auth_token,
-            ..
-        }
-        | BridgeRequest::Shutdown {
-            protocol_version,
-            auth_token,
-        } => (protocol_version.as_str(), auth_token.as_deref()),
-    };
+    let (proto, token) = req.auth_header();
 
     {
         let g = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -653,7 +382,7 @@ fn process_request(
                 false,
             );
         }
-        if !g.verify_token(token) {
+        if !g.auth_policy.verify(token) {
             return (
                 rejected(
                     "unauthorized",
@@ -686,17 +415,19 @@ fn process_request(
             )
         }
         BridgeRequest::QueryState { .. } => {
-            let cmd_tx = shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cmd_tx
-                .clone();
+            let (cmd_tx, waker) = {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                (g.cmd_tx.clone(), g.waker.clone())
+            };
             let snapshot_state = if let Some(tx) = cmd_tx {
                 let (rtx, rrx) = mpsc::sync_channel(1);
                 if tx
                     .try_send(RuntimeCommand::QuerySnapshot { reply: rtx })
                     .is_ok()
                 {
+                    if let Some(w) = waker {
+                        w();
+                    }
                     rrx.recv_timeout(Duration::from_millis(500)).ok().flatten()
                 } else {
                     None
@@ -801,6 +532,7 @@ fn process_request(
             g.last_epoch = attachment.epoch;
             attachment.native_rune_window_connected = true;
             g.attachment = attachment;
+            g.wake();
 
             (
                 BridgeResponse::Ack {
@@ -825,7 +557,7 @@ fn process_request(
             program_id,
             revision,
             epoch,
-            declared_capabilities: _,
+            declared_capabilities,
             source_js,
             ..
         } => {
@@ -833,8 +565,12 @@ fn process_request(
                 let g = shared.lock().unwrap_or_else(|e| e.into_inner());
                 return (rejected("confinement_refused", reason, &g), false);
             }
+            if let Err(reason) = validate_declared_capabilities(&declared_capabilities) {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                return (rejected("invalid_capabilities", reason, &g), false);
+            }
 
-            let cmd_tx = {
+            let (cmd_tx, waker) = {
                 let g = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if program_id.trim().is_empty() {
                     return (
@@ -897,7 +633,7 @@ fn process_request(
                         false,
                     );
                 }
-                g.cmd_tx.clone()
+                (g.cmd_tx.clone(), g.waker.clone())
             };
 
             let Some(tx) = cmd_tx else {
@@ -918,6 +654,7 @@ fn process_request(
                     program_id: program_id.clone(),
                     revision,
                     epoch,
+                    declared_capabilities,
                     source_js,
                     reply: reply_tx,
                 })
@@ -929,16 +666,13 @@ fn process_request(
                     false,
                 );
             }
+            if let Some(w) = waker {
+                w();
+            }
 
             match reply_rx.recv_timeout(RELOAD_APPLY_TIMEOUT) {
                 Ok(Ok(snapshot_state)) => {
-                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    g.last_epoch = g.last_epoch.max(epoch);
-                    g.installed_revision = revision;
-                    g.reloads_applied = g.reloads_applied.saturating_add(1);
-                    g.attachment.active_form_id = Some(program_id.clone());
-                    g.attachment.program_revision = revision;
-                    g.attachment.epoch = g.last_epoch;
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         BridgeResponse::Applied {
                             protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
@@ -985,10 +719,74 @@ fn process_request(
                 }
             }
         }
+        BridgeRequest::DrainPendingOperations { .. } => {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let operations: Vec<BridgeOperationRequest> = g.pending_operations.drain(..).collect();
+            (
+                BridgeResponse::PendingOperations {
+                    protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+                    pid: std::process::id(),
+                    epoch: g.last_epoch,
+                    operations,
+                },
+                false,
+            )
+        }
+        BridgeRequest::DeliverOperationReceipt { receipt, .. } => {
+            let (cmd_tx, waker, resp) = {
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if g.bound_tenant_id.is_none() {
+                    return (
+                        rejected(
+                            "unattached_session",
+                            "must SyncAttachment before DeliverOperationReceipt".into(),
+                            &g,
+                        ),
+                        false,
+                    );
+                }
+                if receipt.epoch == 0 || receipt.epoch > g.last_epoch {
+                    return (
+                        rejected(
+                            "invalid_epoch",
+                            format!(
+                                "receipt epoch {} outside active session epoch {}",
+                                receipt.epoch, g.last_epoch
+                            ),
+                            &g,
+                        ),
+                        false,
+                    );
+                }
+                g.last_receipt = Some(receipt.clone());
+                let ack = BridgeResponse::Ack {
+                    protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
+                    pid: std::process::id(),
+                    tenant_id: g.attachment.tenant_id.clone(),
+                    agent_id: g.attachment.agent_id.clone(),
+                    anchored_page_id: g.attachment.anchored_page_id.clone(),
+                    active_form_id: g.attachment.active_form_id.clone(),
+                    installed_revision: g.installed_revision,
+                    epoch: g.last_epoch,
+                    native_rune_window_connected: g.attachment.native_rune_window_connected,
+                    reloads_applied: g.reloads_applied,
+                    snapshot_state: None,
+                };
+                (g.cmd_tx.clone(), g.waker.clone(), ack)
+            };
+            if let Some(tx) = cmd_tx {
+                let _ = tx.try_send(RuntimeCommand::DeliverReceipt { receipt });
+            }
+            if let Some(w) = waker {
+                w();
+            }
+            (resp, false)
+        }
         BridgeRequest::Shutdown { .. } => {
             let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
             g.shutdown_requested = true;
             g.attachment.native_rune_window_connected = false;
+            g.wake();
             (
                 BridgeResponse::Ack {
                     protocol_version: BRIDGE_PROTOCOL_VERSION.into(),
@@ -1007,23 +805,4 @@ fn process_request(
             )
         }
     }
-}
-
-/// Client helper used by integration tests to send a single bounded, timed request
-/// over `platinum.theo-rune-bridge/1`.
-#[cfg(unix)]
-pub fn send_bridge_request(
-    socket_path: &Path,
-    req: &BridgeRequest,
-) -> std::io::Result<BridgeResponse> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-    let line = serde_json::to_string(req).map_err(std::io::Error::other)?;
-    writeln!(stream, "{line}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let resp_line = read_bounded_line(&mut reader, MAX_IPC_FRAME_BYTES)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty response"))?;
-    serde_json::from_str(&resp_line).map_err(std::io::Error::other)
 }

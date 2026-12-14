@@ -29,6 +29,8 @@ pub const MAX_SURFACE_DIMENSION: u32 = 8192;
 pub const MAX_FRAME_SLOTS: usize = 4;
 /// Maximum retained intent/receipt entries per page (`DOD-007`).
 pub const MAX_COBROWSE_HISTORY: usize = 128;
+/// Maximum live browser pages tracked simultaneously in a continuity registry (`DOD-007`).
+pub const MAX_TRACKED_PAGES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Contract 1: Frame Import
@@ -301,6 +303,18 @@ impl FrameLeasePool {
         Ok(chosen)
     }
 
+    fn abort_writing_slot(&mut self, slot_id: usize) {
+        if let Some(slot) = self.slots.get_mut(slot_id)
+            && slot.state == ProducerState::Writing
+        {
+            slot.descriptor = None;
+            slot.state = ProducerState::Empty;
+            if self.latest_ready_slot == Some(slot_id) {
+                self.latest_ready_slot = None;
+            }
+        }
+    }
+
     /// Commit a producer-written frame after validating format, readiness, and
     /// generation freshness. Stale frames are rejected and counted.
     pub fn commit_producer_frame(
@@ -308,22 +322,21 @@ impl FrameLeasePool {
         slot_id: usize,
         mut descriptor: FrameSurfaceDescriptor,
     ) -> Result<(), FrameImportError> {
-        descriptor.validate()?;
+        if let Err(err) = descriptor.validate() {
+            self.abort_writing_slot(slot_id);
+            return Err(err);
+        }
         if descriptor.producer_state != ProducerState::Ready {
-            return Err(FrameImportError::ProducerNotReady {
-                state: descriptor.producer_state,
-            });
+            let state = descriptor.producer_state;
+            self.abort_writing_slot(slot_id);
+            return Err(FrameImportError::ProducerNotReady { state });
         }
         let g = descriptor.generation;
         if g.view_generation < self.expected_view_gen
             || g.process_generation < self.expected_process_gen
             || g.resize_generation < self.expected_resize_gen
         {
-            if let Some(slot) = self.slots.get_mut(slot_id)
-                && slot.state == ProducerState::Writing
-            {
-                slot.state = ProducerState::Empty;
-            }
+            self.abort_writing_slot(slot_id);
             self.rejected_stale_frames = self.rejected_stale_frames.saturating_add(1);
             return Err(FrameImportError::StaleGeneration {
                 frame_view: g.view_generation.value(),
@@ -568,6 +581,7 @@ pub struct CoBrowseCoordinator {
     pub fresh_observation_needed: bool,
     pub active_telegraph: Option<TelegraphedIntent>,
     pub approved_intents: BTreeMap<RequestId, bool>,
+    approved_order: VecDeque<RequestId>,
     pub in_flight: Option<InFlightAtomicEffect>,
     pub receipts: VecDeque<ActionReceipt>,
 }
@@ -585,6 +599,7 @@ impl CoBrowseCoordinator {
             fresh_observation_needed: false,
             active_telegraph: None,
             approved_intents: BTreeMap::new(),
+            approved_order: VecDeque::new(),
             in_flight: None,
             receipts: VecDeque::new(),
         }
@@ -641,6 +656,15 @@ impl CoBrowseCoordinator {
         approved: bool,
         now_ms: u64,
     ) -> ActionReceipt {
+        if !self.approved_intents.contains_key(&intent_id) {
+            while self.approved_intents.len() >= MAX_COBROWSE_HISTORY {
+                let Some(oldest) = self.approved_order.pop_front() else {
+                    break;
+                };
+                self.approved_intents.remove(&oldest);
+            }
+            self.approved_order.push_back(intent_id.clone());
+        }
         self.approved_intents.insert(intent_id.clone(), approved);
         let receipt = ActionReceipt {
             receipt_id: intent_id,
@@ -915,6 +939,8 @@ pub struct LivePageRecord {
 /// Continuity errors for page moves, mirrors, and resizes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrowserContinuityError {
+    #[error("browser continuity capacity reached ({MAX_TRACKED_PAGES} live pages)")]
+    CapacityExceeded,
     #[error("browser page `{0}` not found")]
     PageNotFound(BrowserPageId),
     #[error("read-only mirror `{presentation_id}` cannot resize canonical viewport of `{page_id}`")]
@@ -945,7 +971,45 @@ pub struct BrowserContinuityRegistry {
 }
 
 impl BrowserContinuityRegistry {
+    /// Register a newly opened live page anchored in a docked pane, enforcing [`MAX_TRACKED_PAGES`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_register_page(
+        &mut self,
+        session_id: BrowserSessionId,
+        page_id: BrowserPageId,
+        partition_id: BrowserPartitionId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        pane_presentation: PresentationId,
+        viewport: (u32, u32),
+    ) -> Result<&LivePageRecord, BrowserContinuityError> {
+        if !self.pages.contains_key(&page_id) && self.pages.len() >= MAX_TRACKED_PAGES {
+            return Err(BrowserContinuityError::CapacityExceeded);
+        }
+        self.presentation_roles.insert(
+            (page_id.clone(), pane_presentation.clone()),
+            PagePresentationRole::CanonicalPane,
+        );
+        Ok(self
+            .pages
+            .entry(page_id.clone())
+            .or_insert_with(|| LivePageRecord {
+                session_id,
+                page_id: page_id.clone(),
+                partition_id,
+                url: url.into(),
+                title: title.into(),
+                navigation_generation: NavigationGeneration(1),
+                process_generation: ProcessGeneration(1),
+                canonical_viewport: viewport,
+                canonical_presentation: Some(pane_presentation),
+                mirror_presentations: Vec::new(),
+                crashed: false,
+            }))
+    }
+
     /// Register a newly opened live page anchored in a docked pane.
+    /// If the registry is at [`MAX_TRACKED_PAGES`], reclaims the oldest crashed or unmirrored slot.
     #[allow(clippy::too_many_arguments)]
     pub fn register_page(
         &mut self,
@@ -957,6 +1021,17 @@ impl BrowserContinuityRegistry {
         pane_presentation: PresentationId,
         viewport: (u32, u32),
     ) -> &LivePageRecord {
+        if !self.pages.contains_key(&page_id) && self.pages.len() >= MAX_TRACKED_PAGES {
+            let victim = self
+                .pages
+                .values()
+                .find(|p| p.crashed)
+                .or_else(|| self.pages.values().next())
+                .map(|p| p.page_id.clone());
+            if let Some(vid) = victim {
+                self.close_page(&vid);
+            }
+        }
         self.presentation_roles.insert(
             (page_id.clone(), pane_presentation.clone()),
             PagePresentationRole::CanonicalPane,
@@ -976,6 +1051,18 @@ impl BrowserContinuityRegistry {
                 mirror_presentations: Vec::new(),
                 crashed: false,
             })
+    }
+
+    /// Close and remove a live page along with all presentation/mirror role bindings (`DOD-007`).
+    pub fn close_page(&mut self, page_id: &BrowserPageId) -> Option<LivePageRecord> {
+        self.presentation_roles.retain(|(pid, _), _| pid != page_id);
+        self.pages.remove(page_id)
+    }
+
+    /// Count currently tracked live pages.
+    #[must_use]
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
     }
 
     /// Move the SAME live page from docked pane to detached presentation (or back)
@@ -1119,6 +1206,54 @@ impl BrowserContinuityRegistry {
     }
 }
 
+/// Validate that a browser URL uses an allowed `http://` or `https://` web origin
+/// with a non-empty host and no whitespace/control characters (`TR-PTL-05`, `DATA-001`).
+#[must_use]
+pub fn is_allowed_browser_http_url(target_url: &str) -> bool {
+    if target_url.is_empty()
+        || target_url.trim() != target_url
+        || target_url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let rest = if target_url.len() >= 7 && target_url[..7].eq_ignore_ascii_case("http://") {
+        &target_url[7..]
+    } else if target_url.len() >= 8 && target_url[..8].eq_ignore_ascii_case("https://") {
+        &target_url[8..]
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
+        return false;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((ipv6, port_part)) = bracketed.split_once(']') {
+            !ipv6.is_empty()
+                && ipv6.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+                && (port_part.is_empty()
+                    || port_part
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+        } else {
+            false
+        }
+    } else {
+        let (host, port_ok) = match authority.split_once(':') {
+            Some((h, p)) => (h, !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+            None => (authority, true),
+        };
+        port_ok
+            && !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    }
+}
+
 /// Validate that a browser partition/profile cannot directly read another partition's data
 /// or Theorem/host-local schemes (`TR-PTL-05`).
 pub fn check_origin_partition_access(
@@ -1126,11 +1261,7 @@ pub fn check_origin_partition_access(
     target_partition: &BrowserPartitionId,
     target_url: &str,
 ) -> Result<(), BrowserContinuityError> {
-    let lower = target_url.to_ascii_lowercase();
-    if lower.starts_with("file://")
-        || lower.starts_with("theorem://")
-        || lower.starts_with("platinum-internal://")
-    {
+    if !is_allowed_browser_http_url(target_url) {
         return Err(BrowserContinuityError::OriginIsolationViolation {
             from_partition: from_partition.clone(),
             target_origin: target_url.to_string(),
@@ -1362,5 +1493,138 @@ mod tests {
                 .expect("detached resize"),
             (1280, 820)
         );
+    }
+
+    #[test]
+    fn commit_producer_frame_resets_writing_slot_on_validation_or_not_ready_failure() {
+        let mut pool = FrameLeasePool::new(1);
+        let gen1 = FrameGeneration {
+            view_generation: ViewGeneration(1),
+            process_generation: ProcessGeneration(1),
+            resize_generation: ResizeGeneration(1),
+            frame_seq: 1,
+        };
+
+        let slot = pool.begin_producer_write().expect("initial slot");
+        let mut bad_dim = sample_frame(gen1);
+        bad_dim.physical_width = 0;
+        assert!(matches!(
+            pool.commit_producer_frame(slot, bad_dim),
+            Err(FrameImportError::InvalidDimensions { .. })
+        ));
+
+        let slot_after_bad_dim = pool
+            .begin_producer_write()
+            .expect("slot must reset to Empty after validation failure");
+        let mut not_ready = sample_frame(gen1);
+        not_ready.producer_state = ProducerState::Writing;
+        assert!(matches!(
+            pool.commit_producer_frame(slot_after_bad_dim, not_ready),
+            Err(FrameImportError::ProducerNotReady { .. })
+        ));
+
+        let slot_ok = pool
+            .begin_producer_write()
+            .expect("slot must reset to Empty after ProducerNotReady");
+        pool.commit_producer_frame(slot_ok, sample_frame(gen1))
+            .expect("valid commit succeeds after prior failures");
+    }
+
+    #[test]
+    fn origin_partition_access_enforces_strict_http_https_allowlist() {
+        let p = BrowserPartitionId::new("profile-default");
+        for forbidden in [
+            "file:/etc/passwd",
+            " file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "about:blank",
+            "http:///missing-host",
+            "https://bad host/path",
+            "ftp://example.test/file",
+        ] {
+            assert!(
+                check_origin_partition_access(&p, &p, forbidden).is_err(),
+                "expected `{forbidden}` to be rejected"
+            );
+        }
+        assert!(check_origin_partition_access(&p, &p, "http://127.0.0.1:8080/dep").is_ok());
+        assert!(
+            check_origin_partition_access(&p, &p, "https://example.test/path?q=1#frag").is_ok()
+        );
+    }
+
+    #[test]
+    fn cobrowse_approved_intents_stays_bounded() {
+        let mut coord = CoBrowseCoordinator::new(
+            BrowserPageId::new("page-bound"),
+            PresentationId::new("pane"),
+            100,
+        );
+        for idx in 0..(MAX_COBROWSE_HISTORY + 32) {
+            coord.decide_approval(RequestId::new(format!("intent-{idx}")), true, idx as u64);
+        }
+        assert!(
+            coord.approved_intents.len() <= MAX_COBROWSE_HISTORY,
+            "approved_intents grew beyond MAX_COBROWSE_HISTORY: {}",
+            coord.approved_intents.len()
+        );
+    }
+
+    #[test]
+    fn continuity_registry_enforces_page_cap_and_close_page_cleans_roles() {
+        let mut reg = BrowserContinuityRegistry::default();
+        for idx in 0..MAX_TRACKED_PAGES {
+            let pid = BrowserPageId::new(format!("page-{idx}"));
+            let pres = PresentationId::new(format!("pane-{idx}"));
+            reg.try_register_page(
+                BrowserSessionId::new("sess"),
+                pid.clone(),
+                BrowserPartitionId::new("part"),
+                "https://example.test/doc",
+                "Doc",
+                pres,
+                (800, 600),
+            )
+            .expect("within MAX_TRACKED_PAGES");
+            if idx == 0 {
+                reg.attach_mirror(&pid, PresentationId::new("mirror-0"))
+                    .expect("mirror");
+            }
+        }
+        assert_eq!(reg.page_count(), MAX_TRACKED_PAGES);
+        assert_eq!(
+            reg.try_register_page(
+                BrowserSessionId::new("sess"),
+                BrowserPageId::new("page-overflow"),
+                BrowserPartitionId::new("part"),
+                "https://example.test/doc",
+                "Overflow",
+                PresentationId::new("pane-overflow"),
+                (800, 600),
+            ),
+            Err(BrowserContinuityError::CapacityExceeded)
+        );
+
+        let closed_id = BrowserPageId::new("page-0");
+        assert!(reg.close_page(&closed_id).is_some());
+        assert_eq!(
+            reg.role_of(&closed_id, &PresentationId::new("pane-0")),
+            None
+        );
+        assert_eq!(
+            reg.role_of(&closed_id, &PresentationId::new("mirror-0")),
+            None
+        );
+        reg.try_register_page(
+            BrowserSessionId::new("sess"),
+            BrowserPageId::new("page-reclaimed"),
+            BrowserPartitionId::new("part"),
+            "https://example.test/doc",
+            "Reclaimed",
+            PresentationId::new("pane-reclaimed"),
+            (800, 600),
+        )
+        .expect("close_page reclaims slot");
     }
 }
