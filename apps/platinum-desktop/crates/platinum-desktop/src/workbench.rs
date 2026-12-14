@@ -35,6 +35,7 @@ use crate::icons::{AppIcon, app_icon, app_icon_name};
 #[cfg(feature = "ladybird-presence")]
 use crate::presence_browser::PresenceBrowserView;
 use crate::settings_view::SettingsView;
+use crate::shared_terminal::{SharedTerminalConfig, SharedTerminalView};
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
 use crate::theme_bridge::apply_appearance_to_theme;
@@ -60,6 +61,10 @@ pub struct WorkbenchView {
     settings_view: Entity<SettingsView>,
     design_lab: Entity<DesignLabView>,
     terminal_view: Entity<TerminalView>,
+    /// The shared Theorem-UI terminal pane, when a Theorem environment host is
+    /// configured (D10). It replaces the legacy view in the terminal split; the
+    /// legacy view remains the fallback until the PUW-048 cutover.
+    shared_terminal: Option<Entity<SharedTerminalView>>,
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
     #[cfg(feature = "ladybird-presence")]
@@ -97,6 +102,18 @@ impl WorkbenchView {
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let design_lab = cx.new(|cx| DesignLabView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
+        let shared_terminal = match SharedTerminalConfig::from_env() {
+            Some(Ok(config)) => {
+                Some(cx.new(|cx| SharedTerminalView::new(controller.clone(), config, window, cx)))
+            }
+            Some(Err(reason)) => {
+                tracing::warn!(
+                    "the shared terminal is not configured, so the legacy terminal is shown: {reason}"
+                );
+                None
+            }
+            None => None,
+        };
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
         let git_review_view = cx.new(|cx| GitReviewView::new(controller.clone(), window, cx));
         #[cfg(feature = "ladybird-presence")]
@@ -149,6 +166,7 @@ impl WorkbenchView {
             settings_view,
             design_lab,
             terminal_view,
+            shared_terminal,
             files_view,
             git_review_view,
             #[cfg(feature = "ladybird-presence")]
@@ -551,7 +569,10 @@ impl Render for WorkbenchView {
                     resizable_panel()
                         .size(px(230.0))
                         .size_range(px(140.0)..px(460.0))
-                        .child(self.terminal_view.clone()),
+                        .child(match &self.shared_terminal {
+                            Some(shared) => shared.clone().into_any_element(),
+                            None => self.terminal_view.clone().into_any_element(),
+                        }),
                 )
                 .into_any_element()
         } else {

@@ -1,0 +1,238 @@
+//! PUW-043..047 in a real GPUI window: the shared Theorem-UI Shell pane, rendered
+//! natively, typed into with platform key events, bound to a real Theorem
+//! environment host (`theorem-ide-host --http`) running a real PTY.
+//!
+//! Point `PLATINUM_IDE_HOST_BIN` at a built host and run with `--ignored`; without
+//! it the test is reported ignored, which is not a pass.
+
+use std::io::{BufRead as _, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, TestAppContext, WindowBounds,
+    WindowOptions, px, size,
+};
+use platinum_desktop::shared_terminal::{SharedTerminalConfig, SharedTerminalView};
+use platinum_desktop::{DesktopController, DesktopLaunchConfig};
+use platinum_theorem::auth::MemoryCredentialStore;
+use platinum_theorem::environment_terminal::EnvironmentEndpoint;
+
+const TENANT: &str = "platinum-ui";
+const WORKSPACE: &str = "platinum-ui";
+
+struct Host {
+    child: Child,
+    address: String,
+    _root: tempfile::TempDir,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_host(binary: &str, token: &str) -> Host {
+    let root = tempfile::tempdir().expect("host root");
+    let token_file = root.path().join("token");
+    std::fs::write(&token_file, token).expect("token file");
+    let mut child = Command::new(binary)
+        .arg("--http")
+        .env("THEOREM_ENVIRONMENT_TENANT", TENANT)
+        .env("THEOREM_ENVIRONMENT_TOKEN_FILE", &token_file)
+        .env("THEOREM_ENVIRONMENT_ROOT", root.path())
+        .env("THEOREM_ENVIRONMENT_LISTEN", "127.0.0.1:0")
+        .env("SHELL", "/bin/sh")
+        .env("ENV", "")
+        .env("PS1", "$ ")
+        .env_remove("THEOREM_HERDR_HC")
+        .env_remove("THEOREM_HERDR_SESSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start theorem-ide-host");
+    let stderr = child.stderr.take().expect("host stderr");
+    let (found, address) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(at) = line.strip_prefix("theorem environment host listening on ") {
+                let _ = found.send(at.trim().to_owned());
+            }
+        }
+    });
+    let address = address
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the host printed its address");
+    Host {
+        child,
+        address,
+        _root: root,
+    }
+}
+
+fn pump_until(
+    cx: &mut TestAppContext,
+    what: &str,
+    view: &Entity<SharedTerminalView>,
+    mut done: impl FnMut(&str) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        let screen = cx.update(|cx| view.read(cx).screen());
+        if done(&screen) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; the pane shows:\n{screen}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether the shell's `sleep 37` is running.
+fn sleeping() -> bool {
+    Command::new("pgrep")
+        .args(["-f", "^sleep 37$"])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) {
+    for key in keys {
+        cx.update_window(window, |_, window, cx| window.press(key, cx))
+            .expect("press");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "needs PLATINUM_IDE_HOST_BIN: a built theorem-ide-host"]
+fn the_shared_shell_pane_opens_a_host_shell_and_types_through_gpui(cx: &mut TestAppContext) {
+    let binary = std::env::var("PLATINUM_IDE_HOST_BIN")
+        .expect("PLATINUM_IDE_HOST_BIN names a built theorem-ide-host");
+    let token = format!("platinum-ui-{}", uuid::Uuid::new_v4());
+    let host = start_host(&binary, &token);
+    let profile = tempfile::tempdir().expect("profile");
+    cx.update(gpui_kit::init);
+    let controller = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopController::load_with_credentials(
+                DesktopLaunchConfig {
+                    profile_dir: profile.path().to_path_buf(),
+                    legacy_profile_dir: None,
+                    workspace_roots: Vec::new(),
+                },
+                Arc::new(MemoryCredentialStore::new()),
+            )
+            .expect("load controller")
+        })
+    });
+    let config = SharedTerminalConfig {
+        endpoint: EnvironmentEndpoint::direct_host(
+            &format!("http://{}", host.address),
+            WORKSPACE,
+            &token,
+            TENANT,
+        ),
+        environment: None,
+    };
+    let ctrl = controller.clone();
+    let (window, view) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(900.0), px(520.0)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| SharedTerminalView::new(ctrl, config, window, cx)),
+        )
+        .expect("open window")
+    });
+    cx.update_window(window, |_, window, cx| {
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    })
+    .expect("focus the pane");
+
+    // The pane lists what the host offers; the grid fits the window.
+    pump_until(cx, "the host's shell profile", &view, |s| {
+        s.contains("Start Shell")
+    });
+    let (cols, rows) = cx.update(|cx| view.read(cx).grid());
+    assert!(
+        cols >= 40 && rows >= 10,
+        "the grid fits the window: {cols}x{rows}"
+    );
+
+    // Enter on the chooser starts a shell on the host; typing goes through GPUI key
+    // events, the pane's key routing and the host's PTY.
+    press(cx, window, &["enter"]);
+    pump_until(cx, "the shell prompt", &view, |s| {
+        s.lines().any(|l| l.trim_end().ends_with('$'))
+    });
+    press(
+        cx,
+        window,
+        &[
+            "e", "c", "h", "o", "space", "p", "l", "a", "t", "space", "o", "k", "enter",
+        ],
+    );
+    pump_until(cx, "the command's output", &view, |s| {
+        s.lines().any(|line| line.trim() == "plat ok")
+    });
+
+    // Ctrl+C reaches the program as the interrupt, not Platinum. It is sent only
+    // once the program is running, or the shell would take it instead.
+    press(
+        cx,
+        window,
+        &["s", "l", "e", "e", "p", "space", "3", "7", "enter"],
+    );
+    let started = Instant::now();
+    while !sleeping() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "sleep 37 never started"
+        );
+        cx.background_executor
+            .advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        thread::sleep(Duration::from_millis(50));
+    }
+    press(cx, window, &["ctrl-c"]);
+    press(
+        cx,
+        window,
+        &["e", "c", "h", "o", "space", "b", "a", "c", "k", "enter"],
+    );
+    pump_until(cx, "the prompt after an interrupt", &view, |s| {
+        s.lines().any(|line| line.trim() == "back")
+    });
+    assert!(!sleeping(), "the interrupt ended the program");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the prompt came back because of the interrupt, not because sleep ended"
+    );
+
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .expect("close");
+    drop(view);
+    drop(controller);
+    cx.run_until_parked();
+    drop(host);
+}

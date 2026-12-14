@@ -15,6 +15,7 @@ pub mod icons;
 #[cfg(feature = "ladybird-presence")]
 pub mod presence_browser;
 pub mod settings_view;
+pub mod shared_terminal;
 pub mod sidebar;
 pub mod stories;
 pub mod terminal_view;

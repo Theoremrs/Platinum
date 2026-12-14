@@ -312,7 +312,7 @@ fn a_shell_opens_runs_resizes_detaches_reattaches_and_ends_through_the_real_host
             bytes: "x".into(),
             kind: InputKind::Human,
             input_id: "live.in2".into(),
-            claim: claim.clone(),
+            claim,
         }),
     );
     assert_eq!(
