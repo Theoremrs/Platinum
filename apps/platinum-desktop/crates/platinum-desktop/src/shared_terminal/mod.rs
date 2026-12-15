@@ -351,7 +351,7 @@ impl SharedTerminalView {
         let keystroke = &event.keystroke;
         let inputs = keys::inputs(keys::Pressed::of(keystroke), root::platform());
         let (route, effects) = self.root.key(inputs.reported, inputs.positional);
-        let mut handled = route == KeyRoute::Consumed;
+        let mut handled = route.consumed();
         let mut effects = effects;
         if matches!(route, KeyRoute::Text | KeyRoute::Ignored)
             && let Some(text) = inputs.text.as_deref()
@@ -362,7 +362,7 @@ impl SharedTerminalView {
         }
         // Paste is the platform's: Cmd+V that the pane did not take reads the clipboard.
         let modifiers = keystroke.modifiers;
-        if route != KeyRoute::Consumed
+        if !route.consumed()
             && modifiers.platform
             && !modifiers.control
             && !modifiers.alt
@@ -516,8 +516,8 @@ impl Render for SharedTerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::of(cx.theme());
         if tokens != self.tokens {
-            // The pane's chrome follows the theme at once; a running program's
-            // colours were fixed when the pane was registered.
+            // The pane follows the theme at once, a running program's colours
+            // included: the process pane reads the workbench theme at every draw.
             self.theme = tokens.theme();
             self.tokens = tokens;
         }

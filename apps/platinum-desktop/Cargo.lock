@@ -6647,6 +6647,7 @@ dependencies = [
  "tempfile",
  "theorem-workbench-core",
  "theorem-workbench-dock",
+ "theorem-workbench-host",
  "theorem-workbench-process",
  "theorem-workbench-vt",
  "tokio",
@@ -8846,7 +8847,7 @@ dependencies = [
 [[package]]
 name = "theorem-workbench-core"
 version = "0.1.0"
-source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=fe6ffd5c09c59702d3f23caa3229602548e8e11d#fe6ffd5c09c59702d3f23caa3229602548e8e11d"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
 dependencies = [
  "base64 0.22.1",
  "keybinds",
@@ -8862,7 +8863,7 @@ dependencies = [
 [[package]]
 name = "theorem-workbench-dock"
 version = "0.1.0"
-source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=fe6ffd5c09c59702d3f23caa3229602548e8e11d#fe6ffd5c09c59702d3f23caa3229602548e8e11d"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
 dependencies = [
  "ratatui",
  "serde",
@@ -8873,9 +8874,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "theorem-workbench-host"
+version = "0.1.0"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
+dependencies = [
+ "keybinds",
+ "ratatui",
+ "serde",
+ "theorem-workbench-core",
+ "theorem-workbench-vt",
+]
+
+[[package]]
 name = "theorem-workbench-layout"
 version = "0.1.0"
-source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=fe6ffd5c09c59702d3f23caa3229602548e8e11d#fe6ffd5c09c59702d3f23caa3229602548e8e11d"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
 dependencies = [
  "ratatui",
  "serde",
@@ -8885,7 +8898,7 @@ dependencies = [
 [[package]]
 name = "theorem-workbench-process"
 version = "0.1.0"
-source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=fe6ffd5c09c59702d3f23caa3229602548e8e11d#fe6ffd5c09c59702d3f23caa3229602548e8e11d"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
 dependencies = [
  "base64 0.22.1",
  "keybinds",
@@ -8903,7 +8916,7 @@ dependencies = [
 [[package]]
 name = "theorem-workbench-text"
 version = "0.1.0"
-source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=fe6ffd5c09c59702d3f23caa3229602548e8e11d#fe6ffd5c09c59702d3f23caa3229602548e8e11d"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
 dependencies = [
  "keybinds",
  "operational-transform",
@@ -8918,7 +8931,7 @@ dependencies = [
 [[package]]
 name = "theorem-workbench-vt"
 version = "0.1.0"
-source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=fe6ffd5c09c59702d3f23caa3229602548e8e11d#fe6ffd5c09c59702d3f23caa3229602548e8e11d"
+source = "git+https://github.com/Travis-Gilbert/Theorem-UI.git?rev=bc08f422e27445318b13b26d1cb21729d4e1977b#bc08f422e27445318b13b26d1cb21729d4e1977b"
 dependencies = [
  "ratatui",
  "terminput",
@@ -10218,7 +10231,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

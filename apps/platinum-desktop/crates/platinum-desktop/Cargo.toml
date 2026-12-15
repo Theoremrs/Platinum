@@ -35,6 +35,7 @@ serde.workspace = true
 serde_json.workspace = true
 theorem-workbench-core.workspace = true
 theorem-workbench-dock.workspace = true
+theorem-workbench-host.workspace = true
 theorem-workbench-process.workspace = true
 theorem-workbench-vt.workspace = true
 tokio.workspace = true

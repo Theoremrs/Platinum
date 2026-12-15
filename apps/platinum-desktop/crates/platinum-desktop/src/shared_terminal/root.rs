@@ -11,13 +11,15 @@ use ratatui::layout::Rect;
 use theorem_workbench_core::builtin;
 use theorem_workbench_core::host::HostMessage;
 use theorem_workbench_core::ids::{ActionId, Actor, PanelInstanceId};
-use theorem_workbench_core::keys::{KeyTable, Overrides, Platform, active_contexts};
+use theorem_workbench_core::keys::{KeyTable, Overrides, Platform};
 use theorem_workbench_core::panel::{Button, PointerKind};
 use theorem_workbench_core::registry::Capabilities;
 use theorem_workbench_core::{
     DockMsg, Effect, Inbound, Model, Msg, PanelFactories, Pointer, Theme, ViewCtx, update,
 };
 use theorem_workbench_dock::{CellMetrics, Dock, DockConfig, Preset};
+pub use theorem_workbench_host::KeyRoute;
+use theorem_workbench_host::route_key;
 use theorem_workbench_process::{ProcessStyles, extend_registry, register};
 use theorem_workbench_vt::Palette;
 
@@ -126,68 +128,31 @@ impl SharedRoot {
     }
 
     /// One keystroke: `reported` as the platform names it, `positional` the chord a
-    /// person meant by the key's position (Option on a Mac). Returns whether the
-    /// pane consumed it, and its effects. This is the web root's routing:
+    /// person meant by the key's position (Option on a Mac). Routed as the web root
+    /// routes one (`theorem_workbench_host::route_key`):
     ///
     /// - a positional chord the workbench acts on wins, consumed;
     /// - an open picker, or a chord in the key table: consumed;
     /// - a bare printable key while the pane takes text: not sent as a key; the
     ///   caller delivers its text with [`Self::text`];
-    /// - anything else is sent; an unresolved Ctrl, Alt or Cmd chord is not
-    ///   consumed, so Platinum keeps its own shortcuts.
+    /// - anything else is sent; an unresolved Ctrl, Alt or Cmd chord is passed, so
+    ///   Platinum keeps its own shortcuts.
     pub fn key(
         &mut self,
         reported: Option<KeyInput>,
         positional: Option<KeyInput>,
     ) -> (KeyRoute, Vec<Effect>) {
-        if let Some(chord) = positional
-            && self.model.takes_chord(&chord)
-        {
-            return (KeyRoute::Consumed, update(&mut self.model, Msg::Key(chord)));
-        }
-        let Some(input) = reported else {
-            return (KeyRoute::Ignored, Vec::new());
-        };
-        let focus = self.model.focus();
-        let owner = focus.panel.as_ref();
-        let kind = owner.and_then(|id| {
-            self.model
-                .panel_ids()
-                .find(|(p, _)| *p == id)
-                .map(|(_, kind)| kind.clone())
-        });
-        let text_entry = self.text_entry();
-        let resolved = self
-            .model
-            .keys()
-            .resolve(&input, &active_contexts(kind.as_ref(), text_entry))
-            .is_some();
-        if focus.modal || resolved {
-            return (KeyRoute::Consumed, update(&mut self.model, Msg::Key(input)));
-        }
-        if is_bare_printable(&input) && text_entry {
-            return (KeyRoute::Text, Vec::new());
-        }
-        let chord = input
-            .mods()
-            .intersects(Mods::CTRL | Mods::ALT | Mods::CMD | Mods::WIN);
-        let effects = update(&mut self.model, Msg::Key(input));
-        let route = if chord {
-            KeyRoute::Passed
-        } else {
-            KeyRoute::Consumed
+        let route = route_key(&self.model, reported, positional);
+        let effects = match route.send() {
+            Some(&input) => update(&mut self.model, Msg::Key(input)),
+            None => Vec::new(),
         };
         (route, effects)
     }
 
     /// Whether the focused pane takes typed text now (a running, attached program).
     pub fn text_entry(&self) -> bool {
-        self.model
-            .focus()
-            .panel
-            .as_ref()
-            .and_then(|id| self.model.panel(id))
-            .is_some_and(|panel| panel.text_entry())
+        theorem_workbench_host::text_entry(&self.model)
     }
 
     pub fn text(&mut self, text: &str) -> Vec<Effect> {
@@ -254,19 +219,6 @@ impl SharedRoot {
     }
 }
 
-/// What became of a keystroke.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyRoute {
-    /// The pane acted on it; nothing else should.
-    Consumed,
-    /// Sent to the pane, and Platinum may still act on the chord.
-    Passed,
-    /// A bare printable key while the pane takes text: deliver its text instead.
-    Text,
-    /// No input of its own (a lone modifier).
-    Ignored,
-}
-
 /// The next area size: scaled by how far the body is from the target when the body
 /// is a share of the area, then stepped by the remainder.
 fn fit(area: u16, body: u16, target: u16) -> u16 {
@@ -281,13 +233,6 @@ fn fit(area: u16, body: u16, target: u16) -> u16 {
         stepped
     };
     u16::try_from(next.clamp(1, i32::from(u16::MAX))).unwrap_or(u16::MAX)
-}
-
-fn is_bare_printable(input: &KeyInput) -> bool {
-    matches!(input.key(), keybinds::Key::Char(_))
-        && !input
-            .mods()
-            .intersects(Mods::CTRL | Mods::ALT | Mods::CMD | Mods::WIN)
 }
 
 pub(crate) fn platform() -> Platform {
@@ -318,12 +263,14 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use keybinds::Key;
+    use ratatui::style::Color;
     use theorem_workbench_core::completion::{
         Completion, CompletionPayload, Outcome, TerminalOpened,
     };
     use theorem_workbench_core::effect::{EffectBody, TerminalBackend};
     use theorem_workbench_core::host::TerminalProfileInfo;
     use theorem_workbench_core::ids::ResourceRef;
+    use theorem_workbench_host::palette::{SLATE, theme_of};
 
     fn root() -> SharedRoot {
         let mut root = SharedRoot::new("w", Some("local"), "n1", Palette::default());
@@ -440,10 +387,10 @@ mod tests {
         assert_eq!(typed, "ls");
         // Enter is a key the pane encodes; Ctrl+C is the interrupt byte, still passed on.
         let (route, effects) = root.key(Some(KeyInput::new(Key::Enter, Mods::NONE)), None);
-        assert_eq!(route, KeyRoute::Consumed);
+        assert!(route.consumed(), "{route:?}");
         let mut all = effects;
         let (route, effects) = root.key(Some(KeyInput::new(Key::Char('c'), Mods::CTRL)), None);
-        assert_eq!(route, KeyRoute::Passed);
+        assert!(matches!(route, KeyRoute::Passed(_)), "{route:?}");
         all.extend(effects);
         all.extend(root.tick());
         let bytes: String = all
@@ -489,12 +436,59 @@ mod tests {
         assert_eq!(unfocused[(x, y)].bg, palette.bg, "no cursor without focus");
     }
 
+    /// The pane is registered with one palette, but a running program is drawn in
+    /// whatever theme the host draws with now: changing Platinum's theme recolours
+    /// output already on screen, with no restart and no re-registration.
+    #[test]
+    fn a_theme_change_recolours_a_running_programs_output() {
+        let mut root = root();
+        let (_, opened) = running(&mut root);
+        root.inbound(Inbound::Host(HostMessage::TerminalOutput {
+            resource: ResourceRef::Terminal {
+                workspace: "w".into(),
+                session: opened.session.clone(),
+            },
+            epoch: opened.epoch,
+            offset: 0,
+            data: base64::engine::general_purpose::STANDARD
+                .encode("\u{1b}[31mred\u{1b}[0m plain\r\n"),
+        }));
+        root.tick();
+        let red_cell = |theme: &Theme| {
+            let buf = root.draw(theme, false);
+            let area = buf.area;
+            (area.top()..area.bottom())
+                .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    buf[(x, y)].symbol() == "r"
+                        && x + 2 < area.right()
+                        && buf[(x + 1, y)].symbol() == "e"
+                        && buf[(x + 2, y)].symbol() == "d"
+                })
+                .map(|at| buf[at].fg)
+                .expect("the red word is on screen")
+        };
+        let first = SLATE;
+        let mut second = SLATE;
+        second.ansi[1] = Some(Color::Rgb(1, 2, 3));
+        assert_eq!(
+            red_cell(&theme_of(&first)),
+            theme_of(&first).ansi[1],
+            "drawn in the first theme's red"
+        );
+        assert_eq!(
+            red_cell(&theme_of(&second)),
+            Color::Rgb(1, 2, 3),
+            "and, with the theme changed, in the second's"
+        );
+    }
+
     #[test]
     fn a_command_chord_the_pane_does_not_bind_is_left_to_platinum() {
         let mut root = root();
         running(&mut root);
         let (route, effects) = root.key(Some(KeyInput::new(Key::Char('q'), Mods::CMD)), None);
-        assert_eq!(route, KeyRoute::Passed);
+        assert!(matches!(route, KeyRoute::Passed(_)), "{route:?}");
         assert!(
             effects
                 .iter()

@@ -8,8 +8,9 @@
 
 use std::str::FromStr as _;
 
-use keybinds::{Key, KeyInput, Mods};
+use keybinds::{Key, KeyInput};
 use theorem_workbench_core::keys::Platform;
+use theorem_workbench_host::keys as host_keys;
 
 /// The parts of a GPUI `Keystroke` this reads, so the mapping is testable
 /// without a window.
@@ -48,17 +49,12 @@ pub struct Inputs {
 }
 
 pub fn inputs(pressed: Pressed<'_>, platform: Platform) -> Inputs {
-    let mut mods = Mods::NONE;
-    mods.set(Mods::CTRL, pressed.control);
-    mods.set(Mods::ALT, pressed.alt);
-    mods.set(Mods::SHIFT, pressed.shift);
-    mods.set(
-        if platform == Platform::Mac {
-            Mods::CMD
-        } else {
-            Mods::WIN
-        },
+    let mods = host_keys::mods(
+        pressed.control,
+        pressed.alt,
+        pressed.shift,
         pressed.platform,
+        platform,
     );
     let command = pressed.control || pressed.platform;
     let mut single = pressed.key.chars();
@@ -86,28 +82,21 @@ pub fn inputs(pressed: Pressed<'_>, platform: Platform) -> Inputs {
             text,
         };
     };
-    // The capital a shifted letter is everywhere else, so a panel's capital binding
-    // (redo, a chord with Shift) is the one looked up.
-    let positional_char = |c: char| {
-        if pressed.shift {
-            c.to_ascii_uppercase()
-        } else {
-            c
-        }
-    };
     let typed = pressed
         .key_char
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    // A command chord is the key by position, Shift making a letter its capital
+    // so a panel's capital binding (redo) is the one looked up.
     if command {
         return Inputs {
-            reported: Some(KeyInput::new(Key::Char(positional_char(position)), mods)),
+            reported: Some(host_keys::chord(Key::Char(position), mods)),
             positional: None,
             text: None,
         };
     }
     if pressed.alt && platform == Platform::Mac {
-        let positional = Some(KeyInput::new(Key::Char(positional_char(position)), mods));
+        let positional = host_keys::positional(position, mods, platform);
         // Option composed another character (Option+S is ß): that is text, as
         // macOS Terminal types it. Otherwise Option is Meta for the key itself.
         let composed = typed
@@ -150,6 +139,7 @@ pub fn inputs(pressed: Pressed<'_>, platform: Platform) -> Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keybinds::Mods;
 
     fn pressed(key: &'static str, key_char: Option<&'static str>) -> Pressed<'static> {
         Pressed {

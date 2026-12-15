@@ -38,11 +38,13 @@ theorem-design-language = { path = "vendor/theorem-design-language" }
 
 # Theorem-UI's shared terminal workbench (SPEC-PLATINUM-UNIFIED-WORKSPACE-1.0 D10,
 # PUW-043): the same parser, screen, input encoders and process pane the web
-# client runs, pinned to one Theorem-UI revision. Move every pin together.
-theorem-workbench-core = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "fe6ffd5c09c59702d3f23caa3229602548e8e11d" }
-theorem-workbench-dock = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "fe6ffd5c09c59702d3f23caa3229602548e8e11d" }
-theorem-workbench-process = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "fe6ffd5c09c59702d3f23caa3229602548e8e11d" }
-theorem-workbench-vt = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "fe6ffd5c09c59702d3f23caa3229602548e8e11d" }
+# client runs, and the palette roles and key routing both hosts share
+# (workbench-host), pinned to one Theorem-UI revision. Move every pin together.
+theorem-workbench-core = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "bc08f422e27445318b13b26d1cb21729d4e1977b" }
+theorem-workbench-dock = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "bc08f422e27445318b13b26d1cb21729d4e1977b" }
+theorem-workbench-host = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "bc08f422e27445318b13b26d1cb21729d4e1977b" }
+theorem-workbench-process = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "bc08f422e27445318b13b26d1cb21729d4e1977b" }
+theorem-workbench-vt = { git = "https://github.com/Travis-Gilbert/Theorem-UI.git", rev = "bc08f422e27445318b13b26d1cb21729d4e1977b" }
 # The versions the shared crates are built against (Theorem-UI terminal/Cargo.lock).
 keybinds = "0.2"
 ratatui = { version = "0.30.1", default-features = false }
