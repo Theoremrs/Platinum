@@ -293,6 +293,9 @@ impl ScmService {
     }
 
     /// Write a file strictly contained inside `repo_root` (`PTD-AT-14`).
+    ///
+    /// Rejects `..`, root/prefix components, and symlinks escaping `repo_root`
+    /// BEFORE creating any directories or touching disk.
     pub fn write_contained_file(
         &self,
         repo_root: &Path,
@@ -301,7 +304,47 @@ impl ScmService {
     ) -> Result<PathBuf, ScmError> {
         let canonical_root =
             fs::canonicalize(repo_root).map_err(|err| ScmError::Io(err.to_string()))?;
-        let candidate = canonical_root.join(rel_path);
+        let mut normal_segments = Vec::new();
+        for comp in Path::new(rel_path).components() {
+            match comp {
+                std::path::Component::Normal(seg) => normal_segments.push(seg),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(ScmError::PathEscape {
+                        path: rel_path.to_string(),
+                        root: canonical_root.display().to_string(),
+                    });
+                }
+            }
+        }
+        if normal_segments.is_empty() {
+            return Err(ScmError::PathEscape {
+                path: rel_path.to_string(),
+                root: canonical_root.display().to_string(),
+            });
+        }
+
+        let mut candidate = canonical_root.clone();
+        for seg in &normal_segments {
+            candidate.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let resolved = fs::canonicalize(&candidate).map_err(|_| ScmError::PathEscape {
+                    path: rel_path.to_string(),
+                    root: canonical_root.display().to_string(),
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(ScmError::PathEscape {
+                        path: rel_path.to_string(),
+                        root: canonical_root.display().to_string(),
+                    });
+                }
+            }
+        }
+
         if let Some(parent) = candidate.parent() {
             fs::create_dir_all(parent).map_err(|err| ScmError::Io(err.to_string()))?;
         }
@@ -890,11 +933,27 @@ fn run_git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, ScmError> {
     run_git_env(repo_root, args, &[])
 }
 
+fn is_read_only_git_subcommand(args: &[&str]) -> bool {
+    match args.first().copied() {
+        Some(
+            "status" | "diff" | "rev-parse" | "symbolic-ref" | "ls-tree" | "for-each-ref" | "show"
+            | "log" | "ls-files" | "cat-file" | "merge-base",
+        ) => true,
+        Some("worktree") => matches!(args.get(1).copied(), Some("list")),
+        _ => false,
+    }
+}
+
 fn run_git_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, ScmError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    if is_read_only_git_subcommand(args) {
+        // Prevent background status/diff polling from acquiring `.git/index.lock`
+        // and racing with concurrent staging or commit operations.
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -1179,5 +1238,39 @@ mod tests {
         let drafts: Vec<_> = reloaded.review_drafts().collect();
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].body, "Check edge case");
+    }
+
+    #[test]
+    fn read_only_git_inspection_does_not_contend_on_index_lock() {
+        assert!(is_read_only_git_subcommand(&["status", "--porcelain=v1"]));
+        assert!(is_read_only_git_subcommand(&["diff", "--cached"]));
+        assert!(is_read_only_git_subcommand(&[
+            "worktree",
+            "list",
+            "--porcelain"
+        ]));
+        assert!(is_read_only_git_subcommand(&["rev-parse", "HEAD"]));
+        assert!(!is_read_only_git_subcommand(&["add", "-A"]));
+        assert!(!is_read_only_git_subcommand(&["commit", "-m", "msg"]));
+        assert!(!is_read_only_git_subcommand(&["worktree", "add", "dest"]));
+
+        let dir = tempdir().expect("tempdir");
+        init_repo(dir.path());
+        fs::write(dir.path().join("a.txt"), "one\n").expect("write");
+        run_git_stdout(dir.path(), &["add", "."]).expect("add");
+        run_git_stdout(dir.path(), &["commit", "-m", "init"]).expect("commit");
+        fs::write(dir.path().join("a.txt"), "two\n").expect("modify");
+
+        // Hold `.git/index.lock` to simulate a concurrent staging/commit operation.
+        let lock_path = dir.path().join(".git/index.lock");
+        fs::write(&lock_path, "locked").expect("create simulated index.lock");
+
+        let scm = ScmService::open(dir.path().join("drafts.json"));
+        let snap = scm
+            .status(dir.path())
+            .expect("read-only git status must succeed with GIT_OPTIONAL_LOCKS=0 even while index.lock exists");
+        assert!(snap.changes.iter().any(|e| e.path == "a.txt"));
+
+        fs::remove_file(&lock_path).expect("cleanup simulated lock");
     }
 }

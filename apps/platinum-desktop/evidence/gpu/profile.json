@@ -1,0 +1,15 @@
+{
+  "suite": "platinum-desktop --example design_lab_profile",
+  "status": "blocked",
+  "blocked": "blocked: the live profile needs an awake, unlocked display (session locked: true, display asleep: true); no window was opened",
+  "hardware": {
+    "hw_model": "MacBookPro18,4",
+    "cpu": "Apple M1 Max",
+    "macos": "27.0.1",
+    "display_max_fps": 60.0,
+    "screen_backing_scale": 2.0,
+    "display_asleep": true,
+    "session_locked": true,
+    "window_scale": null
+  }
+}

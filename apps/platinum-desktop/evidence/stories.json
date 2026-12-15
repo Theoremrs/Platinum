@@ -1,0 +1,69 @@
+{
+  "stories": [
+    {
+      "id": "gpu/particles",
+      "title": "Particle field",
+      "oracle": "motion",
+      "fixture": {
+        "seed": 7,
+        "time": 1.0,
+        "width": 720.0,
+        "height": 360.0,
+        "scale": 2.0,
+        "appearance": "light"
+      }
+    },
+    {
+      "id": "gpu/shader-skin",
+      "title": "Static shader skin",
+      "oracle": "static",
+      "fixture": {
+        "seed": 7,
+        "time": 1.0,
+        "width": 720.0,
+        "height": 360.0,
+        "scale": 2.0,
+        "appearance": "light"
+      }
+    },
+    {
+      "id": "gpu/sdf-material",
+      "title": "SDF material (translated from Makepad Sdf2d)",
+      "oracle": "interaction",
+      "fixture": {
+        "seed": 7,
+        "time": 1.0,
+        "width": 600.0,
+        "height": 232.0,
+        "scale": 2.0,
+        "appearance": "light"
+      }
+    },
+    {
+      "id": "gpu/glass-grid",
+      "title": "Glass over a moving grid",
+      "oracle": "motion",
+      "fixture": {
+        "seed": 7,
+        "time": 1.0,
+        "width": 1080.0,
+        "height": 300.0,
+        "scale": 2.0,
+        "appearance": "light"
+      }
+    },
+    {
+      "id": "gpu/glass-fallback-reduced-transparency",
+      "title": "Glass with reduced transparency",
+      "oracle": "interaction",
+      "fixture": {
+        "seed": 7,
+        "time": 1.0,
+        "width": 640.0,
+        "height": 300.0,
+        "scale": 2.0,
+        "appearance": "light"
+      }
+    }
+  ]
+}

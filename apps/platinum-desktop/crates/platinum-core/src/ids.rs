@@ -16,10 +16,10 @@ macro_rules! string_id {
 
         impl $name {
             /// Construct a validated non-empty identifier.
-            pub fn try_new(value: impl Into<String>) -> Result<Self, EmptyIdError> {
+            pub fn try_new(value: impl Into<String>) -> Result<Self, $crate::ids::EmptyIdError> {
                 let raw = value.into();
                 if raw.trim().is_empty() {
-                    return Err(EmptyIdError {
+                    return Err($crate::ids::EmptyIdError {
                         kind: stringify!($name),
                     });
                 }
@@ -58,6 +58,8 @@ macro_rules! string_id {
         }
     };
 }
+
+pub(crate) use string_id;
 
 /// Error returned when a boundary attempts to build an empty identifier.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

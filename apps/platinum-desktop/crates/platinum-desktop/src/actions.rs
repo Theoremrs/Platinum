@@ -20,8 +20,10 @@ actions!(
         ToggleTerminalPanel,
         ToggleDiffPanel,
         OpenSettings,
+        OpenDesignLab,
         OpenHome,
         OpenDevices,
+        OpenWorkbench,
         ToggleThemeMode,
         RefreshWorkspace,
         CloseActivePanel,
@@ -33,6 +35,7 @@ actions!(
 /// and then macOS native menus (`gpui-kit` coding guide: always bind keys before setting
 /// menus so shortcuts appear accurately in the menu bar).
 pub fn bind_keys_and_menus(cx: &mut App) {
+    crate::design_lab::bind_keys(cx);
     bind_keys_from_store(cx, &KeybindingStore::new_in_memory());
     install_native_menus(cx);
 }
@@ -59,6 +62,7 @@ pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
             "app.quit" => Some(Box::new(Quit)),
             "app.command_palette" => Some(Box::new(OpenCommandPalette)),
             "app.settings" => Some(Box::new(OpenSettings)),
+            "app.design_lab" => Some(Box::new(OpenDesignLab)),
             "thread.new" => Some(Box::new(NewThread)),
             "thread.focus_composer" => Some(Box::new(FocusComposer)),
             "thread.find" => Some(Box::new(FindInThread)),
@@ -66,6 +70,7 @@ pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
             "thread.cycle_permission_mode" => Some(Box::new(CyclePermissionMode)),
             "nav.home" => Some(Box::new(OpenHome)),
             "nav.devices" => Some(Box::new(OpenDevices)),
+            "nav.workbench" => Some(Box::new(OpenWorkbench)),
             "view.sidebar" => Some(Box::new(ToggleSidebar)),
             "view.files" => Some(Box::new(ToggleFilesPanel)),
             "view.terminal" => Some(Box::new(ToggleTerminalPanel)),
@@ -100,6 +105,7 @@ fn install_native_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Command Palette…", OpenCommandPalette),
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Design Lab…", OpenDesignLab),
                 MenuItem::separator(),
                 MenuItem::action("Quit Platinum", Quit),
             ],
@@ -125,6 +131,7 @@ fn install_native_menus(cx: &mut App) {
                 MenuItem::action("Stop Active Run", StopActiveRun),
                 MenuItem::separator(),
                 MenuItem::action("Home", OpenHome),
+                MenuItem::action("Graph Workbench", OpenWorkbench),
                 MenuItem::action("Devices & Runtimes", OpenDevices),
             ],
             disabled: false,

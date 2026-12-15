@@ -144,6 +144,9 @@ fn build_hello(cfg: &DriverConfig) -> Result<Value> {
         },
         "boundary_sources": {
             "ui_workbench": "apps/platinum-desktop/crates/platinum-desktop/src/workbench.rs",
+            "graph_workbench_view": "apps/platinum-desktop/crates/platinum-desktop/src/graph_workbench_view.rs",
+            "reusable_graph_canvas": "apps/platinum-desktop/crates/gpui-graph-canvas/src/canvas_view.rs",
+            "graph_workbench_owner": "apps/platinum-desktop/crates/gpui-graph-workbench/src/owner.rs",
             "production_transport": "apps/platinum-desktop/crates/platinum-theorem/src/chat_client.rs",
             "owner_readback": "apps/platinum-desktop/crates/platinum-theorem/src/local_server.rs",
             "pty_reader": "apps/platinum-desktop/crates/platinum-theorem/src/terminal.rs",

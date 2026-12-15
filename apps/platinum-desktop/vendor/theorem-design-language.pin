@@ -1,0 +1,8 @@
+# Vendored copy of theorem-design-language (SPEC-THEOREM-DESIGN-LAB-1.0, DL-002..009).
+# The directory vendor/theorem-design-language is a byte-exact copy of the path
+# below at the commit below. Do not edit it here: change it in Theorem, then
+# re-vendor and update this pin. scripts/check-design-language-vendor.sh checks it.
+repository=https://github.com/Travis-Gilbert/Theorem
+path=rustyredcore_THG/crates/theorem-design-language
+commit=7d061825fe6a7c2ce126589323499ea6ef52ab11
+license=MIT

@@ -1,0 +1,434 @@
+{
+  "schema": "mental-model-contract/1",
+  "target": {
+    "kind": "specification",
+    "reference": "PLATINUM-MENTAL-MODEL-AMENDMENT-1.0.md@sha256:3799a66331bad21636f794983bb43aaa9ebc30279ee91ef10911523d70a4f1b3"
+  },
+  "audience": {
+    "actor": "A Platinum user familiar with desktop editing and their estimate, unfamiliar with implementation internals",
+    "task": "Task A: create a calculation from the ordinary idle host, revise and reuse its result, then reopen",
+    "outcome": "A saved understandable composition produces 250, then 270 after revision, then a remaining budget of 30; reopening does not redispatch work",
+    "prior_knowledge": [
+      "Basic desktop navigation and numeric entry",
+      "Meaning of an estimate total and remaining budget"
+    ]
+  },
+  "concepts": [
+    {
+      "id": "canvas",
+      "label": "Canvas",
+      "meaning": "Saved arrangement of work, with optional Space membership; opening is not execution",
+      "owner": "Existing canvas/composition owner in the host"
+    },
+    {
+      "id": "input",
+      "label": "Input",
+      "meaning": "User-entered numeric list with a declared currency unit",
+      "owner": "Existing typed data/object owner"
+    },
+    {
+      "id": "step",
+      "label": "Step",
+      "meaning": "Registered deterministic operation consuming compatible input and yielding a result",
+      "owner": "Existing operation/program owner; a manual task does not fabricate an execution"
+    },
+    {
+      "id": "result",
+      "label": "Result",
+      "meaning": "Saved output tied to the inputs and execution that produced it; reusable by reference",
+      "owner": "Existing output/artifact owner"
+    }
+  ],
+  "actions": [
+    {
+      "id": "open",
+      "label": "Open workbench",
+      "target": "canvas",
+      "entry": "Ordinary visible host Workbench entry with keyboard equivalent",
+      "scope": "Current host workspace",
+      "timing": "Immediately as a view operation",
+      "effect": "Expose existing canvases and New canvas without starting execution",
+      "recovery": "Return to ordinary host navigation; explain unavailable workspace access"
+    },
+    {
+      "id": "create",
+      "label": "New canvas",
+      "target": "canvas",
+      "entry": "New canvas at the workbench entry",
+      "scope": "One new saved composition",
+      "timing": "On successful owner creation",
+      "effect": "Show empty canvas with add actions; no program, model, trigger or publication setup",
+      "recovery": "Keep creation intent if storage fails and offer supported retry"
+    },
+    {
+      "id": "enter",
+      "label": "Add numeric input",
+      "target": "input",
+      "entry": "Add input and clearly labeled number-list editor",
+      "scope": "One input in this canvas",
+      "timing": "As entered and persisted through the data owner",
+      "effect": "Retain 120, 80, 50 and a consistent unit with readable type",
+      "recovery": "Correct invalid values in place without losing the others"
+    },
+    {
+      "id": "add-total",
+      "label": "Add total step",
+      "target": "step",
+      "entry": "Add step search accepts total or sum and describes supported input/output",
+      "scope": "One registered calculation operation",
+      "timing": "On authoring; no execution",
+      "effect": "Show unconnected input and expected numeric result",
+      "recovery": "Remove unused operation or choose an available compatible operation"
+    },
+    {
+      "id": "connect",
+      "label": "Connect input",
+      "target": "step",
+      "entry": "Named input/output ports with pointer and keyboard connection actions",
+      "scope": "The selected typed input relationship",
+      "timing": "On owner-validated authoring",
+      "effect": "Make compatible input available to the total operation",
+      "recovery": "Explain incompatible type beside the affected connection and retain both cards"
+    },
+    {
+      "id": "wrong-connect",
+      "label": "Connect incompatible input",
+      "target": "step",
+      "entry": "The same visible connection route using a deliberately incompatible fixture input",
+      "scope": "Only the attempted relationship",
+      "timing": "At connection validation",
+      "effect": "Reject incompatible relationship without corrupting valid work",
+      "recovery": "Choose the compatible numeric input; do not clear authored values"
+    },
+    {
+      "id": "run",
+      "label": "Run calculation",
+      "target": "step",
+      "entry": "Contextual Run calculation beside named inputs and local execution target",
+      "scope": "Declared total calculation and its required inputs only",
+      "timing": "Once on request; success only after actual output",
+      "effect": "Initially produce 250; after changing 80 to 100 produce 270 in the same unit",
+      "recovery": "Keep inputs and old result if rejected or interrupted; reconcile unknown execution before retry"
+    },
+    {
+      "id": "edit",
+      "label": "Edit input",
+      "target": "input",
+      "entry": "Direct numeric list editor",
+      "scope": "Change the second value from 80 to 100",
+      "timing": "Persist draft/input immediately; total changes on explicit rerun",
+      "effect": "Keep connections and mark previous result as based on earlier input",
+      "recovery": "Undo local edit or correct value without discarding saved output"
+    },
+    {
+      "id": "reuse",
+      "label": "Use result in next calculation",
+      "target": "result",
+      "entry": "Use result action and compatible add/connect route",
+      "scope": "A new supported subtraction using budget 300 and the current total output reference",
+      "timing": "Author then explicitly run the new calculation",
+      "effect": "Produce 30 from actual result 270; do not retype it or rerun unrelated work",
+      "recovery": "Explain missing input/operation while retaining the source result"
+    },
+    {
+      "id": "close",
+      "label": "Close canvas view",
+      "target": "canvas",
+      "entry": "Normal close/back control, distinct from any Stop or Freeze command",
+      "scope": "This view session",
+      "timing": "Immediately",
+      "effect": "Leave saved composition, results and independently owned work intact",
+      "recovery": "Reopen from the ordinary saved-canvas entry"
+    },
+    {
+      "id": "reopen",
+      "label": "Open saved canvas",
+      "target": "canvas",
+      "entry": "Saved-canvas entry with the chosen title",
+      "scope": "The same saved canvas and owner references",
+      "timing": "Read/attach only",
+      "effect": "Restore inputs, steps, relationships and saved outputs without dispatch",
+      "recovery": "Explain unavailable owner data; never regenerate output as a silent fallback"
+    }
+  ],
+  "states": [
+    {
+      "id": "idle",
+      "cue": "Ordinary idle Platinum host with Workbench entry",
+      "actions": [
+        "open"
+      ]
+    },
+    {
+      "id": "home",
+      "cue": "Workbench home exposes New canvas",
+      "actions": [
+        "create"
+      ]
+    },
+    {
+      "id": "empty",
+      "cue": "Empty saved canvas exposes Add input and Add step",
+      "actions": [
+        "enter",
+        "close"
+      ]
+    },
+    {
+      "id": "input-present",
+      "cue": "Readable typed numeric input is present",
+      "actions": [
+        "add-total",
+        "edit",
+        "close"
+      ]
+    },
+    {
+      "id": "step-unconnected",
+      "cue": "Total step identifies its missing numeric input",
+      "actions": [
+        "connect",
+        "wrong-connect",
+        "close"
+      ]
+    },
+    {
+      "id": "connection-rejected",
+      "cue": "Type mismatch is explained at the attempted connection; all edits remain",
+      "actions": [
+        "connect",
+        "close"
+      ],
+      "blocked": true,
+      "blocker": "The selected source does not match the total input type",
+      "recovery_action": "connect"
+    },
+    {
+      "id": "ready",
+      "cue": "The calculation shows valid numeric input and local readiness",
+      "actions": [
+        "run",
+        "edit",
+        "close"
+      ]
+    },
+    {
+      "id": "result-current",
+      "cue": "Actual output is visible with the input basis and reusable reference",
+      "actions": [
+        "edit",
+        "reuse",
+        "close"
+      ]
+    },
+    {
+      "id": "result-stale",
+      "cue": "Edited input is saved; earlier output is visibly stale and Run calculation is available",
+      "actions": [
+        "run",
+        "edit",
+        "close"
+      ]
+    },
+    {
+      "id": "result-reused",
+      "cue": "Remaining budget result and its source output are visible",
+      "actions": [
+        "close"
+      ]
+    },
+    {
+      "id": "closed",
+      "cue": "Ordinary host navigation with the saved canvas available",
+      "actions": [
+        "reopen"
+      ]
+    },
+    {
+      "id": "restored",
+      "cue": "Saved composition and output are visible with no new execution",
+      "actions": [
+        "edit",
+        "reuse",
+        "close"
+      ]
+    }
+  ],
+  "journeys": [
+    {
+      "id": "GWB-MM-T01-cold-start",
+      "start_state": "idle",
+      "steps": [
+        {
+          "action": "open",
+          "state": "home",
+          "cue": "Workbench home and New canvas become visible",
+          "expected": "Opening causes no execution"
+        },
+        {
+          "action": "create",
+          "state": "empty",
+          "cue": "New empty canvas with Add input appears",
+          "expected": "Saved canvas exists without a program or model"
+        },
+        {
+          "action": "enter",
+          "state": "input-present",
+          "cue": "The three values and unit are readable",
+          "expected": "Typed input retains 120, 80, 50"
+        },
+        {
+          "action": "add-total",
+          "state": "step-unconnected",
+          "cue": "Total operation shows missing input",
+          "expected": "Operation is discoverable and unfinished work remains editable"
+        },
+        {
+          "action": "wrong-connect",
+          "state": "connection-rejected",
+          "cue": "Local mismatch explanation identifies incompatible input",
+          "expected": "No accepted connection or data is lost"
+        },
+        {
+          "action": "connect",
+          "state": "ready",
+          "cue": "Compatible input appears on the operation and readiness resolves",
+          "expected": "Valid relationship reaches the owner"
+        },
+        {
+          "action": "run",
+          "state": "result-current",
+          "cue": "Pending precedes actual completion; 250 is then displayed",
+          "expected": "Independent owner/output readback establishes result 250"
+        },
+        {
+          "action": "edit",
+          "state": "result-stale",
+          "cue": "100 replaces 80; earlier 250 is labeled previous input",
+          "expected": "Editing does not silently replace the saved result"
+        },
+        {
+          "action": "run",
+          "state": "result-current",
+          "cue": "Actual new result 270 is displayed",
+          "expected": "270 follows the new input basis"
+        },
+        {
+          "action": "reuse",
+          "state": "result-reused",
+          "cue": "Subtraction output 30 identifies total 270 as its input",
+          "expected": "Next calculation uses the actual reusable output"
+        },
+        {
+          "action": "close",
+          "state": "closed",
+          "cue": "Ordinary host remains usable",
+          "expected": "Composition and output remain owned and retained"
+        },
+        {
+          "action": "reopen",
+          "state": "restored",
+          "cue": "The same saved composition and values return",
+          "expected": "Owner dispatch count does not increase on reopen"
+        }
+      ],
+      "end_state": "restored"
+    }
+  ],
+  "predictions": [
+    {
+      "id": "create-without-run",
+      "question": "What starts when you create a canvas?",
+      "expected": "Only a saved composition; no model, paid resource, trigger or program execution.",
+      "checks": [
+        "GWB-MM-T01",
+        "GWB-MM-T07"
+      ]
+    },
+    {
+      "id": "connection-meaning",
+      "question": "What does connecting this input to Total mean?",
+      "expected": "The operation uses this compatible input; adjacency alone does not connect or execute.",
+      "checks": [
+        "GWB-MM-T01",
+        "GWB-MM-T07"
+      ]
+    },
+    {
+      "id": "recover-input",
+      "question": "What remains after the incompatible connection is refused?",
+      "expected": "The input and unfinished operation remain editable; choose the compatible input using the local remedy.",
+      "checks": [
+        "GWB-MM-T02",
+        "GWB-MM-T07"
+      ]
+    },
+    {
+      "id": "edit-result",
+      "question": "What changes when 80 becomes 100, before rerunning?",
+      "expected": "The input is updated; previous total 250 is identified as stale until a new execution produces 270.",
+      "checks": [
+        "GWB-MM-T01",
+        "GWB-MM-T07"
+      ]
+    },
+    {
+      "id": "reuse-result",
+      "question": "Does adding this saved result to another canvas create another result or execute its producer?",
+      "expected": "It creates a reference/placement; canonical output remains the same and producer does not execute.",
+      "checks": [
+        "GWB-MM-T05",
+        "GWB-MM-T07"
+      ]
+    },
+    {
+      "id": "reopen-result",
+      "question": "What runs when you reopen the saved canvas?",
+      "expected": "Nothing is dispatched merely to show saved composition and results.",
+      "checks": [
+        "GWB-MM-T01",
+        "GWB-MM-T07"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "id": "GWB-MM-T01",
+      "layer": "behavioral",
+      "procedure": "Execute the complete cold-start journey via normal native controls, then inspect independent owner/output records.",
+      "expected": "250 becomes 270 after explicit rerun; output reuse produces 30; no creation shortcut or silent reopen execution.",
+      "status": "blocked",
+      "evidence": [
+        "PLATINUM-MENTAL-MODEL-AMENDMENT-1.0.md §6: native candidate and adapter were not supplied for this review"
+      ]
+    },
+    {
+      "id": "GWB-MM-T02",
+      "layer": "behavioral",
+      "procedure": "Attempt the incompatible connection and correct it through the visible remedy; separately test an advertised missing dependency and successful recovery.",
+      "expected": "Local actionable reason, retained authored material and a genuinely successful valid control.",
+      "status": "blocked",
+      "evidence": [
+        "PLATINUM-MENTAL-MODEL-AMENDMENT-1.0.md §6: native candidate and adapter were not supplied for this review"
+      ]
+    },
+    {
+      "id": "GWB-MM-T05",
+      "layer": "behavioral",
+      "procedure": "Place a saved result in another canvas, remove one placement, and reopen the original without run dispatch.",
+      "expected": "One canonical result survives, placement semantics are distinct, and opening remains read-only with respect to execution.",
+      "status": "blocked",
+      "evidence": [
+        "PLATINUM-MENTAL-MODEL-AMENDMENT-1.0.md §6: native candidate and adapter were not supplied for this review"
+      ]
+    },
+    {
+      "id": "GWB-MM-T07",
+      "layer": "human",
+      "procedure": "Observe an unfamiliar intended user on Task A without route coaching. Separately ask neutral predictions about input changes, reuse and closure; test recovery and a related task with changed material.",
+      "expected": "The participant can discover the path and accurately predict scope, result basis and no automatic execution on reopening; misunderstandings are recorded individually.",
+      "status": "human_not_assessed",
+      "evidence": []
+    }
+  ]
+}

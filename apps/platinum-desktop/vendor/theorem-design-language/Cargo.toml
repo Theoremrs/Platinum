@@ -1,0 +1,24 @@
+[package]
+name = "theorem-design-language"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Renderer-neutral Design IR for Theorem: typed design graphs, patterns, geometry, perceptual palettes, materials, motion, and portable recipe bundles."
+repository = "https://github.com/Travis-Gilbert/Theorem"
+readme = "README.md"
+publish = false
+
+# Deliberately small and self-contained: Platinum vendors this crate verbatim
+# (see README "Consumers"), so it carries no workspace inheritance and only
+# dependencies present in both lockfiles.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# Exact float round trips: recipe identity must survive parse(serialize(x)).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+png = "0.18"
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"

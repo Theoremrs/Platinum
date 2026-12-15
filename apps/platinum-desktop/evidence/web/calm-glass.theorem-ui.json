@@ -1,0 +1,199 @@
+{
+  "schema": "theorem.design-web-projection/1",
+  "program_id": "dl1-sha256:8107913e46592bf6d504df3ad4eb8f4d0f7a70027903754fcc17e82f7a1daec2",
+  "overrides": {
+    "palette": "custom",
+    "customPalette": {
+      "name": "Calm",
+      "light": {
+        "action-container": "#eee7ff",
+        "action-ink": "#593888",
+        "attention-ink": "#694500",
+        "error-container": "#ffe4e0",
+        "error-ink": "#862723",
+        "error-solid": "#862723",
+        "focus": "#3366aa",
+        "ink": "#211f1a",
+        "ink-muted": "#605d57",
+        "insight-container": "#fbe9c6",
+        "insight-ink": "#7d5d00",
+        "line-control": "#898680",
+        "line-separator": "#d7d4ce",
+        "ochre-container": "#ffe7c8",
+        "ochre-ink": "#694500",
+        "on-error": "#ffffff",
+        "on-redwood": "#f7faff",
+        "popover": "#f9f6ef",
+        "redwood": "#3366aa",
+        "redwood-hover": "#275a9d",
+        "redwood-ink": "#3062a6",
+        "redwood-pressed": "#1b4f91",
+        "series-1": "#007380",
+        "series-2": "#006f97",
+        "series-3": "#3366aa",
+        "series-4": "#5a5ba9",
+        "series-5": "#76529e",
+        "surface-artifact": "#f5f2eb",
+        "surface-composer": "#f9f6ef",
+        "surface-hover": "#e9e6df",
+        "surface-neutral": "#f5f2eb",
+        "surface-selected": "#cce0fb",
+        "surface-sidebar": "#f5f2eb",
+        "surface-user-message": "#edeae3",
+        "teal-container": "#d5f5da",
+        "teal-ink": "#005e28"
+      },
+      "dark": {
+        "action-container": "#322843",
+        "action-ink": "#d6c1ff",
+        "attention-ink": "#ffc166",
+        "error-container": "#442320",
+        "error-ink": "#ffbab1",
+        "error-solid": "#ffbab1",
+        "focus": "#659ae2",
+        "ink": "#eae7e4",
+        "ink-muted": "#adaaa7",
+        "insight-container": "#392c0c",
+        "insight-ink": "#e1b75c",
+        "line-control": "#7b7875",
+        "line-separator": "#3b3836",
+        "ochre-container": "#3c2a0e",
+        "ochre-ink": "#ffc166",
+        "on-error": "#0f0f12",
+        "on-redwood": "#0c121a",
+        "popover": "#322f2d",
+        "redwood": "#659ae2",
+        "redwood-hover": "#71a7f0",
+        "redwood-ink": "#6da3eb",
+        "redwood-pressed": "#7db3fd",
+        "series-1": "#00acbe",
+        "series-2": "#36a4d6",
+        "series-3": "#659ae2",
+        "series-4": "#8a8fe1",
+        "series-5": "#a984d5",
+        "surface-artifact": "#1d1b19",
+        "surface-composer": "#322f2d",
+        "surface-hover": "#252321",
+        "surface-neutral": "#1d1b19",
+        "surface-selected": "#29394e",
+        "surface-sidebar": "#1d1b19",
+        "surface-user-message": "#282624",
+        "teal-container": "#1a3520",
+        "teal-ink": "#8ce6a0"
+      }
+    },
+    "materials": {
+      "artifact": "flat",
+      "canvas": "flat",
+      "composer": "liquid",
+      "navigation": "flat",
+      "popover": "liquid",
+      "status": "flat"
+    }
+  },
+  "unsupported": [
+    {
+      "role": "composer",
+      "effect": "glass",
+      "consumer": "material `liquid`",
+      "reason": "refractive glass: web liquid glass is an approximation; no parity with the native backdrop pass is claimed"
+    },
+    {
+      "role": "popover",
+      "effect": "glass",
+      "consumer": "material `liquid`",
+      "reason": "refractive glass: web liquid glass is an approximation; no parity with the native backdrop pass is claimed"
+    },
+    {
+      "role": "composer",
+      "effect": "shape continuous_rect",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "composer",
+      "effect": "elevation raised",
+      "consumer": "web shadows",
+      "reason": "derived contact/ambient shadows are not projected; the web keeps its own shadow tokens"
+    },
+    {
+      "role": "toolbar",
+      "effect": "shape continuous_rect",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "row",
+      "effect": "shape continuous_rect",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "input",
+      "effect": "shape inset",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "popover",
+      "effect": "shape continuous_rect",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "popover",
+      "effect": "elevation floating",
+      "consumer": "web shadows",
+      "reason": "derived contact/ambient shadows are not projected; the web keeps its own shadow tokens"
+    },
+    {
+      "role": "terminal_host",
+      "effect": "shape continuous_rect",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "browser_host",
+      "effect": "shape continuous_rect",
+      "consumer": "web component radii",
+      "reason": "the web appearance owner has no per-role geometry; corners keep the web defaults"
+    },
+    {
+      "role": "*",
+      "effect": "spring motion parameters",
+      "consumer": "web motion preference",
+      "reason": "the web owner honors reduced/standard motion only"
+    }
+  ],
+  "adjustments": [
+    {
+      "scheme": "light",
+      "token": "redwood-ink",
+      "from": "#3366aa",
+      "to": "#3062a6",
+      "reason": "4.5:1 against surface-neutral, surface-sidebar, surface-composer, surface-user-message, popover, surface-artifact, surface-hover, surface-selected"
+    },
+    {
+      "scheme": "light",
+      "token": "insight-ink",
+      "from": "#7e5e00",
+      "to": "#7d5d00",
+      "reason": "4.5:1 against insight-container, surface-neutral, surface-sidebar, surface-composer, surface-user-message, popover, surface-artifact, surface-hover, surface-selected"
+    },
+    {
+      "scheme": "dark",
+      "token": "redwood-ink",
+      "from": "#659ae2",
+      "to": "#6da3eb",
+      "reason": "4.5:1 against surface-neutral, surface-sidebar, surface-composer, surface-user-message, popover, surface-artifact, surface-hover, surface-selected"
+    },
+    {
+      "scheme": "dark",
+      "token": "line-control",
+      "from": "#686663",
+      "to": "#7b7875",
+      "reason": "3:1 against surface-neutral, surface-sidebar, surface-composer, popover, surface-artifact"
+    }
+  ],
+  "unresolved": []
+}

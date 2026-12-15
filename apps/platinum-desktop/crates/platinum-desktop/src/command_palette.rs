@@ -54,8 +54,10 @@ enum PaletteCommand {
     SelectThread { key: ScopedThreadKey },
     NewThread,
     OpenHome,
+    OpenWorkbench,
     OpenDevices,
     OpenSettings,
+    OpenDesignLab,
     ToggleTerminal,
     ToggleGitDiff,
     ShowThemes,
@@ -117,6 +119,14 @@ impl Render for CommandPaletteView {
                     command: PaletteCommand::NewThread,
                 },
                 PaletteRow {
+                    id: "cmd-open-workbench".to_string(),
+                    icon: IconName::Box,
+                    title: "Graph Workbench".to_string(),
+                    category: "Navigation",
+                    shortcut: Some("⇧⌘G"),
+                    command: PaletteCommand::OpenWorkbench,
+                },
+                PaletteRow {
                     id: "cmd-open-devices".to_string(),
                     icon: IconName::Server,
                     title: "Devices & Runtimes".to_string(),
@@ -155,6 +165,14 @@ impl Render for CommandPaletteView {
                     category: "Navigation",
                     shortcut: Some("⌘,"),
                     command: PaletteCommand::OpenSettings,
+                },
+                PaletteRow {
+                    id: "cmd-open-design-lab".to_string(),
+                    icon: IconName::Palette,
+                    title: "Open Design Lab".to_string(),
+                    category: "Appearance",
+                    shortcut: Some("⌥⌘,"),
+                    command: PaletteCommand::OpenDesignLab,
                 },
                 PaletteRow {
                     id: "cmd-change-theme".to_string(),
@@ -293,12 +311,18 @@ impl Render for CommandPaletteView {
                                                     ctrl.active_surface = ActiveSurface::Home;
                                                     cx.notify();
                                                 }
+                                                PaletteCommand::OpenWorkbench => {
+                                                    ctrl.open_workbench(cx);
+                                                }
                                                 PaletteCommand::OpenDevices => {
                                                     ctrl.open_devices_for_environment(None, cx);
                                                 }
                                                 PaletteCommand::OpenSettings => {
                                                     ctrl.active_surface = ActiveSurface::Settings;
                                                     cx.notify();
+                                                }
+                                                PaletteCommand::OpenDesignLab => {
+                                                    ctrl.open_design_lab(cx);
                                                 }
                                                 PaletteCommand::ToggleTerminal => {
                                                     if ctrl.terminal_drawer_open {

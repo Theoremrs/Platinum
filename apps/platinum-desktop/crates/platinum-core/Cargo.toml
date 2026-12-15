@@ -10,11 +10,14 @@ description = "Renderer-free domain types, identity fences, scoped settings, str
 workspace = true
 
 [dependencies]
+png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+theorem-design-language.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+proptest = "=1.12.0"
 tempfile.workspace = true

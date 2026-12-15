@@ -1,0 +1,45 @@
+{
+  "source": "CPU translation of Makepad Sdf2d (draw/src/shader/sdf.rs) at 15cf31c3a0f67f762acf7c382b8322554b6415d3, MIT",
+  "renderer": "platinum_desktop::gpu::sdf::render (f32, pixel centers at (x + 0.5) / scale)",
+  "scale": 2.0,
+  "specimen_points": [
+    320.0,
+    200.0
+  ],
+  "composited_over_rgb8": [
+    255,
+    255,
+    255
+  ],
+  "composite": "out = quantize(src / 255 + bg / 255 * (1 - a / 255)), src premultiplied",
+  "references": [
+    {
+      "set": "shapes",
+      "path": "evidence/refs/sdf-shapes@15cf31c.png",
+      "sha256": "e3afd1fa9eefa552faafd0262db7048aca41463c3c18a0e2d241d7717d4b01cb",
+      "width": 640,
+      "height": 400
+    },
+    {
+      "set": "gloop",
+      "path": "evidence/refs/sdf-gloop@15cf31c.png",
+      "sha256": "640bb9d3fd51f6772ada376e09c816502c2ae14cb833d4773e033e70f553400e",
+      "width": 640,
+      "height": 400
+    },
+    {
+      "set": "shadow",
+      "path": "evidence/refs/sdf-shadow@15cf31c.png",
+      "sha256": "9210d17fc8090e2c5e739b22fca704e4c12ef18c0563cb016e8adfb2972d804a",
+      "width": 640,
+      "height": 400
+    },
+    {
+      "set": "pattern",
+      "path": "evidence/refs/sdf-pattern@15cf31c.png",
+      "sha256": "ca0851739ae2e83a805ecd63cde7930b0ac0dba153b50602d4b3fb695140835b",
+      "width": 640,
+      "height": 400
+    }
+  ]
+}

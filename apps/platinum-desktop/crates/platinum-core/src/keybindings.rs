@@ -468,6 +468,13 @@ pub fn builtin_keybinding_definitions() -> Vec<KeybindingDefinition> {
             BindingContext::Global,
         ),
         (
+            "app.design_lab",
+            "Open Design Lab",
+            "Appearance",
+            "alt-cmd-,",
+            BindingContext::Global,
+        ),
+        (
             "app.quit",
             "Quit Platinum",
             "General",
@@ -521,6 +528,13 @@ pub fn builtin_keybinding_definitions() -> Vec<KeybindingDefinition> {
             "Devices & Runtimes Map",
             "Navigation",
             "shift-cmd-e",
+            BindingContext::Global,
+        ),
+        (
+            "nav.workbench",
+            "Graph Workbench",
+            "Navigation",
+            "shift-cmd-g",
             BindingContext::Global,
         ),
         (
