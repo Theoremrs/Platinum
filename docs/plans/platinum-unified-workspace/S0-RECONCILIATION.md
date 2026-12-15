@@ -15,13 +15,14 @@ data.
 | Combined branch head | `b9b43f20` |
 | PR #30 / #31 / #32 heads | `e00a3558` / `9c32bd6c` / `72d0758f` |
 | Ladybird presence lane | `7768179d` (five commits after the combined head) |
-| Theorem-UI (shared terminal crates) | `fe6ffd5c09c59702d3f23caa3229602548e8e11d`, git dependency |
+| Theorem-UI (shared terminal crates) | `bc08f422e27445318b13b26d1cb21729d4e1977b`, git dependency: `origin/main` `fe6ffd5c` plus `theorem-workbench-host` (draft Theoremrs/Theorem-UI#226, not yet on main) |
 | Theorem (product server, `theorem-ide-host`) | `2397ef6b` |
 | T3 Code reference | `f6c4ee5e` |
 | Ladybird engine | 2026.49.1 |
 | GPUI family | gpui-kit 0.12.0, gpui-pre 0.3.15 (vendored), Rust 1.100.0 |
 | Integration head (1.1) | `862e8ccb` |
-| Terminal slices (1.2) | `e8326a2d`, `d7b396fd`, `34a16963`, `6ca578c4`, `d42e36ea` (checked at `d42e36ea`) |
+| Terminal slices (1.2) | `e8326a2d`, `d7b396fd`, `34a16963`, `6ca578c4`, `d42e36ea`, `8807f25c` (checked at `8807f25c`) |
+| DL-AT-15 fix | `e026244f` |
 
 ## S1 — Platinum 1.1 integration
 
@@ -41,12 +42,33 @@ Results at the integration head:
 - `--features ladybird-presence --test ui`: 74 passed, **1 failed (DL-AT-15)**.
 - `--test gpu`: 19 passed and 2 blocked by default; 21/21 with the feature.
 
-**Open regression, DL-AT-15.** It fails with `ProcessCrashed("Ladybird
-supervisor not running")`. `open_live_ladybird_page` now goes through the
-zero-copy Hub (`526a74f8`), but `eval_live_page_js` still requires the old
-supervisor. This is a real defect in the merged lane. It is recorded here and
-not weakened; it needs the Ladybird lane's owner to move script evaluation
-onto the Hub.
+**DL-AT-15, fixed in `e026244f`.** It failed with `ProcessCrashed("Ladybird
+supervisor not running")`. `open_live_ladybird_page` goes through the zero-copy
+Hub (`526a74f8`), but `eval_live_page_js` still required the retired
+supervisor.
+
+- **Why script evaluation could not move onto the Hub.** The Hub IPC has no
+  script or eval message, either in 2026.49.1 (installed) or in 2026.50.2 (the
+  latest release, 2026-12-13). The only script path is WebDriver, and that
+  changes the page (`navigator.webdriver`).
+- **The fix.**
+  - On the Hub, `eval_live_page_js` refuses with 501 and names the
+    accessibility tree as the way to read the page.
+  - The test's page writes its own script state, `performance.timeOrigin`,
+    into an element.
+  - DL-AT-15 reads that element through the accessibility tree at each stage.
+    The page is the same live document only if the origin is unchanged.
+  - Positive control: re-opening the URL fetches again and changes the
+    origin.
+- **Results.**
+  - `--features ladybird-presence --test ui`: 75 passed, 0 failed, 4 ignored.
+  - `ladybird_presence_ui` with `PLATINUM_THEO_RUNE_BIN`: 3/3.
+  - Mutation: with the Hub refusal removed, DL-AT-15 fails.
+- **Ladybird 2026.50.2.** Updating the fork would not help. It also changes
+  the Hub protocol: new messages are inserted, and the signatures of
+  `view_perform_accessibility_action` and `view_set_display_metadata` change.
+  `hub_macos.rs` hard-codes positional message IDs, so an upgrade is a
+  protocol migration, tracked separately.
 
 ## S2 — terminal convergence (D10, §7.4, PUW-043..048)
 
@@ -97,7 +119,10 @@ The host binary is a real `theorem-ide-host --http`, built from Theorem
 | Proof | Command | Result |
 | --- | --- | --- |
 | Adapter unit tests | `cargo test --locked -p platinum-theorem --lib environment_terminal` | 7/7 |
-| Pane unit tests (root, keys, cells, source) | `cargo test --locked -p platinum-desktop --lib shared_terminal` | 14/14 |
+| Pane unit tests (root, keys, cells, source) | `cargo test --locked -p platinum-desktop --lib shared_terminal` | 17/17 at `8807f25c` |
+| Shared host crate (Theorem-UI `terminal/`) | `cargo test --workspace` (and `cargo check --target wasm32-unknown-unknown --lib`) | 2361 passed, 0 failed; baseline at `fe6ffd5c` was 2350/0; wasm check passes |
+| Platinum suites after the move | `cargo test --locked -p platinum-desktop -p platinum-theorem --no-fail-fast`; clippy `-D warnings` | 197 passed, 0 failed, 11 ignored; clippy clean |
+| Live, after the move | both `--ignored` live suites above, against `theorem-ide-host` from `2397ef6b` | 2/2 and 2/2 |
 | Direct host, real PTY | `PLATINUM_IDE_HOST_BIN=… cargo test --locked -p platinum-theorem --test environment_terminal_live -- --ignored` | 2/2 |
 | GPUI window, real host | `PLATINUM_IDE_HOST_BIN=… cargo test --locked -p platinum-desktop --test shared_terminal_ui -- --ignored` | 2/2 |
 | Default mounted UI suite | `cargo test --locked -p platinum-desktop --test ui` | 74 passed, 4 ignored |
@@ -147,22 +172,42 @@ a copy and verified with `cmp`:
 | Wrong host credential in the forwarder | The product-path test: no list arrived |
 | A binding that ignores project changes | The workbench test, at the rebind |
 | The old toggle path | The workbench test, at "opening the terminal focuses the shared pane" |
+| `route_key` ignores the positional chord (Theorem-UI) | `a_positional_chord_wins_only_when_the_workbench_takes_it` |
+| The pane draws with a fixed theme | `a_theme_change_recolours_a_running_programs_output` |
+| Syntax highlighting ignored | `code_takes_the_theme_highlighting_and_falls_back_to_its_hues` |
 
 ### Decisions and limitations
 
-- **Duplicated code pending extraction.** Theorem-UI exposes the palette
-  mapping and key routing only in its wasm crate. Platinum carries a port
-  (`cells.rs`, `keys.rs`, `root.rs`) until they move to a shared crate. That
-  is a source duplication PUW-AT-043 must close, so this does not yet meet
-  "no duplicate input state machine on the production path".
-- **Colours.** ANSI colours come from the theme's hues, not the web's derived
-  lift. A running program's palette is fixed when it is registered; the
-  pane's chrome follows theme changes immediately.
+- **One palette and key path for both hosts (owner-approved, 2026-12-14).**
+  - **The crate.** Palette roles, their derivations (ANSI, the core `Theme`, VT
+    colours) and keystroke routing are in Theorem-UI's `theorem-workbench-host`.
+  - **The web root.** It uses the crate with no behaviour change.
+  - **Platinum.** It keeps only GPUI adapters:
+    - a GPUI keystroke becomes the shared inputs (`keys.rs`);
+    - a cell becomes GPUI text runs (`cells.rs`).
+  - **Pin.** Platinum pins the crate at `bc08f422`, which is on the draft
+    branch. Re-pin to Theorem-UI main once #226 merges.
+- **Colours come from the GPUI theme.** The theme fills the workbench's roles:
+  - text and surfaces, state, the caret and links;
+  - its ANSI hues and their light variants;
+  - its syntax highlighting, falling back to the hues.
+
+  The shared crate derives the rest, as it does for the web terminal.
+- **Correction: a theme change reaches running programs.** The earlier note
+  said a running program's palette is fixed when the pane is registered. That
+  was wrong. The process pane reads the workbench theme at every draw, so the
+  change shows at the next frame. `a_theme_change_recolours_a_running_programs_output`
+  holds this.
 - **Not yet implemented.**
   - IME composition (through `EntityInputHandler`) and dead keys.
   - Parsing the `terminal.updated` program reports.
-- **Herdr.** Launching under Herdr is refused, because the core has no
-  identity check for it yet.
+- **Herdr is out of scope (owner decision, 2026-12-14).**
+  - **What changed.** Herdr will not be qualified. ACP will replace it. This
+    amends the scope of PUW-AT-045 and PUW-AT-048; it is not a test result.
+  - **Current behaviour.** Launching under Herdr is refused
+    (`terminal_protocol_unsupported`), and no shell stands in.
+  - **What stays.** The ACP replacement is separate work, and the refusal
+    stays until it lands.
 - **Temporary switches.** The direct-host and opt-in switches are temporary,
   to be removed at the PUW-048 cutover. The legacy terminal remains the
   default until then.
@@ -176,19 +221,29 @@ Statuses in the checklist stay `not_run`, except PUW-AT-048, which is
 `blocked`.
 
 - **Terminal cases.**
-  - **PUW-AT-043:** the web build and mount from the same sources, and the
-    shared-crate negative control.
+  - **PUW-AT-043:**
+    - Done: the palette and key routing are no longer duplicated.
+    - Not run: the web build and mount from the same sources, and the
+      shared-crate negative control.
   - **PUW-AT-044:** web parity, the vim/tmux key matrix, selection and search,
     and injected gaps measured against an independent oracle.
-  - **PUW-AT-045:** Herdr, the web cross-client, restart while the host stays
-    alive, host loss, stale epoch and the wrong environment.
+  - **PUW-AT-045:**
+    - Not run: the web cross-client, restart while the host stays alive, host
+      loss, stale epoch and the wrong environment.
+    - Herdr is out of scope (above).
+    - **The web cross-client** is Theorem-UI's browser terminal: the wasm
+      build of the same crates, mounted in the Theorem web app. The case
+      requires native Platinum and that web terminal to attach to the same host
+      session, and to agree on the program and byte offsets.
   - **PUW-AT-046:** agent claim and human takeover against an independent
     command counter, the read-only mirror, and lost acknowledgements.
   - **PUW-AT-047:** the agent terminal, appearance overrides, and human
     visual verification.
-  - **PUW-AT-048 (blocked):** migration and retirement are blocked on
-    PUW-AT-045's Herdr and web qualification. The legacy `TerminalRegistry`
-    and `terminal_view.rs` are not retired.
+  - **PUW-AT-048 (blocked):**
+    - Migration and retirement are blocked on PUW-AT-045's web cross-client
+      qualification and on a copied-profile migration rehearsal.
+    - Herdr no longer gates it.
+    - The legacy `TerminalRegistry` and `terminal_view.rs` are not retired.
 - **Milestones 1.3–1.5.** All cases not run.
 - **Live, human and release gates.**
   - GPU evidence mode.
@@ -201,10 +256,11 @@ Statuses in the checklist stay `not_run`, except PUW-AT-048, which is
 
 ## Approvals needed
 
-- Who owns the fix for DL-AT-15: moving script evaluation onto the Hub.
-- Extracting the Theorem-UI palette and key routing into a shared crate (a
-  change to Theorem-UI).
-- The qualification environment for Herdr and the web cross-client, which
-  PUW-048 depends on.
+- Merging Theoremrs/Theorem-UI#226. After it merges, Platinum re-pins to
+  Theorem-UI main.
+- The qualification environment for the web cross-client: a Theorem web
+  build mounting the terminal against the same host. PUW-048 depends on it.
+- Whether to migrate the Hub to Ladybird 2026.50.2. This is a protocol
+  migration and is not needed for DL-AT-15.
 - Signing credentials and a release candidate decision, which are out of
   scope here.

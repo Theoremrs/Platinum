@@ -115,13 +115,14 @@
       "expected_observation": "Ancestry/patch inventory and integrated candidate manifest account for every required lane; independent review traces graph, desktop and browser paths; source worktrees remain intact.",
       "status": "not_run",
       "actual_candidate": {
-        "platinum": "862e8ccb"
+        "platinum": "e026244f"
       },
       "proof_command": "cargo test --workspace --locked --no-fail-fast; cargo clippy --workspace --all-targets -- -D warnings; cargo test -p platinum-desktop --features ladybird-presence --test ui",
       "evidence": [
-        "merges aece182a/36a81f1c/6c5bdc29 (PR #32, ladybird 7768179d, PR #31); workspace 314/1 then owner_contract 41/41 after 9a4e4787; clippy clean; feature --test ui 74/1 (DL-AT-15 ProcessCrashed: eval_live_page_js still needs the retired supervisor)"
+        "merges aece182a/36a81f1c/6c5bdc29 (PR #32, ladybird 7768179d, PR #31); workspace 314/1 then owner_contract 41/41 after 9a4e4787; clippy clean; feature --test ui 74/1 (DL-AT-15 ProcessCrashed: eval_live_page_js still needs the retired supervisor)",
+        "DL-AT-15 fixed in e026244f: Hub has no script IPC (49.1 and 50.2), so eval_live_page_js refuses on the Hub and the test reads page script state through the accessibility tree; --features ladybird-presence --test ui 75/0/4 ignored; ladybird_presence_ui 3/3; mutation (Hub refusal removed) fails DL-AT-15"
       ],
-      "assessment": "Partial: integration done and inherited tests run; DL-AT-15 regression open; graph cold-start and run-steering journeys not replayed."
+      "assessment": "Partial: integration done and inherited tests pass (DL-AT-15 fixed); graph cold-start and run-steering journeys not replayed."
     },
     {
       "id": "PUW-AT-02",
@@ -749,17 +750,18 @@
       "expected_observation": "Both build profiles and web mount use same source/version and shared path, test fails on incompatible change, no duplicate parser/input state machine on production path; license/provenance retained.",
       "status": "not_run",
       "actual_candidate": {
-        "platinum": "d42e36ea",
-        "theorem_ui": "fe6ffd5c09c59702d3f23caa3229602548e8e11d",
+        "platinum": "8807f25c",
+        "theorem_ui": "bc08f422e27445318b13b26d1cb21729d4e1977b",
         "theorem_host": "2397ef6b"
       },
-      "proof_command": "cargo tree -p platinum-desktop -i theorem-workbench-vt; cargo test --locked -p platinum-desktop --lib shared_terminal",
+      "proof_command": "cargo tree -p platinum-desktop -i theorem-workbench-host; cargo test --locked -p platinum-desktop --lib shared_terminal; (Theorem-UI terminal/) cargo test --workspace && cargo check --locked --target wasm32-unknown-unknown --lib",
       "evidence": [
-        "theorem-workbench-{core,dock,process,vt} pinned as git deps at fe6ffd5c in Cargo.lock; native pane draws the shared process/vt model (14/14 unit)",
-        "not run: web build/mount from the same sources; shared-encoder negative control",
-        "gap: palette and key routing ported from the wasm crate (cells.rs/keys.rs/root.rs) pending extraction"
+        "theorem-workbench-{core,dock,host,process,vt} pinned as git deps at bc08f422 (draft Theoremrs/Theorem-UI#226, origin/main fe6ffd5c + workbench-host) in Cargo.lock",
+        "palette roles, ANSI/Theme/VT derivation and key routing (route_key, mods, chord, positional) now shared by the web root and Platinum via theorem-workbench-host; Platinum keeps only GPUI adapters (keystroke -> inputs, cells -> text runs)",
+        "Theorem-UI terminal workspace 2361/0 (baseline 2350/0), wasm32 check passes; Platinum shared_terminal unit 17/17; mutation (route_key ignores positional) fails the host crate test",
+        "not run: web build mounted in the Theorem web app from the same sources; shared-encoder negative control across both clients"
       ],
-      "assessment": "Partial: a subset of the exercise ran (see evidence); the case as authored is not satisfied. See S0-RECONCILIATION.md."
+      "assessment": "Partial: the duplicate palette/key path is closed in source and both builds compile from the shared crate; the web mount and cross-client negative control are not run; the pin is a draft-branch commit until #226 merges. See S0-RECONCILIATION.md."
     },
     {
       "id": "PUW-AT-044",
@@ -772,8 +774,8 @@
       "expected_observation": "Independent expected screen cells/attributes, sent bytes, selections and actual PTY readback agree; gaps recover from owner snapshot/cursor, no duplicated replies or unintended shortcut actions; readable native pixels.",
       "status": "not_run",
       "actual_candidate": {
-        "platinum": "d42e36ea",
-        "theorem_ui": "fe6ffd5c09c59702d3f23caa3229602548e8e11d",
+        "platinum": "8807f25c",
+        "theorem_ui": "bc08f422e27445318b13b26d1cb21729d4e1977b",
         "theorem_host": "2397ef6b"
       },
       "proof_command": "PLATINUM_IDE_HOST_BIN=<theorem-ide-host built from Theorem 2397ef6b> cargo test --locked -p platinum-desktop --test shared_terminal_ui -- --ignored",
@@ -795,8 +797,8 @@
       "expected_observation": "Owner PID or core session/terminal binding and byte offsets match; one process, one explicit stop; supported surviving host resumes without rerunning, ended/unknown cases shown truthfully, wrong environment untouched.",
       "status": "not_run",
       "actual_candidate": {
-        "platinum": "d42e36ea",
-        "theorem_ui": "fe6ffd5c09c59702d3f23caa3229602548e8e11d",
+        "platinum": "8807f25c",
+        "theorem_ui": "bc08f422e27445318b13b26d1cb21729d4e1977b",
         "theorem_host": "2397ef6b"
       },
       "proof_command": "PLATINUM_IDE_HOST_BIN=<theorem-ide-host built from Theorem 2397ef6b> cargo test --locked -p platinum-theorem --test environment_terminal_live -- --ignored; PLATINUM_IDE_HOST_BIN=<theorem-ide-host built from Theorem 2397ef6b> cargo test --locked -p platinum-desktop --test shared_terminal_ui -- --ignored",
@@ -804,7 +806,9 @@
         "direct host: open/attach second view to same program/detach/end; Herdr refused terminal_protocol_unsupported",
         "through the Theorem connection (loopback LocalTheoremServer forward): output returns; no CSRF -> csrf_token_refused; no bound host -> environment_unavailable; mutation (wrong host credential) fails",
         "workbench binds to active environment/project and rebinds on project change; mutation fails",
-        "not run: Herdr session, web cross-client, Platinum restart with host alive, host loss, stale epoch, wrong environment, deployed product server"
+        "owner decision 2026-12-14: Herdr will not be qualified; ACP will replace it (scope amendment, not a result). Herdr launch still refused terminal_protocol_unsupported",
+        "rerun at 8807f25c: environment_terminal_live 2/2, shared_terminal_ui 2/2 against theorem-ide-host 2397ef6b",
+        "not run: web cross-client (Theorem-UI's wasm terminal in the Theorem web app attached to the same host session), Platinum restart with host alive, host loss, stale epoch, wrong environment, deployed product server"
       ],
       "assessment": "Partial: a subset of the exercise ran (see evidence); the case as authored is not satisfied. See S0-RECONCILIATION.md."
     },
@@ -819,8 +823,8 @@
       "expected_observation": "Host journal and independent command counter show allowed input once, stale/read-only input none, correct control transitions and truthful refusal; duplicate query replies absent; closing view does not kill.",
       "status": "not_run",
       "actual_candidate": {
-        "platinum": "d42e36ea",
-        "theorem_ui": "fe6ffd5c09c59702d3f23caa3229602548e8e11d",
+        "platinum": "8807f25c",
+        "theorem_ui": "bc08f422e27445318b13b26d1cb21729d4e1977b",
         "theorem_host": "2397ef6b"
       },
       "proof_command": "PLATINUM_IDE_HOST_BIN=<theorem-ide-host built from Theorem 2397ef6b> cargo test --locked -p platinum-theorem --test environment_terminal_live -- --ignored",
@@ -841,16 +845,16 @@
       "expected_observation": "Same canonical thread/run and actual action receipt; command playback cannot write to PTY; shared color/override fixtures agree, existing composer and session untouched; human verifies readable native result.",
       "status": "not_run",
       "actual_candidate": {
-        "platinum": "d42e36ea",
-        "theorem_ui": "fe6ffd5c09c59702d3f23caa3229602548e8e11d",
+        "platinum": "8807f25c",
+        "theorem_ui": "bc08f422e27445318b13b26d1cb21729d4e1977b",
         "theorem_host": "2397ef6b"
       },
       "proof_command": null,
       "evidence": [
-        "pane colours from theme tokens; chrome follows theme changes, running program palette fixed at registration",
+        "pane colours derived from the GPUI theme (tokens, ANSI hues, syntax highlighting) through theorem-workbench-host; a theme change recolours a running program at the next frame (root test a_theme_change_recolours_a_running_programs_output; mutation with a fixed draw theme fails)",
         "not run: agent terminal, command-output part, overrides, human visual check"
       ],
-      "assessment": "Not run."
+      "assessment": "Not run as authored: only the theme-following property is tested."
     },
     {
       "id": "PUW-AT-048",
@@ -863,15 +867,15 @@
       "expected_observation": "Preferences and placement state retained; legacy live status correct, no duplicate execution or false reattach; production build uses shared client/host only and works without browser; original tests mapped and pass at correct boundary.",
       "status": "blocked",
       "actual_candidate": {
-        "platinum": "d42e36ea",
-        "theorem_ui": "fe6ffd5c09c59702d3f23caa3229602548e8e11d",
+        "platinum": "8807f25c",
+        "theorem_ui": "bc08f422e27445318b13b26d1cb21729d4e1977b",
         "theorem_host": "2397ef6b"
       },
       "proof_command": null,
       "evidence": [
         "legacy TerminalRegistry/terminal_view.rs retained; shared pane is opt-in (PLATINUM_SHARED_TERMINAL=environment or PLATINUM_ENVIRONMENT_HOST_*)"
       ],
-      "assessment": "Blocked: retirement requires PUW-AT-045 Herdr and web cross-client qualification and a copied-profile migration rehearsal."
+      "assessment": "Blocked: retirement requires PUW-AT-045 web cross-client qualification and a copied-profile migration rehearsal (Herdr removed from scope by owner decision 2026-12-14)."
     }
   ],
   "revision": 2
