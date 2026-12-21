@@ -9,7 +9,7 @@
 use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Focus context where a keybinding is permitted to trigger.
@@ -114,6 +114,8 @@ pub enum KeybindingError {
 pub struct KeybindingStore {
     storage_path: Option<PathBuf>,
     defaults: Vec<KeybindingDefinition>,
+    dynamic_definitions: BTreeMap<String, KeybindingDefinition>,
+    retired_actions: BTreeSet<String>,
     overrides: BTreeMap<String, KeybindingOverride>,
     quarantined: Option<QuarantinedFile>,
 }
@@ -129,27 +131,28 @@ impl KeybindingStore {
         Self {
             storage_path: None,
             defaults: builtin_keybinding_definitions(),
+            dynamic_definitions: BTreeMap::new(),
+            retired_actions: BTreeSet::new(),
             overrides: BTreeMap::new(),
             quarantined: None,
         }
     }
 
     /// Open `keybindings.json`. Invalid/corrupt files safely fall back to defaults
-    /// without crashing (`T3-KEYS`).
+    /// without crashing (`T3-KEYS`). Valid personal overrides for dynamic/variant
+    /// actions are preserved across restarts (`V2-05`).
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let (parsed, quarantined) = load_or_quarantine::<PersistedKeybindings>(&path);
         let mut store = Self::new_in_memory();
         store.storage_path = Some(path);
         store.quarantined = quarantined;
-        // Retain only valid known action IDs and well-formed chords.
         for (action_id, ov) in parsed.overrides {
-            let known = store.defaults.iter().any(|d| d.action_id == action_id);
             let valid_chord = ov
                 .chord
                 .as_deref()
                 .is_none_or(|c| normalize_chord(c).is_some());
-            if known && valid_chord {
+            if !action_id.trim().is_empty() && valid_chord {
                 store.overrides.insert(
                     action_id,
                     KeybindingOverride {
@@ -162,15 +165,61 @@ impl KeybindingStore {
         store
     }
 
+    /// Register or update a dynamically declared action (from an active panel or variant)
+    /// without overwriting any user [`KeybindingOverride`] (`V2-05`).
+    pub fn register_dynamic_action(&mut self, mut def: KeybindingDefinition) {
+        if !def.default_chord.is_empty()
+            && let Some(norm) = normalize_chord(&def.default_chord)
+        {
+            def.default_chord = norm;
+        }
+        self.retired_actions.remove(&def.action_id);
+        self.dynamic_definitions.insert(def.action_id.clone(), def);
+    }
+
+    /// Retire a dynamic action when its owning panel or variant is removed (`BS-019`, `V2-05`).
+    /// Preserves any personal override so re-enabling the action restores user shortcuts.
+    pub fn retire_dynamic_action(&mut self, action_id: &str) -> bool {
+        let removed = self.dynamic_definitions.remove(action_id).is_some();
+        self.retired_actions.insert(action_id.to_string());
+        removed
+    }
+
+    /// Batch-retire dynamic actions owned by a removed panel or superseded variant.
+    pub fn retire_dynamic_actions(&mut self, action_ids: &[String]) {
+        for id in action_ids {
+            self.retire_dynamic_action(id);
+        }
+    }
+
+    /// Whether `action_id` is currently registered (built-in or active dynamic operation).
+    #[must_use]
+    pub fn is_action_registered(&self, action_id: &str) -> bool {
+        self.defaults.iter().any(|d| d.action_id == action_id)
+            || self.dynamic_definitions.contains_key(action_id)
+    }
+
+    /// Whether `action_id` was explicitly retired and is not currently active.
+    #[must_use]
+    pub fn is_action_retired(&self, action_id: &str) -> bool {
+        self.retired_actions.contains(action_id) && !self.is_action_registered(action_id)
+    }
+
+    /// List all currently active dynamic action definitions.
+    pub fn dynamic_actions(&self) -> Vec<&KeybindingDefinition> {
+        self.dynamic_definitions.values().collect()
+    }
+
     /// The damaged file this store could not read at open, if any.
     pub fn quarantined(&self) -> Option<&QuarantinedFile> {
         self.quarantined.as_ref()
     }
 
-    /// Resolve every bindable command with its effective chord and customization state.
+    /// Resolve every bindable command (built-in + active dynamic) with its effective chord and customization state.
     pub fn effective_bindings(&self) -> Vec<EffectiveKeybinding> {
         self.defaults
             .iter()
+            .chain(self.dynamic_definitions.values())
             .map(|def| {
                 if let Some(ov) = self.overrides.get(&def.action_id) {
                     EffectiveKeybinding {
@@ -188,7 +237,11 @@ impl KeybindingStore {
                         label: def.label.clone(),
                         category: def.category.clone(),
                         default_chord: def.default_chord.clone(),
-                        chord: Some(def.default_chord.clone()),
+                        chord: if def.default_chord.is_empty() {
+                            None
+                        } else {
+                            Some(def.default_chord.clone())
+                        },
                         context: def.context,
                         customized: false,
                     }
@@ -234,7 +287,12 @@ impl KeybindingStore {
         chord: &str,
         context: Option<BindingContext>,
     ) -> Result<(), KeybindingError> {
-        let Some(def) = self.defaults.iter().find(|d| d.action_id == action_id) else {
+        let Some(def) = self
+            .defaults
+            .iter()
+            .chain(self.dynamic_definitions.values())
+            .find(|d| d.action_id == action_id)
+        else {
             return Err(KeybindingError::UnknownAction(action_id.to_string()));
         };
         let normalized =
@@ -256,7 +314,7 @@ impl KeybindingStore {
 
     /// Explicitly unassign an action so no key triggers it.
     pub fn unassign(&mut self, action_id: &str) -> Result<(), KeybindingError> {
-        if !self.defaults.iter().any(|d| d.action_id == action_id) {
+        if !self.is_action_registered(action_id) {
             return Err(KeybindingError::UnknownAction(action_id.to_string()));
         }
         self.overrides.insert(
@@ -653,6 +711,62 @@ mod tests {
         assert_eq!(
             store.display_shortcut("app.command_palette").as_deref(),
             Some("⌘K")
+        );
+    }
+
+    #[test]
+    fn dynamic_variant_actions_preserve_user_overrides_and_retire_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("keybindings.json");
+        let mut store = KeybindingStore::open(&path);
+
+        store.register_dynamic_action(KeybindingDefinition {
+            action_id: "review.attach".to_string(),
+            label: "Attach Review Reference".to_string(),
+            category: "Review".to_string(),
+            default_chord: "shift-cmd-y".to_string(),
+            context: BindingContext::Workbench,
+        });
+        assert!(store.is_action_registered("review.attach"));
+        store
+            .set_binding("review.attach", "Cmd+Shift+U", Some(BindingContext::Global))
+            .expect("customize dynamic shortcut");
+        assert_eq!(
+            store.display_shortcut("review.attach").as_deref(),
+            Some("⇧⌘U")
+        );
+
+        // Re-registering on variant update MUST preserve user override.
+        store.register_dynamic_action(KeybindingDefinition {
+            action_id: "review.attach".to_string(),
+            label: "Attach Typed Reference".to_string(),
+            category: "Review".to_string(),
+            default_chord: "shift-cmd-y".to_string(),
+            context: BindingContext::Workbench,
+        });
+        assert_eq!(
+            store.display_shortcut("review.attach").as_deref(),
+            Some("⇧⌘U")
+        );
+
+        // Retiring removes it from active bindings and marks it retired.
+        assert!(store.retire_dynamic_action("review.attach"));
+        assert!(!store.is_action_registered("review.attach"));
+        assert!(store.is_action_retired("review.attach"));
+        assert_eq!(store.display_shortcut("review.attach"), None);
+
+        // Reopening from disk preserves the user override when the action returns.
+        let mut reopened = KeybindingStore::open(&path);
+        reopened.register_dynamic_action(KeybindingDefinition {
+            action_id: "review.attach".to_string(),
+            label: "Attach Typed Reference".to_string(),
+            category: "Review".to_string(),
+            default_chord: "shift-cmd-y".to_string(),
+            context: BindingContext::Workbench,
+        });
+        assert_eq!(
+            reopened.display_shortcut("review.attach").as_deref(),
+            Some("⇧⌘U")
         );
     }
 }

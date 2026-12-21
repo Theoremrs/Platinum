@@ -60,14 +60,15 @@ enum PaletteCommand {
     ToggleGitDiff,
     ShowThemes,
     ApplyTheme { preset_id: &'static str },
+    DeclaredOperation { action_id: String },
 }
 
 struct PaletteRow {
     id: String,
     icon: IconName,
     title: String,
-    category: &'static str,
-    shortcut: Option<&'static str>,
+    category: String,
+    shortcut: Option<String>,
     command: PaletteCommand,
 }
 
@@ -85,7 +86,7 @@ impl Render for CommandPaletteView {
                     id: format!("cmd-theme-{}", preset.id),
                     icon: IconName::Palette,
                     title: preset.label.to_string(),
-                    category: "Theme",
+                    category: "Theme".to_string(),
                     shortcut: None,
                     command: PaletteCommand::ApplyTheme {
                         preset_id: preset.id,
@@ -99,7 +100,7 @@ impl Render for CommandPaletteView {
                     id: format!("cmd-thread-{}", thread.key.thread_id.as_str()),
                     icon: IconName::MessageSquare,
                     title: thread.title.clone(),
-                    category: "Thread",
+                    category: "Thread".to_string(),
                     shortcut: None,
                     command: PaletteCommand::SelectThread {
                         key: thread.key.clone(),
@@ -112,59 +113,74 @@ impl Render for CommandPaletteView {
                     id: "cmd-new-thread".to_string(),
                     icon: IconName::Plus,
                     title: "New Thread".to_string(),
-                    category: "Action",
-                    shortcut: Some("⌘N"),
+                    category: "Action".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("thread.new"),
                     command: PaletteCommand::NewThread,
                 },
                 PaletteRow {
                     id: "cmd-open-devices".to_string(),
                     icon: IconName::Server,
                     title: "Devices & Runtimes".to_string(),
-                    category: "Navigation",
-                    shortcut: Some("⇧⌘E"),
+                    category: "Navigation".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("nav.devices"),
                     command: PaletteCommand::OpenDevices,
                 },
                 PaletteRow {
                     id: "cmd-toggle-terminal".to_string(),
                     icon: IconName::SquareTerminal,
                     title: "Toggle Terminal".to_string(),
-                    category: "Panel",
-                    shortcut: Some("⌘J"),
+                    category: "Panel".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("view.terminal"),
                     command: PaletteCommand::ToggleTerminal,
                 },
                 PaletteRow {
                     id: "cmd-toggle-git".to_string(),
                     icon: IconName::FileDiff,
                     title: "Toggle Code Review".to_string(),
-                    category: "Panel",
-                    shortcut: Some("⌘D"),
+                    category: "Panel".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("view.review"),
                     command: PaletteCommand::ToggleGitDiff,
                 },
                 PaletteRow {
                     id: "cmd-open-home".to_string(),
                     icon: IconName::House,
                     title: "Go to Home".to_string(),
-                    category: "Navigation",
-                    shortcut: Some("⇧⌘H"),
+                    category: "Navigation".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("nav.home"),
                     command: PaletteCommand::OpenHome,
                 },
                 PaletteRow {
                     id: "cmd-open-settings".to_string(),
                     icon: IconName::Settings,
                     title: "Open Settings".to_string(),
-                    category: "Navigation",
-                    shortcut: Some("⌘,"),
+                    category: "Navigation".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("app.settings"),
                     command: PaletteCommand::OpenSettings,
                 },
                 PaletteRow {
                     id: "cmd-change-theme".to_string(),
                     icon: IconName::Palette,
                     title: "Change Theme…".to_string(),
-                    category: "Appearance",
-                    shortcut: Some("⇧⌘T"),
+                    category: "Appearance".to_string(),
+                    shortcut: ctrl.keybindings.display_shortcut("view.theme_mode"),
                     command: PaletteCommand::ShowThemes,
                 },
             ]);
+
+            // Dynamically declared panel & Review variant operations (`V2-05`, `BS-019`).
+            // Retired actions are excluded automatically so zero orphan commands appear.
+            for action in ctrl.active_declared_palette_operations() {
+                rows.push(PaletteRow {
+                    id: format!("cmd-declared-{}", action.action_id),
+                    icon: IconName::FileDiff,
+                    title: action.label,
+                    category: action.category,
+                    shortcut: ctrl.keybindings.display_shortcut(&action.action_id),
+                    command: PaletteCommand::DeclaredOperation {
+                        action_id: action.action_id,
+                    },
+                });
+            }
 
             // Include individual theme presets directly when searching!
             if !query.is_empty() {
@@ -173,7 +189,7 @@ impl Render for CommandPaletteView {
                         id: format!("cmd-theme-{}", preset.id),
                         icon: IconName::Palette,
                         title: format!("Theme: {}", preset.label),
-                        category: "Theme",
+                        category: "Theme".to_string(),
                         shortcut: None,
                         command: PaletteCommand::ApplyTheme {
                             preset_id: preset.id,
@@ -339,6 +355,13 @@ impl Render for CommandPaletteView {
                                                             cx,
                                                         );
                                                     }
+                                                }
+                                                PaletteCommand::DeclaredOperation { action_id } => {
+                                                    let _ = ctrl.dispatch_operation_by_id(
+                                                        action_id,
+                                                        serde_json::json!({}),
+                                                        Some(cx),
+                                                    );
                                                 }
                                                 PaletteCommand::ShowThemes => {}
                                             }

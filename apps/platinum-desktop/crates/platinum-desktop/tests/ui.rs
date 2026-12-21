@@ -5977,3 +5977,317 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn gate_v2_mounted_gpui_review_bundle_reordered_worktrees_operations_and_recovery(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::portable_eval::PortableSettingField;
+    use platinum_desktop::OperationDispatchError;
+    use platinum_theorem::customize::{
+        CustomizeArtifactBundle, REVIEW_REQUIRED_OPERATIONS, REVIEW_ROLE_ID, VariantRevisionRef,
+    };
+    use platinum_theorem::scm::{CheckoutBindingDecision, CheckoutHint, canonical_repository_id};
+    use std::collections::BTreeMap;
+
+    let profile = TempDir::new().expect("profile dir");
+    let parent_a = TempDir::new().expect("parent a");
+    let parent_b = TempDir::new().expect("parent b");
+    let wt_a = parent_a.path().join("repo");
+    let wt_b = parent_b.path().join("repo");
+    std::fs::create_dir_all(wt_a.join("src/extra")).expect("mkdir a");
+    std::fs::create_dir_all(wt_a.join("résumé")).expect("mkdir a uni");
+
+    run_git(&wt_a, &["init", "-b", "main"]);
+    run_git(&wt_a, &["config", "user.email", "v2@platinum.local"]);
+    run_git(&wt_a, &["config", "user.name", "Platinum V2"]);
+    std::fs::write(wt_a.join("README.md"), "l1\nl2\nl3\nl4\nl5\n").expect("w1");
+    std::fs::write(wt_a.join("src/core.rs"), "l1\nl2\nl3\nl4\nl5\n").expect("w2");
+    std::fs::write(wt_a.join("src/two words.rs"), "l1\nl2\nl3\nl4\nl5\n").expect("w3");
+    std::fs::write(wt_a.join("résumé/δ.md"), "l1\nl2\nl3\nl4\nl5\n").expect("w4");
+    std::fs::write(wt_a.join("src/extra/hidden.rs"), "l1\nl2\nl3\nl4\nl5\n").expect("w5");
+    run_git(&wt_a, &["add", "."]);
+    run_git(&wt_a, &["commit", "-m", "shared seed"]);
+
+    // Clone wt_a into wt_b so both share exact basename `repo` AND exact same `HEAD`!
+    let status = Command::new("git")
+        .args(["clone", &wt_a.to_string_lossy(), &wt_b.to_string_lossy()])
+        .status()
+        .expect("git clone");
+    assert!(status.success());
+
+    // Diverge working-tree bytes in wt_a only (`BS-018` / `V2-02`)
+    std::fs::write(wt_a.join("README.md"), "l1\nl2\nwt-a-readme\nl4\nl5\n").expect("e1");
+    std::fs::write(wt_a.join("src/core.rs"), "l1\nl2\nwt-a-core\nl4\nl5\n").expect("e2");
+    std::fs::write(
+        wt_a.join("src/two words.rs"),
+        "l1\nl2\nwt-a-space\nl4\nl5\n",
+    )
+    .expect("e3");
+    std::fs::write(wt_a.join("résumé/δ.md"), "l1\nl2\nwt-a-delta\nl4\nl5\n").expect("e4");
+    std::fs::write(
+        wt_a.join("src/extra/hidden.rs"),
+        "l1\nl2\nwt-a-hidden\nl4\nl5\n",
+    )
+    .expect("e5");
+
+    let (win, _view, ctrl) = mount_workbench(cx, profile.path(), vec![wt_a.clone(), wt_b.clone()]);
+    let id_a = canonical_repository_id(&wt_a);
+    let id_b = canonical_repository_id(&wt_b);
+    assert_ne!(id_a, id_b);
+
+    // Reorder [wt_a, wt_b] -> [wt_b, wt_a]: canonical ID and selection stay bound to wt_a!
+    cx.update_window(win, |_, window, cx| {
+        ctrl.update(cx, |c, cx| {
+            c.selected_repo_id = Some(id_a.clone());
+            c.register_workspace_paths(&[wt_b, wt_a])
+                .expect("reorder repos");
+            assert_eq!(c.selected_repo_id, Some(id_a.clone()));
+
+            // Ambiguous hint with basename+HEAD only requires user decision.
+            let head = c.repo_statuses.get(&id_a).expect("status a").head.clone();
+            let ambig = c.resolve_project_checkout(&CheckoutHint {
+                basename: Some("repo".to_string()),
+                head: Some(head),
+                ..Default::default()
+            });
+            assert!(matches!(
+                ambig,
+                CheckoutBindingDecision::AmbiguousRequiresUserDecision { .. }
+            ));
+
+            // Apply portable Review grouping bundle (top-level dir + custom root label).
+            let js = r#"
+export function groupChanges(files, settings) {
+  const rootLabel = settings.rootBucketTitle || "Other";
+  const m = new Map();
+  for (const f of files) {
+    const slash = f.path.indexOf("/");
+    const key = slash === -1 ? "__root__" : f.path.slice(0, slash);
+    const label = slash === -1 ? rootLabel : key;
+    if (!m.has(key)) m.set(key, { key, label, files: [] });
+    m.get(key).files.push(f);
+  }
+  return { groups: Array.from(m.values()) };
+}
+"#;
+            let bundle = CustomizeArtifactBundle {
+                artifact_digest: "sha256:gpui-v2-test".to_string(),
+                source_digest: "sha256:src-v2-test".to_string(),
+                module_id: "user.review.v2".to_string(),
+                version: "1.0.0".to_string(),
+                role_id: REVIEW_ROLE_ID.to_string(),
+                role_version: "1.0.0".to_string(),
+                entry_point: "index.js".to_string(),
+                export_function: Some("groupChanges".to_string()),
+                files: BTreeMap::from([("index.js".to_string(), js.to_string())]),
+                settings_schema: vec![PortableSettingField {
+                    name: "rootBucketTitle".to_string(),
+                    label: "Root bucket title".to_string(),
+                    kind: "string".to_string(),
+                    default: Some(json!("Other")),
+                }],
+                requested_capabilities: vec!["scm.read".to_string()],
+                declared_operations: REVIEW_REQUIRED_OPERATIONS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            };
+            c.diff_panel_open = true;
+            c.apply_review_customize_bundle(
+                VariantRevisionRef {
+                    variant: "var-v2".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                bundle,
+                "att-gpui-1",
+                1,
+                Some(cx),
+            )
+            .expect("apply bundle");
+
+            let grouping = c.active_review_grouping.as_ref().expect("grouping");
+            assert_eq!(
+                grouping
+                    .groups
+                    .iter()
+                    .find(|g| g.key == "src")
+                    .expect("src")
+                    .files
+                    .len(),
+                3
+            );
+            assert_eq!(
+                grouping
+                    .groups
+                    .iter()
+                    .find(|g| g.key == "résumé")
+                    .expect("unicode")
+                    .files
+                    .len(),
+                1
+            );
+
+            // Dispatch declared operations: editFile + inspectHistorical + unknown rejection (`V2-05`).
+            let edit_rcpt = c
+                .dispatch_operation_by_id(
+                    "editFile",
+                    json!({ "repositoryId": id_a.as_str(), "path": "résumé/δ.md", "line": 3 }),
+                    Some(cx),
+                )
+                .expect("editFile");
+            assert_eq!(edit_rcpt.owner, "editor");
+            assert!(c.active_document_key.is_some());
+
+            let hist_rcpt = c
+                .dispatch_operation_by_id(
+                    "inspectHistorical",
+                    json!({ "repositoryId": id_a.as_str(), "path": "résumé/δ.md" }),
+                    Some(cx),
+                )
+                .expect("inspectHistorical");
+            assert_eq!(hist_rcpt.owner, "scm");
+            assert!(
+                c.historical_file_preview
+                    .as_ref()
+                    .is_some_and(|h| h.read_only)
+            );
+
+            let unknown_err = c
+                .dispatch_operation_by_id("nonexistent.op", json!({}), Some(cx))
+                .expect_err("unknown op must never be silently swallowed");
+            assert!(matches!(
+                unknown_err,
+                OperationDispatchError::UnknownOrRetiredAction { retired: false, .. }
+            ));
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("platinum-customize-recovery-bar").is_some(),
+            "out-of-guest native recovery bar must be mounted in GitReviewView"
+        );
+        assert!(
+            window.try_find("platinum-customize-groups").is_some(),
+            "portable grouped sections must render in GitReviewView"
+        );
+        window.click("platinum-customize-use-original", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.read(|cx| {
+        assert!(ctrl.read(cx).active_review_bundle.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn gate_v2_bs_019_optional_panel_removal_retires_actions_and_stages_required_role(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::{PlacementId, ResourceRef, ScopedThreadKey, ThreadId};
+    use platinum_core::panels::{
+        DeclaredActionDescriptor, KnownPanelKind, PanelPlacement, PanelRoleSpec, RemovalOutcome,
+    };
+    use platinum_desktop::OperationDispatchError;
+
+    let profile = TempDir::new().expect("profile dir");
+    let (win, _view, ctrl) = mount_workbench(cx, profile.path(), Vec::new());
+
+    cx.update_window(win, |_, _window, cx| {
+        ctrl.update(cx, |c, cx| {
+            let thread_key =
+                ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-draft"));
+            c.drafts
+                .set_text(&thread_key, "Keep this unsent draft safe");
+
+            let conv_id = PlacementId::new("pl-conv");
+            let opt_id = PlacementId::new("pl-opt");
+
+            c.panels
+                .open_placement_with_role(
+                    PanelPlacement {
+                        placement_id: conv_id.clone(),
+                        environment_id: EnvironmentId::new("local"),
+                        resource_ref: ResourceRef::new("theorem.thread/main"),
+                        kind: KnownPanelKind::Conversation,
+                        title: "Conversation".to_string(),
+                        open: true,
+                    },
+                    PanelRoleSpec {
+                        role_id: "theorem.conversation".to_string(),
+                        required: true,
+                        min_width_px: 360.0,
+                        preferred_width_px: 640.0,
+                        priority: 1,
+                        reading_order: 1,
+                        focus_destination: "composer".to_string(),
+                        theme_revision: "sunset-1".to_string(),
+                        owned_actions: vec![],
+                    },
+                )
+                .expect("open conv");
+
+            c.panels
+                .open_placement_with_role(
+                    PanelPlacement {
+                        placement_id: opt_id.clone(),
+                        environment_id: EnvironmentId::new("local"),
+                        resource_ref: ResourceRef::new("theorem.inspector/opt"),
+                        kind: KnownPanelKind::Files,
+                        title: "Optional Inspector".to_string(),
+                        open: true,
+                    },
+                    PanelRoleSpec {
+                        role_id: "theorem.optional.inspector".to_string(),
+                        required: false,
+                        min_width_px: 260.0,
+                        preferred_width_px: 340.0,
+                        priority: 2,
+                        reading_order: 2,
+                        focus_destination: "inspector".to_string(),
+                        theme_revision: "sunset-1".to_string(),
+                        owned_actions: vec![DeclaredActionDescriptor {
+                            action_id: "inspector.inspect".to_string(),
+                            label: "Inspect Node".to_string(),
+                            category: "Inspector".to_string(),
+                            default_chord: None,
+                            owner_placement_id: opt_id.clone(),
+                            role_id: "theorem.optional.inspector".to_string(),
+                        }],
+                    },
+                )
+                .expect("open opt");
+
+            let outcome = c
+                .remove_panel_with_policy(&opt_id, None, Some("inspector"), Some(cx))
+                .expect("remove opt");
+            assert!(matches!(outcome, RemovalOutcome::Applied { .. }));
+            assert!(
+                !c.active_declared_palette_operations()
+                    .iter()
+                    .any(|o| o.action_id == "inspector.inspect"),
+                "retired action must not appear in palette"
+            );
+            let err = c
+                .dispatch_operation_by_id("inspector.inspect", json!({}), Some(cx))
+                .expect_err("retired action must be rejected");
+            assert!(matches!(
+                err,
+                OperationDispatchError::UnknownOrRetiredAction { retired: true, .. }
+            ));
+
+            // Composer draft survives optional panel removal untouched.
+            assert_eq!(
+                c.drafts.draft(&thread_key).map(|d| d.text.as_str()),
+                Some("Keep this unsent draft safe")
+            );
+
+            // Required role removal without substitute stays staged.
+            let staged = c
+                .remove_panel_with_policy(&conv_id, None, Some("composer"), Some(cx))
+                .expect("stage conv");
+            assert!(matches!(staged, RemovalOutcome::Staged { .. }));
+        });
+    })
+    .unwrap();
+}

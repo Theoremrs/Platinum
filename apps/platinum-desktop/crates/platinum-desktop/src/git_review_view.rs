@@ -13,14 +13,18 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
+use platinum_theorem::customize::DEFAULT_REVIEW_INSTANCE_ID;
+use serde_json::{Value, json};
 
 use crate::controller::DesktopController;
 
-/// Multi-repository Code Review, Changed Files, Branch Switcher & Selective
-/// File/Hunk Commit surface (`PTD-017`, `PTD-020`, `PTD-021`, `P3-10`, `P4-03`, `F12`).
+/// Multi-repository Code Review, Changed Files, Branch Switcher, Portable
+/// Customize Grouping & Out-of-Guest Native Recovery surface (`PTD-017`, `PTD-020`,
+/// `PTD-021`, `V2-01`, `V2-05`, `V2-07`, `V2-08`, `BS-018`).
 pub struct GitReviewView {
     controller: Entity<DesktopController>,
     commit_input: Entity<InputState>,
+    customize_setting_input: Entity<InputState>,
     review_notes_expanded: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -32,6 +36,8 @@ impl GitReviewView {
         cx: &mut Context<Self>,
     ) -> Self {
         let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message…"));
+        let customize_setting_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Custom setting value…"));
         let ctrl_for_commit = controller.clone();
         let commit_sub = cx.subscribe(&commit_input, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -46,6 +52,7 @@ impl GitReviewView {
         Self {
             controller,
             commit_input,
+            customize_setting_input,
             review_notes_expanded: false,
             _subscriptions: vec![commit_sub, ctrl_sub],
         }
@@ -109,12 +116,32 @@ impl Render for GitReviewView {
         let git_error = ctrl.last_git_error.clone();
         let git_status = ctrl.last_git_status.clone();
         let reviews: Vec<_> = ctrl.scm.review_drafts().cloned().collect();
+        let active_bundle = ctrl.active_review_bundle.clone();
+        let active_grouping = ctrl.active_review_grouping.clone();
+        let eval_error = ctrl.active_review_eval_error.clone();
+        let customize_settings = ctrl.active_review_settings_values.clone();
+        let historical_preview = ctrl.historical_file_preview.clone();
+        let owner = ctrl.active_customize_owner();
+        let customize_state = ctrl
+            .customize
+            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
+            .cloned();
+        let show_recovery_bar = active_bundle.is_some()
+            || eval_error.is_some()
+            || customize_state.as_ref().is_some_and(|s| {
+                s.fallback_reason.is_some() || s.pending_intent.is_some() || s.use_original_override
+            });
 
         let ctrl_expand = self.controller.clone();
         let ctrl_refresh = self.controller.clone();
         let ctrl_commit = self.controller.clone();
         let ctrl_close = self.controller.clone();
         let ctrl_branch = self.controller.clone();
+        let ctrl_use_orig = self.controller.clone();
+        let ctrl_inherit = self.controller.clone();
+        let ctrl_undo = self.controller.clone();
+        let ctrl_recover = self.controller.clone();
+        let ctrl_close_hist = self.controller.clone();
         let selected_repo_for_commit = selected_repo.clone();
         let selected_repo_for_branch = selected_repo.clone();
 
@@ -230,8 +257,11 @@ impl Render for GitReviewView {
                                     .on_click(move |_, _, cx| {
                                         ctrl_refresh.update(cx, |ctrl, cx| {
                                             ctrl.last_git_error = None;
-                                            ctrl.refresh_repo_diffs_async(cx);
-                                            ctrl.check_review_drafts_staleness(cx);
+                                            let _ = ctrl.dispatch_operation_by_id(
+                                                "refresh",
+                                                json!({}),
+                                                Some(cx),
+                                            );
                                         });
                                     }),
                             )
@@ -251,6 +281,383 @@ impl Render for GitReviewView {
                             ),
                     ),
             )
+            // Out-of-Guest Native Customize Recovery Bar (`V2-07`, `BS-020`):
+            // always rendered by the native GPUI host outside guest bundle evaluation.
+            .when(show_recovery_bar, |el| {
+                let badge_label = active_bundle
+                    .as_ref()
+                    .map(|b| format!("GPUI Custom · {} v{}", b.module_id, b.version))
+                    .unwrap_or_else(|| "Native Stock Fallback".to_string());
+                let pending_note = customize_state
+                    .as_ref()
+                    .and_then(|s| s.pending_intent.as_ref())
+                    .map(|p| format!("Pending intent: {}@{}", p.variant, p.revision));
+                let fallback_note = customize_state
+                    .as_ref()
+                    .and_then(|s| s.fallback_message.clone());
+                el.child(
+                    v_flex()
+                        .id("platinum-customize-recovery-bar")
+                        .px_3()
+                        .py_1p5()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(Tag::secondary().xsmall().child(badge_label))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("platinum-customize-use-original")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Use original")
+                                                .on_click(move |_, _, cx| {
+                                                    ctrl_use_orig.update(cx, |ctrl, cx| {
+                                                        ctrl.review_customize_use_original(Some(
+                                                            cx,
+                                                        ));
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("platinum-customize-inherit")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Inherit")
+                                                .on_click(move |_, _, cx| {
+                                                    ctrl_inherit.update(cx, |ctrl, cx| {
+                                                        ctrl.review_customize_inherit(Some(cx));
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("platinum-customize-undo")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Undo")
+                                                .on_click(move |_, _, cx| {
+                                                    ctrl_undo.update(cx, |ctrl, cx| {
+                                                        ctrl.review_customize_undo(Some(cx));
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("platinum-customize-recover")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Recover")
+                                                .on_click(move |_, _, cx| {
+                                                    ctrl_recover.update(cx, |ctrl, cx| {
+                                                        ctrl.review_customize_recover(Some(cx));
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .when_some(pending_note, |box_el, note| {
+                            box_el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(note),
+                            )
+                        })
+                        .when_some(fallback_note, |box_el, note| {
+                            box_el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(note),
+                            )
+                        }),
+                )
+            })
+            .when_some(eval_error, |el, err| {
+                el.child(
+                    div().px_3().pt_2().child(
+                        Alert::error("platinum-customize-eval-error", err)
+                            .title("Custom Review view error — use Recover above"),
+                    ),
+                )
+            })
+            // Dynamic setting controls rendered directly from `bundle.settings_schema` (`V2-08`)
+            .when_some(active_bundle.as_ref().filter(|b| !b.settings_schema.is_empty()).cloned(), |el, bundle| {
+                let setting_input = self.customize_setting_input.clone();
+                el.child(
+                    v_flex()
+                        .id("platinum-customize-settings")
+                        .px_3()
+                        .py_1p5()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar.opacity(0.45))
+                        .children(bundle.settings_schema.into_iter().enumerate().map(|(ix, field)| {
+                            let cur_val = customize_settings
+                                .get(&field.name)
+                                .cloned()
+                                .or(field.default)
+                                .unwrap_or(Value::Null);
+                            let fname = field.name;
+                            let c_apply = self.controller.clone();
+                            if field.kind == "boolean" {
+                                let checked = cur_val.as_bool().unwrap_or(false);
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        Checkbox::new(SharedString::from(format!(
+                                            "customize-setting-bool-{ix}"
+                                        )))
+                                        .xsmall()
+                                        .checked(checked)
+                                        .label(field.label)
+                                        .on_click(move |_, _, cx| {
+                                            let key = fname.clone();
+                                            c_apply.update(cx, |ctrl, cx| {
+                                                let _ = ctrl.update_review_customize_setting(
+                                                    key,
+                                                    json!(!checked),
+                                                    Some(cx),
+                                                );
+                                            });
+                                        }),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                let input_ref = setting_input.clone();
+                                let display_val = cur_val
+                                    .as_str()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| cur_val.to_string());
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .child(format!("{}: {display_val}", field.label)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(rems(8.0))
+                                                    .child(Input::new(&setting_input).xsmall()),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "customize-setting-apply-{ix}"
+                                                )))
+                                                .xsmall()
+                                                .outline()
+                                                .label("Apply")
+                                                .on_click(move |_, _, cx| {
+                                                    let entered = input_ref
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    if !entered.is_empty() {
+                                                        let key = fname.clone();
+                                                        c_apply.update(cx, |ctrl, cx| {
+                                                            let _ = ctrl
+                                                                .update_review_customize_setting(
+                                                                    key,
+                                                                    json!(entered),
+                                                                    Some(cx),
+                                                                );
+                                                        });
+                                                    }
+                                                }),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }
+                        })),
+                )
+            })
+            // Portable grouped Review sections produced by `evaluate_review_grouping_bundle` (`V2-01`, `V2-08`, `BS-018`)
+            .when_some(active_grouping, |el, grouping| {
+                let rid_for_groups = selected_repo.clone();
+                el.child(
+                    v_flex()
+                        .id("platinum-customize-groups")
+                        .px_3()
+                        .py_2()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar.opacity(0.35))
+                        .children(grouping.groups.into_iter().enumerate().map(|(gix, grp)| {
+                            let rid_g = rid_for_groups.clone();
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .child(format!("{} ({})", grp.label, grp.files.len())),
+                                        ),
+                                )
+                                .children(grp.files.into_iter().enumerate().map(|(fix, file)| {
+                                    let c_open = self.controller.clone();
+                                    let c_hist = self.controller.clone();
+                                    let c_attach = self.controller.clone();
+                                    let rid_open = rid_g.clone();
+                                    let rid_hist = rid_g.clone();
+                                    let rid_attach = rid_g.clone();
+                                    let p_open = file.path.clone();
+                                    let p_hist = file.path.clone();
+                                    let p_attach = file.path.clone();
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .pl_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .child(file.path),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "custom-grp-{gix}-open-{fix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Open line")
+                                                    .on_click(move |_, _, cx| {
+                                                        let p = p_open.clone();
+                                                        let rid = rid_open.clone();
+                                                        c_open.update(cx, |ctrl, cx| {
+                                                            let _ = ctrl.dispatch_operation_by_id(
+                                                                "editFile",
+                                                                json!({
+                                                                    "repositoryId": rid.map(|r| r.as_str().to_string()),
+                                                                    "path": p,
+                                                                    "line": 1,
+                                                                }),
+                                                                Some(cx),
+                                                            );
+                                                        });
+                                                    }),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "custom-grp-{gix}-hist-{fix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("History")
+                                                    .on_click(move |_, _, cx| {
+                                                        let p = p_hist.clone();
+                                                        let rid = rid_hist.clone();
+                                                        c_hist.update(cx, |ctrl, cx| {
+                                                            let _ = ctrl.dispatch_operation_by_id(
+                                                                "inspectHistorical",
+                                                                json!({
+                                                                    "repositoryId": rid.map(|r| r.as_str().to_string()),
+                                                                    "path": p,
+                                                                }),
+                                                                Some(cx),
+                                                            );
+                                                        });
+                                                    }),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "custom-grp-{gix}-attach-{fix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Attach to draft")
+                                                    .on_click(move |_, _, cx| {
+                                                        let p = p_attach.clone();
+                                                        let rid = rid_attach.clone();
+                                                        c_attach.update(cx, |ctrl, cx| {
+                                                            let _ = ctrl.dispatch_operation_by_id(
+                                                                "attach",
+                                                                json!({
+                                                                    "repositoryId": rid.map(|r| r.as_str().to_string()),
+                                                                    "path": p,
+                                                                    "line": 1,
+                                                                }),
+                                                                Some(cx),
+                                                            );
+                                                        });
+                                                    }),
+                                                ),
+                                        )
+                                }))
+                        })),
+                )
+            })
+            .when_some(historical_preview, |el, hist| {
+                el.child(
+                    v_flex()
+                        .id("platinum-historical-preview")
+                        .px_3()
+                        .py_1p5()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div().text_xs().font_semibold().child(format!(
+                                        "Historical (read-only) · {} @ {}",
+                                        hist.path,
+                                        &hist.head_sha[..8.min(hist.head_sha.len())]
+                                    )),
+                                )
+                                .child(
+                                    Button::new("platinum-close-historical")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::X)
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_close_hist.update(cx, |ctrl, cx| {
+                                                ctrl.historical_file_preview = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(hist.content.lines().take(6).collect::<Vec<_>>().join("\n")),
+                        ),
+                )
+            })
             // Multi-repo switcher strip
             .when(!repos.is_empty(), |el| {
                 el.child(
@@ -287,6 +694,7 @@ impl Render for GitReviewView {
                                 let rid = rid.clone();
                                 ctrl_sel.update(cx, |ctrl, cx| {
                                     ctrl.selected_repo_id = Some(rid);
+                                    ctrl.reevaluate_active_review_grouping();
                                     ctrl.refresh_repo_diffs_async(cx);
                                     cx.notify();
                                 });

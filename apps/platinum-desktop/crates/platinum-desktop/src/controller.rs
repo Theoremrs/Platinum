@@ -25,14 +25,20 @@ use platinum_core::ids::{
     ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision, RunId,
     ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
-use platinum_core::keybindings::{BindingContext, KeybindingStore};
+use platinum_core::keybindings::{BindingContext, KeybindingDefinition, KeybindingStore};
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
 use platinum_core::notifications::{
     NotificationCategory, NotificationCenter, NotificationDispatch, NotificationEventKey,
     NotificationTarget,
 };
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
-use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
+use platinum_core::panels::{
+    KnownPanelKind, PanelLayoutStore, PanelPlacement, PanelRoleSpec, RemovalOutcome,
+    UnknownPanelRecord,
+};
+use platinum_core::portable_eval::{
+    PortableGroupingOutput, PortableReviewFile, evaluate_review_grouping_bundle,
+};
 use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
@@ -53,14 +59,21 @@ use platinum_theorem::chat_client::{
 };
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
+use platinum_theorem::customize::{
+    CustomizeArtifactBundle, CustomizeError, DEFAULT_REVIEW_INSTANCE_ID, HostActivationReceipt,
+    NativeCustomizeCoordinator, VariantRevisionRef,
+};
 use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
-    AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
-    ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
+    AnchoredReviewDraft, BranchInfo, CheckoutBindingDecision, CheckoutHint, PreparedFileCommit,
+    PreparedHunkCommit, RepositoryDiffGroup, ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
+    WorktreeCandidate, canonical_repository_id, compute_line_content_digest,
+    disambiguated_repo_labels, read_head_file, read_worktree_line,
+    resolve_project_worktree_binding,
 };
 use platinum_theorem::terminal::{
     DEFAULT_PASTE_CHUNK_BYTES, TerminalRegistry, TerminalSessionSnapshot,
@@ -71,6 +84,49 @@ use serde_json::Value;
 use crate::actions::bind_keys_from_store;
 use crate::icons::IconRegistry;
 use crate::theme_bridge::apply_appearance_to_theme;
+
+/// Read-only historical snapshot opened by the `inspectHistorical` Review operation (`V2-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalFilePreview {
+    pub repository_id: RepositoryId,
+    pub path: String,
+    pub head_sha: String,
+    pub content: String,
+    pub read_only: bool,
+}
+
+/// Receipt emitted by [`DesktopController::dispatch_operation_by_id`] (`V2-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationExecutionReceipt {
+    pub action_id: String,
+    pub owner: String,
+    pub repository_id: Option<RepositoryId>,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub detail: String,
+    pub idempotent_replay: bool,
+}
+
+/// Palette-facing descriptor for an active declared operation (`V2-05`, `BS-019`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredPaletteOperation {
+    pub action_id: String,
+    pub label: String,
+    pub category: String,
+}
+
+/// Errors returned by [`DesktopController::dispatch_operation_by_id`] (`V2-05`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OperationDispatchError {
+    #[error("action `{action_id}` is unknown or retired (retired={retired})")]
+    UnknownOrRetiredAction { action_id: String, retired: bool },
+    #[error("invalid operation parameters: {0}")]
+    InvalidParams(String),
+    #[error("operation execution failed: {0}")]
+    ExecutionFailed(String),
+    #[error("reused request ID `{request_id}` with altered payload was rejected")]
+    IdempotencyPayloadMismatch { request_id: String },
+}
 
 /// Which top-level center surface is active in the workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +313,18 @@ pub struct DesktopController {
     _active_stream_tasks: Vec<Task<()>>,
 
     pub scm: ScmService,
+    pub customize: NativeCustomizeCoordinator,
+    pub active_review_bundle: Option<CustomizeArtifactBundle>,
+    pub active_review_grouping: Option<PortableGroupingOutput>,
+    pub active_review_eval_error: Option<String>,
+    pub active_review_settings_values: BTreeMap<String, Value>,
+    pub selected_review_file: Option<String>,
+    pub selected_review_line: Option<u32>,
+    pub historical_file_preview: Option<HistoricalFilePreview>,
+    pub pending_checkout_ambiguity: Option<Vec<WorktreeCandidate>>,
+    pub dynamic_shortcut_slots: [Option<String>; 4],
+    pub operation_receipts: Vec<OperationExecutionReceipt>,
+    last_attach_idempotency_keys: BTreeMap<String, String>,
     pub workspace_repos: Vec<RepositoryRoot>,
     pub selected_repo_id: Option<RepositoryId>,
     pub repo_diffs: BTreeMap<RepositoryId, RepositoryDiffGroup>,
@@ -331,6 +399,7 @@ impl DesktopController {
             WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
+        let customize = NativeCustomizeCoordinator::open(&config.profile_dir);
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
@@ -342,6 +411,7 @@ impl DesktopController {
             topology_layout.quarantined(),
             connections.quarantined(),
             scm.quarantined(),
+            customize.quarantined(),
         ]
         .into_iter()
         .flatten()
@@ -435,6 +505,18 @@ impl DesktopController {
             _terminal_poll_task: None,
             _active_stream_tasks: Vec::new(),
             scm,
+            customize,
+            active_review_bundle: None,
+            active_review_grouping: None,
+            active_review_eval_error: None,
+            active_review_settings_values: BTreeMap::new(),
+            selected_review_file: None,
+            selected_review_line: None,
+            historical_file_preview: None,
+            pending_checkout_ambiguity: None,
+            dynamic_shortcut_slots: [None, None, None, None],
+            operation_receipts: Vec::new(),
+            last_attach_idempotency_keys: BTreeMap::new(),
             workspace_repos: Vec::new(),
             selected_repo_id: None,
             repo_diffs: BTreeMap::new(),
@@ -2706,7 +2788,8 @@ impl DesktopController {
         self.keybindings
             .set_binding(action_id, chord, context)
             .map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        let report = bind_keys_from_store(cx, &self.keybindings);
+        self.dynamic_shortcut_slots = report.dynamic_slots;
         cx.notify();
         Ok(())
     }
@@ -2715,7 +2798,8 @@ impl DesktopController {
         self.keybindings
             .unassign(action_id)
             .map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        let report = bind_keys_from_store(cx, &self.keybindings);
+        self.dynamic_shortcut_slots = report.dynamic_slots;
         cx.notify();
         Ok(())
     }
@@ -2724,14 +2808,16 @@ impl DesktopController {
         self.keybindings
             .reset_action(action_id)
             .map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        let report = bind_keys_from_store(cx, &self.keybindings);
+        self.dynamic_shortcut_slots = report.dynamic_slots;
         cx.notify();
         Ok(())
     }
 
     pub fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) -> Result<()> {
         self.keybindings.reset_all().map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        let report = bind_keys_from_store(cx, &self.keybindings);
+        self.dynamic_shortcut_slots = report.dynamic_slots;
         cx.notify();
         Ok(())
     }
@@ -3270,16 +3356,16 @@ impl DesktopController {
     // ---- Multi-Repository Git & Review (`PTD-017`, `PTD-020`, `PTD-021`, `PTD-AT-11`, `PTD-AT-14`) ----
 
     pub fn register_workspace_paths(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let mut repos = Vec::new();
+        let labels = disambiguated_repo_labels(paths);
+        let mut repos = Vec::with_capacity(paths.len());
         for (ix, path) in paths.iter().enumerate() {
-            let label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("repo")
-                .to_string();
-            let repo_id = RepositoryId::new(format!("repo-{ix}-{label}"));
+            let label = labels
+                .get(ix)
+                .cloned()
+                .unwrap_or_else(|| "repo".to_string());
+            let repo_id = canonical_repository_id(path);
             let root_id = self.files.admit_root(AdmittedRoot {
-                root_id: RootId::new(format!("project-{ix}-{label}")),
+                root_id: RootId::new(format!("project-{}", repo_id.as_str())),
                 environment_id: EnvironmentId::new("local"),
                 domain: FileRootDomain::ProjectCheckout,
                 label: label.clone(),
@@ -3298,13 +3384,63 @@ impl DesktopController {
             });
         }
         self.workspace_repos = repos;
-        if self.selected_repo_id.is_none() {
+        // Preserve selected_repo_id across reorderings if the physical worktree is still registered (`V2-02`).
+        let still_present = self
+            .selected_repo_id
+            .as_ref()
+            .is_some_and(|sel| self.workspace_repos.iter().any(|r| &r.repository_id == sel));
+        if !still_present {
             self.selected_repo_id = self
                 .workspace_repos
                 .first()
                 .map(|r| r.repository_id.clone());
         }
-        self.refresh_repo_diffs_sync()
+        let res = self.refresh_repo_diffs_sync();
+        self.reevaluate_active_review_grouping();
+        res
+    }
+
+    /// Resolve a project checkout hint against registered local worktrees without
+    /// silently guessing index `0` when multiple worktrees share basename/HEAD (`V2-02`).
+    pub fn resolve_project_checkout(&mut self, hint: &CheckoutHint) -> CheckoutBindingDecision {
+        let candidates: Vec<WorktreeCandidate> = self
+            .workspace_repos
+            .iter()
+            .map(|r| {
+                let canonical_path =
+                    std::fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone());
+                let basename = canonical_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo")
+                    .to_string();
+                let head = self
+                    .repo_statuses
+                    .get(&r.repository_id)
+                    .map(|s| s.head.clone())
+                    .or_else(|| self.scm.status(&r.path).ok().map(|s| s.head))
+                    .unwrap_or_default();
+                WorktreeCandidate {
+                    repository_id: r.repository_id.clone(),
+                    canonical_path,
+                    basename,
+                    head,
+                    label: r.label.clone(),
+                }
+            })
+            .collect();
+        let decision = resolve_project_worktree_binding(&candidates, hint);
+        if let CheckoutBindingDecision::AmbiguousRequiresUserDecision {
+            candidates: ref cands,
+            ..
+        } = decision
+        {
+            self.pending_checkout_ambiguity = Some(cands.clone());
+        } else if let CheckoutBindingDecision::Bound(ref rid) = decision {
+            self.pending_checkout_ambiguity = None;
+            self.selected_repo_id = Some(rid.clone());
+        }
+        decision
     }
 
     /// Unregister a repository root without touching files on disk (`PTD-017`).
@@ -3373,6 +3509,7 @@ impl DesktopController {
                     ctrl.repo_diffs = map;
                     ctrl.repo_statuses = statuses;
                     ctrl.repo_branches = branches;
+                    ctrl.reevaluate_active_review_grouping();
                     cx.notify();
                 }
             });
@@ -3411,6 +3548,7 @@ impl DesktopController {
         }
         self.repo_statuses = statuses;
         self.repo_branches = branches;
+        self.reevaluate_active_review_grouping();
         Ok(())
     }
 
@@ -3695,56 +3833,826 @@ impl DesktopController {
         body: impl Into<String>,
         cx: &mut Context<Self>,
     ) -> Result<AnchoredReviewDraft> {
+        let count = self.scm.review_drafts().count();
+        let draft_id = format!("review-{}", count + 1);
+        self.add_review_draft_with_id(draft_id, repo_id, file_path, line, body, Some(cx))
+    }
+
+    /// Create or update an anchored review draft with an explicit ID, checking cross-owner
+    /// conflicts and surfacing disk write failures while keeping the live draft in memory (`V2-03`).
+    pub fn add_review_draft_with_id(
+        &mut self,
+        draft_id: impl Into<String>,
+        repo_id: RepositoryId,
+        file_path: impl Into<String>,
+        line: u32,
+        body: impl Into<String>,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<AnchoredReviewDraft> {
         let repo = self
             .workspace_repos
             .iter()
             .find(|r| r.repository_id == repo_id)
-            .ok_or_else(|| anyhow!("unknown repository `{repo_id}`"))?;
+            .ok_or_else(|| anyhow!("unknown repository `{repo_id}`"))?
+            .clone();
         let status = self.scm.status(&repo.path)?;
-        let count = self.scm.review_drafts().count();
+        let path_str = file_path.into();
+        let line_content_digest = read_worktree_line(&repo.path, &path_str, line)
+            .map(|l| compute_line_content_digest(&l));
+        let account_id = self.active_account_id().map(|a| a.as_str().to_string());
         let draft = AnchoredReviewDraft {
-            draft_id: format!("review-{}", count + 1),
+            draft_id: draft_id.into(),
             repository_id: repo_id,
             base_head: status.head.clone(),
             head_sha: status.head,
-            path: file_path.into(),
+            path: path_str,
             side: ReviewSide::New,
             line,
             body: body.into(),
             stale: false,
+            account_id,
+            worktree_path: Some(repo.path),
+            line_content_digest,
+            updated_at_ms: 0,
         };
-        self.scm.upsert_review_draft(draft.clone());
-        cx.notify();
-        Ok(draft)
+        match self.scm.upsert_review_draft_checked(draft) {
+            Ok(saved) => {
+                self.last_git_error = None;
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+                Ok(saved)
+            }
+            Err(err) => {
+                self.last_git_error = Some(err.to_string());
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+                Err(err.into())
+            }
+        }
     }
 
     pub fn check_review_drafts_staleness(&mut self, cx: &mut Context<Self>) {
-        let repos = self.workspace_repos.clone();
-        for repo in repos {
-            if let Ok(status) = self.scm.status(&repo.path) {
-                self.scm
-                    .reconcile_review_head(&repo.repository_id, &status.head);
-            }
-        }
+        self.check_review_drafts_staleness_inner();
         cx.notify();
     }
 
+    fn check_review_drafts_staleness_inner(&mut self) {
+        let repos = self.workspace_repos.clone();
+        for repo in repos {
+            let _ = self
+                .scm
+                .reconcile_review_worktree(&repo.repository_id, &repo.path);
+        }
+    }
+
     pub fn reanchor_review_draft(&mut self, draft_id: &str, cx: &mut Context<Self>) {
-        let repo_id = self
+        let draft_info = self
             .scm
             .review_drafts()
             .find(|d| d.draft_id == draft_id)
-            .map(|d| d.repository_id.clone());
-        if let Some(repo_id) = repo_id
+            .map(|d| (d.repository_id.clone(), d.path.clone(), d.line));
+        if let Some((repo_id, path, line)) = draft_info
             && let Some(repo) = self
                 .workspace_repos
                 .iter()
                 .find(|r| r.repository_id == repo_id)
+                .cloned()
             && let Ok(status) = self.scm.status(&repo.path)
         {
-            self.scm.reanchor_review_draft(draft_id, status.head);
+            self.scm
+                .reanchor_review_draft(draft_id, status.head.clone());
+            if let Some(mut existing) = self
+                .scm
+                .review_drafts()
+                .find(|d| d.draft_id == draft_id)
+                .cloned()
+            {
+                existing.head_sha = status.head;
+                existing.line_content_digest = read_worktree_line(&repo.path, &path, line)
+                    .map(|l| compute_line_content_digest(&l));
+                existing.stale = false;
+                let _ = self.scm.upsert_review_draft_checked(existing);
+            }
             cx.notify();
         }
+    }
+
+    // ---- Native Customize, Portable Evaluation, Dynamic Operation Router & Panel Removal (`V2-01..08`, `BS-018..020`) ----
+
+    /// Active owner identifier for native customization scoping.
+    pub fn active_customize_owner(&self) -> String {
+        self.active_account_id()
+            .map(|a| a.as_str().to_string())
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    /// Apply a verified portable `CustomizeArtifactBundle` to native Review, register its
+    /// declared operations dynamically (preserving personal shortcut overrides), and evaluate
+    /// grouped output for the currently selected worktree (`V2-01`, `V2-05`, `V2-06`, `V2-08`).
+    pub fn apply_review_customize_bundle(
+        &mut self,
+        revision: VariantRevisionRef,
+        bundle: CustomizeArtifactBundle,
+        attempt_id: &str,
+        epoch: u64,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<HostActivationReceipt, CustomizeError> {
+        let owner = self.active_customize_owner();
+        let receipt = self.customize.apply_candidate_revision(
+            &owner,
+            DEFAULT_REVIEW_INSTANCE_ID,
+            revision,
+            &bundle,
+            attempt_id,
+            epoch,
+        )?;
+        self.sync_dynamic_operations_for_bundle(&bundle);
+        if let Some(st) = self
+            .customize
+            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
+        {
+            self.active_review_settings_values = st.settings.clone();
+        }
+        self.active_review_bundle = Some(bundle);
+        self.reevaluate_active_review_grouping();
+        if let Some(cx) = cx {
+            let report = bind_keys_from_store(cx, &self.keybindings);
+            self.dynamic_shortcut_slots = report.dynamic_slots;
+            cx.notify();
+        }
+        Ok(receipt)
+    }
+
+    fn sync_dynamic_operations_for_bundle(&mut self, bundle: &CustomizeArtifactBundle) {
+        for op in &bundle.declared_operations {
+            let (label, default_chord) = match op.as_str() {
+                "refresh" => ("Review: Refresh Diff".to_string(), String::new()),
+                "showDiff" => ("Review: Show Diff".to_string(), String::new()),
+                "selectedFile" => ("Review: Select File".to_string(), String::new()),
+                "editFile" => ("Review: Open Changed Line".to_string(), String::new()),
+                "inspectHistorical" => (
+                    "Review: Inspect Historical Revision".to_string(),
+                    String::new(),
+                ),
+                "attach" => (
+                    "Review: Attach Reference to Draft".to_string(),
+                    String::new(),
+                ),
+                custom => (format!("Review: {custom}"), String::new()),
+            };
+            self.keybindings
+                .register_dynamic_action(KeybindingDefinition {
+                    action_id: op.clone(),
+                    label,
+                    category: "Review".to_string(),
+                    default_chord,
+                    context: BindingContext::Workbench,
+                });
+        }
+    }
+
+    /// Re-evaluate the active portable Review grouping bundle against the selected worktree's
+    /// live Git status/diff without any hardcoded grouping presets (`V2-01`, `V2-08`, `BS-018`).
+    pub fn reevaluate_active_review_grouping(&mut self) {
+        let Some(ref bundle) = self.active_review_bundle else {
+            self.active_review_grouping = None;
+            self.active_review_eval_error = None;
+            return;
+        };
+        let files = self.current_repo_portable_files();
+        let settings_val = Value::Object(
+            self.active_review_settings_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        match evaluate_review_grouping_bundle(bundle, &files, &settings_val) {
+            Ok(out) => {
+                self.active_review_grouping = Some(out);
+                self.active_review_eval_error = None;
+            }
+            Err(err) => {
+                self.active_review_grouping = None;
+                self.active_review_eval_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn current_repo_portable_files(&self) -> Vec<PortableReviewFile> {
+        let Some(ref rid) = self.selected_repo_id else {
+            return Vec::new();
+        };
+        let status_files = self
+            .repo_statuses
+            .get(rid)
+            .map(|s| s.changes.as_slice())
+            .unwrap_or(&[]);
+        let hunks = self
+            .repo_diffs
+            .get(rid)
+            .map(|g| g.hunks.as_slice())
+            .unwrap_or(&[]);
+
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for ch in status_files {
+            seen.insert(ch.path.clone());
+            let mut additions = 0usize;
+            let mut deletions = 0usize;
+            let mut changed_lines = Vec::new();
+            for h in hunks.iter().filter(|h| h.path == ch.path) {
+                for line in h.patch.lines().skip_while(|l| !l.starts_with("@@")).skip(1) {
+                    if let Some(added) = line.strip_prefix('+') {
+                        additions += 1;
+                        changed_lines.push(added.to_string());
+                    } else if line.starts_with('-') {
+                        deletions += 1;
+                    }
+                }
+            }
+            out.push(PortableReviewFile {
+                path: ch.path.clone(),
+                status: match (ch.index_status, ch.worktree_status) {
+                    ('?', '?') => "untracked".to_string(),
+                    (idx, ' ') if idx != ' ' => "staged".to_string(),
+                    _ => "modified".to_string(),
+                },
+                additions,
+                deletions,
+                lines: changed_lines,
+                metadata: serde_json::json!({
+                    "repositoryId": rid.as_str(),
+                }),
+            });
+        }
+        for h in hunks {
+            if seen.insert(h.path.clone()) {
+                out.push(PortableReviewFile::new(h.path.clone()));
+            }
+        }
+        out
+    }
+
+    /// Update a dynamic setting for the active Review customization and immediately re-evaluate (`V2-08`).
+    pub fn update_review_customize_setting(
+        &mut self,
+        key: impl Into<String>,
+        value: Value,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<()> {
+        let key = key.into();
+        let owner = self.active_customize_owner();
+        self.customize.set_setting_value(
+            &owner,
+            DEFAULT_REVIEW_INSTANCE_ID,
+            key.clone(),
+            value.clone(),
+        )?;
+        self.active_review_settings_values.insert(key, value);
+        self.reevaluate_active_review_grouping();
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+        Ok(())
+    }
+
+    /// Out-of-guest native recovery: mask customization with original stock Review (`V2-07`).
+    pub fn review_customize_use_original(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let _ = self
+            .customize
+            .use_original(&owner, DEFAULT_REVIEW_INSTANCE_ID);
+        self.active_review_bundle = None;
+        self.active_review_grouping = None;
+        self.active_review_eval_error = None;
+        self.last_notice = Some("Switched Review to original native view.".to_string());
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+    }
+
+    /// Out-of-guest native recovery: clear original mask and re-inherit saved customization (`V2-07`).
+    pub fn review_customize_inherit(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let _ = self.customize.inherit(&owner, DEFAULT_REVIEW_INSTANCE_ID);
+        if let Some(st) = self
+            .customize
+            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
+            .cloned()
+            && let Some(ref digest) = st.active_artifact_digest
+            && let Some(bundle) = self.customize.load_cached_bundle(digest)
+        {
+            self.active_review_settings_values = st.settings;
+            self.active_review_bundle = Some(bundle);
+            self.reevaluate_active_review_grouping();
+        }
+        self.last_notice = Some("Inherited Review customization binding.".to_string());
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+    }
+
+    /// Out-of-guest native recovery: undo to the exact prior Review revision (`V2-06`, `V2-07`).
+    pub fn review_customize_undo(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let _ = self.customize.undo(&owner, DEFAULT_REVIEW_INSTANCE_ID);
+        let restored_bundle = self
+            .customize
+            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
+            .and_then(|s| s.active_artifact_digest.as_deref())
+            .and_then(|d| self.customize.load_cached_bundle(d));
+        self.active_review_bundle = restored_bundle;
+        self.reevaluate_active_review_grouping();
+        self.last_notice = Some("Restored previous Review revision.".to_string());
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+    }
+
+    /// Out-of-guest native recovery after a guest evaluation error (`V2-07`, `BS-020`).
+    pub fn review_customize_recover(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let err_msg = self
+            .active_review_eval_error
+            .clone()
+            .unwrap_or_else(|| "User triggered native host recovery.".to_string());
+        if let Ok(outcome) = self.customize.recover_from_evaluation_error(
+            &owner,
+            DEFAULT_REVIEW_INSTANCE_ID,
+            err_msg,
+        ) {
+            self.active_review_bundle = outcome.bundle;
+            self.active_review_eval_error = None;
+            self.reevaluate_active_review_grouping();
+            self.last_notice = Some(
+                "Recovered native Review cleanly (open editors, drafts, and terminals preserved)."
+                    .to_string(),
+            );
+        }
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+    }
+
+    /// Remove a panel enforcing optional-panel reflow + action retirement vs staged required-role
+    /// protection (`BS-019`). Leaves composer drafts, anchored review drafts, and PTY sessions intact.
+    pub fn remove_panel_with_policy(
+        &mut self,
+        placement_id: &PlacementId,
+        substitute: Option<(PanelPlacement, PanelRoleSpec)>,
+        active_focus: Option<&str>,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<RemovalOutcome> {
+        let outcome =
+            self.panels
+                .remove_panel_with_policy(placement_id, substitute, active_focus)?;
+        if let RemovalOutcome::Applied {
+            ref retired_actions,
+            ..
+        } = outcome
+        {
+            self.keybindings.retire_dynamic_actions(retired_actions);
+            if self.terminal_placement.as_ref() == Some(placement_id) {
+                self.terminal_drawer_open = false;
+                self.terminal_placement = None;
+                self._terminal_poll_task = None;
+                if let Some(ref session_id) = self.active_terminal {
+                    let _ = self.terminals.detach(session_id, placement_id.as_str());
+                }
+            }
+            if let Some(cx) = cx {
+                let report = bind_keys_from_store(cx, &self.keybindings);
+                self.dynamic_shortcut_slots = report.dynamic_slots;
+                cx.notify();
+            }
+        } else if let Some(cx) = cx {
+            cx.notify();
+        }
+        Ok(outcome)
+    }
+
+    /// Enumerate all active declared operations for the Command Palette (excluding retired commands).
+    pub fn active_declared_palette_operations(&self) -> Vec<DeclaredPaletteOperation> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for action in self.panels.active_declared_actions() {
+            if seen.insert(action.action_id.clone()) {
+                out.push(DeclaredPaletteOperation {
+                    action_id: action.action_id,
+                    label: action.label,
+                    category: action.category,
+                });
+            }
+        }
+        for def in self.keybindings.dynamic_actions() {
+            if !self.panels.is_action_retired(&def.action_id) && seen.insert(def.action_id.clone())
+            {
+                out.push(DeclaredPaletteOperation {
+                    action_id: def.action_id.clone(),
+                    label: def.label.clone(),
+                    category: def.category.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Unified declared-operation router shared by Command Palette, keyboard shortcuts, and
+    /// pointer controls (`V2-05`, `BS-019`). Never silently swallows unknown or retired actions
+    /// and contains zero hardcoded variant-ID branches.
+    pub fn dispatch_operation_by_id(
+        &mut self,
+        action_id: &str,
+        params: Value,
+        cx: Option<&mut Context<Self>>,
+    ) -> std::result::Result<OperationExecutionReceipt, OperationDispatchError> {
+        if self.panels.is_action_retired(action_id) || self.keybindings.is_action_retired(action_id)
+        {
+            let err = OperationDispatchError::UnknownOrRetiredAction {
+                action_id: action_id.to_string(),
+                retired: true,
+            };
+            self.last_error = Some(err.to_string());
+            if let Some(cx) = cx {
+                cx.notify();
+            }
+            return Err(err);
+        }
+
+        let requested_repo_id = params
+            .get("repositoryId")
+            .and_then(Value::as_str)
+            .map(RepositoryId::new)
+            .or_else(|| self.selected_repo_id.clone());
+        let requested_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.selected_review_file.clone())
+            .or_else(|| {
+                requested_repo_id.as_ref().and_then(|rid| {
+                    self.repo_statuses
+                        .get(rid)
+                        .and_then(|s| s.changes.first())
+                        .map(|c| c.path.clone())
+                })
+            });
+        let requested_line = params
+            .get("line")
+            .and_then(Value::as_u64)
+            .map(|l| l as u32)
+            .or(self.selected_review_line);
+
+        let owner = self.active_customize_owner();
+
+        let receipt = match action_id {
+            "refresh" | "review.refresh" => {
+                self.refresh_repo_diffs_sync()
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                self.check_review_drafts_staleness_inner();
+                let _ = self.customize.record_verified_operation(
+                    &owner,
+                    DEFAULT_REVIEW_INSTANCE_ID,
+                    "refresh",
+                );
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "scm".to_string(),
+                    repository_id: requested_repo_id,
+                    path: None,
+                    line: None,
+                    detail: "Refreshed authorized repository status and diffs".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "showDiff" | "review.show_diff" => {
+                self.diff_panel_open = true;
+                if let Some(ref rid) = requested_repo_id {
+                    self.selected_repo_id = Some(rid.clone());
+                }
+                if let Some(ref p) = requested_path {
+                    self.selected_review_file = Some(p.clone());
+                }
+                self.refresh_repo_diffs_sync()
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                let _ = self.customize.record_verified_operation(
+                    &owner,
+                    DEFAULT_REVIEW_INSTANCE_ID,
+                    "showDiff",
+                );
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "scm".to_string(),
+                    repository_id: requested_repo_id,
+                    path: requested_path,
+                    line: requested_line,
+                    detail: "Opened Review diff surface".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "selectedFile" | "review.selected_file" => {
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "selectedFile requires a file path".to_string(),
+                    )
+                })?;
+                self.selected_review_file = Some(path.clone());
+                self.selected_review_line = requested_line;
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "review".to_string(),
+                    repository_id: requested_repo_id,
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Updated active review file selection".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "editFile" | "review.edit_file" => {
+                let rid = requested_repo_id.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "editFile requires a registered repository".to_string(),
+                    )
+                })?;
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "editFile requires a target file path".to_string(),
+                    )
+                })?;
+                let repo = self
+                    .workspace_repos
+                    .iter()
+                    .find(|r| r.repository_id == rid)
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(format!(
+                            "repository `{rid}` is not registered"
+                        ))
+                    })?
+                    .clone();
+                let canon = std::fs::canonicalize(&repo.path).unwrap_or_else(|_| repo.path.clone());
+                let root_id = self
+                    .files
+                    .catalog
+                    .active_roots()
+                    .into_iter()
+                    .find(|r| r.root_path == canon)
+                    .map(|r| r.root_id.clone())
+                    .unwrap_or_else(|| {
+                        self.files.admit_root(AdmittedRoot {
+                            root_id: RootId::new(format!("project-{}", rid.as_str())),
+                            environment_id: EnvironmentId::new("local"),
+                            domain: FileRootDomain::ProjectCheckout,
+                            label: repo.label.clone(),
+                            root_path: repo.path.clone(),
+                            read_only: false,
+                            revoked: false,
+                        })
+                    });
+                let key = DocumentKey::new(root_id.clone(), &path);
+                self.files
+                    .open_document(&root_id, &path)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                self.active_file_root = Some(root_id);
+                self.active_document_key = Some(key);
+                self.active_file_preview = None;
+                self.files_panel_open = true;
+                self.selected_review_file = Some(path.clone());
+                self.selected_review_line = requested_line;
+                let _ = self.customize.record_verified_operation(
+                    &owner,
+                    DEFAULT_REVIEW_INSTANCE_ID,
+                    "editFile",
+                );
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "editor".to_string(),
+                    repository_id: Some(rid),
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Opened changed file line in native editor".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "inspectHistorical" | "review.inspect_historical" => {
+                let rid = requested_repo_id.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "inspectHistorical requires a registered repository".to_string(),
+                    )
+                })?;
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "inspectHistorical requires a file path".to_string(),
+                    )
+                })?;
+                let repo = self
+                    .workspace_repos
+                    .iter()
+                    .find(|r| r.repository_id == rid)
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(format!(
+                            "repository `{rid}` is not registered"
+                        ))
+                    })?
+                    .clone();
+                let head_sha = self
+                    .scm
+                    .status(&repo.path)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?
+                    .head;
+                let content = read_head_file(&repo.path, &path)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                self.historical_file_preview = Some(HistoricalFilePreview {
+                    repository_id: rid.clone(),
+                    path: path.clone(),
+                    head_sha,
+                    content,
+                    read_only: true,
+                });
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "scm".to_string(),
+                    repository_id: Some(rid),
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Opened read-only historical HEAD revision".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "attach" | "review.attach" => {
+                let rid = requested_repo_id.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "attach requires a registered repository".to_string(),
+                    )
+                })?;
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "attach requires a target file path".to_string(),
+                    )
+                })?;
+                let target_thread = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(|tid| {
+                        let env_id = self
+                            .active_environment
+                            .clone()
+                            .unwrap_or_else(|| EnvironmentId::new("local"));
+                        ScopedThreadKey::new(env_id, ThreadId::new(tid))
+                    })
+                    .or_else(|| self.active_thread.clone())
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(
+                            "no active thread draft available for attachment".to_string(),
+                        )
+                    })?;
+
+                let payload_fingerprint = format!(
+                    "{}::{}::{}::{:?}",
+                    target_thread.thread_id.as_str(),
+                    rid.as_str(),
+                    path,
+                    requested_line
+                );
+                if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
+                    if let Some(prev_fp) = self.last_attach_idempotency_keys.get(req_id) {
+                        if prev_fp != &payload_fingerprint {
+                            return Err(OperationDispatchError::IdempotencyPayloadMismatch {
+                                request_id: req_id.to_string(),
+                            });
+                        }
+                        let replay = OperationExecutionReceipt {
+                            action_id: action_id.to_string(),
+                            owner: "composer".to_string(),
+                            repository_id: Some(rid),
+                            path: Some(path),
+                            line: requested_line,
+                            detail:
+                                "Idempotent attach replay (draft already holds typed reference)"
+                                    .to_string(),
+                            idempotent_replay: true,
+                        };
+                        self.operation_receipts.push(replay.clone());
+                        return Ok(replay);
+                    }
+                    self.last_attach_idempotency_keys
+                        .insert(req_id.to_string(), payload_fingerprint);
+                }
+
+                let repo = self
+                    .workspace_repos
+                    .iter()
+                    .find(|r| r.repository_id == rid)
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(format!(
+                            "repository `{rid}` is not registered"
+                        ))
+                    })?
+                    .clone();
+                let canon = std::fs::canonicalize(&repo.path).unwrap_or_else(|_| repo.path.clone());
+                let root_id = self
+                    .files
+                    .catalog
+                    .active_roots()
+                    .into_iter()
+                    .find(|r| r.root_path == canon)
+                    .map(|r| r.root_id.clone())
+                    .unwrap_or_else(|| {
+                        self.files.admit_root(AdmittedRoot {
+                            root_id: RootId::new(format!("project-{}", rid.as_str())),
+                            environment_id: EnvironmentId::new("local"),
+                            domain: FileRootDomain::ProjectCheckout,
+                            label: repo.label.clone(),
+                            root_path: repo.path.clone(),
+                            read_only: false,
+                            revoked: false,
+                        })
+                    });
+                let line_range = requested_line.map(|ln| FileLineRange {
+                    start_line: ln,
+                    end_line: ln,
+                });
+                let mode = if line_range.is_some() {
+                    FileContextMode::SelectedRange
+                } else {
+                    FileContextMode::LiveReference
+                };
+                let binding = self
+                    .files
+                    .create_file_context_binding(&root_id, &path, mode, line_range)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                let label = match line_range {
+                    Some(r) => format!("{path}:{}", r.start_line),
+                    None => path.clone(),
+                };
+                let attachment = DraftAttachment {
+                    attachment_id: format!(
+                        "rev-attach-{}",
+                        Self::fresh_idempotency_key(&target_thread.environment_id).as_str()
+                    ),
+                    file_name: label,
+                    mime_type: "text/plain".to_string(),
+                    size_bytes: 0,
+                    context_binding: Some(binding),
+                };
+                self.drafts.add_attachment(&target_thread, attachment);
+                let _ = self.customize.record_verified_operation(
+                    &owner,
+                    DEFAULT_REVIEW_INSTANCE_ID,
+                    "attach",
+                );
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "composer".to_string(),
+                    repository_id: Some(rid),
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Attached typed file reference to thread draft without sending"
+                        .to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            custom => {
+                let declared_in_bundle = self
+                    .active_review_bundle
+                    .as_ref()
+                    .is_some_and(|b| b.declared_operations.iter().any(|op| op == custom));
+                let declared_in_panel = self
+                    .panels
+                    .active_declared_actions()
+                    .iter()
+                    .any(|a| a.action_id == custom);
+                if declared_in_bundle || declared_in_panel {
+                    OperationExecutionReceipt {
+                        action_id: custom.to_string(),
+                        owner: "declared_operation".to_string(),
+                        repository_id: requested_repo_id,
+                        path: requested_path,
+                        line: requested_line,
+                        detail: format!("Executed declared operation `{custom}`"),
+                        idempotent_replay: false,
+                    }
+                } else {
+                    let err = OperationDispatchError::UnknownOrRetiredAction {
+                        action_id: custom.to_string(),
+                        retired: false,
+                    };
+                    self.last_error = Some(err.to_string());
+                    if let Some(cx) = cx {
+                        cx.notify();
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        self.last_error = None;
+        self.operation_receipts.push(receipt.clone());
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+        Ok(receipt)
     }
 
     // ---- Devices & Runtimes Topology (`T3 map + Theorem theorem-apps`) ----

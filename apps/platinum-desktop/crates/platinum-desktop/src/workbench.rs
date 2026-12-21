@@ -17,8 +17,10 @@ use platinum_core::notifications::NotificationCategory;
 use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 
 use crate::actions::{
-    CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
-    OpenCommandPalette, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
+    CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, InvokeDeclaredAction1,
+    InvokeDeclaredAction2, InvokeDeclaredAction3, InvokeDeclaredAction4, InvokeReviewAttach,
+    InvokeReviewInspectHistorical, InvokeReviewOpenLine, InvokeReviewRefresh, InvokeReviewShowDiff,
+    NewThread, OpenCommandPalette, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
     SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel, ToggleSidebar,
     ToggleTerminalPanel, ToggleThemeMode,
 };
@@ -346,6 +348,106 @@ impl WorkbenchView {
                 cx.notify();
             }
         });
+    }
+
+    fn dispatch_declared_action(&mut self, action_id: &str, cx: &mut Context<Self>) {
+        let id = action_id.to_string();
+        self.controller.update(cx, |ctrl, cx| {
+            let _ = ctrl.dispatch_operation_by_id(&id, serde_json::json!({}), Some(cx));
+        });
+    }
+
+    fn on_invoke_review_refresh(
+        &mut self,
+        _: &InvokeReviewRefresh,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("refresh", cx);
+    }
+
+    fn on_invoke_review_show_diff(
+        &mut self,
+        _: &InvokeReviewShowDiff,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("showDiff", cx);
+    }
+
+    fn on_invoke_review_open_line(
+        &mut self,
+        _: &InvokeReviewOpenLine,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("editFile", cx);
+    }
+
+    fn on_invoke_review_inspect_historical(
+        &mut self,
+        _: &InvokeReviewInspectHistorical,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("inspectHistorical", cx);
+    }
+
+    fn on_invoke_review_attach(
+        &mut self,
+        _: &InvokeReviewAttach,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("attach", cx);
+    }
+
+    fn dispatch_dynamic_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let action_id = self
+            .controller
+            .read(cx)
+            .dynamic_shortcut_slots
+            .get(slot)
+            .and_then(|s| s.clone());
+        if let Some(id) = action_id {
+            self.dispatch_declared_action(&id, cx);
+        }
+    }
+
+    fn on_invoke_declared_1(
+        &mut self,
+        _: &InvokeDeclaredAction1,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(0, cx);
+    }
+
+    fn on_invoke_declared_2(
+        &mut self,
+        _: &InvokeDeclaredAction2,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(1, cx);
+    }
+
+    fn on_invoke_declared_3(
+        &mut self,
+        _: &InvokeDeclaredAction3,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(2, cx);
+    }
+
+    fn on_invoke_declared_4(
+        &mut self,
+        _: &InvokeDeclaredAction4,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(3, cx);
     }
 }
 
@@ -699,6 +801,15 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_save_active_file))
             .on_action(cx.listener(Self::on_close_active_panel))
+            .on_action(cx.listener(Self::on_invoke_review_refresh))
+            .on_action(cx.listener(Self::on_invoke_review_show_diff))
+            .on_action(cx.listener(Self::on_invoke_review_open_line))
+            .on_action(cx.listener(Self::on_invoke_review_inspect_historical))
+            .on_action(cx.listener(Self::on_invoke_review_attach))
+            .on_action(cx.listener(Self::on_invoke_declared_1))
+            .on_action(cx.listener(Self::on_invoke_declared_2))
+            .on_action(cx.listener(Self::on_invoke_declared_3))
+            .on_action(cx.listener(Self::on_invoke_declared_4))
             .relative()
             .size_full()
             .bg(theme.background)

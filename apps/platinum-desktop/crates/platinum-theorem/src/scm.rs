@@ -11,11 +11,13 @@ use platinum_core::ids::{RepositoryId, RunId};
 use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
 use platinum_core::settings::atomic_write;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One changed file entry reported by `git status --porcelain=v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +69,7 @@ pub enum ReviewSide {
     New,
 }
 
-/// Review comment anchored to exact `(repository, base_head, head_sha, path, side, line)` (`PTD-021`).
+/// Review comment anchored to exact `(repository, worktree, base_head, head_sha, path, side, line)` (`PTD-021`, `V2-03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchoredReviewDraft {
     pub draft_id: String,
@@ -79,6 +81,234 @@ pub struct AnchoredReviewDraft {
     pub line: u32,
     pub body: String,
     pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_content_digest: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Registered local worktree candidate used for unambiguous project-to-checkout resolution (`V2-02`, `BS-018`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCandidate {
+    pub repository_id: RepositoryId,
+    pub canonical_path: PathBuf,
+    pub basename: String,
+    pub head: String,
+    pub label: String,
+}
+
+/// Hint supplied when binding a logical project to one of the registered local checkouts (`V2-02`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutHint {
+    pub repository_id: Option<RepositoryId>,
+    pub canonical_path: Option<PathBuf>,
+    pub basename: Option<String>,
+    pub head: Option<String>,
+}
+
+/// Result of resolving a project checkout hint against registered worktrees (`V2-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckoutBindingDecision {
+    Bound(RepositoryId),
+    AmbiguousRequiresUserDecision {
+        candidates: Vec<WorktreeCandidate>,
+        reason: String,
+    },
+    Unmatched {
+        reason: String,
+    },
+}
+
+/// Compute a stable canonical [`RepositoryId`] from a worktree's canonical path
+/// (never list index, basename alone, or `HEAD`, `V2-02`, `BS-018`).
+#[must_use]
+pub fn canonical_repository_id(path: &Path) -> RepositoryId {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    RepositoryId::new(format!("repo-{}", &hex[..16]))
+}
+
+/// Produce human-readable repository labels, disambiguating duplicate basenames as
+/// `parent_name/basename` (and short canonical suffix if parent/basename also collide, `V2-02`).
+#[must_use]
+pub fn disambiguated_repo_labels(paths: &[PathBuf]) -> Vec<String> {
+    let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let bases: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let b = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo")
+                .to_string();
+            *base_counts.entry(b.clone()).or_insert(0) += 1;
+            b
+        })
+        .collect();
+
+    let mut parent_base_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let parent_bases: Vec<String> = paths
+        .iter()
+        .zip(&bases)
+        .map(|(p, base)| {
+            let candidate = p
+                .parent()
+                .and_then(|par| par.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| base.clone(), |par| format!("{par}/{base}"));
+            *parent_base_counts.entry(candidate.clone()).or_insert(0) += 1;
+            candidate
+        })
+        .collect();
+
+    paths
+        .iter()
+        .enumerate()
+        .map(|(ix, path)| {
+            let base = &bases[ix];
+            if base_counts.get(base).copied().unwrap_or(0) <= 1 {
+                return base.clone();
+            }
+            let pb = &parent_bases[ix];
+            if parent_base_counts.get(pb).copied().unwrap_or(0) <= 1 {
+                return pb.clone();
+            }
+            let rid = canonical_repository_id(path);
+            let short = rid.as_str().trim_start_matches("repo-");
+            format!("{pb} ({})", &short[..6.min(short.len())])
+        })
+        .collect()
+}
+
+/// Resolve a project checkout binding against registered worktree candidates (`V2-02`).
+///
+/// Refuses to silently pick index `0` when multiple worktrees share the same basename/HEAD.
+#[must_use]
+pub fn resolve_project_worktree_binding(
+    candidates: &[WorktreeCandidate],
+    requested_hint: &CheckoutHint,
+) -> CheckoutBindingDecision {
+    if let Some(ref rid) = requested_hint.repository_id {
+        if let Some(found) = candidates.iter().find(|c| &c.repository_id == rid) {
+            return CheckoutBindingDecision::Bound(found.repository_id.clone());
+        }
+        return CheckoutBindingDecision::Unmatched {
+            reason: format!("repository `{rid}` is not registered in this workspace"),
+        };
+    }
+
+    if let Some(ref req_path) = requested_hint.canonical_path {
+        let canon = fs::canonicalize(req_path).unwrap_or_else(|_| req_path.clone());
+        if let Some(found) = candidates.iter().find(|c| c.canonical_path == canon) {
+            return CheckoutBindingDecision::Bound(found.repository_id.clone());
+        }
+        return CheckoutBindingDecision::Unmatched {
+            reason: format!("no registered worktree matches path `{}`", canon.display()),
+        };
+    }
+
+    let matched: Vec<WorktreeCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            let base_ok = requested_hint
+                .basename
+                .as_ref()
+                .is_none_or(|b| c.basename == *b);
+            let head_ok = requested_hint.head.as_ref().is_none_or(|h| c.head == *h);
+            base_ok && head_ok
+        })
+        .cloned()
+        .collect();
+
+    match matched.len() {
+        0 => CheckoutBindingDecision::Unmatched {
+            reason: "no registered worktree matches the requested checkout hint".to_string(),
+        },
+        1 => CheckoutBindingDecision::Bound(matched[0].repository_id.clone()),
+        n => CheckoutBindingDecision::AmbiguousRequiresUserDecision {
+            candidates: matched,
+            reason: format!(
+                "{n} registered worktrees match the requested basename/HEAD; select an explicit canonical worktree"
+            ),
+        },
+    }
+}
+
+/// Compute a SHA-256 content digest (`sha256:<hex>`) for one anchored source line (`V2-03`).
+#[must_use]
+pub fn compute_line_content_digest(line_text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(line_text.as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// Read one 1-based line from a file inside `repo_root`, returning `None` if absent.
+#[must_use]
+pub fn read_worktree_line(repo_root: &Path, rel_path: &str, line_1_based: u32) -> Option<String> {
+    if line_1_based == 0 {
+        return None;
+    }
+    let content = fs::read_to_string(repo_root.join(rel_path)).ok()?;
+    content
+        .lines()
+        .nth((line_1_based - 1) as usize)
+        .map(ToString::to_string)
+}
+
+/// Decode a Git-quoted path (stripping surrounding quotes and decoding C-octal UTF-8
+/// escape sequences such as `\303\251` -> `é`, `\316\264` -> `δ`, `\"`, `\\`, `\t`, `\n`).
+#[must_use]
+pub fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let inner = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        return trimmed.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if (b'0'..=b'7').contains(&next) && i + 3 < bytes.len() {
+                let d1 = bytes[i + 1];
+                let d2 = bytes[i + 2];
+                let d3 = bytes[i + 3];
+                if (b'0'..=b'7').contains(&d2) && (b'0'..=b'7').contains(&d3) {
+                    let val =
+                        ((d1 - b'0') as u16) * 64 + ((d2 - b'0') as u16) * 8 + ((d3 - b'0') as u16);
+                    out.push((val & 0xFF) as u8);
+                    i += 4;
+                    continue;
+                }
+            }
+            match next {
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'v' => out.push(0x0B),
+                other => out.push(other),
+            }
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Prepared selected-hunk commit capturing exact repository, HEAD, and patches (`PTD-020`, `PTD-AT-11`).
@@ -150,6 +380,10 @@ pub enum ScmError {
     PathEscape { path: String, root: String },
     #[error("git command `{args}` failed: {stderr}")]
     GitCommand { args: String, stderr: String },
+    #[error("review draft identity conflict for `{draft_id}`: {reason}")]
+    DraftIdentityConflict { draft_id: String, reason: String },
+    #[error("failed to persist review draft `{draft_id}`: {recovery}")]
+    DraftPersistFailed { draft_id: String, recovery: String },
     #[error("SCM I/O failed: {0}")]
     Io(String),
 }
@@ -163,6 +397,8 @@ pub struct ScmService {
     active_worktree_holders: BTreeMap<PathBuf, RunId>,
     /// Anchored review drafts keyed by draft ID (`PTD-021`, `P3-10`).
     review_drafts: BTreeMap<String, AnchoredReviewDraft>,
+    /// Optional single-shot persistence failure injection for simulated disk-full tests (`V2-03`).
+    fail_next_draft_persist: Option<String>,
 }
 
 impl ScmService {
@@ -184,12 +420,52 @@ impl ScmService {
                 .into_iter()
                 .map(|d| (d.draft_id.clone(), d))
                 .collect(),
+            fail_next_draft_persist: None,
         }
+    }
+
+    /// Inject a one-shot write error on the next checked review-draft flush (for `V2-03` disk-full tests).
+    pub fn inject_next_draft_persist_failure(&mut self, reason: impl Into<String>) {
+        self.fail_next_draft_persist = Some(reason.into());
     }
 
     /// The damaged review-drafts file this service could not read at open, if any.
     pub fn quarantined(&self) -> Option<&QuarantinedFile> {
         self.quarantined.as_ref()
+    }
+
+    /// Atomically persist all review drafts, returning an actionable [`ScmError::DraftPersistFailed`]
+    /// on failure while keeping in-memory drafts intact (`V2-03`).
+    pub fn flush_review_drafts_checked(&mut self, draft_id: &str) -> Result<(), ScmError> {
+        if let Some(injected) = self.fail_next_draft_persist.take() {
+            return Err(ScmError::DraftPersistFailed {
+                draft_id: draft_id.to_string(),
+                recovery: format!(
+                    "disk write failed ({injected}); your live draft remains in memory — free disk space or retry saving"
+                ),
+            });
+        }
+        let Some(ref path) = self.storage_path else {
+            return Ok(());
+        };
+        let persisted = PersistedReviewDrafts {
+            schema_version: 1,
+            drafts: self.review_drafts.values().cloned().collect(),
+        };
+        let bytes =
+            serde_json::to_vec_pretty(&persisted).map_err(|err| ScmError::DraftPersistFailed {
+                draft_id: draft_id.to_string(),
+                recovery: format!(
+                    "failed to serialize review drafts ({err}); live draft kept in memory"
+                ),
+            })?;
+        atomic_write(path, &bytes).map_err(|err| ScmError::DraftPersistFailed {
+            draft_id: draft_id.to_string(),
+            recovery: format!(
+                "could not write `{}` ({err}); your live draft remains in memory — free disk space or verify folder permissions and retry",
+                path.display()
+            ),
+        })
     }
 
     fn flush_review_drafts(&self) {
@@ -233,7 +509,8 @@ impl ScmService {
             let bytes = line.as_bytes();
             let index_status = bytes[0] as char;
             let worktree_status = bytes[1] as char;
-            let path = line[3..].to_string();
+            let raw_path = &line[3..];
+            let path = parse_porcelain_path(raw_path);
             let conflict = matches!(
                 (index_status, worktree_status),
                 ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
@@ -708,10 +985,54 @@ impl ScmService {
         Ok(())
     }
 
-    /// Create or update an anchored review draft bound to exact `(repo, base, head, path, side, line)`.
+    /// Create or update an anchored review draft bound to exact `(repo, worktree, base, head, path, side, line)`.
+    ///
+    /// Refuses cross-repository, cross-worktree, or cross-account `draft_id` overwrites (`V2-03` control),
+    /// and preserves the live in-memory editing draft while returning an actionable recovery error if disk
+    /// persistence fails (`V2-03`).
+    pub fn upsert_review_draft_checked(
+        &mut self,
+        mut draft: AnchoredReviewDraft,
+    ) -> Result<AnchoredReviewDraft, ScmError> {
+        if let Some(existing) = self.review_drafts.get(&draft.draft_id) {
+            let repo_mismatch = existing.repository_id != draft.repository_id;
+            let wt_mismatch = existing.worktree_path.is_some()
+                && draft.worktree_path.is_some()
+                && existing.worktree_path != draft.worktree_path;
+            let acct_mismatch = existing.account_id.is_some()
+                && draft.account_id.is_some()
+                && existing.account_id != draft.account_id;
+            if repo_mismatch || wt_mismatch || acct_mismatch {
+                return Err(ScmError::DraftIdentityConflict {
+                    draft_id: draft.draft_id,
+                    reason: format!(
+                        "draft ID already belongs to repository `{}` (account {:?}, worktree {:?}); refusing overwrite",
+                        existing.repository_id, existing.account_id, existing.worktree_path
+                    ),
+                });
+            }
+        }
+        if draft.updated_at_ms == 0 {
+            draft.updated_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+        }
+        if draft.line_content_digest.is_none()
+            && let Some(ref wt) = draft.worktree_path
+            && let Some(line_text) = read_worktree_line(wt, &draft.path, draft.line)
+        {
+            draft.line_content_digest = Some(compute_line_content_digest(&line_text));
+        }
+
+        let id = draft.draft_id.clone();
+        self.review_drafts.insert(id.clone(), draft.clone());
+        self.flush_review_drafts_checked(&id)?;
+        Ok(draft)
+    }
+
+    /// Create or update an anchored review draft (legacy best-effort wrapper around [`Self::upsert_review_draft_checked`]).
     pub fn upsert_review_draft(&mut self, draft: AnchoredReviewDraft) {
-        self.review_drafts.insert(draft.draft_id.clone(), draft);
-        self.flush_review_drafts();
+        let _ = self.upsert_review_draft_checked(draft);
     }
 
     /// Remove an anchored review draft by ID.
@@ -721,6 +1042,63 @@ impl ScmService {
             self.flush_review_drafts();
         }
         removed
+    }
+
+    /// Reconcile review drafts for one repository against BOTH current `HEAD` AND live
+    /// working-tree line content digest at `draft.line` (`V2-03`, `ACCEPTANCE-THEOREM-BLOCK-SYSTEM-1.0`).
+    ///
+    /// - Edits to unrelated files or hunks while `HEAD` stays fixed leave the draft non-stale (`stale == false`).
+    /// - Editing the anchored line marks `stale = true` WITHOUT silently shifting `draft.line`.
+    pub fn reconcile_review_worktree(
+        &mut self,
+        repository_id: &RepositoryId,
+        repo_root: &Path,
+    ) -> Result<(), ScmError> {
+        let current_head = self.status(repo_root)?.head;
+        let canonical_root =
+            fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let mut changed = false;
+        for draft in self.review_drafts.values_mut() {
+            if &draft.repository_id != repository_id {
+                continue;
+            }
+            if let Some(ref wt) = draft.worktree_path {
+                let draft_canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.clone());
+                if draft_canon != canonical_root {
+                    continue;
+                }
+            }
+            let head_changed = draft.head_sha != current_head;
+            let content_changed = if let Some(ref expected_digest) = draft.line_content_digest {
+                let current_line = match draft.side {
+                    ReviewSide::New => read_worktree_line(&canonical_root, &draft.path, draft.line),
+                    ReviewSide::Old => {
+                        read_head_file(&canonical_root, &draft.path)
+                            .ok()
+                            .and_then(|txt| {
+                                draft.line.checked_sub(1).and_then(|ix| {
+                                    txt.lines().nth(ix as usize).map(ToString::to_string)
+                                })
+                            })
+                    }
+                };
+                match current_line {
+                    Some(line_text) => compute_line_content_digest(&line_text) != *expected_digest,
+                    None => true,
+                }
+            } else {
+                false
+            };
+            let next_stale = head_changed || content_changed;
+            if draft.stale != next_stale {
+                draft.stale = next_stale;
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush_review_drafts();
+        }
+        Ok(())
     }
 
     /// Validate all review drafts against a repository's current HEAD; stale drafts are preserved
@@ -772,20 +1150,18 @@ pub fn parse_unified_diff(raw: &str) -> Vec<ScmHunk> {
         if line.starts_with("diff --git ") {
             file_header.clear();
             file_header.push_str(line);
-            current_path = line
-                .trim_end()
-                .split(" b/")
-                .nth(1)
-                .unwrap_or_default()
-                .to_string();
+            current_path = parse_diff_git_b_path(line);
             i += 1;
             while i < lines.len()
                 && !lines[i].starts_with("@@ ")
                 && !lines[i].starts_with("diff --git ")
             {
                 file_header.push_str(lines[i]);
-                if let Some(rest) = lines[i].strip_prefix("+++ b/") {
-                    current_path = rest.trim_end().to_string();
+                if let Some(rest) = lines[i].strip_prefix("+++ ") {
+                    let unquoted = unquote_git_path(rest.trim_end());
+                    if let Some(stripped) = unquoted.strip_prefix("b/") {
+                        current_path = stripped.to_string();
+                    }
                 }
                 i += 1;
             }
@@ -890,9 +1266,79 @@ fn run_git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, ScmError> {
     run_git_env(repo_root, args, &[])
 }
 
+fn parse_porcelain_path(raw: &str) -> String {
+    // Handle `orig -> new` rename entries (including quoted UTF-8 paths).
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if let Some((_orig, dest)) = split_porcelain_rename(trimmed) {
+        unquote_git_path(dest)
+    } else {
+        unquote_git_path(trimmed)
+    }
+}
+
+fn split_porcelain_rename(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && s[i..].starts_with(" -> ") {
+            return Some((&s[..i], &s[i + 4..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_diff_git_b_path(line: &str) -> String {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let rest = trimmed.strip_prefix("diff --git ").unwrap_or(trimmed);
+    // Quoted form: `diff --git "a/..." "b/..."`
+    if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 1usize;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        let second = rest[i..].trim_start();
+        let unquoted = unquote_git_path(second);
+        return unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string();
+    }
+    rest.rsplit(" b/")
+        .next()
+        .map(unquote_git_path)
+        .unwrap_or_default()
+}
+
 fn run_git_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, ScmError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
     for (k, v) in envs {
@@ -916,6 +1362,7 @@ fn run_git_with_stdin(
 ) -> Result<String, ScmError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::piped())
@@ -1172,6 +1619,10 @@ mod tests {
             line: 1,
             body: "Check edge case".to_string(),
             stale: false,
+            account_id: None,
+            worktree_path: None,
+            line_content_digest: None,
+            updated_at_ms: 0,
         });
         drop(scm);
 
@@ -1179,5 +1630,231 @@ mod tests {
         let drafts: Vec<_> = reloaded.review_drafts().collect();
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].body, "Check edge case");
+    }
+
+    #[test]
+    fn v2_02_utf8_and_spaced_git_paths_round_trip_and_unquote_octal() {
+        assert_eq!(
+            unquote_git_path(r#""r\303\251sum\303\251/\316\264.md""#),
+            "résumé/δ.md"
+        );
+        assert_eq!(
+            unquote_git_path(r#""src/two words.rs""#),
+            "src/two words.rs"
+        );
+
+        let dir = tempdir().expect("repo");
+        init_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src/extra")).expect("mkdir src");
+        fs::create_dir_all(dir.path().join("résumé")).expect("mkdir unicode");
+        fs::write(dir.path().join("README.md"), "l1\nl2\nl3\nl4\nl5\n").expect("w1");
+        fs::write(dir.path().join("src/core.rs"), "l1\nl2\nl3\nl4\nl5\n").expect("w2");
+        fs::write(dir.path().join("src/two words.rs"), "l1\nl2\nl3\nl4\nl5\n").expect("w3");
+        fs::write(dir.path().join("résumé/δ.md"), "l1\nl2\nl3\nl4\nl5\n").expect("w4");
+        fs::write(
+            dir.path().join("src/extra/hidden.rs"),
+            "l1\nl2\nl3\nl4\nl5\n",
+        )
+        .expect("w5");
+        run_git_stdout(dir.path(), &["add", "."]).expect("add");
+        run_git_stdout(dir.path(), &["commit", "-m", "five utf8 files"]).expect("commit");
+
+        fs::write(
+            dir.path().join("src/two words.rs"),
+            "l1\nl2\nchanged-space\nl4\nl5\n",
+        )
+        .expect("edit space");
+        fs::write(
+            dir.path().join("résumé/δ.md"),
+            "l1\nl2\nchanged-delta\nl4\nl5\n",
+        )
+        .expect("edit unicode");
+
+        let scm = ScmService::new();
+        let st = scm.status(dir.path()).expect("status");
+        let paths: Vec<&str> = st.changes.iter().map(|c| c.path.as_str()).collect();
+        assert!(paths.contains(&"src/two words.rs"), "got {paths:?}");
+        assert!(paths.contains(&"résumé/δ.md"), "got {paths:?}");
+
+        let (_raw, hunks) = scm.diff_hunks(dir.path(), false).expect("diff hunks");
+        let hunk_paths: Vec<&str> = hunks.iter().map(|h| h.path.as_str()).collect();
+        assert!(
+            hunk_paths.contains(&"src/two words.rs"),
+            "got {hunk_paths:?}"
+        );
+        assert!(hunk_paths.contains(&"résumé/δ.md"), "got {hunk_paths:?}");
+    }
+
+    #[test]
+    fn v2_02_canonical_worktree_identity_disambiguation_and_ambiguity_detection() {
+        let parent_a = tempdir().expect("parent a");
+        let parent_b = tempdir().expect("parent b");
+        let wt_a = parent_a.path().join("repo");
+        let wt_b = parent_b.path().join("repo");
+        fs::create_dir_all(&wt_a).expect("mkdir a");
+        fs::create_dir_all(&wt_b).expect("mkdir b");
+
+        let id_a = canonical_repository_id(&wt_a);
+        let id_b = canonical_repository_id(&wt_b);
+        assert_ne!(
+            id_a, id_b,
+            "identical basenames under distinct parents must have distinct IDs"
+        );
+        assert_eq!(id_a, canonical_repository_id(&wt_a));
+
+        let labels = disambiguated_repo_labels(&[wt_a.clone(), wt_b.clone()]);
+        assert_eq!(labels.len(), 2);
+        assert_ne!(labels[0], labels[1]);
+        assert!(labels[0].ends_with("/repo"));
+        assert!(labels[1].ends_with("/repo"));
+
+        let cands = vec![
+            WorktreeCandidate {
+                repository_id: id_a,
+                canonical_path: fs::canonicalize(&wt_a).expect("canon a"),
+                basename: "repo".to_string(),
+                head: "deadbeef".to_string(),
+                label: labels[0].clone(),
+            },
+            WorktreeCandidate {
+                repository_id: id_b.clone(),
+                canonical_path: fs::canonicalize(&wt_b).expect("canon b"),
+                basename: "repo".to_string(),
+                head: "deadbeef".to_string(),
+                label: labels[1].clone(),
+            },
+        ];
+
+        let ambiguous = resolve_project_worktree_binding(
+            &cands,
+            &CheckoutHint {
+                basename: Some("repo".to_string()),
+                head: Some("deadbeef".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            ambiguous,
+            CheckoutBindingDecision::AmbiguousRequiresUserDecision { .. }
+        ));
+
+        let bound = resolve_project_worktree_binding(
+            &cands,
+            &CheckoutHint {
+                canonical_path: Some(wt_b),
+                ..Default::default()
+            },
+        );
+        assert_eq!(bound, CheckoutBindingDecision::Bound(id_b));
+    }
+
+    #[test]
+    fn v2_03_draft_content_digest_staleness_identity_conflict_and_disk_full_recovery() {
+        let dir = tempdir().expect("repo");
+        let store_dir = tempdir().expect("store");
+        init_repo(dir.path());
+        fs::write(
+            dir.path().join("a.rs"),
+            "line1\nline2\nline3\nline4\nline5\n",
+        )
+        .expect("wa");
+        fs::write(dir.path().join("b.rs"), "b1\nb2\nb3\n").expect("wb");
+        run_git_stdout(dir.path(), &["add", "."]).expect("add");
+        run_git_stdout(dir.path(), &["commit", "-m", "seed"]).expect("commit");
+
+        let drafts_file = store_dir.path().join("review_drafts.json");
+        let mut scm = ScmService::open(&drafts_file);
+        let head = scm.status(dir.path()).expect("status").head;
+        let rid = canonical_repository_id(dir.path());
+
+        let saved = scm
+            .upsert_review_draft_checked(AnchoredReviewDraft {
+                draft_id: "draft-1".to_string(),
+                repository_id: rid.clone(),
+                base_head: head.clone(),
+                head_sha: head.clone(),
+                path: "a.rs".to_string(),
+                side: ReviewSide::New,
+                line: 3,
+                body: "Unsent inline note".to_string(),
+                stale: false,
+                account_id: Some("alice".to_string()),
+                worktree_path: Some(dir.path().to_path_buf()),
+                line_content_digest: None,
+                updated_at_ms: 0,
+            })
+            .expect("save draft");
+        assert!(saved.line_content_digest.is_some());
+
+        // Edit unrelated file b.rs while HEAD stays fixed -> draft on a.rs:3 stays non-stale!
+        fs::write(dir.path().join("b.rs"), "b1\nb2-edited\nb3\n").expect("edit b");
+        scm.reconcile_review_worktree(&rid, dir.path())
+            .expect("reconcile unrelated");
+        assert!(
+            !scm.review_drafts().next().expect("draft").stale,
+            "unrelated edit must keep draft non-stale"
+        );
+
+        // Edit anchored line 3 of a.rs -> draft becomes stale WITHOUT moving line 3!
+        fs::write(
+            dir.path().join("a.rs"),
+            "line1\nline2\nline3-mutated\nline4\nline5\n",
+        )
+        .expect("edit a line 3");
+        scm.reconcile_review_worktree(&rid, dir.path())
+            .expect("reconcile mutated");
+        let d = scm.review_drafts().next().expect("draft");
+        assert!(d.stale);
+        assert_eq!(d.line, 3, "stale anchor must not silently move line");
+
+        // Control: reusing draft-1 under a different repo/account MUST be refused without overwrite!
+        let conflict = scm
+            .upsert_review_draft_checked(AnchoredReviewDraft {
+                draft_id: "draft-1".to_string(),
+                repository_id: RepositoryId::new("repo-other"),
+                base_head: head.clone(),
+                head_sha: head.clone(),
+                path: "a.rs".to_string(),
+                side: ReviewSide::New,
+                line: 3,
+                body: "Hijack overwrite".to_string(),
+                stale: false,
+                account_id: Some("bob".to_string()),
+                worktree_path: None,
+                line_content_digest: None,
+                updated_at_ms: 0,
+            })
+            .expect_err("cross-repo draft_id reuse must be refused");
+        assert!(matches!(conflict, ScmError::DraftIdentityConflict { .. }));
+        assert_eq!(
+            scm.review_drafts().next().expect("original").body,
+            "Unsent inline note"
+        );
+
+        // Control: simulated disk-full keeps live in-memory draft intact and returns recovery error!
+        scm.inject_next_draft_persist_failure("ENOSPC: no space left on device");
+        let persist_err = scm
+            .upsert_review_draft_checked(AnchoredReviewDraft {
+                draft_id: "draft-1".to_string(),
+                repository_id: rid,
+                base_head: head.clone(),
+                head_sha: head,
+                path: "a.rs".to_string(),
+                side: ReviewSide::New,
+                line: 3,
+                body: "Unsent inline note + latest edit".to_string(),
+                stale: true,
+                account_id: Some("alice".to_string()),
+                worktree_path: Some(dir.path().to_path_buf()),
+                line_content_digest: saved.line_content_digest,
+                updated_at_ms: 100,
+            })
+            .expect_err("simulated disk-full must report error");
+        assert!(matches!(persist_err, ScmError::DraftPersistFailed { .. }));
+        assert_eq!(
+            scm.review_drafts().next().expect("live in-memory").body,
+            "Unsent inline note + latest edit",
+            "failed write must preserve live in-memory editing text"
+        );
     }
 }

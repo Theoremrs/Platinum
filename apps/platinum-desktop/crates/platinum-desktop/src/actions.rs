@@ -26,8 +26,27 @@ actions!(
         RefreshWorkspace,
         CloseActivePanel,
         SaveActiveFile,
+        InvokeReviewRefresh,
+        InvokeReviewShowDiff,
+        InvokeReviewOpenLine,
+        InvokeReviewInspectHistorical,
+        InvokeReviewAttach,
+        InvokeDeclaredAction1,
+        InvokeDeclaredAction2,
+        InvokeDeclaredAction3,
+        InvokeDeclaredAction4,
     ]
 );
+
+/// Result of binding shortcuts from [`KeybindingStore`] into GPUI's keymap (`V2-05`).
+///
+/// Surfaces any unbound action IDs instead of silently swallowing unknown actions,
+/// and reports which dynamic declared actions were assigned to slots 1..=4.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeybindRegistrationReport {
+    pub dynamic_slots: [Option<String>; 4],
+    pub unbound_action_ids: Vec<String>,
+}
 
 /// Register application keybindings from [`KeybindingStore`] (falling back to defaults)
 /// and then macOS native menus (`gpui-kit` coding guide: always bind keys before setting
@@ -44,8 +63,11 @@ const PLATINUM_KEYMAP: KeyBindingMetaIndex = KeyBindingMetaIndex(0x504c_4154);
 /// Make the keymap dispatch exactly the shortcuts in `store`: Platinum's previous bindings
 /// are replaced, so an edited, unassigned or reset chord stops answering, while every
 /// GPUI Kit binding stays in place, once, ahead of Platinum's.
-pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
+pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) -> KeybindRegistrationReport {
     let mut bindings = Vec::new();
+    let mut report = KeybindRegistrationReport::default();
+    let mut next_dynamic_slot = 0usize;
+
     for entry in store.effective_bindings() {
         let Some(ref chord) = entry.chord else {
             continue;
@@ -74,7 +96,28 @@ pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
             "view.refresh" => Some(Box::new(RefreshWorkspace)),
             "view.close_panel" => Some(Box::new(CloseActivePanel)),
             "editor.save" => Some(Box::new(SaveActiveFile)),
-            _ => None,
+            "refresh" | "review.refresh" => Some(Box::new(InvokeReviewRefresh)),
+            "showDiff" | "review.show_diff" => Some(Box::new(InvokeReviewShowDiff)),
+            "editFile" | "review.edit_file" => Some(Box::new(InvokeReviewOpenLine)),
+            "inspectHistorical" | "review.inspect_historical" => {
+                Some(Box::new(InvokeReviewInspectHistorical))
+            }
+            "attach" | "review.attach" => Some(Box::new(InvokeReviewAttach)),
+            other if store.is_action_registered(other) && next_dynamic_slot < 4 => {
+                let slot_action: Box<dyn Action> = match next_dynamic_slot {
+                    0 => Box::new(InvokeDeclaredAction1),
+                    1 => Box::new(InvokeDeclaredAction2),
+                    2 => Box::new(InvokeDeclaredAction3),
+                    _ => Box::new(InvokeDeclaredAction4),
+                };
+                report.dynamic_slots[next_dynamic_slot] = Some(other.to_string());
+                next_dynamic_slot += 1;
+                Some(slot_action)
+            }
+            unknown => {
+                report.unbound_action_ids.push(unknown.to_string());
+                None
+            }
         };
         if let Some(action) = action
             && let Ok(binding) = KeyBinding::load(chord, action, predicate, false, None, cx)
@@ -91,6 +134,7 @@ pub fn bind_keys_from_store(cx: &mut App, store: &KeybindingStore) {
         .collect();
     cx.clear_key_bindings();
     cx.bind_keys(kept.into_iter().chain(bindings));
+    report
 }
 
 fn install_native_menus(cx: &mut App) {

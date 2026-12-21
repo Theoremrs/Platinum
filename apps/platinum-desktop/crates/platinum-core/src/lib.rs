@@ -16,6 +16,7 @@ pub mod notifications;
 pub mod onboarding;
 pub mod panels;
 pub mod parity;
+pub mod portable_eval;
 pub mod profile_file;
 pub mod settings;
 pub mod stream;
