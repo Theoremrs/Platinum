@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
-use platinum_desktop::actions::{bind_keys_and_menus, bind_keys_from_store};
+use platinum_desktop::actions::bind_keys_and_menus;
 use platinum_desktop::{DesktopController, DesktopLaunchConfig, LaunchConnection, WorkbenchView};
 use tracing_subscriber::EnvFilter;
 
@@ -78,8 +78,6 @@ fn main() {
             let controller = cx.new(|_| {
                 DesktopController::load(launch.clone()).expect("load platinum desktop stores")
             });
-            let kb_store = controller.read(cx).keybindings.clone();
-            bind_keys_from_store(cx, &kb_store);
 
             controller.update(cx, |ctrl, cx| {
                 ctrl.connect_at_launch(connection.clone(), cx)

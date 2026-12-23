@@ -1054,11 +1054,25 @@ impl ScmService {
         repository_id: &RepositoryId,
         repo_root: &Path,
     ) -> Result<(), ScmError> {
+        let drafts: Vec<AnchoredReviewDraft> = self.review_drafts.values().cloned().collect();
+        let staleness = self.review_draft_staleness(&drafts, repository_id, repo_root)?;
+        self.apply_review_draft_staleness(&staleness);
+        Ok(())
+    }
+
+    /// Which of `drafts` no longer match `repo_root`. Reads Git and the
+    /// worktree but not the draft store.
+    pub fn review_draft_staleness(
+        &self,
+        drafts: &[AnchoredReviewDraft],
+        repository_id: &RepositoryId,
+        repo_root: &Path,
+    ) -> Result<Vec<(String, bool)>, ScmError> {
         let current_head = self.status(repo_root)?.head;
         let canonical_root =
             fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-        let mut changed = false;
-        for draft in self.review_drafts.values_mut() {
+        let mut staleness = Vec::new();
+        for draft in drafts {
             if &draft.repository_id != repository_id {
                 continue;
             }
@@ -1089,16 +1103,25 @@ impl ScmService {
             } else {
                 false
             };
-            let next_stale = head_changed || content_changed;
-            if draft.stale != next_stale {
-                draft.stale = next_stale;
+            staleness.push((draft.draft_id.clone(), head_changed || content_changed));
+        }
+        Ok(staleness)
+    }
+
+    /// Record the outcome of [`Self::review_draft_staleness`].
+    pub fn apply_review_draft_staleness(&mut self, staleness: &[(String, bool)]) {
+        let mut changed = false;
+        for (draft_id, stale) in staleness {
+            if let Some(draft) = self.review_drafts.get_mut(draft_id)
+                && draft.stale != *stale
+            {
+                draft.stale = *stale;
                 changed = true;
             }
         }
         if changed {
             self.flush_review_drafts();
         }
-        Ok(())
     }
 
     /// Validate all review drafts against a repository's current HEAD; stale drafts are preserved

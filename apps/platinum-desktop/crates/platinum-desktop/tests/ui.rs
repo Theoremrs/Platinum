@@ -6058,21 +6058,21 @@ fn gate_v2_mounted_gpui_review_bundle_reordered_worktrees_operations_and_recover
 
             // Apply portable Review grouping bundle (top-level dir + custom root label).
             let js = r#"
-export function groupChanges(files, settings) {
+exports.groupChanges = function (projection, settings) {
   const rootLabel = settings.rootBucketTitle || "Other";
-  const m = new Map();
-  for (const f of files) {
-    const slash = f.path.indexOf("/");
-    const key = slash === -1 ? "__root__" : f.path.slice(0, slash);
-    const label = slash === -1 ? rootLabel : key;
-    if (!m.has(key)) m.set(key, { key, label, files: [] });
-    m.get(key).files.push(f);
+  const groups = new Map();
+  for (const file of projection.files) {
+    const slash = file.path.indexOf("/");
+    const id = slash === -1 ? "__root__" : file.path.slice(0, slash);
+    const label = slash === -1 ? rootLabel : id;
+    if (!groups.has(id)) groups.set(id, { id, label, files: [] });
+    groups.get(id).files.push(file.path);
   }
-  return { groups: Array.from(m.values()) };
-}
+  return { groups: Array.from(groups.values()) };
+};
 "#;
-            let bundle = CustomizeArtifactBundle {
-                artifact_digest: "sha256:gpui-v2-test".to_string(),
+            let mut bundle = CustomizeArtifactBundle {
+                artifact_digest: String::new(),
                 source_digest: "sha256:src-v2-test".to_string(),
                 module_id: "user.review.v2".to_string(),
                 version: "1.0.0".to_string(),
@@ -6081,18 +6081,25 @@ export function groupChanges(files, settings) {
                 entry_point: "index.js".to_string(),
                 export_function: Some("groupChanges".to_string()),
                 files: BTreeMap::from([("index.js".to_string(), js.to_string())]),
+                compiled: BTreeMap::from([("index.js".to_string(), js.to_string())]),
                 settings_schema: vec![PortableSettingField {
                     name: "rootBucketTitle".to_string(),
                     label: "Root bucket title".to_string(),
-                    kind: "string".to_string(),
+                    kind: "text".to_string(),
                     default: Some(json!("Other")),
+                    options: Vec::new(),
+                    description: None,
                 }],
                 requested_capabilities: vec!["scm.read".to_string()],
                 declared_operations: REVIEW_REQUIRED_OPERATIONS
                     .iter()
                     .map(|s| (*s).to_string())
+                    .chain(["summarize".to_string()])
                     .collect(),
             };
+            bundle.artifact_digest = platinum_core::portable_eval::bundle_artifact_digest(
+                &serde_json::to_value(&bundle).expect("bundle json"),
+            );
             c.diff_panel_open = true;
             c.apply_review_customize_bundle(
                 VariantRevisionRef {
@@ -6105,28 +6112,8 @@ export function groupChanges(files, settings) {
                 Some(cx),
             )
             .expect("apply bundle");
-
-            let grouping = c.active_review_grouping.as_ref().expect("grouping");
-            assert_eq!(
-                grouping
-                    .groups
-                    .iter()
-                    .find(|g| g.key == "src")
-                    .expect("src")
-                    .files
-                    .len(),
-                3
-            );
-            assert_eq!(
-                grouping
-                    .groups
-                    .iter()
-                    .find(|g| g.key == "résumé")
-                    .expect("unicode")
-                    .files
-                    .len(),
-                1
-            );
+            c.set_keybinding("summarize", "ctrl-alt-9", None, cx)
+                .expect("bind the variant's own operation");
 
             // Dispatch declared operations: editFile + inspectHistorical + unknown rejection (`V2-05`).
             let edit_rcpt = c
@@ -6161,6 +6148,39 @@ export function groupChanges(files, settings) {
                 OperationDispatchError::UnknownOrRetiredAction { retired: false, .. }
             ));
         });
+    })
+    .unwrap();
+
+    // Grouping runs on a background task, never on paint.
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let controller = ctrl.read(cx);
+        assert_eq!(controller.active_review_eval_error, None);
+        let grouping = controller
+            .active_review_grouping
+            .as_ref()
+            .expect("grouping");
+        let paths = |key: &str| {
+            grouping
+                .groups
+                .iter()
+                .find(|g| g.key == key)
+                .map(|g| g.paths.len())
+        };
+        assert_eq!(paths("src"), Some(3));
+        assert_eq!(paths("résumé"), Some(1));
+    });
+
+    // A restart restores the variant with its shortcut already answering.
+    let (_, _, restarted) = mount_workbench(cx, profile.path(), Vec::new());
+    cx.read(|cx| {
+        assert_eq!(
+            restarted.read(cx).dynamic_shortcut_slots[0].as_deref(),
+            Some("summarize")
+        );
+    });
+
+    cx.update_window(win, |_, window, cx| {
         window.render_frame(cx);
         assert!(
             window.try_find("platinum-customize-recovery-bar").is_some(),
@@ -6175,8 +6195,22 @@ export function groupChanges(files, settings) {
     })
     .unwrap();
 
-    cx.read(|cx| {
-        assert!(ctrl.read(cx).active_review_bundle.is_none());
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            assert!(c.active_review_bundle.is_none());
+            // What only the masked variant offered is gone; Review's own stays.
+            let offered = c.active_declared_palette_operations();
+            assert!(offered.iter().any(|o| o.action_id == "refresh"));
+            assert!(!offered.iter().any(|o| o.action_id == "summarize"));
+            assert!(
+                !c.dynamic_shortcut_slots
+                    .contains(&Some("summarize".to_string()))
+            );
+            assert!(matches!(
+                c.dispatch_operation_by_id("summarize", json!({}), Some(cx)),
+                Err(OperationDispatchError::UnknownOrRetiredAction { retired: true, .. })
+            ));
+        });
     });
 }
 

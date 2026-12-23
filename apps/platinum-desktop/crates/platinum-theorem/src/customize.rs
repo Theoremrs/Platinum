@@ -8,7 +8,7 @@
 //! `profile_dir/customize_bundles/`.
 
 use platinum_core::portable_eval::{
-    PortableBundleSpec, PortableSettingField, merge_bundle_settings,
+    PortableBundleSpec, PortableSettingField, bundle_artifact_digest, merge_bundle_settings,
 };
 use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
 use platinum_core::settings::atomic_write;
@@ -30,6 +30,66 @@ pub const REVIEW_ROLE_ID: &str = "theorem.code.review";
 /// Default placed Review instance ID.
 pub const DEFAULT_REVIEW_INSTANCE_ID: &str = "review";
 
+/// Default workspace ID used when no explicit workspace ID is provided.
+pub const DEFAULT_WORKSPACE_ID: &str = "default";
+
+/// Instance id of the Review placed in one project workspace, identical on the
+/// web and desktop hosts: `review.` plus the first 16 hex digits of
+/// `sha256(projectId + "\n" + workspaceId)`.
+#[must_use]
+pub fn review_instance_id(project_id: &str, workspace_id: &str) -> String {
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{project_id}\n{workspace_id}").as_bytes())
+    );
+    format!("{DEFAULT_REVIEW_INSTANCE_ID}.{}", &digest[..16])
+}
+
+/// Check that `record` is the artifact `digest` names and parse it.
+fn verified_bundle(
+    record: &Value,
+    digest: &str,
+) -> Result<CustomizeArtifactBundle, CustomizeError> {
+    let actual = bundle_artifact_digest(record);
+    if actual != digest {
+        return Err(CustomizeError::DigestMismatch {
+            expected: digest.to_string(),
+            actual,
+        });
+    }
+    let bundle: CustomizeArtifactBundle =
+        serde_json::from_value(record.clone()).map_err(|e| CustomizeError::Json(e.to_string()))?;
+    if bundle.artifact_digest != digest {
+        return Err(CustomizeError::DigestMismatch {
+            expected: digest.to_string(),
+            actual: bundle.artifact_digest,
+        });
+    }
+    Ok(bundle)
+}
+
+/// Why a bundle fetch failed, on the wire vocabulary.
+fn fetch_failure_reason(error: &CustomizeError, revision: &str) -> FallbackReason {
+    match error {
+        CustomizeError::Api { status: 404, .. } => FallbackReason::ArtifactMissing {
+            revision: revision.to_string(),
+        },
+        CustomizeError::Api {
+            status: 401 | 403, ..
+        } => FallbackReason::ScopeDenied {
+            capability: "customize.bundles.read".to_string(),
+        },
+        CustomizeError::Transport(_) | CustomizeError::Api { status: 500.., .. } => {
+            FallbackReason::ServiceUnavailable {
+                service: "customize.bundles".to_string(),
+            }
+        }
+        other => FallbackReason::RuntimeFailure {
+            detail: other.to_string(),
+        },
+    }
+}
+
 /// Required Review role operations that every compatible `theorem.code.review` v1 bundle must declare (`V2-06`).
 pub const REVIEW_REQUIRED_OPERATIONS: &[&str] = &[
     "showDiff",
@@ -45,6 +105,42 @@ pub type CustomizeArtifactBundle = PortableBundleSpec;
 
 /// One typed setting field declared by a `CustomizeArtifactBundle`.
 pub type BundleSettingField = PortableSettingField;
+
+/// Graph root cursor matching `theorem_surface_contracts::SyncCursor` (`{ root: [u8; 32], txnId: u64 }`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCursor {
+    pub root: [u8; 32],
+    pub txn_id: u64,
+}
+
+impl SyncCursor {
+    /// Genesis cursor before any durable graph root has been observed.
+    pub const GENESIS: Self = Self {
+        root: [0; 32],
+        txn_id: 0,
+    };
+}
+
+/// Arrangement slot reference inside [`ResolutionContext`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrangementSlotRef {
+    pub arrangement: String,
+    pub slot: String,
+}
+
+/// Resolution context sent on `customize.target.describe` matching `Theorem`'s `ResolutionContext`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolutionContext {
+    pub workspace_id: String,
+    pub project_id: Option<String>,
+    pub arrangement: Option<ArrangementSlotRef>,
+    pub follows_shared_project: bool,
+    pub follows_shared_workspace: bool,
+    pub binding_root: SyncCursor,
+}
 
 /// Target host profile sent to Theorem `/api/customize/v1/*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +171,27 @@ pub fn native_gpui_target_profile() -> TargetProfile {
     }
 }
 
+/// Typed `arguments` payload for `POST /api/customize/v1/dispatch` (`customize.target.describe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetDescribeRequest {
+    pub role: String,
+    pub instance: String,
+    pub context: ResolutionContext,
+    pub target: TargetProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+}
+
+/// Exact installed implementation reference returned in `resolution.effective`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplementationRef {
+    pub module_id: String,
+    pub version: String,
+    pub artifact_digest: String,
+}
+
 /// Logical variant + immutable revision pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,10 +200,19 @@ pub struct VariantRevisionRef {
     pub revision: String,
 }
 
-/// Observed activation status for a host target (`V2-01`, `V2-04`, `BS-020`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Observed activation status on the Theorem wire contract (`applied | fellback | failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservedTargetStatus {
+    Applied,
+    Fellback,
+    Failed,
+}
+
+/// Local coordinator lifecycle status (includes `Pending` before first observation; never sent on wire).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeInstanceStatus {
     #[default]
     Pending,
     Applied,
@@ -94,16 +220,93 @@ pub enum ObservedTargetStatus {
     Failed,
 }
 
-/// Explicit reason a native host resolved to fallback instead of the desired revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl From<ObservedTargetStatus> for NativeInstanceStatus {
+    fn from(status: ObservedTargetStatus) -> Self {
+        match status {
+            ObservedTargetStatus::Applied => Self::Applied,
+            ObservedTargetStatus::Fellback => Self::Fellback,
+            ObservedTargetStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+impl NativeInstanceStatus {
+    /// Convert local status to a wire [`ObservedTargetStatus`] when no longer pending.
+    #[must_use]
+    pub const fn as_observed(self) -> Option<ObservedTargetStatus> {
+        match self {
+            Self::Pending => None,
+            Self::Applied => Some(ObservedTargetStatus::Applied),
+            Self::Fellback => Some(ObservedTargetStatus::Fellback),
+            Self::Failed => Some(ObservedTargetStatus::Failed),
+        }
+    }
+}
+
+/// Wire fallback reason matching `theorem_surface_contracts::customize::FallbackReason`
+/// and `Theorem-UI`'s `fallbackReasonSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum FallbackReason {
-    TargetUnavailable,
-    ArtifactMissing,
-    OfflineUnavailable,
-    IncompatibleContract,
-    EvaluationFailed,
-    UserOriginal,
+    /// The candidate declares a role contract this instance cannot accept.
+    RoleIncompatible { wanted: String, found: String },
+    /// No installed artifact for the candidate revision.
+    ArtifactMissing { revision: String },
+    /// The revision has no artifact for this runtime.
+    TargetUnavailable { runtime: String },
+    /// A required service is not reachable here.
+    ServiceUnavailable { service: String },
+    /// The caller lacks a capability the candidate needs.
+    ScopeDenied { capability: String },
+    /// The candidate failed to load or run.
+    RuntimeFailure { detail: String },
+    /// The variant lineage was archived or deleted.
+    VariantRetired { variant: String },
+}
+
+/// Resolution winning rule matching `theorem_surface_contracts::customize::WinningRule`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum WinningRule {
+    Override {
+        scope: Value,
+        revision: VariantRevisionRef,
+    },
+    BuiltinMask {
+        scope: Value,
+    },
+    ShippedFallback,
+    LastWorkingRevision {
+        scope: Value,
+        revision: VariantRevisionRef,
+    },
+    DegradedToShipped {
+        desired: VariantRevisionRef,
+    },
+}
+
+/// Parsed `resolution` object from `customize.target.describe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolutionResult {
+    pub role: String,
+    pub instance: String,
+    #[serde(default)]
+    pub desired: Option<VariantRevisionRef>,
+    pub effective: ImplementationRef,
+    #[serde(default)]
+    pub effective_revision: Option<VariantRevisionRef>,
+    pub winning_rule: WinningRule,
+    #[serde(default)]
+    pub fallbacks: Vec<FallbackReason>,
 }
 
 /// Request body for `POST /api/customize/v1/instances/ensure`.
@@ -149,12 +352,12 @@ pub struct ReconcileActivationsRequest {
 }
 
 /// Request body for `POST /api/customize/v1/targets/withdraw` (`V2-04`, `BS-020`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WithdrawTargetArtifactRequest {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_root: Option<Value>,
+    pub expected_root: Option<SyncCursor>,
     pub revision_id: String,
     pub runtime: String,
 }
@@ -165,7 +368,7 @@ pub struct WithdrawTargetArtifactRequest {
 pub struct PutSettingsRequest {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_root: Option<Value>,
+    pub expected_root: Option<SyncCursor>,
     pub values: BTreeMap<String, Value>,
 }
 
@@ -184,7 +387,8 @@ pub struct HostActivationReceipt {
     pub fallback_reason: Option<FallbackReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_artifact_digest: Option<String>,
-    pub host_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_build: Option<String>,
     pub verified_operation: bool,
     pub last_working_promoted: bool,
 }
@@ -223,6 +427,8 @@ pub enum CustomizeError {
     IncompatibleContract { reason: String },
     #[error("unsupported or missing native artifact cannot be marked applied: {reason}")]
     UnsupportedTarget { reason: String },
+    #[error("bundle digest mismatch: expected {expected}, computed {actual}")]
+    DigestMismatch { expected: String, actual: String },
     #[error("customize state persistence failed: {0}")]
     Io(String),
     #[error("customize JSON error: {0}")]
@@ -383,11 +589,18 @@ impl TheoremCustomizeClient {
         Self::parse_json_response(resp).await
     }
 
-    /// `GET /api/customize/v1/bundles/:artifact_digest`
+    /// `GET /api/customize/v1/bundles/:artifact_digest`, verified against the
+    /// digest before it is returned.
     pub async fn get_bundle(
         &self,
         artifact_digest: &str,
     ) -> Result<CustomizeArtifactBundle, CustomizeError> {
+        let record = self.get_bundle_record(artifact_digest).await?;
+        verified_bundle(&record, artifact_digest)
+    }
+
+    /// The bundle record exactly as served; callers verify it before use.
+    async fn get_bundle_record(&self, artifact_digest: &str) -> Result<Value, CustomizeError> {
         let path = format!("/api/customize/v1/bundles/{artifact_digest}");
         self.record_path(&path);
         let resp = self
@@ -397,9 +610,11 @@ impl TheoremCustomizeClient {
             .send()
             .await
             .map_err(|e| CustomizeError::Transport(e.to_string()))?;
-        let val = Self::parse_json_response(resp).await?;
-        let bundle_val = val.get("bundle").cloned().unwrap_or(val);
-        serde_json::from_value(bundle_val).map_err(|e| CustomizeError::Json(e.to_string()))
+        let mut val = Self::parse_json_response(resp).await?;
+        Ok(match val.get_mut("bundle") {
+            Some(bundle) => bundle.take(),
+            None => val,
+        })
     }
 
     /// `PUT /api/customize/v1/bundles/:artifact_digest`
@@ -513,21 +728,31 @@ impl TheoremCustomizeClient {
         Self::parse_json_response(resp).await
     }
 
-    /// Describe a placed surface instance for Platinum's `native`/`gpui` target profile.
+    /// Describe a placed surface instance for Platinum's `native`/`gpui` target profile
+    /// using the exact `Theorem` `TargetDescribeRequest` schema.
     pub async fn describe_native_target(
         &self,
+        role: &str,
         instance: &str,
+        workspace_id: &str,
         project_id: Option<&str>,
+        binding_root: SyncCursor,
     ) -> Result<Value, CustomizeError> {
-        let mut args = json!({
-            "instance": instance,
-            "target": native_gpui_target_profile(),
-        });
-        if let Some(pid) = project_id
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("projectId".to_string(), json!(pid));
-        }
+        let req = TargetDescribeRequest {
+            role: role.to_string(),
+            instance: instance.to_string(),
+            context: ResolutionContext {
+                workspace_id: workspace_id.to_string(),
+                project_id: project_id.map(ToString::to_string),
+                arrangement: None,
+                follows_shared_project: false,
+                follows_shared_workspace: false,
+                binding_root,
+            },
+            target: native_gpui_target_profile(),
+            attempt: None,
+        };
+        let args = serde_json::to_value(req).map_err(|e| CustomizeError::Json(e.to_string()))?;
         self.dispatch("customize.target.describe", args).await
     }
 }
@@ -552,11 +777,13 @@ pub struct NativeInstanceState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_working_native: Option<NativeLastWorkingRecord>,
     #[serde(default)]
-    pub status: ObservedTargetStatus,
+    pub status: NativeInstanceStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<FallbackReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observation_error: Option<String>,
     #[serde(default)]
     pub highest_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,6 +796,14 @@ pub struct NativeInstanceState {
     pub receipts: Vec<HostActivationReceipt>,
     #[serde(default)]
     pub use_original_override: bool,
+    /// Revision the user undid; a resolve must not bring it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_revision: Option<VariantRevisionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_ref: Option<String>,
+    /// Settings edited here that Theorem has not accepted yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsent_settings: BTreeMap<String, Value>,
 }
 
 /// Resolution result returned to Platinum desktop UI / tests.
@@ -584,8 +819,16 @@ pub struct NativeResolutionOutcome {
     pub status: ObservedTargetStatus,
     pub fallback_reason: Option<FallbackReason>,
     pub fallback_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observation_error: Option<String>,
     pub epoch: u64,
     pub receipt: Option<HostActivationReceipt>,
+}
+
+/// The attempt and epoch one resolve reports under.
+struct HostAttempt {
+    id: Option<String>,
+    epoch: u64,
 }
 
 /// Summary of reconnect reconciliation and rejected stale acknowledgments (`V2-04`, `BS-020`).
@@ -602,6 +845,8 @@ pub struct ReconcileReconnectReport {
 #[serde(rename_all = "camelCase")]
 struct PersistedCustomizeState {
     schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_root: Option<SyncCursor>,
     instances: BTreeMap<String, NativeInstanceState>,
 }
 
@@ -612,7 +857,11 @@ pub struct NativeCustomizeCoordinator {
     state_path: PathBuf,
     bundles_dir: PathBuf,
     quarantined: Option<QuarantinedFile>,
+    last_root: Option<SyncCursor>,
+    last_observation_error: Option<String>,
     instances: BTreeMap<String, NativeInstanceState>,
+    /// A snapshot worked on off the UI thread never writes the state file.
+    detached: bool,
 }
 
 impl NativeCustomizeCoordinator {
@@ -627,13 +876,67 @@ impl NativeCustomizeCoordinator {
             state_path,
             bundles_dir,
             quarantined,
+            last_root: persisted.last_root,
+            last_observation_error: None,
             instances: persisted.instances,
+            detached: false,
         }
+    }
+
+    /// Copy for network work off the UI thread. Its state reaches disk only
+    /// through [`Self::adopt`]; verified bundles are cached as usual.
+    #[must_use]
+    pub fn detached_snapshot(&self) -> Self {
+        Self {
+            detached: true,
+            ..self.clone()
+        }
+    }
+
+    /// Take one instance's state from a finished snapshot. Returns `false`,
+    /// changing nothing, when this coordinator's copy moved since `base` was
+    /// read, so a slow resolve cannot overwrite a newer local action.
+    pub fn adopt(
+        &mut self,
+        snapshot: &Self,
+        owner: &str,
+        instance: &str,
+        base: Option<&NativeInstanceState>,
+    ) -> Result<bool, CustomizeError> {
+        if self.instance_state(owner, instance) != base {
+            return Ok(false);
+        }
+        if let Some(state) = snapshot.instance_state(owner, instance) {
+            self.instances
+                .insert(Self::key(owner, instance), state.clone());
+        }
+        self.last_root = snapshot.last_root.or(self.last_root);
+        self.last_observation_error = snapshot.last_observation_error.clone();
+        self.flush()?;
+        Ok(true)
     }
 
     /// Damaged state file moved aside on open, if any.
     pub fn quarantined(&self) -> Option<&QuarantinedFile> {
         self.quarantined.as_ref()
+    }
+
+    /// Most recent `SyncCursor` root observed from Theorem Customize responses.
+    pub fn last_root(&self) -> Option<SyncCursor> {
+        self.last_root
+    }
+
+    /// Most recent error returned by `POST /api/customize/v1/activations/observe`, if any.
+    pub fn last_observation_error(&self) -> Option<&str> {
+        self.last_observation_error.as_deref()
+    }
+
+    fn record_server_root(&mut self, value: &Value) {
+        if let Some(root_val) = value.get("root")
+            && let Ok(cursor) = serde_json::from_value::<SyncCursor>(root_val.clone())
+        {
+            self.last_root = Some(cursor);
+        }
     }
 
     fn key(owner: &str, instance: &str) -> String {
@@ -658,8 +961,12 @@ impl NativeCustomizeCoordinator {
     }
 
     fn flush(&self) -> Result<(), CustomizeError> {
+        if self.detached {
+            return Ok(());
+        }
         let persisted = PersistedCustomizeState {
-            schema_version: 1,
+            schema_version: 2,
+            last_root: self.last_root,
             instances: self.instances.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&persisted)
@@ -674,23 +981,54 @@ impl NativeCustomizeCoordinator {
         self.bundles_dir.join(format!("{}.json", &hex[..24]))
     }
 
-    /// Persist a verified bundle atomically to `profile_dir/customize_bundles/`.
+    /// Persist a bundle atomically to `profile_dir/customize_bundles/` after
+    /// verifying its digest.
     pub fn cache_bundle(
         &self,
         bundle: &CustomizeArtifactBundle,
     ) -> Result<PathBuf, CustomizeError> {
-        let path = self.bundle_file_path(&bundle.artifact_digest);
+        // A fetched record may carry fields this host does not model; keep it.
+        if self.load_cached_bundle(&bundle.artifact_digest).as_ref() == Some(bundle) {
+            return Ok(self.bundle_file_path(&bundle.artifact_digest));
+        }
+        let record =
+            serde_json::to_value(bundle).map_err(|e| CustomizeError::Json(e.to_string()))?;
+        verified_bundle(&record, &bundle.artifact_digest)?;
+        self.cache_record(&bundle.artifact_digest, &record)
+    }
+
+    fn cache_record(
+        &self,
+        artifact_digest: &str,
+        record: &Value,
+    ) -> Result<PathBuf, CustomizeError> {
+        let path = self.bundle_file_path(artifact_digest);
         let bytes =
-            serde_json::to_vec_pretty(bundle).map_err(|e| CustomizeError::Json(e.to_string()))?;
+            serde_json::to_vec_pretty(record).map_err(|e| CustomizeError::Json(e.to_string()))?;
         atomic_write(&path, &bytes).map_err(|e| CustomizeError::Io(e.to_string()))?;
         Ok(path)
     }
 
-    /// Load a previously cached bundle by artifact digest.
+    /// Load a cached bundle, only if it still matches its digest.
     pub fn load_cached_bundle(&self, artifact_digest: &str) -> Option<CustomizeArtifactBundle> {
         let path = self.bundle_file_path(artifact_digest);
         let bytes = fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let record = serde_json::from_slice(&bytes).ok()?;
+        verified_bundle(&record, artifact_digest).ok()
+    }
+
+    async fn fetch_bundle(
+        &self,
+        client: &TheoremCustomizeClient,
+        artifact_digest: &str,
+    ) -> Result<CustomizeArtifactBundle, CustomizeError> {
+        if let Some(bundle) = self.load_cached_bundle(artifact_digest) {
+            return Ok(bundle);
+        }
+        let record = client.get_bundle_record(artifact_digest).await?;
+        let bundle = verified_bundle(&record, artifact_digest)?;
+        self.cache_record(artifact_digest, &record)?;
+        Ok(bundle)
     }
 
     /// Validate that a candidate Review bundle satisfies `theorem.code.review` v1.x
@@ -728,6 +1066,18 @@ impl NativeCustomizeCoordinator {
                 ),
             });
         }
+        if bundle
+            .compiled
+            .get(&bundle.entry_point)
+            .is_none_or(|code| code.trim().is_empty())
+        {
+            return Err(CustomizeError::IncompatibleContract {
+                reason: format!(
+                    "bundle has no compiled output for entry `{}`",
+                    bundle.entry_point
+                ),
+            });
+        }
         for required_op in REVIEW_REQUIRED_OPERATIONS {
             if !bundle
                 .declared_operations
@@ -745,7 +1095,7 @@ impl NativeCustomizeCoordinator {
     /// Apply a candidate revision in-place on `native`/`gpui` (`V2-06`, `V2-08`):
     /// - Refuses incompatible revisions (missing required operations / wrong major) without changing active state.
     /// - Enforces monotonic epoch fencing.
-    /// - Merges new optional settings defaults while preserving all existing user values & unknown keys!
+    /// - Merges new optional settings defaults while preserving all existing user values & unknown keys.
     /// - Records `prior_revision` for exact `undo()`.
     pub fn apply_candidate_revision(
         &mut self,
@@ -791,12 +1141,13 @@ impl NativeCustomizeCoordinator {
         state.active_revision = Some(revision);
         state.active_artifact_digest = Some(bundle.artifact_digest.clone());
         state.pending_intent = None;
-        state.status = ObservedTargetStatus::Applied;
+        state.status = NativeInstanceStatus::Applied;
         state.fallback_reason = None;
         state.fallback_message = None;
         state.highest_epoch = epoch;
-        state.latest_attempt_id = Some(attempt_id.to_string());
+        state.latest_attempt_id = (!attempt_id.is_empty()).then(|| attempt_id.to_string());
         state.use_original_override = false;
+        state.declined_revision = None;
 
         let receipt = HostActivationReceipt {
             attempt_id: attempt_id.to_string(),
@@ -808,7 +1159,7 @@ impl NativeCustomizeCoordinator {
             status: ObservedTargetStatus::Applied,
             fallback_reason: None,
             resolved_artifact_digest: Some(bundle.artifact_digest.clone()),
-            host_build: PLATINUM_HOST_BUILD.to_string(),
+            host_build: Some(PLATINUM_HOST_BUILD.to_string()),
             verified_operation: false,
             last_working_promoted: false,
         };
@@ -826,7 +1177,7 @@ impl NativeCustomizeCoordinator {
         operation: &str,
     ) -> Result<HostActivationReceipt, CustomizeError> {
         let state = self.ensure_state_mut(owner, instance);
-        if state.status != ObservedTargetStatus::Applied {
+        if state.status != NativeInstanceStatus::Applied {
             return Err(CustomizeError::UnsupportedTarget {
                 reason: "cannot promote last_working when native target is not Applied".to_string(),
             });
@@ -848,10 +1199,7 @@ impl NativeCustomizeCoordinator {
             verified_operation: operation.to_string(),
         });
         let receipt = HostActivationReceipt {
-            attempt_id: state
-                .latest_attempt_id
-                .clone()
-                .unwrap_or_else(|| "verified-op".to_string()),
+            attempt_id: state.latest_attempt_id.clone().unwrap_or_default(),
             target_instance: instance.to_string(),
             qualified_target: format!("{instance}@native"),
             runtime: "native".to_string(),
@@ -860,7 +1208,7 @@ impl NativeCustomizeCoordinator {
             status: ObservedTargetStatus::Applied,
             fallback_reason: None,
             resolved_artifact_digest: Some(digest.clone()),
-            host_build: PLATINUM_HOST_BUILD.to_string(),
+            host_build: Some(PLATINUM_HOST_BUILD.to_string()),
             verified_operation: true,
             last_working_promoted: true,
         };
@@ -878,7 +1226,45 @@ impl NativeCustomizeCoordinator {
         value: Value,
     ) -> Result<(), CustomizeError> {
         let state = self.ensure_state_mut(owner, instance);
-        state.settings.insert(key.into(), value);
+        let key = key.into();
+        state.unsent_settings.insert(key.clone(), value.clone());
+        state.settings.insert(key, value);
+        self.flush()
+    }
+
+    /// Take Theorem's settings for keys not edited here, then PUT this
+    /// instance's settings if any edit is still unsent.
+    pub async fn sync_settings(
+        &mut self,
+        client: &TheoremCustomizeClient,
+        owner: &str,
+        instance: &str,
+    ) -> Result<(), CustomizeError> {
+        let Some(settings_ref) = self
+            .instance_state(owner, instance)
+            .and_then(|s| s.settings_ref.clone())
+        else {
+            return Ok(());
+        };
+        let remote = client.get_settings(&settings_ref).await?;
+        let state = self.ensure_state_mut(owner, instance);
+        for (key, value) in remote {
+            if !state.unsent_settings.contains_key(&key) {
+                state.settings.insert(key, value);
+            }
+        }
+        if !state.unsent_settings.is_empty() {
+            let request = PutSettingsRequest {
+                request_id: format!("req-{}", uuid::Uuid::new_v4().simple()),
+                expected_root: None,
+                values: state.settings.clone(),
+            };
+            let response = client.put_settings(&settings_ref, &request).await?;
+            self.record_server_root(&response);
+            self.ensure_state_mut(owner, instance)
+                .unsent_settings
+                .clear();
+        }
         self.flush()
     }
 
@@ -920,8 +1306,8 @@ impl NativeCustomizeCoordinator {
 
         state.highest_epoch = obs.epoch;
         state.latest_attempt_id = Some(obs.attempt_id.clone());
-        state.status = obs.status;
-        state.fallback_reason = obs.fallback_reason;
+        state.status = obs.status.into();
+        state.fallback_reason = obs.fallback_reason.clone();
         state.fallback_message = obs.message.clone();
 
         let mut promoted = false;
@@ -949,12 +1335,13 @@ impl NativeCustomizeCoordinator {
             renderer: obs.renderer.clone(),
             epoch: obs.epoch,
             status: obs.status,
-            fallback_reason: obs.fallback_reason,
+            fallback_reason: obs.fallback_reason.clone(),
             resolved_artifact_digest: obs.resolved_artifact_digest.clone(),
-            host_build: obs
-                .host_build
-                .clone()
-                .unwrap_or_else(|| PLATINUM_HOST_BUILD.to_string()),
+            host_build: Some(
+                obs.host_build
+                    .clone()
+                    .unwrap_or_else(|| PLATINUM_HOST_BUILD.to_string()),
+            ),
             verified_operation: obs.verified_operation,
             last_working_promoted: promoted,
         };
@@ -977,10 +1364,14 @@ impl NativeCustomizeCoordinator {
         message: impl Into<String>,
     ) -> Result<NativeResolutionOutcome, CustomizeError> {
         let msg = message.into();
-        let last_working_candidate = self
-            .instance_state(owner, instance)
-            .and_then(|s| s.last_working_native.clone())
-            .filter(|lw| desired.as_ref().is_none_or(|d| d.revision != lw.revision));
+        let last_working_candidate = self.instance_state(owner, instance).and_then(|s| {
+            s.last_working_native.clone().filter(|lw| {
+                desired.as_ref().is_none_or(|d| d.revision != lw.revision)
+                    && s.declined_revision
+                        .as_ref()
+                        .is_none_or(|d| d.revision != lw.revision)
+            })
+        });
 
         let cached_lw_bundle = last_working_candidate.as_ref().and_then(|lw| {
             let b = self.load_cached_bundle(&lw.artifact_digest)?;
@@ -991,8 +1382,8 @@ impl NativeCustomizeCoordinator {
         let state = self.ensure_state_mut(owner, instance);
         state.desired_revision = desired.clone().or_else(|| state.desired_revision.clone());
         state.pending_intent = desired.or_else(|| state.desired_revision.clone());
-        state.status = ObservedTargetStatus::Fellback;
-        state.fallback_reason = Some(reason);
+        state.status = NativeInstanceStatus::Fellback;
+        state.fallback_reason = Some(reason.clone());
         state.fallback_message = Some(msg.clone());
 
         let (active_rev, active_digest, bundle) = if let Some((lw, b)) = cached_lw_bundle {
@@ -1011,24 +1402,22 @@ impl NativeCustomizeCoordinator {
 
         let epoch = state.highest_epoch;
         let receipt = HostActivationReceipt {
-            attempt_id: state
-                .latest_attempt_id
-                .clone()
-                .unwrap_or_else(|| format!("fallback-{epoch}")),
+            attempt_id: state.latest_attempt_id.clone().unwrap_or_default(),
             target_instance: instance.to_string(),
             qualified_target: format!("{instance}@native"),
             runtime: "native".to_string(),
             renderer: "gpui".to_string(),
             epoch,
             status: ObservedTargetStatus::Fellback,
-            fallback_reason: Some(reason),
+            fallback_reason: Some(reason.clone()),
             resolved_artifact_digest: active_digest.clone(),
-            host_build: PLATINUM_HOST_BUILD.to_string(),
+            host_build: Some(PLATINUM_HOST_BUILD.to_string()),
             verified_operation: false,
             last_working_promoted: false,
         };
         state.receipts.push(receipt.clone());
         let pending_intent = state.pending_intent.clone();
+        let last_observation_error = state.last_observation_error.clone();
         self.flush()?;
 
         Ok(NativeResolutionOutcome {
@@ -1041,6 +1430,7 @@ impl NativeCustomizeCoordinator {
             status: ObservedTargetStatus::Fellback,
             fallback_reason: Some(reason),
             fallback_message: Some(msg),
+            last_observation_error,
             epoch,
             receipt: Some(receipt),
         })
@@ -1065,10 +1455,37 @@ impl NativeCustomizeCoordinator {
                 bundle: None,
                 pending_intent: st.desired_revision.clone(),
                 status: ObservedTargetStatus::Fellback,
-                fallback_reason: Some(FallbackReason::UserOriginal),
+                fallback_reason: Some(FallbackReason::RuntimeFailure {
+                    detail: "user_original_mask: using original stock native Review".to_string(),
+                }),
                 fallback_message: Some("Using original stock native Review.".to_string()),
+                last_observation_error: st.last_observation_error.clone(),
                 epoch: st.highest_epoch,
                 receipt: st.receipts.last().cloned(),
+            });
+        }
+
+        // Nothing chosen and nothing active (including after Undo to stock).
+        if desired_remote.is_none()
+            && existing
+                .as_ref()
+                .is_none_or(|st| st.active_artifact_digest.is_none())
+        {
+            return Ok(NativeResolutionOutcome {
+                instance_id: instance.to_string(),
+                is_custom_active: false,
+                active_revision: None,
+                active_artifact_digest: None,
+                bundle: None,
+                pending_intent: None,
+                status: ObservedTargetStatus::Applied,
+                fallback_reason: None,
+                fallback_message: None,
+                last_observation_error: existing
+                    .as_ref()
+                    .and_then(|st| st.last_observation_error.clone()),
+                epoch: existing.as_ref().map_or(0, |st| st.highest_epoch),
+                receipt: None,
             });
         }
 
@@ -1088,9 +1505,13 @@ impl NativeCustomizeCoordinator {
                 active_artifact_digest: Some(digest.clone()),
                 bundle: Some(bundle),
                 pending_intent: st.pending_intent.clone(),
-                status: st.status,
-                fallback_reason: st.fallback_reason,
+                status: st
+                    .status
+                    .as_observed()
+                    .unwrap_or(ObservedTargetStatus::Applied),
+                fallback_reason: st.fallback_reason.clone(),
                 fallback_message: st.fallback_message.clone(),
+                last_observation_error: st.last_observation_error.clone(),
                 epoch: st.highest_epoch,
                 receipt: st.receipts.last().cloned(),
             });
@@ -1100,9 +1521,87 @@ impl NativeCustomizeCoordinator {
             owner,
             instance,
             desired_remote,
-            FallbackReason::OfflineUnavailable,
+            FallbackReason::RuntimeFailure {
+                detail: "offline_unavailable: requested native revision is not cached locally"
+                    .to_string(),
+            },
             "Platinum is offline and the requested native revision is not cached locally; using fallback while preserving pending intent.",
         )
+    }
+
+    async fn submit_observation(
+        &mut self,
+        client: &TheoremCustomizeClient,
+        owner: &str,
+        instance: &str,
+        obs: &ObserveActivationRequest,
+    ) -> Option<String> {
+        match client.observe_activation(obs).await {
+            Ok(resp) => {
+                self.record_server_root(&resp);
+                self.last_observation_error = None;
+                let state = self.ensure_state_mut(owner, instance);
+                state.last_observation_error = None;
+                let _ = self.flush();
+                None
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                self.last_observation_error = Some(err_msg.clone());
+                let state = self.ensure_state_mut(owner, instance);
+                state.last_observation_error = Some(err_msg.clone());
+                let _ = self.flush();
+                Some(err_msg)
+            }
+        }
+    }
+
+    /// Report one activation outcome for Theorem's pending attempt. Without a
+    /// pending attempt there is nothing to report.
+    async fn report(
+        &mut self,
+        client: &TheoremCustomizeClient,
+        owner: &str,
+        instance: &str,
+        attempt: &HostAttempt,
+        outcome: &NativeResolutionOutcome,
+    ) -> Option<String> {
+        let attempt_id = attempt.id.clone()?;
+        let obs = ObserveActivationRequest {
+            request_id: format!("req-{}", uuid::Uuid::new_v4().simple()),
+            attempt_id,
+            target_instance: format!("{instance}@native"),
+            runtime: "native".to_string(),
+            renderer: "gpui".to_string(),
+            epoch: attempt.epoch,
+            status: outcome.status,
+            fallback_reason: outcome.fallback_reason.clone(),
+            message: outcome.fallback_message.clone(),
+            verified_operation: false,
+            resolved_artifact_digest: outcome.active_artifact_digest.clone(),
+            host_build: Some(PLATINUM_HOST_BUILD.to_string()),
+        };
+        self.submit_observation(client, owner, instance, &obs).await
+    }
+
+    /// Fall back locally and report it for the pending attempt.
+    #[allow(clippy::too_many_arguments)]
+    async fn fall_back(
+        &mut self,
+        client: &TheoremCustomizeClient,
+        owner: &str,
+        instance: &str,
+        attempt: &HostAttempt,
+        desired: Option<VariantRevisionRef>,
+        reason: FallbackReason,
+        message: String,
+    ) -> Result<NativeResolutionOutcome, CustomizeError> {
+        let mut outcome =
+            self.apply_unavailable_fallback(owner, instance, desired, reason, message)?;
+        outcome.last_observation_error = self
+            .report(client, owner, instance, attempt, &outcome)
+            .await;
+        Ok(outcome)
     }
 
     /// Resolve online against `/api/customize/v1/*`, caching verified native bundles,
@@ -1115,7 +1614,37 @@ impl NativeCustomizeCoordinator {
         instance: &str,
         project_id: Option<&str>,
     ) -> Result<NativeResolutionOutcome, CustomizeError> {
-        let described = match client.describe_native_target(instance, project_id).await {
+        let role = self
+            .instance_state(owner, instance)
+            .map(|s| s.role_id.clone())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| REVIEW_ROLE_ID.to_string());
+        self.resolve_online_with_context(
+            client,
+            owner,
+            &role,
+            instance,
+            DEFAULT_WORKSPACE_ID,
+            project_id,
+        )
+        .await
+    }
+
+    /// Resolve online with explicit role, workspace ID, and project ID.
+    pub async fn resolve_online_with_context(
+        &mut self,
+        client: &TheoremCustomizeClient,
+        owner: &str,
+        role: &str,
+        instance: &str,
+        workspace_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<NativeResolutionOutcome, CustomizeError> {
+        let binding_root = self.last_root.unwrap_or(SyncCursor::GENESIS);
+        let described = match client
+            .describe_native_target(role, instance, workspace_id, project_id, binding_root)
+            .await
+        {
             Ok(val) => val,
             Err(CustomizeError::Transport(_)) => {
                 let desired = self
@@ -1126,117 +1655,187 @@ impl NativeCustomizeCoordinator {
             Err(err) => return Err(err),
         };
 
-        let desired = parse_variant_revision(described.get("desired"));
-        let effective = parse_variant_revision(described.get("effective"));
-        let artifact_digest = described
-            .get("artifactDigest")
-            .or_else(|| described.get("resolvedArtifactDigest"))
-            .or_else(|| {
-                described
-                    .get("effective")
-                    .and_then(|e| e.get("artifactDigest"))
-            })
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let fallback_reason_wire = described.get("fallbackReason").and_then(Value::as_str);
-        let attempt_id = described
-            .get("attemptId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("att-native-{}", uuid::Uuid::new_v4().simple()));
-        let next_epoch = described
-            .get("epoch")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                self.instance_state(owner, instance)
-                    .map_or(1, |s| s.highest_epoch.saturating_add(1))
-            });
+        self.record_server_root(&described);
+
+        let resolution_val = described.get("resolution").cloned().ok_or_else(|| {
+            CustomizeError::Json(
+                "customize.target.describe response missing `resolution` object".to_string(),
+            )
+        })?;
+        let resolution: ResolutionResult = serde_json::from_value(resolution_val)
+            .map_err(|e| CustomizeError::Json(format!("invalid `resolution` payload: {e}")))?;
+
         let settings_ref = described
-            .get("settingsRef")
+            .get("assignment")
+            .and_then(|a| a.get("settingsRef"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        // If the server reports a fallback (e.g., web-only revision or withdrawn native artifact):
-        if let Some(reason_str) = fallback_reason_wire {
-            let reason = match reason_str {
-                "artifact_missing" => FallbackReason::ArtifactMissing,
-                "target_unavailable" => FallbackReason::TargetUnavailable,
-                _ => FallbackReason::TargetUnavailable,
-            };
-            let outcome = self.apply_unavailable_fallback(
-                owner,
-                instance,
-                desired,
-                reason,
-                format!("Native GPUI target unavailable ({reason_str}); web binding preserved."),
-            )?;
-            let obs = ObserveActivationRequest {
-                request_id: format!("req-{}", uuid::Uuid::new_v4().simple()),
-                attempt_id,
-                target_instance: format!("{instance}@native"),
-                runtime: "native".to_string(),
-                renderer: "gpui".to_string(),
-                epoch: next_epoch,
-                status: ObservedTargetStatus::Fellback,
-                fallback_reason: Some(reason),
-                message: outcome.fallback_message.clone(),
-                verified_operation: false,
-                resolved_artifact_digest: outcome.active_artifact_digest.clone(),
-                host_build: Some(PLATINUM_HOST_BUILD.to_string()),
-            };
-            let _ = client.observe_activation(&obs).await;
+        // The host continues from Theorem's fence and reports only the attempt
+        // Theorem says is pending.
+        let fence_epoch = described
+            .get("hostFence")
+            .and_then(|f| f.get("epoch"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let attempt = HostAttempt {
+            id: described
+                .get("currentAttemptId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            epoch: self
+                .instance_state(owner, instance)
+                .map_or(0, |s| s.highest_epoch)
+                .max(fence_epoch)
+                .saturating_add(1),
+        };
+
+        if let Some(settings_ref) = settings_ref {
+            self.ensure_state_mut(owner, instance).settings_ref = Some(settings_ref);
+            if let Err(err) = self.sync_settings(client, owner, instance).await {
+                self.last_observation_error = Some(format!("settings not synced: {err}"));
+            }
+        }
+
+        let desired = resolution.desired.clone();
+        let effective_rev = resolution.effective_revision.clone();
+
+        // 0. A local "Use original" or "Undo" outlives the resolve.
+        let masked = self.instance_state(owner, instance).is_some_and(|s| {
+            s.use_original_override
+                || (s.declined_revision.is_some()
+                    && s.declined_revision.as_ref() == effective_rev.as_ref().or(desired.as_ref()))
+        });
+        if masked {
+            let mut outcome = self.resolve_offline(owner, instance, None)?;
+            outcome.last_observation_error = self
+                .report(client, owner, instance, &attempt, &outcome)
+                .await;
             return Ok(outcome);
         }
 
-        // If no custom revision or artifact digest is selected, run stock native Review cleanly.
-        let (Some(rev), Some(digest)) = (effective.or_else(|| desired.clone()), artifact_digest)
-        else {
-            return self.apply_unavailable_fallback(
-                owner,
-                instance,
-                desired,
-                FallbackReason::TargetUnavailable,
-                "No native GPUI artifact declared for this revision; using stock Review.",
-            );
-        };
-
-        // Fetch bundle (falling back to cache if already present).
-        let bundle = match self.load_cached_bundle(&digest) {
-            Some(b) => b,
-            None => match client.get_bundle(&digest).await {
-                Ok(b) => b,
-                Err(_) => {
-                    return self.apply_unavailable_fallback(
-                        owner,
-                        instance,
-                        Some(rev),
-                        FallbackReason::ArtifactMissing,
-                        format!("Native artifact `{digest}` could not be fetched."),
-                    );
+        // 1. Degraded to shipped (or desired revision could not resolve to an effective revision):
+        let is_degraded = matches!(
+            resolution.winning_rule,
+            WinningRule::DegradedToShipped { .. }
+        ) || (desired.is_some() && effective_rev.is_none());
+        if is_degraded {
+            let reason = resolution.fallbacks.first().cloned().unwrap_or_else(|| {
+                FallbackReason::TargetUnavailable {
+                    runtime: "native".to_string(),
                 }
-            },
-        };
-
-        if let Err(CustomizeError::IncompatibleContract { reason }) =
-            Self::validate_review_bundle(&bundle)
-        {
-            return self.apply_unavailable_fallback(
-                owner,
-                instance,
-                Some(rev),
-                FallbackReason::IncompatibleContract,
-                reason,
-            );
+            });
+            let message =
+                format!("Native GPUI target unavailable ({reason:?}); web binding preserved.");
+            return self
+                .fall_back(client, owner, instance, &attempt, desired, reason, message)
+                .await;
         }
 
-        // Sync remote settings without erasing local unknown keys.
-        if let Some(ref sref) = settings_ref
-            && let Ok(remote_settings) = client.get_settings(sref).await
+        // 2. Clean shipped fallback or explicit builtin mask (no custom revision requested):
+        if matches!(
+            resolution.winning_rule,
+            WinningRule::ShippedFallback | WinningRule::BuiltinMask { .. }
+        ) && effective_rev.is_none()
         {
             let state = self.ensure_state_mut(owner, instance);
-            for (k, v) in remote_settings {
-                state.settings.insert(k, v);
+            state.desired_revision = None;
+            state.active_revision = None;
+            state.active_artifact_digest = None;
+            state.pending_intent = None;
+            state.status = NativeInstanceStatus::Applied;
+            state.fallback_reason = None;
+            state.fallback_message = None;
+            let epoch = state.highest_epoch;
+            let last_observation_error = state.last_observation_error.clone();
+            self.flush()?;
+            let mut outcome = NativeResolutionOutcome {
+                instance_id: instance.to_string(),
+                is_custom_active: false,
+                active_revision: None,
+                active_artifact_digest: Some(resolution.effective.artifact_digest),
+                bundle: None,
+                pending_intent: None,
+                status: ObservedTargetStatus::Applied,
+                fallback_reason: None,
+                fallback_message: None,
+                last_observation_error,
+                epoch,
+                receipt: None,
+            };
+            if attempt.id.is_some() {
+                outcome.last_observation_error = self
+                    .report(client, owner, instance, &attempt, &outcome)
+                    .await;
             }
+            return Ok(outcome);
+        }
+
+        // 3. Active custom override or last_working_revision:
+        let rev = effective_rev.or_else(|| desired.clone()).ok_or_else(|| {
+            CustomizeError::Json(
+                "customize.target.describe override missing `effectiveRevision` and `desired`"
+                    .to_string(),
+            )
+        })?;
+        let digest = resolution.effective.artifact_digest;
+        if digest.trim().is_empty() {
+            let reason = FallbackReason::ArtifactMissing {
+                revision: rev.revision.clone(),
+            };
+            let message =
+                "No native GPUI artifact digest declared for this revision; using fallback."
+                    .to_string();
+            return self
+                .fall_back(
+                    client,
+                    owner,
+                    instance,
+                    &attempt,
+                    Some(rev),
+                    reason,
+                    message,
+                )
+                .await;
+        }
+
+        let bundle = match self.fetch_bundle(client, &digest).await {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                let reason = fetch_failure_reason(&err, &rev.revision);
+                let message = format!("Native artifact `{digest}` could not be loaded: {err}");
+                return self
+                    .fall_back(
+                        client,
+                        owner,
+                        instance,
+                        &attempt,
+                        Some(rev),
+                        reason,
+                        message,
+                    )
+                    .await;
+            }
+        };
+
+        if let Err(CustomizeError::IncompatibleContract { reason: message }) =
+            Self::validate_review_bundle(&bundle)
+        {
+            let reason = FallbackReason::RoleIncompatible {
+                wanted: "1.0.0".to_string(),
+                found: bundle.role_version.clone(),
+            };
+            return self
+                .fall_back(
+                    client,
+                    owner,
+                    instance,
+                    &attempt,
+                    Some(rev),
+                    reason,
+                    message,
+                )
+                .await;
         }
 
         let receipt = self.apply_candidate_revision(
@@ -1244,27 +1843,11 @@ impl NativeCustomizeCoordinator {
             instance,
             rev.clone(),
             &bundle,
-            &attempt_id,
-            next_epoch,
+            attempt.id.as_deref().unwrap_or_default(),
+            attempt.epoch,
         )?;
 
-        let obs = ObserveActivationRequest {
-            request_id: format!("req-{}", uuid::Uuid::new_v4().simple()),
-            attempt_id,
-            target_instance: format!("{instance}@native"),
-            runtime: "native".to_string(),
-            renderer: "gpui".to_string(),
-            epoch: next_epoch,
-            status: ObservedTargetStatus::Applied,
-            fallback_reason: None,
-            message: None,
-            verified_operation: false,
-            resolved_artifact_digest: Some(digest.clone()),
-            host_build: Some(PLATINUM_HOST_BUILD.to_string()),
-        };
-        let _ = client.observe_activation(&obs).await;
-
-        Ok(NativeResolutionOutcome {
+        let mut outcome = NativeResolutionOutcome {
             instance_id: instance.to_string(),
             is_custom_active: true,
             active_revision: Some(rev),
@@ -1274,9 +1857,54 @@ impl NativeCustomizeCoordinator {
             status: ObservedTargetStatus::Applied,
             fallback_reason: None,
             fallback_message: None,
-            epoch: next_epoch,
+            last_observation_error: None,
+            epoch: attempt.epoch,
             receipt: Some(receipt),
-        })
+        };
+        outcome.last_observation_error = self
+            .report(client, owner, instance, &attempt, &outcome)
+            .await;
+        Ok(outcome)
+    }
+
+    /// Everything a signed-in host does for one Review: register the instance,
+    /// reconcile after being away, then resolve the chosen variant.
+    pub async fn sync_review_instance(
+        &mut self,
+        client: &TheoremCustomizeClient,
+        owner: &str,
+        instance: &str,
+        workspace_id: &str,
+        project_id: &str,
+    ) -> Result<NativeResolutionOutcome, CustomizeError> {
+        let ensured = client
+            .ensure_instance(&EnsureInstanceRequest {
+                instance: instance.to_string(),
+                role: REVIEW_ROLE_ID.to_string(),
+                settings_ref: Some(format!("settings:{instance}")),
+            })
+            .await;
+        match ensured {
+            Ok(response) => {
+                self.record_server_root(&response);
+                if self.instance_state(owner, instance).is_some() {
+                    self.reconcile_on_reconnect(client, owner, instance, &[])
+                        .await?;
+                }
+            }
+            // Offline: the resolve below restores from the cache.
+            Err(CustomizeError::Transport(_)) => {}
+            Err(err) => return Err(err),
+        }
+        self.resolve_online_with_context(
+            client,
+            owner,
+            REVIEW_ROLE_ID,
+            instance,
+            workspace_id,
+            Some(project_id),
+        )
+        .await
     }
 
     /// Reconcile native activations on reconnect and fence any late/stale acknowledgments (`V2-04`, `BS-020`).
@@ -1293,13 +1921,14 @@ impl NativeCustomizeCoordinator {
         let mut observed_epochs = BTreeMap::new();
         observed_epochs.insert(instance.to_string(), current_epoch);
 
-        let _ = client
+        let reconcile_resp = client
             .reconcile_activations(&ReconcileActivationsRequest {
                 target_instances: vec![instance.to_string()],
                 runtime: "native".to_string(),
                 observed_epochs,
             })
             .await?;
+        self.record_server_root(&reconcile_resp);
 
         let mut rejected_stale_attempts = Vec::new();
         let mut accepted_attempts = Vec::new();
@@ -1307,7 +1936,10 @@ impl NativeCustomizeCoordinator {
         for ack in late_acks {
             match self.record_observation_with_fence(owner, ack) {
                 Ok(_) => match client.observe_activation(ack).await {
-                    Ok(_) => accepted_attempts.push(ack.attempt_id.clone()),
+                    Ok(resp) => {
+                        self.record_server_root(&resp);
+                        accepted_attempts.push(ack.attempt_id.clone());
+                    }
                     Err(CustomizeError::Api { status: 409, .. }) => {
                         rejected_stale_attempts.push(ack.attempt_id.clone());
                     }
@@ -1336,21 +1968,28 @@ impl NativeCustomizeCoordinator {
         instance: &str,
     ) -> Result<Option<VariantRevisionRef>, CustomizeError> {
         let state = self.ensure_state_mut(owner, instance);
+        // The first undo names the revision Theorem still offers.
+        if state.declined_revision.is_none() {
+            state.declined_revision = state.active_revision.clone();
+        }
         let restored = state.prior_revision.take();
         let restored_digest = state.prior_artifact_digest.take();
         state.active_revision = restored.clone();
         state.active_artifact_digest = restored_digest;
         state.highest_epoch = state.highest_epoch.saturating_add(1);
-        state.latest_attempt_id = Some(format!("undo-epoch-{}", state.highest_epoch));
+        state.latest_attempt_id = None;
+        state.desired_revision = restored.clone();
         state.pending_intent = None;
         state.use_original_override = false;
         if restored.is_some() {
-            state.status = ObservedTargetStatus::Applied;
+            state.status = NativeInstanceStatus::Applied;
             state.fallback_reason = None;
             state.fallback_message = None;
         } else {
-            state.status = ObservedTargetStatus::Fellback;
-            state.fallback_reason = Some(FallbackReason::UserOriginal);
+            state.status = NativeInstanceStatus::Fellback;
+            state.fallback_reason = Some(FallbackReason::RuntimeFailure {
+                detail: "user_original: restored stock native Review".to_string(),
+            });
             state.fallback_message = Some("Restored stock native Review.".to_string());
         }
         self.flush()?;
@@ -1360,11 +1999,16 @@ impl NativeCustomizeCoordinator {
     /// Out-of-guest native recovery: mask lower choices with shipped stock Review (`V2-07`).
     pub fn use_original(&mut self, owner: &str, instance: &str) -> Result<(), CustomizeError> {
         let state = self.ensure_state_mut(owner, instance);
-        state.prior_revision = state.active_revision.take();
-        state.prior_artifact_digest = state.active_artifact_digest.take();
+        // A second "Use original" must not forget what the first one masked.
+        if state.active_revision.is_some() {
+            state.prior_revision = state.active_revision.take();
+            state.prior_artifact_digest = state.active_artifact_digest.take();
+        }
         state.use_original_override = true;
-        state.status = ObservedTargetStatus::Fellback;
-        state.fallback_reason = Some(FallbackReason::UserOriginal);
+        state.status = NativeInstanceStatus::Fellback;
+        state.fallback_reason = Some(FallbackReason::RuntimeFailure {
+            detail: "user_original: masked with original native Review".to_string(),
+        });
         state.fallback_message = Some("Masked with original native Review.".to_string());
         self.flush()
     }
@@ -1373,10 +2017,11 @@ impl NativeCustomizeCoordinator {
     pub fn inherit(&mut self, owner: &str, instance: &str) -> Result<(), CustomizeError> {
         let state = self.ensure_state_mut(owner, instance);
         state.use_original_override = false;
+        state.declined_revision = None;
         if state.active_revision.is_none() && state.prior_revision.is_some() {
-            state.active_revision = state.prior_revision.clone();
-            state.active_artifact_digest = state.prior_artifact_digest.clone();
-            state.status = ObservedTargetStatus::Applied;
+            state.active_revision = state.prior_revision.take();
+            state.active_artifact_digest = state.prior_artifact_digest.take();
+            state.status = NativeInstanceStatus::Applied;
             state.fallback_reason = None;
             state.fallback_message = None;
         }
@@ -1390,6 +2035,7 @@ impl NativeCustomizeCoordinator {
         instance: &str,
         error_message: impl Into<String>,
     ) -> Result<NativeResolutionOutcome, CustomizeError> {
+        let err_msg = error_message.into();
         let desired = self.instance_state(owner, instance).and_then(|s| {
             s.active_revision
                 .clone()
@@ -1399,33 +2045,24 @@ impl NativeCustomizeCoordinator {
             owner,
             instance,
             desired,
-            FallbackReason::EvaluationFailed,
-            error_message,
+            FallbackReason::RuntimeFailure {
+                detail: err_msg.clone(),
+            },
+            err_msg,
         )
     }
-}
-
-fn parse_variant_revision(val: Option<&Value>) -> Option<VariantRevisionRef> {
-    let obj = val?.as_object()?;
-    let variant = obj
-        .get("variant")
-        .or_else(|| obj.get("variantId"))
-        .and_then(Value::as_str)?
-        .to_string();
-    let revision = obj
-        .get("revision")
-        .or_else(|| obj.get("revisionId"))
-        .and_then(Value::as_str)?
-        .to_string();
-    Some(VariantRevisionRef { variant, revision })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use platinum_core::portable_eval::{PortableReviewFile, evaluate_review_grouping_bundle};
+    use platinum_core::portable_eval::{
+        ProjectionFile, ProjectionStatus, ReviewProjection, evaluate_review_grouping_bundle,
+    };
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const SHIPPED_REVIEW_DIGEST: &str = "sha256:theorem.code.review.shipped.v1";
 
     #[derive(Default)]
     struct MockCustomizeServerState {
@@ -1436,7 +2073,11 @@ mod tests {
         native_digest: Option<String>,
         desired_revision: Option<VariantRevisionRef>,
         highest_native_epoch: u64,
+        current_root: SyncCursor,
+        host_receipts: Vec<HostActivationReceipt>,
         observations: Vec<ObserveActivationRequest>,
+        force_observe_error: Option<(u16, String, String)>,
+        current_attempt_id: Option<String>,
     }
 
     async fn read_http_request(
@@ -1505,58 +2146,180 @@ mod tests {
         let body: Value = if body_bytes.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body_bytes).unwrap_or(Value::Null)
+            match serde_json::from_slice(body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        422,
+                        "Unprocessable Entity",
+                        json!({
+                            "error": "customize_arguments_invalid",
+                            "code": "customize_arguments_invalid",
+                            "message": format!("invalid JSON body: {err}"),
+                        }),
+                    );
+                }
+            }
         };
+
         if method == "POST" && path == "/api/customize/v1/dispatch" {
             let op = body
                 .get("operation")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let guard = state.lock().expect("lock");
+            let args = body.get("arguments").cloned().unwrap_or(Value::Null);
             if op == "customize.target.describe" {
-                let runtime = body
-                    .get("arguments")
-                    .and_then(|a| a.get("target"))
-                    .and_then(|t| t.get("runtime"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("native");
-                if runtime == "native" {
-                    if guard.native_artifact_available {
+                let req: TargetDescribeRequest = match serde_json::from_value(args) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
                         return (
-                            200,
-                            "OK",
+                            422,
+                            "Unprocessable Entity",
                             json!({
-                                "desired": guard.desired_revision,
-                                "effective": guard.desired_revision,
-                                "artifactDigest": guard.native_digest,
-                                "attemptId": format!("att-{}", guard.highest_native_epoch + 1),
-                                "epoch": guard.highest_native_epoch + 1,
-                                "settingsRef": "review-settings",
+                                "error": "customize_arguments_invalid",
+                                "code": "customize_arguments_invalid",
+                                "message": format!("customize.target.describe arguments do not match its declared schema: {err}"),
                             }),
                         );
                     }
+                };
+                if req.role.trim().is_empty()
+                    || req.instance.trim().is_empty()
+                    || req.context.workspace_id.trim().is_empty()
+                {
                     return (
-                        200,
-                        "OK",
+                        422,
+                        "Unprocessable Entity",
                         json!({
-                            "desired": guard.desired_revision,
-                            "effective": Value::Null,
-                            "fallbackReason": "artifact_missing",
-                            "attemptId": format!("att-fb-{}", guard.highest_native_epoch + 1),
-                            "epoch": guard.highest_native_epoch + 1,
+                            "error": "customize_arguments_invalid",
+                            "code": "customize_arguments_invalid",
+                            "message": "role, instance, and context.workspaceId must be non-empty",
                         }),
                     );
                 }
+                let guard = state.lock().expect("lock");
+                let shipped_impl = ImplementationRef {
+                    module_id: REVIEW_ROLE_ID.to_string(),
+                    version: "1.0.0".to_string(),
+                    artifact_digest: SHIPPED_REVIEW_DIGEST.to_string(),
+                };
+                let (effective, effective_revision, winning_rule, fallbacks) =
+                    if req.target.runtime == "native" {
+                        if guard.native_artifact_available
+                            && let (Some(desired), Some(digest)) =
+                                (guard.desired_revision.clone(), guard.native_digest.clone())
+                        {
+                            let bundle_meta = guard.bundles.get(&digest);
+                            let eff = ImplementationRef {
+                                module_id: bundle_meta
+                                    .map(|b| b.module_id.clone())
+                                    .unwrap_or_else(|| "user.review.dirgroup".to_string()),
+                                version: bundle_meta
+                                    .map(|b| b.version.clone())
+                                    .unwrap_or_else(|| "1.0.0".to_string()),
+                                artifact_digest: digest,
+                            };
+                            (
+                                eff,
+                                Some(desired.clone()),
+                                WinningRule::Override {
+                                    scope: json!({
+                                        "kind": "user_default",
+                                        "owner": "alice",
+                                    }),
+                                    revision: desired,
+                                },
+                                Vec::new(),
+                            )
+                        } else if let Some(desired) = guard.desired_revision.clone() {
+                            let fb = FallbackReason::ArtifactMissing {
+                                revision: desired.revision.clone(),
+                            };
+                            (
+                                shipped_impl.clone(),
+                                None,
+                                WinningRule::DegradedToShipped { desired },
+                                vec![fb],
+                            )
+                        } else {
+                            (
+                                shipped_impl.clone(),
+                                None,
+                                WinningRule::ShippedFallback,
+                                Vec::new(),
+                            )
+                        }
+                    } else if guard.web_binding_active
+                        && let Some(desired) = guard.desired_revision.clone()
+                    {
+                        (
+                            ImplementationRef {
+                                module_id: "user.review.dirgroup".to_string(),
+                                version: "1.0.0".to_string(),
+                                artifact_digest: guard
+                                    .native_digest
+                                    .clone()
+                                    .unwrap_or_else(|| SHIPPED_REVIEW_DIGEST.to_string()),
+                            },
+                            Some(desired.clone()),
+                            WinningRule::Override {
+                                scope: json!({
+                                    "kind": "user_default",
+                                    "owner": "alice",
+                                }),
+                                revision: desired,
+                            },
+                            Vec::new(),
+                        )
+                    } else {
+                        (
+                            shipped_impl.clone(),
+                            None,
+                            WinningRule::ShippedFallback,
+                            Vec::new(),
+                        )
+                    };
+
                 return (
                     200,
                     "OK",
                     json!({
-                        "desired": guard.desired_revision,
-                        "effective": if guard.web_binding_active {
-                            serde_json::to_value(&guard.desired_revision).unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
+                        "operation": "customize.target.describe",
+                        "root": guard.current_root,
+                        "contract": {
+                            "roleId": req.role,
+                            "version": "1.0.0",
+                            "label": "Code Review",
+                            "fallback": shipped_impl,
                         },
+                        "resolution": {
+                            "role": req.role,
+                            "instance": req.instance,
+                            "desired": guard.desired_revision,
+                            "effective": effective,
+                            "effectiveRevision": effective_revision,
+                            "roleVersion": "1.0.0",
+                            "bindingRoot": guard.current_root,
+                            "target": req.target,
+                            "winningRule": winning_rule,
+                            "fallbacks": fallbacks,
+                        },
+                        "assignment": {
+                            "owner": "alice",
+                            "instance": req.instance,
+                            "role": req.role,
+                            "contractVersion": "1.0.0",
+                            "original": shipped_impl,
+                            "settingsRef": "review-settings",
+                            "bindings": [],
+                        },
+                        "hostReceipts": guard.host_receipts,
+                        "hostFence": {
+                            "runtime": "native",
+                            "epoch": guard.highest_native_epoch,
+                            "latestAttemptId": guard.current_attempt_id,
+                        },
+                        "currentAttemptId": guard.current_attempt_id,
                     }),
                 );
             }
@@ -1567,7 +2330,7 @@ mod tests {
             if method == "GET" {
                 let guard = state.lock().expect("lock");
                 if let Some(b) = guard.bundles.get(digest) {
-                    return (200, "OK", json!({ "bundle": b }));
+                    return (200, "OK", serde_json::to_value(b).expect("bundle json"));
                 }
                 return (
                     404,
@@ -1575,9 +2338,21 @@ mod tests {
                     json!({ "code": "artifact_missing", "message": "not found" }),
                 );
             }
-            if method == "PUT"
-                && let Ok(bundle) = serde_json::from_value::<CustomizeArtifactBundle>(body)
-            {
+            if method == "PUT" {
+                let bundle: CustomizeArtifactBundle = match serde_json::from_value(body) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return (
+                            422,
+                            "Unprocessable Entity",
+                            json!({
+                                "error": "customize_arguments_invalid",
+                                "code": "customize_arguments_invalid",
+                                "message": format!("invalid CustomizeArtifactBundle: {err}"),
+                            }),
+                        );
+                    }
+                };
                 state
                     .lock()
                     .expect("lock")
@@ -1588,8 +2363,37 @@ mod tests {
         }
 
         if method == "POST" && path == "/api/customize/v1/activations/observe" {
-            let req: ObserveActivationRequest = serde_json::from_value(body).expect("observe req");
+            let req: ObserveActivationRequest = match serde_json::from_value(body) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return (
+                        422,
+                        "Unprocessable Entity",
+                        json!({
+                            "error": "customize_arguments_invalid",
+                            "code": "customize_arguments_invalid",
+                            "message": format!("invalid ObserveActivationRequest: {err}"),
+                        }),
+                    );
+                }
+            };
             let mut guard = state.lock().expect("lock");
+            if let Some((status, code, msg)) = guard.force_observe_error.clone() {
+                let reason = match status {
+                    403 => "Forbidden",
+                    409 => "Conflict",
+                    _ => "Unprocessable Entity",
+                };
+                return (
+                    status,
+                    reason,
+                    json!({
+                        "error": code,
+                        "code": code,
+                        "message": msg,
+                    }),
+                );
+            }
             if req.epoch < guard.highest_native_epoch {
                 return (
                     409,
@@ -1602,29 +2406,93 @@ mod tests {
                 );
             }
             guard.highest_native_epoch = req.epoch;
+            guard.current_root.txn_id += 1;
+            let receipt = HostActivationReceipt {
+                attempt_id: req.attempt_id.clone(),
+                target_instance: req
+                    .target_instance
+                    .split('@')
+                    .next()
+                    .unwrap_or(&req.target_instance)
+                    .to_string(),
+                qualified_target: req.target_instance.clone(),
+                runtime: req.runtime.clone(),
+                renderer: req.renderer.clone(),
+                epoch: req.epoch,
+                status: req.status,
+                fallback_reason: req.fallback_reason.clone(),
+                resolved_artifact_digest: req.resolved_artifact_digest.clone(),
+                host_build: req.host_build.clone(),
+                verified_operation: req.verified_operation,
+                last_working_promoted: false,
+            };
+            guard.host_receipts.push(receipt.clone());
             guard.observations.push(req);
-            return (200, "OK", json!({ "recorded": true }));
+            return (
+                200,
+                "OK",
+                json!({
+                    "recorded": true,
+                    "hostReceipt": receipt,
+                    "hostReceipts": guard.host_receipts,
+                    "lastWorkingPromoted": false,
+                    "replayed": false,
+                    "root": guard.current_root,
+                }),
+            );
         }
 
         if method == "POST" && path == "/api/customize/v1/activations/reconcile" {
-            let req: ReconcileActivationsRequest =
-                serde_json::from_value(body).expect("reconcile req");
+            let req: ReconcileActivationsRequest = match serde_json::from_value(body) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return (
+                        422,
+                        "Unprocessable Entity",
+                        json!({
+                            "error": "customize_arguments_invalid",
+                            "code": "customize_arguments_invalid",
+                            "message": format!("invalid ReconcileActivationsRequest: {err}"),
+                        }),
+                    );
+                }
+            };
             let mut guard = state.lock().expect("lock");
             if let Some(&ep) = req.observed_epochs.values().max()
                 && ep > guard.highest_native_epoch
             {
                 guard.highest_native_epoch = ep;
             }
-            return (200, "OK", json!({ "reconciled": [] }));
+            return (
+                200,
+                "OK",
+                json!({
+                    "reconciled": [],
+                    "root": guard.current_root,
+                }),
+            );
         }
 
         if method == "POST" && path == "/api/customize/v1/targets/withdraw" {
-            let req: WithdrawTargetArtifactRequest =
-                serde_json::from_value(body).expect("withdraw req");
+            let req: WithdrawTargetArtifactRequest = match serde_json::from_value(body) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return (
+                        422,
+                        "Unprocessable Entity",
+                        json!({
+                            "error": "customize_arguments_invalid",
+                            "code": "customize_arguments_invalid",
+                            "message": format!("invalid WithdrawTargetArtifactRequest: {err}"),
+                        }),
+                    );
+                }
+            };
             let mut guard = state.lock().expect("lock");
             if req.runtime == "native" {
                 guard.native_artifact_available = false;
             }
+            guard.current_root.txn_id += 1;
             return (
                 200,
                 "OK",
@@ -1632,6 +2500,7 @@ mod tests {
                     "withdrawn": true,
                     "revisionId": req.revision_id,
                     "runtime": req.runtime,
+                    "root": guard.current_root,
                 }),
             );
         }
@@ -1640,16 +2509,39 @@ mod tests {
             if method == "GET" {
                 let guard = state.lock().expect("lock");
                 let values = guard.settings.get(sref).cloned().unwrap_or_default();
-                return (200, "OK", json!({ "settingsRef": sref, "values": values }));
+                return (
+                    200,
+                    "OK",
+                    json!({
+                        "settingsRef": sref,
+                        "values": values,
+                        "root": guard.current_root,
+                    }),
+                );
             }
             if method == "PUT" {
-                let req: PutSettingsRequest = serde_json::from_value(body).expect("put settings");
-                state
-                    .lock()
-                    .expect("lock")
-                    .settings
-                    .insert(sref.to_string(), req.values);
-                return (200, "OK", json!({ "saved": true }));
+                let req: PutSettingsRequest = match serde_json::from_value(body) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return (
+                            422,
+                            "Unprocessable Entity",
+                            json!({
+                                "error": "customize_arguments_invalid",
+                                "code": "customize_arguments_invalid",
+                                "message": format!("invalid PutSettingsRequest: {err}"),
+                            }),
+                        );
+                    }
+                };
+                let mut guard = state.lock().expect("lock");
+                guard.settings.insert(sref.to_string(), req.values);
+                guard.current_root.txn_id += 1;
+                return (
+                    200,
+                    "OK",
+                    json!({ "saved": true, "root": guard.current_root }),
+                );
             }
         }
 
@@ -1685,28 +2577,61 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    /// A bundle whose digest matches its record. `compiled` is CommonJS.
     fn review_bundle(
-        digest: &str,
+        tag: &str,
         version: &str,
-        js: &str,
+        compiled: &str,
         ops: &[&str],
         schema: Vec<BundleSettingField>,
     ) -> CustomizeArtifactBundle {
-        let mut files = BTreeMap::new();
-        files.insert("index.js".to_string(), js.to_string());
-        CustomizeArtifactBundle {
-            artifact_digest: digest.to_string(),
-            source_digest: format!("src-{digest}"),
+        let code = BTreeMap::from([("index.js".to_string(), compiled.to_string())]);
+        let mut bundle = CustomizeArtifactBundle {
+            artifact_digest: String::new(),
+            source_digest: format!("src-{tag}"),
             module_id: "user.review.dirgroup".to_string(),
             version: version.to_string(),
             role_id: REVIEW_ROLE_ID.to_string(),
             role_version: "1.0.0".to_string(),
             entry_point: "index.js".to_string(),
             export_function: Some("groupChanges".to_string()),
-            files,
+            files: code.clone(),
+            compiled: code,
             settings_schema: schema,
             requested_capabilities: vec!["scm.read".to_string()],
             declared_operations: ops.iter().map(|s| (*s).to_string()).collect(),
+        };
+        bundle.artifact_digest =
+            bundle_artifact_digest(&serde_json::to_value(&bundle).expect("record"));
+        bundle
+    }
+
+    fn field(name: &str, kind: &str, default: Value) -> BundleSettingField {
+        serde_json::from_value(
+            json!({ "name": name, "label": name, "kind": kind, "default": default }),
+        )
+        .expect("field")
+    }
+
+    fn projection(paths: &[&str]) -> ReviewProjection {
+        ReviewProjection {
+            project_id: "p".to_string(),
+            workspace_id: "p".to_string(),
+            repo_id: "p".to_string(),
+            worktree_id: "w".to_string(),
+            head_oid: "head".to_string(),
+            source_kind: "working".to_string(),
+            attribution: Value::Null,
+            files: paths
+                .iter()
+                .map(|path| ProjectionFile {
+                    path: (*path).to_string(),
+                    status: ProjectionStatus::Modified,
+                    additions: 0,
+                    deletions: 0,
+                    hunks: Vec::new(),
+                })
+                .collect(),
         }
     }
 
@@ -1714,46 +2639,62 @@ mod tests {
     async fn v2_01_and_bs_018_native_gpui_resolves_shared_choice_and_emits_distinct_receipt() {
         let dir = tempdir().expect("profile");
         let js = r#"
-export function groupChanges(files, settings) {
-  const rootLabel = settings.otherLabel || "Other";
+exports.groupChanges = function (projection, settings) {
   const map = new Map();
-  for (const f of files) {
+  for (const f of projection.files) {
     const ix = f.path.indexOf("/");
-    const key = ix === -1 ? "__root__" : f.path.slice(0, ix);
-    const label = ix === -1 ? rootLabel : key;
-    if (!map.has(key)) map.set(key, { key, label, files: [] });
-    map.get(key).files.push(f);
+    const id = ix === -1 ? "__root__" : f.path.slice(0, ix);
+    const label = ix === -1 ? settings.otherLabel : id;
+    if (!map.has(id)) map.set(id, { id, label, files: [] });
+    map.get(id).files.push(f.path);
   }
   return { groups: Array.from(map.values()) };
-}
+};
 "#;
         let bundle = review_bundle(
             "sha256:native-v1",
             "1.0.0",
             js,
             REVIEW_REQUIRED_OPERATIONS,
-            vec![BundleSettingField {
-                name: "otherLabel".to_string(),
-                label: "Root files label".to_string(),
-                kind: "string".to_string(),
-                default: Some(json!("Other")),
-            }],
+            vec![field("otherLabel", "text", json!("Other"))],
         );
+        let digest = bundle.artifact_digest.clone();
+        let initial_root = SyncCursor {
+            root: [7u8; 32],
+            txn_id: 3,
+        };
         let state = Arc::new(Mutex::new(MockCustomizeServerState {
-            bundles: BTreeMap::from([("sha256:native-v1".to_string(), bundle)]),
+            bundles: BTreeMap::from([(digest.clone(), bundle)]),
             settings: BTreeMap::from([(
                 "review-settings".to_string(),
                 BTreeMap::from([("otherLabel".to_string(), json!("Shared Root"))]),
             )]),
             web_binding_active: true,
             native_artifact_available: true,
-            native_digest: Some("sha256:native-v1".to_string()),
+            native_digest: Some(digest.clone()),
             desired_revision: Some(VariantRevisionRef {
                 variant: "var-dirgroup".to_string(),
                 revision: "rev-1".to_string(),
             }),
             highest_native_epoch: 0,
+            current_root: initial_root,
+            host_receipts: vec![HostActivationReceipt {
+                attempt_id: "att-shared-1".to_string(),
+                target_instance: "review".to_string(),
+                qualified_target: "review@browser".to_string(),
+                runtime: "browser".to_string(),
+                renderer: "web".to_string(),
+                epoch: 1,
+                status: ObservedTargetStatus::Applied,
+                fallback_reason: None,
+                resolved_artifact_digest: Some(digest.clone()),
+                host_build: None,
+                verified_operation: true,
+                last_working_promoted: true,
+            }],
             observations: Vec::new(),
+            force_observe_error: None,
+            current_attempt_id: Some("att-shared-1".to_string()),
         }));
         let (base_url, handle) = start_mock_customize_server(Arc::clone(&state)).await;
 
@@ -1766,13 +2707,23 @@ export function groupChanges(files, settings) {
 
         assert!(outcome.is_custom_active);
         assert_eq!(outcome.status, ObservedTargetStatus::Applied);
+        assert!(outcome.last_observation_error.is_none());
+        assert_eq!(
+            coord.last_root(),
+            Some(SyncCursor {
+                root: [7u8; 32],
+                txn_id: 4,
+            }),
+            "coordinator must cache updated SyncCursor root from Theorem responses"
+        );
         let receipt = outcome.receipt.expect("native receipt");
+        assert_eq!(receipt.attempt_id, "att-shared-1");
         assert_eq!(receipt.runtime, "native");
         assert_eq!(receipt.renderer, "gpui");
-        assert_eq!(receipt.host_build, PLATINUM_HOST_BUILD);
+        assert_eq!(receipt.host_build.as_deref(), Some(PLATINUM_HOST_BUILD));
         assert_eq!(
             receipt.resolved_artifact_digest.as_deref(),
-            Some("sha256:native-v1")
+            Some(digest.as_str())
         );
 
         // Zero /mcp calls
@@ -1790,32 +2741,12 @@ export function groupChanges(files, settings) {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
-        let files = vec![
-            PortableReviewFile::new("README.md"),
-            PortableReviewFile::new("src/core.rs"),
-            PortableReviewFile::new("src/extra/hidden.rs"),
-        ];
+        let changes = projection(&["README.md", "src/core.rs", "src/extra/hidden.rs"]);
         let grouped =
-            evaluate_review_grouping_bundle(&active_bundle, &files, &settings_val).expect("eval");
-        assert_eq!(
-            grouped
-                .groups
-                .iter()
-                .find(|g| g.key == "__root__")
-                .expect("root")
-                .label,
-            "Shared Root"
-        );
-        assert_eq!(
-            grouped
-                .groups
-                .iter()
-                .find(|g| g.key == "src")
-                .expect("src")
-                .files
-                .len(),
-            2
-        );
+            evaluate_review_grouping_bundle(&active_bundle, &changes, &settings_val).expect("eval");
+        let group = |key: &str| grouped.groups.iter().find(|g| g.key == key).expect(key);
+        assert_eq!(group("__root__").label, "Shared Root");
+        assert_eq!(group("src").paths.len(), 2);
 
         handle.abort();
     }
@@ -1823,38 +2754,30 @@ export function groupChanges(files, settings) {
     #[tokio::test]
     async fn v2_04_and_bs_020_withdrawal_offline_fallback_and_stale_epoch_fencing() {
         let dir = tempdir().expect("profile");
-        let js_v1 = "export function groupChanges(files) { return { groups: [{ key: 'all', label: 'V1', files }] }; }";
-        let js_v2 = "export function groupChanges(files) { return { groups: [{ key: 'all', label: 'V2', files }] }; }";
-        let b1 = review_bundle(
-            "sha256:native-v1",
-            "1.0.0",
-            js_v1,
-            REVIEW_REQUIRED_OPERATIONS,
-            vec![],
-        );
-        let b2 = review_bundle(
-            "sha256:native-v2",
-            "1.1.0",
-            js_v2,
-            REVIEW_REQUIRED_OPERATIONS,
-            vec![],
-        );
+        let js_v1 =
+            "exports.groupChanges = (p) => ({ groups: [{ label: 'V1', files: p.files }] });";
+        let js_v2 =
+            "exports.groupChanges = (p) => ({ groups: [{ label: 'V2', files: p.files }] });";
+        let b1 = review_bundle("v1", "1.0.0", js_v1, REVIEW_REQUIRED_OPERATIONS, vec![]);
+        let b2 = review_bundle("v2", "1.1.0", js_v2, REVIEW_REQUIRED_OPERATIONS, vec![]);
+        let (digest_v1, digest_v2) = (b1.artifact_digest.clone(), b2.artifact_digest.clone());
 
         let state = Arc::new(Mutex::new(MockCustomizeServerState {
-            bundles: BTreeMap::from([
-                ("sha256:native-v1".to_string(), b1),
-                ("sha256:native-v2".to_string(), b2),
-            ]),
+            bundles: BTreeMap::from([(digest_v1.clone(), b1), (digest_v2.clone(), b2)]),
             settings: BTreeMap::new(),
             web_binding_active: true,
             native_artifact_available: true,
-            native_digest: Some("sha256:native-v1".to_string()),
+            native_digest: Some(digest_v1.clone()),
             desired_revision: Some(VariantRevisionRef {
                 variant: "var-1".to_string(),
                 revision: "rev-1".to_string(),
             }),
             highest_native_epoch: 0,
+            current_root: SyncCursor::GENESIS,
+            host_receipts: Vec::new(),
             observations: Vec::new(),
+            force_observe_error: None,
+            current_attempt_id: Some("att-pending".to_string()),
         }));
         let (base_url, handle) = start_mock_customize_server(Arc::clone(&state)).await;
         let client = TheoremCustomizeClient::new(base_url, "tok-alice");
@@ -1866,16 +2789,17 @@ export function groupChanges(files, settings) {
             .await
             .expect("resolve v1");
         assert_eq!(r1.status, ObservedTargetStatus::Applied);
+        assert!(r1.last_observation_error.is_none());
         let ver = coord
             .record_verified_operation("alice", "review", "refresh")
             .expect("verify op");
         assert!(ver.last_working_promoted);
 
-        // 2. Withdraw native artifact while web stays active.
+        // 2. Withdraw native artifact with typed SyncCursor while web stays active.
         client
             .withdraw_target_artifact(&WithdrawTargetArtifactRequest {
                 request_id: "req-withdraw-1".to_string(),
-                expected_root: None,
+                expected_root: coord.last_root(),
                 revision_id: "rev-1".to_string(),
                 runtime: "native".to_string(),
             })
@@ -1887,7 +2811,13 @@ export function groupChanges(files, settings) {
             .await
             .expect("fallback");
         assert_eq!(fb.status, ObservedTargetStatus::Fellback);
-        assert_eq!(fb.fallback_reason, Some(FallbackReason::ArtifactMissing));
+        assert_eq!(
+            fb.fallback_reason,
+            Some(FallbackReason::ArtifactMissing {
+                revision: "rev-1".to_string(),
+            })
+        );
+        assert!(fb.last_observation_error.is_none());
         assert_eq!(
             fb.pending_intent.as_ref().map(|r| r.revision.as_str()),
             Some("rev-1")
@@ -1897,7 +2827,7 @@ export function groupChanges(files, settings) {
             "native fallback must never erase web choice"
         );
 
-        // 3. Offline open for an uncached revision rev-2 reports OfflineUnavailable & preserves pending intent.
+        // 3. Offline open for an uncached revision rev-2 reports RuntimeFailure & preserves pending intent.
         let offline = coord
             .resolve_offline(
                 "alice",
@@ -1909,10 +2839,10 @@ export function groupChanges(files, settings) {
             )
             .expect("offline resolve");
         assert_eq!(offline.status, ObservedTargetStatus::Fellback);
-        assert_eq!(
+        assert!(matches!(
             offline.fallback_reason,
-            Some(FallbackReason::OfflineUnavailable)
-        );
+            Some(FallbackReason::RuntimeFailure { .. })
+        ));
         assert_eq!(
             offline.pending_intent.as_ref().map(|r| r.revision.as_str()),
             Some("rev-2")
@@ -1922,12 +2852,26 @@ export function groupChanges(files, settings) {
         {
             let mut g = state.lock().expect("lock");
             g.native_artifact_available = true;
-            g.native_digest = Some("sha256:native-v2".to_string());
+            g.native_digest = Some(digest_v2.clone());
             g.desired_revision = Some(VariantRevisionRef {
                 variant: "var-1".to_string(),
                 revision: "rev-2".to_string(),
             });
             g.highest_native_epoch = 4;
+            g.host_receipts.push(HostActivationReceipt {
+                attempt_id: "att-v2-prev".to_string(),
+                target_instance: "review".to_string(),
+                qualified_target: "review@native".to_string(),
+                runtime: "native".to_string(),
+                renderer: "gpui".to_string(),
+                epoch: 4,
+                status: ObservedTargetStatus::Applied,
+                fallback_reason: None,
+                resolved_artifact_digest: Some(digest_v2.clone()),
+                host_build: Some(PLATINUM_HOST_BUILD.to_string()),
+                verified_operation: false,
+                last_working_promoted: false,
+            });
         }
         let r2 = coord
             .resolve_online(&client, "alice", "review", None)
@@ -1944,7 +2888,9 @@ export function groupChanges(files, settings) {
             renderer: "gpui".to_string(),
             epoch: 1,
             status: ObservedTargetStatus::Fellback,
-            fallback_reason: Some(FallbackReason::ArtifactMissing),
+            fallback_reason: Some(FallbackReason::ArtifactMissing {
+                revision: "rev-1".to_string(),
+            }),
             message: Some("late stale ack".to_string()),
             verified_operation: false,
             resolved_artifact_digest: None,
@@ -1964,23 +2910,173 @@ export function groupChanges(files, settings) {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn wire_contract_parity_enforces_describe_schema_tagged_fallback_reason_and_surfaces_observe_errors()
+     {
+        // Verify exact wire JSON shapes for every FallbackReason variant & ObservedTargetStatus.
+        assert_eq!(
+            serde_json::to_value(FallbackReason::TargetUnavailable {
+                runtime: "native".to_string()
+            })
+            .expect("json"),
+            json!({ "kind": "target_unavailable", "runtime": "native" })
+        );
+        assert_eq!(
+            serde_json::to_value(FallbackReason::ArtifactMissing {
+                revision: "rev-1".to_string()
+            })
+            .expect("json"),
+            json!({ "kind": "artifact_missing", "revision": "rev-1" })
+        );
+        assert_eq!(
+            serde_json::to_value(FallbackReason::RoleIncompatible {
+                wanted: "1.0.0".to_string(),
+                found: "2.0.0".to_string()
+            })
+            .expect("json"),
+            json!({ "kind": "role_incompatible", "wanted": "1.0.0", "found": "2.0.0" })
+        );
+        assert_eq!(
+            serde_json::to_value(FallbackReason::ScopeDenied {
+                capability: "scm.read".to_string()
+            })
+            .expect("json"),
+            json!({ "kind": "scope_denied", "capability": "scm.read" })
+        );
+        assert_eq!(
+            serde_json::to_value(FallbackReason::VariantRetired {
+                variant: "var-old".to_string()
+            })
+            .expect("json"),
+            json!({ "kind": "variant_retired", "variant": "var-old" })
+        );
+        assert_eq!(
+            serde_json::to_value(FallbackReason::RuntimeFailure {
+                detail: "boom".to_string()
+            })
+            .expect("json"),
+            json!({ "kind": "runtime_failure", "detail": "boom" })
+        );
+        assert!(
+            serde_json::from_value::<ObservedTargetStatus>(json!("pending")).is_err(),
+            "wire ObservedTargetStatus must reject `pending`"
+        );
+
+        let dir = tempdir().expect("profile");
+        let js = "export function groupChanges(files) { return { groups: [{ key: 'all', label: 'All', files }] }; }";
+        let bundle = review_bundle("err", "1.0.0", js, REVIEW_REQUIRED_OPERATIONS, vec![]);
+        let digest = bundle.artifact_digest.clone();
+        let state = Arc::new(Mutex::new(MockCustomizeServerState {
+            bundles: BTreeMap::from([(digest.clone(), bundle)]),
+            settings: BTreeMap::new(),
+            web_binding_active: true,
+            native_artifact_available: true,
+            native_digest: Some(digest.clone()),
+            desired_revision: Some(VariantRevisionRef {
+                variant: "var-err".to_string(),
+                revision: "rev-1".to_string(),
+            }),
+            highest_native_epoch: 0,
+            current_root: SyncCursor::GENESIS,
+            host_receipts: Vec::new(),
+            observations: Vec::new(),
+            force_observe_error: Some((
+                409,
+                "stale_activation_epoch".to_string(),
+                "observed epoch is behind server fence".to_string(),
+            )),
+            current_attempt_id: Some("att-1".to_string()),
+        }));
+        let (base_url, handle) = start_mock_customize_server(Arc::clone(&state)).await;
+        let client = TheoremCustomizeClient::new(&base_url, "tok-alice");
+
+        // 1. Missing `role` / `context` on customize.target.describe MUST be rejected with HTTP 422.
+        let bad_describe = client
+            .dispatch(
+                "customize.target.describe",
+                json!({
+                    "instance": "review",
+                    "target": native_gpui_target_profile(),
+                }),
+            )
+            .await
+            .expect_err("omitting role & context must return HTTP 422");
+        assert!(matches!(
+            bad_describe,
+            CustomizeError::Api { status: 422, .. }
+        ));
+
+        // 2. Raw bare-string fallbackReason or status="pending" on /activations/observe MUST fail 422.
+        let raw_http = reqwest::Client::new();
+        let bare_fb_resp = raw_http
+            .post(format!("{base_url}/api/customize/v1/activations/observe"))
+            .json(&json!({
+                "requestId": "req-bad-fb",
+                "attemptId": "att-1",
+                "targetInstance": "review@native",
+                "runtime": "native",
+                "renderer": "gpui",
+                "epoch": 1,
+                "status": "fellback",
+                "fallbackReason": "artifact_missing",
+                "verifiedOperation": false,
+            }))
+            .send()
+            .await
+            .expect("http send");
+        assert_eq!(bare_fb_resp.status().as_u16(), 422);
+
+        let pending_status_resp = raw_http
+            .post(format!("{base_url}/api/customize/v1/activations/observe"))
+            .json(&json!({
+                "requestId": "req-bad-status",
+                "attemptId": "att-1",
+                "targetInstance": "review@native",
+                "runtime": "native",
+                "renderer": "gpui",
+                "epoch": 1,
+                "status": "pending",
+                "verifiedOperation": false,
+            }))
+            .send()
+            .await
+            .expect("http send");
+        assert_eq!(pending_status_resp.status().as_u16(), 422);
+
+        // 3. HTTP 409 error from observe_activation MUST be recorded on coordinator & outcome (never dropped).
+        let mut coord = NativeCustomizeCoordinator::open(dir.path());
+        let outcome = coord
+            .resolve_online(&client, "alice", "review", Some("proj-a"))
+            .await
+            .expect("resolve online completes locally while surfacing observe error");
+        assert!(
+            outcome
+                .last_observation_error
+                .as_deref()
+                .is_some_and(|e| e.contains("409") && e.contains("stale_activation_epoch")),
+            "expected surfaced 409 error, got {:?}",
+            outcome.last_observation_error
+        );
+        assert_eq!(
+            coord.last_observation_error(),
+            outcome.last_observation_error.as_deref()
+        );
+
+        handle.abort();
+    }
+
     #[test]
     fn v2_06_update_in_place_preserves_settings_rejects_incompatible_and_supports_undo() {
         let dir = tempdir().expect("profile");
         let mut coord = NativeCustomizeCoordinator::open(dir.path());
-        let js = "export function groupChanges(files) { return { groups: [{ key: 'g', label: 'G', files }] }; }";
+        let js = "exports.groupChanges = (p) => ({ groups: [{ label: 'G', files: p.files }] });";
 
         let rev1_bundle = review_bundle(
-            "sha256:rev1",
+            "rev1",
             "1.0.0",
             js,
             REVIEW_REQUIRED_OPERATIONS,
-            vec![BundleSettingField {
-                name: "otherLabel".to_string(),
-                label: "Root label".to_string(),
-                kind: "string".to_string(),
-                default: Some(json!("Other")),
-            }],
+            vec![field("otherLabel", "text", json!("Other"))],
         );
         coord
             .apply_candidate_revision(
@@ -2004,23 +3100,13 @@ export function groupChanges(files, settings) {
 
         // Compatible opt-in rev-2 adds optional setting `showCounts` -> preserves personal & unknown settings!
         let rev2_bundle = review_bundle(
-            "sha256:rev2",
+            "rev2",
             "1.1.0",
             js,
             REVIEW_REQUIRED_OPERATIONS,
             vec![
-                BundleSettingField {
-                    name: "otherLabel".to_string(),
-                    label: "Root label".to_string(),
-                    kind: "string".to_string(),
-                    default: Some(json!("Other")),
-                },
-                BundleSettingField {
-                    name: "showCounts".to_string(),
-                    label: "Show file counts".to_string(),
-                    kind: "boolean".to_string(),
-                    default: Some(json!(true)),
-                },
+                field("otherLabel", "text", json!("Other")),
+                field("showCounts", "boolean", json!(true)),
             ],
         );
         coord
@@ -2049,7 +3135,7 @@ export function groupChanges(files, settings) {
             "editFile",
             "inspectHistorical",
         ];
-        let rev3_bad = review_bundle("sha256:rev3-bad", "1.2.0", js, bad_ops, vec![]);
+        let rev3_bad = review_bundle("rev3-bad", "1.2.0", js, bad_ops, vec![]);
         let err = coord
             .apply_candidate_revision(
                 "alice",
@@ -2083,5 +3169,203 @@ export function groupChanges(files, settings) {
             Some(&json!("Personal Root"))
         );
         assert_eq!(st_after.settings.get("unknownUserPref"), Some(&json!(42)));
+    }
+
+    fn chosen(digest: &str, bundle: CustomizeArtifactBundle) -> MockCustomizeServerState {
+        MockCustomizeServerState {
+            bundles: BTreeMap::from([(digest.to_string(), bundle)]),
+            native_artifact_available: true,
+            native_digest: Some(digest.to_string()),
+            desired_revision: Some(VariantRevisionRef {
+                variant: "var".to_string(),
+                revision: "rev-1".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    const ONE_GROUP: &str =
+        "exports.groupChanges = (p) => ({ groups: [{ label: 'G', files: p.files }] });";
+
+    #[test]
+    fn review_instance_id_is_the_shared_web_and_desktop_rule() {
+        // printf 'proj\nwork' | sha256sum
+        let expected = format!("{:x}", Sha256::digest(b"proj\nwork"));
+        assert_eq!(
+            review_instance_id("proj", "work"),
+            format!("review.{}", &expected[..16])
+        );
+        assert_ne!(
+            review_instance_id("proj", "work"),
+            review_instance_id("pro", "jwork")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bundle_that_does_not_match_its_digest_is_refused_and_not_cached() {
+        let dir = tempdir().expect("profile");
+        let good = review_bundle(
+            "good",
+            "1.0.0",
+            ONE_GROUP,
+            REVIEW_REQUIRED_OPERATIONS,
+            vec![],
+        );
+        let digest = good.artifact_digest.clone();
+        let mut tampered = good;
+        tampered.compiled.insert(
+            "index.js".to_string(),
+            "exports.groupChanges = () => ({ groups: [] });".to_string(),
+        );
+        let state = Arc::new(Mutex::new(chosen(&digest, tampered)));
+        let (base_url, handle) = start_mock_customize_server(state).await;
+        let client = TheoremCustomizeClient::new(base_url, "tok");
+        let mut coord = NativeCustomizeCoordinator::open(dir.path());
+        let outcome = coord
+            .resolve_online(&client, "alice", "review", None)
+            .await
+            .expect("resolve");
+        assert!(!outcome.is_custom_active);
+        assert!(
+            matches!(
+                &outcome.fallback_reason,
+                Some(FallbackReason::RuntimeFailure { detail }) if detail.contains("digest mismatch")
+            ),
+            "{:?}",
+            outcome.fallback_reason
+        );
+        assert!(coord.load_cached_bundle(&digest).is_none());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn without_a_pending_attempt_the_choice_applies_and_nothing_is_reported() {
+        let dir = tempdir().expect("profile");
+        let bundle = review_bundle("a", "1.0.0", ONE_GROUP, REVIEW_REQUIRED_OPERATIONS, vec![]);
+        let digest = bundle.artifact_digest.clone();
+        let state = Arc::new(Mutex::new(MockCustomizeServerState {
+            highest_native_epoch: 7,
+            ..chosen(&digest, bundle)
+        }));
+        let (base_url, handle) = start_mock_customize_server(Arc::clone(&state)).await;
+        let client = TheoremCustomizeClient::new(base_url, "tok");
+        let mut coord = NativeCustomizeCoordinator::open(dir.path());
+        let outcome = coord
+            .resolve_online(&client, "alice", "review", None)
+            .await
+            .expect("resolve");
+        assert!(outcome.is_custom_active);
+        assert_eq!(outcome.epoch, 8, "continues from the host fence");
+        assert!(state.lock().expect("lock").observations.is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn use_original_and_undo_survive_the_next_resolve() {
+        let dir = tempdir().expect("profile");
+        let bundle = review_bundle("a", "1.0.0", ONE_GROUP, REVIEW_REQUIRED_OPERATIONS, vec![]);
+        let digest = bundle.artifact_digest.clone();
+        let state = Arc::new(Mutex::new(chosen(&digest, bundle)));
+        let (base_url, handle) = start_mock_customize_server(state).await;
+        let client = TheoremCustomizeClient::new(base_url, "tok");
+        let mut coord = NativeCustomizeCoordinator::open(dir.path());
+        macro_rules! resolve {
+            () => {
+                coord
+                    .resolve_online(&client, "alice", "review", None)
+                    .await
+                    .expect("resolve")
+            };
+        }
+        assert!(resolve!().is_custom_active);
+
+        coord.use_original("alice", "review").expect("use original");
+        assert!(!resolve!().is_custom_active);
+        coord.inherit("alice", "review").expect("inherit");
+        assert!(resolve!().is_custom_active);
+
+        coord.undo("alice", "review").expect("undo");
+        assert!(!resolve!().is_custom_active);
+        let reopened = NativeCustomizeCoordinator::open(dir.path())
+            .resolve_offline("alice", "review", None)
+            .expect("offline");
+        assert!(!reopened.is_custom_active);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn an_edited_setting_is_put_and_not_overwritten_by_the_remote_value() {
+        let dir = tempdir().expect("profile");
+        let bundle = review_bundle(
+            "a",
+            "1.0.0",
+            ONE_GROUP,
+            REVIEW_REQUIRED_OPERATIONS,
+            vec![field("depth", "number", json!(1))],
+        );
+        let digest = bundle.artifact_digest.clone();
+        let state = Arc::new(Mutex::new(MockCustomizeServerState {
+            settings: BTreeMap::from([(
+                "review-settings".to_string(),
+                BTreeMap::from([("depth".to_string(), json!(2))]),
+            )]),
+            ..chosen(&digest, bundle)
+        }));
+        let (base_url, handle) = start_mock_customize_server(Arc::clone(&state)).await;
+        let client = TheoremCustomizeClient::new(base_url, "tok");
+        let mut coord = NativeCustomizeCoordinator::open(dir.path());
+        coord
+            .resolve_online(&client, "alice", "review", None)
+            .await
+            .expect("resolve");
+        coord
+            .set_setting_value("alice", "review", "depth", json!(5))
+            .expect("edit");
+        coord
+            .resolve_online(&client, "alice", "review", None)
+            .await
+            .expect("resolve again");
+        let local = coord.instance_state("alice", "review").expect("state");
+        assert_eq!(local.settings["depth"], json!(5));
+        assert!(local.unsent_settings.is_empty());
+        assert_eq!(
+            state.lock().expect("lock").settings["review-settings"]["depth"],
+            json!(5)
+        );
+        handle.abort();
+    }
+
+    #[test]
+    fn a_snapshot_is_adopted_only_if_the_live_state_did_not_move() {
+        let dir = tempdir().expect("profile");
+        let mut live = NativeCustomizeCoordinator::open(dir.path());
+        live.set_setting_value("alice", "review", "a", json!(1))
+            .expect("seed");
+        let base = live.instance_state("alice", "review").cloned();
+        let mut snapshot = live.detached_snapshot();
+        snapshot
+            .set_setting_value("alice", "review", "a", json!(2))
+            .expect("remote");
+        assert_eq!(
+            NativeCustomizeCoordinator::open(dir.path())
+                .instance_state("alice", "review")
+                .expect("on disk")
+                .settings["a"],
+            json!(1),
+            "a snapshot never writes"
+        );
+        live.set_setting_value("alice", "review", "a", json!(3))
+            .expect("local edit while resolving");
+        assert!(
+            !live
+                .adopt(&snapshot, "alice", "review", base.as_ref())
+                .expect("adopt")
+        );
+        assert_eq!(
+            live.instance_state("alice", "review")
+                .expect("state")
+                .settings["a"],
+            json!(3)
+        );
     }
 }

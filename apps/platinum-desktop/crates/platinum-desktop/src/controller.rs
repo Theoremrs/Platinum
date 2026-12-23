@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::{App, Context, Task, Window};
+use gpui_kit::{App, AppContext as _, Context, Task, Window};
 use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
     ThemeImportOutcome, builtin_preset_for_side,
@@ -36,9 +36,7 @@ use platinum_core::panels::{
     KnownPanelKind, PanelLayoutStore, PanelPlacement, PanelRoleSpec, RemovalOutcome,
     UnknownPanelRecord,
 };
-use platinum_core::portable_eval::{
-    PortableGroupingOutput, PortableReviewFile, evaluate_review_grouping_bundle,
-};
+use platinum_core::portable_eval::{PortableGroupingOutput, evaluate_review_grouping_bundle};
 use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
@@ -60,14 +58,15 @@ use platinum_theorem::chat_client::{
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
 use platinum_theorem::customize::{
-    CustomizeArtifactBundle, CustomizeError, DEFAULT_REVIEW_INSTANCE_ID, HostActivationReceipt,
-    NativeCustomizeCoordinator, VariantRevisionRef,
+    CustomizeArtifactBundle, CustomizeError, HostActivationReceipt, NativeCustomizeCoordinator,
+    REVIEW_REQUIRED_OPERATIONS, TheoremCustomizeClient, VariantRevisionRef, review_instance_id,
 };
 use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
 use platinum_theorem::resources::TheoremResourcesClient;
+use platinum_theorem::review_projection::{ReviewIdentity, review_projection};
 use platinum_theorem::scm::{
     AnchoredReviewDraft, BranchInfo, CheckoutBindingDecision, CheckoutHint, PreparedFileCommit,
     PreparedHunkCommit, RepositoryDiffGroup, ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
@@ -316,6 +315,20 @@ pub struct DesktopController {
     pub customize: NativeCustomizeCoordinator,
     pub active_review_bundle: Option<CustomizeArtifactBundle>,
     pub active_review_grouping: Option<PortableGroupingOutput>,
+    /// Repository the grouping (or evaluation error) was computed for.
+    pub active_review_grouping_repo: Option<RepositoryId>,
+    /// Operation to mark verified once the running refresh succeeds.
+    pending_verified_operation: Option<&'static str>,
+    /// Why the chosen customization is not fully in effect, for the Review.
+    pub review_customize_notice: Option<String>,
+    /// Account, Review instance and repository the Review state belongs to.
+    review_scope: Option<ReviewScope>,
+    review_watching: bool,
+    review_eval_stale: bool,
+    review_eval_gen: u64,
+    review_eval_task: Option<Task<()>>,
+    review_sync_gen: u64,
+    review_sync_task: Option<Task<()>>,
     pub active_review_eval_error: Option<String>,
     pub active_review_settings_values: BTreeMap<String, Value>,
     pub selected_review_file: Option<String>,
@@ -345,6 +358,16 @@ pub struct DesktopController {
     pub last_export_path: Option<PathBuf>,
 
     settings_fail_once_reason: Option<String>,
+}
+
+const REVIEW_OPERATION_CATEGORY: &str = "Review";
+
+/// What the Review's customization state was built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewScope {
+    owner: String,
+    instance: String,
+    repository: Option<RepositoryId>,
 }
 
 impl DesktopController {
@@ -508,6 +531,16 @@ impl DesktopController {
             customize,
             active_review_bundle: None,
             active_review_grouping: None,
+            active_review_grouping_repo: None,
+            pending_verified_operation: None,
+            review_customize_notice: None,
+            review_scope: None,
+            review_watching: false,
+            review_eval_stale: false,
+            review_eval_gen: 0,
+            review_eval_task: None,
+            review_sync_gen: 0,
+            review_sync_task: None,
             active_review_eval_error: None,
             active_review_settings_values: BTreeMap::new(),
             selected_review_file: None,
@@ -541,6 +574,8 @@ impl DesktopController {
             let _ = controller.register_workspace_paths(&config.workspace_roots);
         }
         controller.rebuild_live_topology();
+        // Restore the saved customization from disk, offline included.
+        controller.ensure_review_context(None);
 
         Ok(controller)
     }
@@ -894,6 +929,9 @@ impl DesktopController {
 
         self.last_error = None;
         self.rebuild_live_topology();
+        if !self.ensure_review_context(Some(cx)) {
+            self.sync_review_customization(cx);
+        }
         cx.notify();
     }
 
@@ -2788,8 +2826,7 @@ impl DesktopController {
         self.keybindings
             .set_binding(action_id, chord, context)
             .map_err(|e| anyhow!(e))?;
-        let report = bind_keys_from_store(cx, &self.keybindings);
-        self.dynamic_shortcut_slots = report.dynamic_slots;
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
@@ -2798,8 +2835,7 @@ impl DesktopController {
         self.keybindings
             .unassign(action_id)
             .map_err(|e| anyhow!(e))?;
-        let report = bind_keys_from_store(cx, &self.keybindings);
-        self.dynamic_shortcut_slots = report.dynamic_slots;
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
@@ -2808,16 +2844,14 @@ impl DesktopController {
         self.keybindings
             .reset_action(action_id)
             .map_err(|e| anyhow!(e))?;
-        let report = bind_keys_from_store(cx, &self.keybindings);
-        self.dynamic_shortcut_slots = report.dynamic_slots;
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
 
     pub fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) -> Result<()> {
         self.keybindings.reset_all().map_err(|e| anyhow!(e))?;
-        let report = bind_keys_from_store(cx, &self.keybindings);
-        self.dynamic_shortcut_slots = report.dynamic_slots;
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
@@ -3396,7 +3430,7 @@ impl DesktopController {
                 .map(|r| r.repository_id.clone());
         }
         let res = self.refresh_repo_diffs_sync();
-        self.reevaluate_active_review_grouping();
+        self.reevaluate_active_review_grouping(None);
         res
     }
 
@@ -3467,6 +3501,7 @@ impl DesktopController {
             .iter()
             .map(|r| (r.repository_id.clone(), r.label.clone(), r.path.clone()))
             .collect();
+        let drafts: Vec<AnchoredReviewDraft> = self.scm.review_drafts().cloned().collect();
         let (tx, rx) = std::sync::mpsc::channel();
         self.runtime.spawn_blocking(move || {
             // Git plumbing only: the review drafts file belongs to `self.scm`.
@@ -3474,6 +3509,7 @@ impl DesktopController {
             let groups = scm.multi_repo_diffs(&specs);
             let mut statuses = BTreeMap::new();
             let mut branches = BTreeMap::new();
+            let mut staleness = Vec::new();
             for (rid, _, path) in &specs {
                 if let Ok(st) = scm.status(path) {
                     statuses.insert(rid.clone(), st);
@@ -3481,8 +3517,11 @@ impl DesktopController {
                 if let Ok(br) = scm.list_branches(path) {
                     branches.insert(rid.clone(), br);
                 }
+                if let Ok(found) = scm.review_draft_staleness(&drafts, rid, path) {
+                    staleness.extend(found);
+                }
             }
-            let _ = tx.send((groups, statuses, branches));
+            let _ = tx.send((groups, statuses, branches, staleness));
         });
 
         let task = cx.spawn(async move |weak, cx| {
@@ -3501,24 +3540,43 @@ impl DesktopController {
                 if ctrl.git_refresh_gen != expected_gen {
                     return;
                 }
-                if let Some((Ok(groups), statuses, branches)) = outcome {
-                    let mut map = BTreeMap::new();
-                    for group in groups {
-                        map.insert(group.repository_id.clone(), group);
-                    }
-                    ctrl.repo_diffs = map;
-                    ctrl.repo_statuses = statuses;
-                    ctrl.repo_branches = branches;
-                    ctrl.reevaluate_active_review_grouping();
+                let verified = std::mem::take(&mut ctrl.pending_verified_operation);
+                let Some((groups, statuses, branches, staleness)) = outcome else {
+                    ctrl.last_git_error = Some("Git refresh did not finish".to_string());
                     cx.notify();
+                    return;
+                };
+                ctrl.scm.apply_review_draft_staleness(&staleness);
+                match groups {
+                    Err(error) => {
+                        ctrl.last_git_error = Some(error.to_string());
+                        cx.notify();
+                    }
+                    Ok(groups) => {
+                        let mut map = BTreeMap::new();
+                        for group in groups {
+                            map.insert(group.repository_id.clone(), group);
+                        }
+                        ctrl.repo_diffs = map;
+                        ctrl.repo_statuses = statuses;
+                        ctrl.repo_branches = branches;
+                        ctrl.reevaluate_active_review_grouping(Some(cx));
+                        if let Some(operation) = verified {
+                            ctrl.record_verified_review_operation(operation);
+                        }
+                        cx.notify();
+                    }
                 }
             });
         });
         self._active_stream_tasks.push(task);
     }
 
+    /// Refresh on the calling thread. For tests and setup; interactive paths use
+    /// [`Self::refresh_repo_diffs_async`].
     pub fn refresh_repo_diffs(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let res = self.refresh_repo_diffs_sync();
+        self.reevaluate_active_review_grouping(Some(cx));
         cx.notify();
         res
     }
@@ -3548,7 +3606,7 @@ impl DesktopController {
         }
         self.repo_statuses = statuses;
         self.repo_branches = branches;
-        self.reevaluate_active_review_grouping();
+        self.reevaluate_active_review_grouping(None);
         Ok(())
     }
 
@@ -3833,8 +3891,9 @@ impl DesktopController {
         body: impl Into<String>,
         cx: &mut Context<Self>,
     ) -> Result<AnchoredReviewDraft> {
-        let count = self.scm.review_drafts().count();
-        let draft_id = format!("review-{}", count + 1);
+        // Never derived from the count: a deletion would hand out a live id again.
+        let key = Self::fresh_idempotency_key(&EnvironmentId::new("local"));
+        let draft_id = format!("review-{}", key.as_str());
         self.add_review_draft_with_id(draft_id, repo_id, file_path, line, body, Some(cx))
     }
 
@@ -3923,12 +3982,12 @@ impl DesktopController {
         {
             self.scm
                 .reanchor_review_draft(draft_id, status.head.clone());
-            if let Some(mut existing) = self
+            let existing = self
                 .scm
                 .review_drafts()
                 .find(|d| d.draft_id == draft_id)
-                .cloned()
-            {
+                .cloned();
+            if let Some(mut existing) = existing {
                 existing.head_sha = status.head;
                 existing.line_content_digest = read_worktree_line(&repo.path, &path, line)
                     .map(|l| compute_line_content_digest(&l));
@@ -3941,11 +4000,206 @@ impl DesktopController {
 
     // ---- Native Customize, Portable Evaluation, Dynamic Operation Router & Panel Removal (`V2-01..08`, `BS-018..020`) ----
 
-    /// Active owner identifier for native customization scoping.
+    /// Active owner identifier for native customization scoping. Before a
+    /// connection is up this is the account saved with the last environment.
     pub fn active_customize_owner(&self) -> String {
         self.active_account_id()
+            .or_else(|| {
+                let state = self.connections.state();
+                state
+                    .active_environment
+                    .as_ref()
+                    .and_then(|id| state.environments.get(id))
+                    .map(|saved| saved.selected_account.clone())
+            })
             .map(|a| a.as_str().to_string())
             .unwrap_or_else(|| "local".to_string())
+    }
+
+    fn review_identity(&self) -> ReviewIdentity {
+        let project = self.active_project.clone().or_else(|| {
+            self.active_environment
+                .is_none()
+                .then(|| self.connections.state().active_project.clone())
+                .flatten()
+        });
+        ReviewIdentity {
+            account_id: self.active_customize_owner(),
+            project_id: project.map_or_else(|| "default".to_string(), |p| p.as_str().to_string()),
+        }
+    }
+
+    /// Instance id of the Review in the active project workspace.
+    pub fn active_review_instance_id(&self) -> String {
+        let identity = self.review_identity();
+        review_instance_id(&identity.project_id, &identity.workspace_id())
+    }
+
+    /// Keep the Review's customization state following account, project and
+    /// repository changes for as long as this controller lives.
+    pub fn watch_review_scope(&mut self, cx: &mut Context<Self>) {
+        if self.review_watching {
+            return;
+        }
+        self.review_watching = true;
+        // The saved bundle was restored before there was a keymap to bind in.
+        self.rebind_keys(cx);
+        cx.observe_self(|ctrl, cx| {
+            ctrl.ensure_review_context(Some(cx));
+        })
+        .detach();
+        self.ensure_review_context(Some(cx));
+    }
+
+    /// Reset and restore Review state if it belongs to another account,
+    /// instance or repository. Returns whether the account or instance changed.
+    fn ensure_review_context(&mut self, mut cx: Option<&mut Context<Self>>) -> bool {
+        let scope = ReviewScope {
+            owner: self.active_customize_owner(),
+            instance: self.active_review_instance_id(),
+            repository: self.selected_repo_id.clone(),
+        };
+        let previous = self.review_scope.replace(scope.clone());
+        let identity_changed = previous
+            .as_ref()
+            .is_none_or(|p| p.owner != scope.owner || p.instance != scope.instance);
+        let repository_changed = previous
+            .as_ref()
+            .is_none_or(|p| p.repository != scope.repository);
+        if identity_changed {
+            self.active_review_eval_error = None;
+            self.review_customize_notice = None;
+            self.selected_review_file = None;
+            self.selected_review_line = None;
+            self.historical_file_preview = None;
+            self.restore_review_customization();
+        }
+        let reevaluate =
+            identity_changed || repository_changed || (self.review_eval_stale && cx.is_some());
+        if reevaluate {
+            self.active_review_grouping = None;
+            self.reevaluate_active_review_grouping(cx.as_deref_mut());
+            if let Some(cx) = cx.as_deref_mut() {
+                cx.notify();
+            }
+        }
+        if identity_changed && let Some(cx) = cx {
+            self.rebind_keys(cx);
+            self.sync_review_customization(cx);
+        }
+        identity_changed
+    }
+
+    /// Load the saved choice from coordinator state and the bundle cache.
+    fn restore_review_customization(&mut self) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let state = self.customize.instance_state(&owner, &instance).cloned();
+        self.active_review_bundle = state
+            .as_ref()
+            .filter(|s| !s.use_original_override)
+            .and_then(|s| s.active_artifact_digest.as_deref())
+            .and_then(|digest| self.customize.load_cached_bundle(digest))
+            .filter(|b| NativeCustomizeCoordinator::validate_review_bundle(b).is_ok());
+        self.active_review_settings_values = state.map(|s| s.settings).unwrap_or_default();
+        self.sync_review_operations();
+    }
+
+    fn rebind_keys(&mut self, cx: &mut Context<Self>) {
+        let report = bind_keys_from_store(cx, &self.keybindings);
+        self.dynamic_shortcut_slots = report.dynamic_slots;
+    }
+
+    /// Customize client for the signed-in session of the active environment.
+    fn review_customize_client(&self) -> Option<TheoremCustomizeClient> {
+        let env_id = self.active_environment.as_ref()?;
+        let env = self.environments.get(env_id)?;
+        let token = self
+            .auth_client
+            .load_session_token(env_id, &env.selected_account)
+            .ok()??;
+        Some(TheoremCustomizeClient::new(env.base_url.clone(), token))
+    }
+
+    /// Exchange the Review's customization with Theorem off the UI thread:
+    /// pick up a variant chosen elsewhere and send local settings.
+    pub fn sync_review_customization(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.review_customize_client() else {
+            return;
+        };
+        let identity = self.review_identity();
+        let owner = identity.account_id.clone();
+        let workspace_id = identity.workspace_id();
+        let instance = review_instance_id(&identity.project_id, &workspace_id);
+        let base = self.customize.instance_state(&owner, &instance).cloned();
+        let mut snapshot = self.customize.detached_snapshot();
+        self.review_sync_gen += 1;
+        let expected_gen = self.review_sync_gen;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (job_owner, job_instance) = (owner.clone(), instance.clone());
+        self.runtime.spawn(async move {
+            let result = snapshot
+                .sync_review_instance(
+                    &client,
+                    &job_owner,
+                    &job_instance,
+                    &workspace_id,
+                    &identity.project_id,
+                )
+                .await;
+            let _ = tx.send((snapshot, result));
+        });
+        self.review_sync_task = Some(cx.spawn(async move |weak, cx| {
+            let (snapshot, result) = loop {
+                match rx.try_recv() {
+                    Ok(done) => break done,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.review_sync_gen != expected_gen
+                    || ctrl.active_customize_owner() != owner
+                    || ctrl.active_review_instance_id() != instance
+                {
+                    return;
+                }
+                match ctrl
+                    .customize
+                    .adopt(&snapshot, &owner, &instance, base.as_ref())
+                {
+                    // A local action landed while resolving: resolve again.
+                    Ok(false) => return ctrl.sync_review_customization(cx),
+                    Ok(true) => {
+                        ctrl.review_customize_notice = match result {
+                            Ok(outcome) => {
+                                outcome.fallback_message.or(outcome.last_observation_error)
+                            }
+                            Err(error) => Some(format!("Review customization not synced: {error}")),
+                        };
+                    }
+                    Err(error) => ctrl.review_customize_notice = Some(error.to_string()),
+                }
+                ctrl.restore_review_customization();
+                ctrl.rebind_keys(cx);
+                ctrl.reevaluate_active_review_grouping(Some(cx));
+                cx.notify();
+            });
+        }));
+    }
+
+    fn record_verified_review_operation(&mut self, operation: &str) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        // Refused while the stock Review is showing, which verifies nothing.
+        let _ = self
+            .customize
+            .record_verified_operation(&owner, &instance, operation);
     }
 
     /// Apply a verified portable `CustomizeArtifactBundle` to native Review, register its
@@ -3959,34 +4213,48 @@ impl DesktopController {
         epoch: u64,
         cx: Option<&mut Context<Self>>,
     ) -> Result<HostActivationReceipt, CustomizeError> {
+        self.ensure_review_context(None);
         let owner = self.active_customize_owner();
-        let receipt = self.customize.apply_candidate_revision(
-            &owner,
-            DEFAULT_REVIEW_INSTANCE_ID,
-            revision,
-            &bundle,
-            attempt_id,
-            epoch,
-        )?;
-        self.sync_dynamic_operations_for_bundle(&bundle);
-        if let Some(st) = self
+        let instance = self.active_review_instance_id();
+        let receipt = self
             .customize
-            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
-        {
+            .apply_candidate_revision(&owner, &instance, revision, &bundle, attempt_id, epoch)?;
+        if let Some(st) = self.customize.instance_state(&owner, &instance) {
             self.active_review_settings_values = st.settings.clone();
         }
         self.active_review_bundle = Some(bundle);
-        self.reevaluate_active_review_grouping();
-        if let Some(cx) = cx {
-            let report = bind_keys_from_store(cx, &self.keybindings);
-            self.dynamic_shortcut_slots = report.dynamic_slots;
-            cx.notify();
+        self.sync_review_operations();
+        match cx {
+            Some(cx) => {
+                self.rebind_keys(cx);
+                self.reevaluate_active_review_grouping(Some(cx));
+                cx.notify();
+            }
+            None => self.reevaluate_active_review_grouping(None),
         }
         Ok(receipt)
     }
 
-    fn sync_dynamic_operations_for_bundle(&mut self, bundle: &CustomizeArtifactBundle) {
-        for op in &bundle.declared_operations {
+    /// Offer what the active bundle declares and retire what only an earlier one
+    /// did. The role's required operations stay: the stock Review performs them.
+    fn sync_review_operations(&mut self) {
+        let declared = self
+            .active_review_bundle
+            .as_ref()
+            .map(|b| b.declared_operations.clone())
+            .unwrap_or_default();
+        let superseded: Vec<String> = self
+            .keybindings
+            .dynamic_actions()
+            .into_iter()
+            .filter(|def| def.category == REVIEW_OPERATION_CATEGORY)
+            .map(|def| def.action_id.clone())
+            .filter(|id| {
+                !declared.contains(id) && !REVIEW_REQUIRED_OPERATIONS.contains(&id.as_str())
+            })
+            .collect();
+        self.keybindings.retire_dynamic_actions(&superseded);
+        for op in &declared {
             let (label, default_chord) = match op.as_str() {
                 "refresh" => ("Review: Refresh Diff".to_string(), String::new()),
                 "showDiff" => ("Review: Show Diff".to_string(), String::new()),
@@ -4006,96 +4274,79 @@ impl DesktopController {
                 .register_dynamic_action(KeybindingDefinition {
                     action_id: op.clone(),
                     label,
-                    category: "Review".to_string(),
+                    category: REVIEW_OPERATION_CATEGORY.to_string(),
                     default_chord,
                     context: BindingContext::Workbench,
                 });
         }
     }
 
-    /// Re-evaluate the active portable Review grouping bundle against the selected worktree's
-    /// live Git status/diff without any hardcoded grouping presets (`V2-01`, `V2-08`, `BS-018`).
-    pub fn reevaluate_active_review_grouping(&mut self) {
-        let Some(ref bundle) = self.active_review_bundle else {
+    /// Group the selected worktree with the active bundle on a background task.
+    /// Git and the guest function never run on the UI thread or during paint,
+    /// and a result whose inputs have since changed is dropped. Without a
+    /// context the evaluation is left for the next notification.
+    pub fn reevaluate_active_review_grouping(&mut self, cx: Option<&mut Context<Self>>) {
+        self.review_eval_gen += 1;
+        self.review_eval_task = None;
+        self.review_eval_stale = false;
+        if self.active_review_grouping_repo != self.selected_repo_id {
+            self.active_review_grouping = None;
+            self.active_review_eval_error = None;
+        }
+        let repo_path = self.selected_repo_id.as_ref().and_then(|rid| {
+            self.workspace_repos
+                .iter()
+                .find(|r| &r.repository_id == rid)
+                .map(|r| r.path.clone())
+        });
+        let (Some(bundle), Some(repo_path)) = (self.active_review_bundle.clone(), repo_path) else {
             self.active_review_grouping = None;
             self.active_review_eval_error = None;
             return;
         };
-        let files = self.current_repo_portable_files();
-        let settings_val = Value::Object(
+        let Some(cx) = cx else {
+            self.active_review_grouping = None;
+            self.review_eval_stale = true;
+            return;
+        };
+        let expected_gen = self.review_eval_gen;
+        let repository = self.selected_repo_id.clone();
+        let identity = self.review_identity();
+        let settings = Value::Object(
             self.active_review_settings_values
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
-        match evaluate_review_grouping_bundle(bundle, &files, &settings_val) {
-            Ok(out) => {
-                self.active_review_grouping = Some(out);
-                self.active_review_eval_error = None;
-            }
-            Err(err) => {
-                self.active_review_grouping = None;
-                self.active_review_eval_error = Some(err.to_string());
-            }
-        }
-    }
-
-    fn current_repo_portable_files(&self) -> Vec<PortableReviewFile> {
-        let Some(ref rid) = self.selected_repo_id else {
-            return Vec::new();
-        };
-        let status_files = self
-            .repo_statuses
-            .get(rid)
-            .map(|s| s.changes.as_slice())
-            .unwrap_or(&[]);
-        let hunks = self
-            .repo_diffs
-            .get(rid)
-            .map(|g| g.hunks.as_slice())
-            .unwrap_or(&[]);
-
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for ch in status_files {
-            seen.insert(ch.path.clone());
-            let mut additions = 0usize;
-            let mut deletions = 0usize;
-            let mut changed_lines = Vec::new();
-            for h in hunks.iter().filter(|h| h.path == ch.path) {
-                for line in h.patch.lines().skip_while(|l| !l.starts_with("@@")).skip(1) {
-                    if let Some(added) = line.strip_prefix('+') {
-                        additions += 1;
-                        changed_lines.push(added.to_string());
-                    } else if line.starts_with('-') {
-                        deletions += 1;
+        let job = cx.background_spawn(async move {
+            let projection = review_projection(&repo_path, &identity).map_err(|e| e.to_string())?;
+            evaluate_review_grouping_bundle(&bundle, &projection, &settings)
+                .map_err(|e| e.to_string())
+        });
+        self.review_eval_task = Some(cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.review_eval_gen != expected_gen {
+                    return;
+                }
+                ctrl.active_review_grouping_repo = repository;
+                match result {
+                    Ok(output) => {
+                        ctrl.active_review_grouping = Some(output);
+                        ctrl.active_review_eval_error = None;
+                    }
+                    Err(error) => {
+                        ctrl.active_review_grouping = None;
+                        ctrl.active_review_eval_error = Some(error);
                     }
                 }
-            }
-            out.push(PortableReviewFile {
-                path: ch.path.clone(),
-                status: match (ch.index_status, ch.worktree_status) {
-                    ('?', '?') => "untracked".to_string(),
-                    (idx, ' ') if idx != ' ' => "staged".to_string(),
-                    _ => "modified".to_string(),
-                },
-                additions,
-                deletions,
-                lines: changed_lines,
-                metadata: serde_json::json!({
-                    "repositoryId": rid.as_str(),
-                }),
+                cx.notify();
             });
-        }
-        for h in hunks {
-            if seen.insert(h.path.clone()) {
-                out.push(PortableReviewFile::new(h.path.clone()));
-            }
-        }
-        out
+        }));
     }
 
-    /// Update a dynamic setting for the active Review customization and immediately re-evaluate (`V2-08`).
+    /// Update a dynamic setting for the active Review customization, re-evaluate
+    /// and send it to Theorem (`V2-08`).
     pub fn update_review_customize_setting(
         &mut self,
         key: impl Into<String>,
@@ -4104,96 +4355,95 @@ impl DesktopController {
     ) -> Result<()> {
         let key = key.into();
         let owner = self.active_customize_owner();
-        self.customize.set_setting_value(
-            &owner,
-            DEFAULT_REVIEW_INSTANCE_ID,
-            key.clone(),
-            value.clone(),
-        )?;
+        let instance = self.active_review_instance_id();
+        self.customize
+            .set_setting_value(&owner, &instance, key.clone(), value.clone())?;
         self.active_review_settings_values.insert(key, value);
-        self.reevaluate_active_review_grouping();
-        if let Some(cx) = cx {
-            cx.notify();
+        match cx {
+            Some(cx) => {
+                self.reevaluate_active_review_grouping(Some(cx));
+                self.sync_review_customization(cx);
+                cx.notify();
+            }
+            None => self.reevaluate_active_review_grouping(None),
         }
         Ok(())
+    }
+
+    /// Show the local recovery's result, or why it did not happen.
+    fn finish_review_recovery(
+        &mut self,
+        result: std::result::Result<(), CustomizeError>,
+        notice: &str,
+        cx: Option<&mut Context<Self>>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.restore_review_customization();
+                self.active_review_eval_error = None;
+                self.review_customize_notice = None;
+                self.last_notice = Some(notice.to_string());
+            }
+            Err(error) => self.review_customize_notice = Some(error.to_string()),
+        }
+        match cx {
+            Some(cx) => {
+                self.rebind_keys(cx);
+                self.reevaluate_active_review_grouping(Some(cx));
+                cx.notify();
+            }
+            None => self.reevaluate_active_review_grouping(None),
+        }
     }
 
     /// Out-of-guest native recovery: mask customization with original stock Review (`V2-07`).
     pub fn review_customize_use_original(&mut self, cx: Option<&mut Context<Self>>) {
         let owner = self.active_customize_owner();
-        let _ = self
-            .customize
-            .use_original(&owner, DEFAULT_REVIEW_INSTANCE_ID);
-        self.active_review_bundle = None;
-        self.active_review_grouping = None;
-        self.active_review_eval_error = None;
-        self.last_notice = Some("Switched Review to original native view.".to_string());
-        if let Some(cx) = cx {
-            cx.notify();
-        }
+        let instance = self.active_review_instance_id();
+        let result = self.customize.use_original(&owner, &instance);
+        self.finish_review_recovery(result, "Switched Review to original native view.", cx);
     }
 
     /// Out-of-guest native recovery: clear original mask and re-inherit saved customization (`V2-07`).
-    pub fn review_customize_inherit(&mut self, cx: Option<&mut Context<Self>>) {
+    pub fn review_customize_inherit(&mut self, mut cx: Option<&mut Context<Self>>) {
         let owner = self.active_customize_owner();
-        let _ = self.customize.inherit(&owner, DEFAULT_REVIEW_INSTANCE_ID);
-        if let Some(st) = self
-            .customize
-            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
-            .cloned()
-            && let Some(ref digest) = st.active_artifact_digest
-            && let Some(bundle) = self.customize.load_cached_bundle(digest)
-        {
-            self.active_review_settings_values = st.settings;
-            self.active_review_bundle = Some(bundle);
-            self.reevaluate_active_review_grouping();
-        }
-        self.last_notice = Some("Inherited Review customization binding.".to_string());
+        let instance = self.active_review_instance_id();
+        let result = self.customize.inherit(&owner, &instance);
+        self.finish_review_recovery(
+            result,
+            "Inherited Review customization binding.",
+            cx.as_deref_mut(),
+        );
         if let Some(cx) = cx {
-            cx.notify();
+            self.sync_review_customization(cx);
         }
     }
 
     /// Out-of-guest native recovery: undo to the exact prior Review revision (`V2-06`, `V2-07`).
     pub fn review_customize_undo(&mut self, cx: Option<&mut Context<Self>>) {
         let owner = self.active_customize_owner();
-        let _ = self.customize.undo(&owner, DEFAULT_REVIEW_INSTANCE_ID);
-        let restored_bundle = self
-            .customize
-            .instance_state(&owner, DEFAULT_REVIEW_INSTANCE_ID)
-            .and_then(|s| s.active_artifact_digest.as_deref())
-            .and_then(|d| self.customize.load_cached_bundle(d));
-        self.active_review_bundle = restored_bundle;
-        self.reevaluate_active_review_grouping();
-        self.last_notice = Some("Restored previous Review revision.".to_string());
-        if let Some(cx) = cx {
-            cx.notify();
-        }
+        let instance = self.active_review_instance_id();
+        let result = self.customize.undo(&owner, &instance).map(|_| ());
+        self.finish_review_recovery(result, "Restored previous Review revision.", cx);
     }
 
     /// Out-of-guest native recovery after a guest evaluation error (`V2-07`, `BS-020`).
     pub fn review_customize_recover(&mut self, cx: Option<&mut Context<Self>>) {
         let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
         let err_msg = self
             .active_review_eval_error
             .clone()
             .unwrap_or_else(|| "User triggered native host recovery.".to_string());
-        if let Ok(outcome) = self.customize.recover_from_evaluation_error(
-            &owner,
-            DEFAULT_REVIEW_INSTANCE_ID,
-            err_msg,
-        ) {
-            self.active_review_bundle = outcome.bundle;
-            self.active_review_eval_error = None;
-            self.reevaluate_active_review_grouping();
-            self.last_notice = Some(
-                "Recovered native Review cleanly (open editors, drafts, and terminals preserved)."
-                    .to_string(),
-            );
-        }
-        if let Some(cx) = cx {
-            cx.notify();
-        }
+        let result = self
+            .customize
+            .recover_from_evaluation_error(&owner, &instance, err_msg)
+            .map(|_| ());
+        self.finish_review_recovery(
+            result,
+            "Recovered native Review cleanly (open editors, drafts, and terminals preserved).",
+            cx,
+        );
     }
 
     /// Remove a panel enforcing optional-panel reflow + action retirement vs staged required-role
@@ -4223,8 +4473,7 @@ impl DesktopController {
                 }
             }
             if let Some(cx) = cx {
-                let report = bind_keys_from_store(cx, &self.keybindings);
-                self.dynamic_shortcut_slots = report.dynamic_slots;
+                self.rebind_keys(cx);
                 cx.notify();
             }
         } else if let Some(cx) = cx {
@@ -4266,7 +4515,7 @@ impl DesktopController {
         &mut self,
         action_id: &str,
         params: Value,
-        cx: Option<&mut Context<Self>>,
+        mut cx: Option<&mut Context<Self>>,
     ) -> std::result::Result<OperationExecutionReceipt, OperationDispatchError> {
         if self.panels.is_action_retired(action_id) || self.keybindings.is_action_retired(action_id)
         {
@@ -4305,25 +4554,29 @@ impl DesktopController {
             .map(|l| l as u32)
             .or(self.selected_review_line);
 
-        let owner = self.active_customize_owner();
-
         let receipt = match action_id {
             "refresh" | "review.refresh" => {
-                self.refresh_repo_diffs_sync()
-                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
-                self.check_review_drafts_staleness_inner();
-                let _ = self.customize.record_verified_operation(
-                    &owner,
-                    DEFAULT_REVIEW_INSTANCE_ID,
-                    "refresh",
-                );
+                let detail = match cx.as_deref_mut() {
+                    Some(cx) => {
+                        self.pending_verified_operation = Some("refresh");
+                        self.refresh_repo_diffs_async(cx);
+                        "Refreshing authorized repository status and diffs"
+                    }
+                    None => {
+                        self.refresh_repo_diffs_sync()
+                            .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                        self.check_review_drafts_staleness_inner();
+                        self.record_verified_review_operation("refresh");
+                        "Refreshed authorized repository status and diffs"
+                    }
+                };
                 OperationExecutionReceipt {
                     action_id: action_id.to_string(),
                     owner: "scm".to_string(),
                     repository_id: requested_repo_id,
                     path: None,
                     line: None,
-                    detail: "Refreshed authorized repository status and diffs".to_string(),
+                    detail: detail.to_string(),
                     idempotent_replay: false,
                 }
             }
@@ -4335,13 +4588,17 @@ impl DesktopController {
                 if let Some(ref p) = requested_path {
                     self.selected_review_file = Some(p.clone());
                 }
-                self.refresh_repo_diffs_sync()
-                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
-                let _ = self.customize.record_verified_operation(
-                    &owner,
-                    DEFAULT_REVIEW_INSTANCE_ID,
-                    "showDiff",
-                );
+                match cx.as_deref_mut() {
+                    Some(cx) => {
+                        self.pending_verified_operation = Some("showDiff");
+                        self.refresh_repo_diffs_async(cx);
+                    }
+                    None => {
+                        self.refresh_repo_diffs_sync()
+                            .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                        self.record_verified_review_operation("showDiff");
+                    }
+                }
                 OperationExecutionReceipt {
                     action_id: action_id.to_string(),
                     owner: "scm".to_string(),
@@ -4420,11 +4677,7 @@ impl DesktopController {
                 self.files_panel_open = true;
                 self.selected_review_file = Some(path.clone());
                 self.selected_review_line = requested_line;
-                let _ = self.customize.record_verified_operation(
-                    &owner,
-                    DEFAULT_REVIEW_INSTANCE_ID,
-                    "editFile",
-                );
+                self.record_verified_review_operation("editFile");
                 OperationExecutionReceipt {
                     action_id: action_id.to_string(),
                     owner: "editor".to_string(),
@@ -4536,8 +4789,6 @@ impl DesktopController {
                         self.operation_receipts.push(replay.clone());
                         return Ok(replay);
                     }
-                    self.last_attach_idempotency_keys
-                        .insert(req_id.to_string(), payload_fingerprint);
                 }
 
                 let repo = self
@@ -4597,11 +4848,11 @@ impl DesktopController {
                     context_binding: Some(binding),
                 };
                 self.drafts.add_attachment(&target_thread, attachment);
-                let _ = self.customize.record_verified_operation(
-                    &owner,
-                    DEFAULT_REVIEW_INSTANCE_ID,
-                    "attach",
-                );
+                if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
+                    self.last_attach_idempotency_keys
+                        .insert(req_id.to_string(), payload_fingerprint);
+                }
+                self.record_verified_review_operation("attach");
                 OperationExecutionReceipt {
                     action_id: action_id.to_string(),
                     owner: "composer".to_string(),
@@ -4623,27 +4874,22 @@ impl DesktopController {
                     .active_declared_actions()
                     .iter()
                     .any(|a| a.action_id == custom);
-                if declared_in_bundle || declared_in_panel {
-                    OperationExecutionReceipt {
-                        action_id: custom.to_string(),
-                        owner: "declared_operation".to_string(),
-                        repository_id: requested_repo_id,
-                        path: requested_path,
-                        line: requested_line,
-                        detail: format!("Executed declared operation `{custom}`"),
-                        idempotent_replay: false,
-                    }
+                // Declaring an operation does not implement it here.
+                let err = if declared_in_bundle || declared_in_panel {
+                    OperationDispatchError::ExecutionFailed(format!(
+                        "`{custom}` is declared, but this host has nothing that performs it"
+                    ))
                 } else {
-                    let err = OperationDispatchError::UnknownOrRetiredAction {
+                    OperationDispatchError::UnknownOrRetiredAction {
                         action_id: custom.to_string(),
                         retired: false,
-                    };
-                    self.last_error = Some(err.to_string());
-                    if let Some(cx) = cx {
-                        cx.notify();
                     }
-                    return Err(err);
+                };
+                self.last_error = Some(err.to_string());
+                if let Some(cx) = cx {
+                    cx.notify();
                 }
+                return Err(err);
             }
         };
 

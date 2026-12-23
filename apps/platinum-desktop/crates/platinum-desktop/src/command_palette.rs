@@ -335,10 +335,9 @@ impl Render for CommandPaletteView {
                                                 PaletteCommand::ToggleGitDiff => {
                                                     ctrl.diff_panel_open = !ctrl.diff_panel_open;
                                                     if ctrl.diff_panel_open {
-                                                        let _ = ctrl.refresh_repo_diffs(cx);
-                                                    } else {
-                                                        cx.notify();
+                                                        ctrl.refresh_repo_diffs_async(cx);
                                                     }
+                                                    cx.notify();
                                                 }
                                                 PaletteCommand::SelectThread { key } => {
                                                     ctrl.select_thread(key.clone(), cx);

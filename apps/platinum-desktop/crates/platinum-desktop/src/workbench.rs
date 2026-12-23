@@ -67,6 +67,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::apply_active_appearance(&controller, window, cx);
+        controller.update(cx, |ctrl, cx| ctrl.watch_review_scope(cx));
 
         let sidebar = cx.new(|cx| SidebarView::new(controller.clone(), window, cx));
         let thread_workspace =
@@ -296,8 +297,8 @@ impl WorkbenchView {
             {
                 let _ = ctrl.refresh_project_threads(&env_id, &project_id);
             }
-            let _ = ctrl.refresh_repo_diffs(cx);
-            ctrl.check_review_drafts_staleness(cx);
+            // Also rechecks draft staleness, off the UI thread.
+            ctrl.refresh_repo_diffs_async(cx);
         });
     }
 
