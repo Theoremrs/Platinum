@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::RepositoryId;
 use platinum_core::portable_eval::{NOT_GROUPED_LABEL, PortableReviewGroup};
@@ -269,6 +269,7 @@ impl Render for GitReviewView {
                                         )
                                 }))
                         }))
+                        .test_support()
                         .into_any_element(),
                 ]
             }
@@ -560,7 +561,8 @@ impl Render for GitReviewView {
                                     .text_color(theme.danger)
                                     .child(note),
                             )
-                        }),
+                        })
+                        .test_support(),
                 )
             })
             .when_some(eval_error, |el, err| {
