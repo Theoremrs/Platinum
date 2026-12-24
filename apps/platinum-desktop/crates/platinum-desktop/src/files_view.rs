@@ -8,7 +8,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::{
     Anchor, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, div, img,
+    StatefulInteractiveElement as _, Styled, Subscription, TestSupportExt as _, Window, div, img,
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use platinum_core::file_context::{FileContextMode, FileLineRange, FileRootDomain, RootId};
@@ -18,7 +18,7 @@ use platinum_theorem::files::{
     OpenDocument,
 };
 
-use crate::controller::DesktopController;
+use crate::controller::{DesktopController, FILES_PANEL_MIN_WIDTH};
 use crate::icons::{AppIcon, app_icon_name, icon_for_filename};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,10 +428,15 @@ impl Render for FilesView {
             Vec::new()
         };
 
+        let stacked = self
+            .controller
+            .read(cx)
+            .side_panels(window.viewport_size().width, window.rem_size())
+            .is_some_and(|panels| panels.stacked);
         v_flex()
             .id("platinum-files-panel")
-            .w(px(690.0))
-            .min_w(px(480.0))
+            .map(|el| if stacked { el.w_full() } else { el.w(px(690.0)) })
+            .min_w(FILES_PANEL_MIN_WIDTH)
             .h_full()
             .min_h_0()
             .border_l_1()
@@ -1185,6 +1190,7 @@ impl Render for FilesView {
                             ),
                     ),
             )
+            .test_support()
     }
 }
 

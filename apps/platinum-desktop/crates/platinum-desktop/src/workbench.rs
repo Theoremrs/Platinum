@@ -17,14 +17,16 @@ use platinum_core::notifications::NotificationCategory;
 use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 
 use crate::actions::{
-    CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
-    OpenCommandPalette, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
+    CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, InvokeDeclaredAction1,
+    InvokeDeclaredAction2, InvokeDeclaredAction3, InvokeDeclaredAction4, InvokeReviewAttach,
+    InvokeReviewInspectHistorical, InvokeReviewOpenLine, InvokeReviewRefresh, InvokeReviewShowDiff,
+    NewThread, OpenCommandPalette, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
     SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel, ToggleSidebar,
     ToggleTerminalPanel, ToggleThemeMode,
 };
 use crate::command_palette::CommandPaletteView;
 use crate::composer::ComposerView;
-use crate::controller::{ActiveSurface, DesktopController};
+use crate::controller::{ActiveSurface, DesktopController, FILES_PANEL_MIN_WIDTH, SIDEBAR_WIDTH};
 use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
@@ -65,6 +67,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::apply_active_appearance(&controller, window, cx);
+        controller.update(cx, |ctrl, cx| ctrl.watch_review_scope(cx));
 
         let sidebar = cx.new(|cx| SidebarView::new(controller.clone(), window, cx));
         let thread_workspace =
@@ -294,8 +297,8 @@ impl WorkbenchView {
             {
                 let _ = ctrl.refresh_project_threads(&env_id, &project_id);
             }
-            let _ = ctrl.refresh_repo_diffs(cx);
-            ctrl.check_review_drafts_staleness(cx);
+            // Also rechecks draft staleness, off the UI thread.
+            ctrl.refresh_repo_diffs_async(cx);
         });
     }
 
@@ -347,6 +350,106 @@ impl WorkbenchView {
             }
         });
     }
+
+    fn dispatch_declared_action(&mut self, action_id: &str, cx: &mut Context<Self>) {
+        let id = action_id.to_string();
+        self.controller.update(cx, |ctrl, cx| {
+            let _ = ctrl.dispatch_operation_by_id(&id, serde_json::json!({}), Some(cx));
+        });
+    }
+
+    fn on_invoke_review_refresh(
+        &mut self,
+        _: &InvokeReviewRefresh,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("refresh", cx);
+    }
+
+    fn on_invoke_review_show_diff(
+        &mut self,
+        _: &InvokeReviewShowDiff,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("showDiff", cx);
+    }
+
+    fn on_invoke_review_open_line(
+        &mut self,
+        _: &InvokeReviewOpenLine,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("editFile", cx);
+    }
+
+    fn on_invoke_review_inspect_historical(
+        &mut self,
+        _: &InvokeReviewInspectHistorical,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("inspectHistorical", cx);
+    }
+
+    fn on_invoke_review_attach(
+        &mut self,
+        _: &InvokeReviewAttach,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_declared_action("attach", cx);
+    }
+
+    fn dispatch_dynamic_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let action_id = self
+            .controller
+            .read(cx)
+            .dynamic_shortcut_slots
+            .get(slot)
+            .and_then(|s| s.clone());
+        if let Some(id) = action_id {
+            self.dispatch_declared_action(&id, cx);
+        }
+    }
+
+    fn on_invoke_declared_1(
+        &mut self,
+        _: &InvokeDeclaredAction1,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(0, cx);
+    }
+
+    fn on_invoke_declared_2(
+        &mut self,
+        _: &InvokeDeclaredAction2,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(1, cx);
+    }
+
+    fn on_invoke_declared_3(
+        &mut self,
+        _: &InvokeDeclaredAction3,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(2, cx);
+    }
+
+    fn on_invoke_declared_4(
+        &mut self,
+        _: &InvokeDeclaredAction4,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_dynamic_slot(3, cx);
+    }
 }
 
 impl Focusable for WorkbenchView {
@@ -372,6 +475,9 @@ impl Render for WorkbenchView {
         let terminal_open = ctrl.terminal_drawer_open && active_surface != ActiveSurface::Settings;
         let diff_open = ctrl.diff_panel_open && active_surface != ActiveSurface::Settings;
         let files_open = ctrl.files_panel_open && active_surface != ActiveSurface::Settings;
+        let side_panels = (active_surface != ActiveSurface::Settings)
+            .then(|| ctrl.side_panels(window.viewport_size().width, window.rem_size()))
+            .flatten();
         let palette_open = ctrl.command_palette_open;
         let notifications_open = ctrl.notifications_open;
         let profile_recovery = (!ctrl.profile_recoveries.is_empty()).then(|| {
@@ -699,6 +805,15 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_save_active_file))
             .on_action(cx.listener(Self::on_close_active_panel))
+            .on_action(cx.listener(Self::on_invoke_review_refresh))
+            .on_action(cx.listener(Self::on_invoke_review_show_diff))
+            .on_action(cx.listener(Self::on_invoke_review_open_line))
+            .on_action(cx.listener(Self::on_invoke_review_inspect_historical))
+            .on_action(cx.listener(Self::on_invoke_review_attach))
+            .on_action(cx.listener(Self::on_invoke_declared_1))
+            .on_action(cx.listener(Self::on_invoke_declared_2))
+            .on_action(cx.listener(Self::on_invoke_declared_3))
+            .on_action(cx.listener(Self::on_invoke_declared_4))
             .relative()
             .size_full()
             .bg(theme.background)
@@ -906,21 +1021,48 @@ impl Render for WorkbenchView {
                     .min_w_0()
                     .min_h_0()
                     .items_stretch()
-                    .child(if show_work_sidebar {
-                        h_resizable("platinum-workbench-split")
-                            .child(
-                                resizable_panel()
-                                    .size(px(248.0))
-                                    .size_range(px(200.0)..px(380.0))
-                                    .child(self.sidebar.clone()),
-                            )
-                            .child(resizable_panel().child(center_pane))
-                            .into_any_element()
-                    } else {
-                        center_pane
-                    })
-                    .when(files_open, |el| el.child(self.files_view.clone()))
-                    .when(diff_open, |el| el.child(self.git_review_view.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(side_panels.map_or(px(0.0), |panels| panels.main_min))
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(if show_work_sidebar {
+                                h_resizable("platinum-workbench-split")
+                                    .child(
+                                        resizable_panel()
+                                            .size(SIDEBAR_WIDTH)
+                                            .size_range(px(200.0)..px(380.0))
+                                            .child(self.sidebar.clone()),
+                                    )
+                                    .child(resizable_panel().child(center_pane))
+                                    .into_any_element()
+                            } else {
+                                center_pane
+                            }),
+                    )
+                    .map(|el| match side_panels {
+                        Some(panels) if panels.stacked => el.child(
+                            v_flex()
+                                .w(px(690.0))
+                                .min_w(FILES_PANEL_MIN_WIDTH)
+                                .h_full()
+                                .min_h_0()
+                                .child(div().flex_1().min_h_0().child(self.files_view.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(self.git_review_view.clone()),
+                                ),
+                        ),
+                        _ => el
+                            .when(files_open, |el| el.child(self.files_view.clone()))
+                            .when(diff_open, |el| el.child(self.git_review_view.clone())),
+                    }),
             )
             .when(notifications_open, |el| {
                 el.child(

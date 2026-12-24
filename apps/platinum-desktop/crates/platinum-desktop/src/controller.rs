@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::{App, Context, Task, Window};
+use gpui_kit::{App, AppContext as _, Context, Pixels, Task, Window, px};
 use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
     ThemeImportOutcome, builtin_preset_for_side,
@@ -25,14 +25,18 @@ use platinum_core::ids::{
     ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision, RunId,
     ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
-use platinum_core::keybindings::{BindingContext, KeybindingStore};
+use platinum_core::keybindings::{BindingContext, KeybindingDefinition, KeybindingStore};
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
 use platinum_core::notifications::{
     NotificationCategory, NotificationCenter, NotificationDispatch, NotificationEventKey,
     NotificationTarget,
 };
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
-use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
+use platinum_core::panels::{
+    KnownPanelKind, PanelLayoutStore, PanelPlacement, PanelRoleSpec, RemovalOutcome,
+    UnknownPanelRecord,
+};
+use platinum_core::portable_eval::{PortableGroupingOutput, evaluate_review_grouping_bundle};
 use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
@@ -53,14 +57,22 @@ use platinum_theorem::chat_client::{
 };
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
+use platinum_theorem::customize::{
+    CustomizeArtifactBundle, CustomizeError, HostActivationReceipt, NativeCustomizeCoordinator,
+    REVIEW_REQUIRED_OPERATIONS, TheoremCustomizeClient, VariantRevisionRef, review_instance_id,
+};
 use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
 use platinum_theorem::resources::TheoremResourcesClient;
+use platinum_theorem::review_projection::{ReviewIdentity, review_projection};
 use platinum_theorem::scm::{
-    AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
-    ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
+    AnchoredReviewDraft, BranchInfo, CheckoutBindingDecision, CheckoutHint, PreparedFileCommit,
+    PreparedHunkCommit, RepositoryDiffGroup, ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
+    WorktreeCandidate, canonical_repository_id, compute_line_content_digest,
+    disambiguated_repo_labels, read_head_file, read_worktree_line,
+    resolve_project_worktree_binding,
 };
 use platinum_theorem::terminal::{
     DEFAULT_PASTE_CHUNK_BYTES, TerminalRegistry, TerminalSessionSnapshot,
@@ -71,6 +83,49 @@ use serde_json::Value;
 use crate::actions::bind_keys_from_store;
 use crate::icons::IconRegistry;
 use crate::theme_bridge::apply_appearance_to_theme;
+
+/// Read-only historical snapshot opened by the `inspectHistorical` Review operation (`V2-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalFilePreview {
+    pub repository_id: RepositoryId,
+    pub path: String,
+    pub head_sha: String,
+    pub content: String,
+    pub read_only: bool,
+}
+
+/// Receipt emitted by [`DesktopController::dispatch_operation_by_id`] (`V2-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationExecutionReceipt {
+    pub action_id: String,
+    pub owner: String,
+    pub repository_id: Option<RepositoryId>,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub detail: String,
+    pub idempotent_replay: bool,
+}
+
+/// Palette-facing descriptor for an active declared operation (`V2-05`, `BS-019`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredPaletteOperation {
+    pub action_id: String,
+    pub label: String,
+    pub category: String,
+}
+
+/// Errors returned by [`DesktopController::dispatch_operation_by_id`] (`V2-05`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OperationDispatchError {
+    #[error("action `{action_id}` is unknown or retired (retired={retired})")]
+    UnknownOrRetiredAction { action_id: String, retired: bool },
+    #[error("invalid operation parameters: {0}")]
+    InvalidParams(String),
+    #[error("operation execution failed: {0}")]
+    ExecutionFailed(String),
+    #[error("reused request ID `{request_id}` with altered payload was rejected")]
+    IdempotencyPayloadMismatch { request_id: String },
+}
 
 /// Which top-level center surface is active in the workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +225,24 @@ pub struct WorkbenchObservation {
     pub transport_audits: Vec<TransportAuditSnapshot>,
 }
 
+/// Preferred width of the work sidebar.
+pub const SIDEBAR_WIDTH: Pixels = px(248.0);
+/// Narrowest usable Files panel.
+pub const FILES_PANEL_MIN_WIDTH: Pixels = px(480.0);
+/// Narrowest usable Review panel, in rems because its text scales.
+pub const REVIEW_PANEL_MIN_REMS: f32 = 24.0;
+/// Room the conversation keeps before Files and Review stack.
+const CENTER_MIN_WIDTH: Pixels = px(360.0);
+
+/// Where the open side panels go. See [`DesktopController::side_panels`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePanels {
+    /// Files above Review in one column, because they do not fit side by side.
+    pub stacked: bool,
+    /// Least width for the sidebar and conversation together.
+    pub main_min: Pixels,
+}
+
 /// Single-owner GPUI entity coordinating Platinum Desktop state, Theorem HTTP+SSE
 /// streams, persistent OS PTY sessions, and multi-repository Git/review operations.
 pub struct DesktopController {
@@ -257,6 +330,32 @@ pub struct DesktopController {
     _active_stream_tasks: Vec<Task<()>>,
 
     pub scm: ScmService,
+    pub customize: NativeCustomizeCoordinator,
+    pub active_review_bundle: Option<CustomizeArtifactBundle>,
+    pub active_review_grouping: Option<PortableGroupingOutput>,
+    /// Repository the grouping (or evaluation error) was computed for.
+    pub active_review_grouping_repo: Option<RepositoryId>,
+    /// Operation to mark verified once the running refresh succeeds.
+    pending_verified_operation: Option<&'static str>,
+    /// Why the chosen customization is not fully in effect, for the Review.
+    pub review_customize_notice: Option<String>,
+    /// Account, Review instance and repository the Review state belongs to.
+    review_scope: Option<ReviewScope>,
+    review_watching: bool,
+    review_eval_stale: bool,
+    review_eval_gen: u64,
+    review_eval_task: Option<Task<()>>,
+    review_sync_gen: u64,
+    review_sync_task: Option<Task<()>>,
+    pub active_review_eval_error: Option<String>,
+    pub active_review_settings_values: BTreeMap<String, Value>,
+    pub selected_review_file: Option<String>,
+    pub selected_review_line: Option<u32>,
+    pub historical_file_preview: Option<HistoricalFilePreview>,
+    pub pending_checkout_ambiguity: Option<Vec<WorktreeCandidate>>,
+    pub dynamic_shortcut_slots: [Option<String>; 4],
+    pub operation_receipts: Vec<OperationExecutionReceipt>,
+    last_attach_idempotency_keys: BTreeMap<String, String>,
     pub workspace_repos: Vec<RepositoryRoot>,
     pub selected_repo_id: Option<RepositoryId>,
     pub repo_diffs: BTreeMap<RepositoryId, RepositoryDiffGroup>,
@@ -277,6 +376,16 @@ pub struct DesktopController {
     pub last_export_path: Option<PathBuf>,
 
     settings_fail_once_reason: Option<String>,
+}
+
+const REVIEW_OPERATION_CATEGORY: &str = "Review";
+
+/// What the Review's customization state was built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewScope {
+    owner: String,
+    instance: String,
+    repository: Option<RepositoryId>,
 }
 
 impl DesktopController {
@@ -331,6 +440,7 @@ impl DesktopController {
             WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
+        let customize = NativeCustomizeCoordinator::open(&config.profile_dir);
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
@@ -342,6 +452,7 @@ impl DesktopController {
             topology_layout.quarantined(),
             connections.quarantined(),
             scm.quarantined(),
+            customize.quarantined(),
         ]
         .into_iter()
         .flatten()
@@ -435,6 +546,28 @@ impl DesktopController {
             _terminal_poll_task: None,
             _active_stream_tasks: Vec::new(),
             scm,
+            customize,
+            active_review_bundle: None,
+            active_review_grouping: None,
+            active_review_grouping_repo: None,
+            pending_verified_operation: None,
+            review_customize_notice: None,
+            review_scope: None,
+            review_watching: false,
+            review_eval_stale: false,
+            review_eval_gen: 0,
+            review_eval_task: None,
+            review_sync_gen: 0,
+            review_sync_task: None,
+            active_review_eval_error: None,
+            active_review_settings_values: BTreeMap::new(),
+            selected_review_file: None,
+            selected_review_line: None,
+            historical_file_preview: None,
+            pending_checkout_ambiguity: None,
+            dynamic_shortcut_slots: [None, None, None, None],
+            operation_receipts: Vec::new(),
+            last_attach_idempotency_keys: BTreeMap::new(),
             workspace_repos: Vec::new(),
             selected_repo_id: None,
             repo_diffs: BTreeMap::new(),
@@ -459,6 +592,8 @@ impl DesktopController {
             let _ = controller.register_workspace_paths(&config.workspace_roots);
         }
         controller.rebuild_live_topology();
+        // Restore the saved customization from disk, offline included.
+        controller.ensure_review_context(None);
 
         Ok(controller)
     }
@@ -812,6 +947,9 @@ impl DesktopController {
 
         self.last_error = None;
         self.rebuild_live_topology();
+        if !self.ensure_review_context(Some(cx)) {
+            self.sync_review_customization(cx);
+        }
         cx.notify();
     }
 
@@ -2706,7 +2844,7 @@ impl DesktopController {
         self.keybindings
             .set_binding(action_id, chord, context)
             .map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
@@ -2715,7 +2853,7 @@ impl DesktopController {
         self.keybindings
             .unassign(action_id)
             .map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
@@ -2724,14 +2862,14 @@ impl DesktopController {
         self.keybindings
             .reset_action(action_id)
             .map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
 
     pub fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) -> Result<()> {
         self.keybindings.reset_all().map_err(|e| anyhow!(e))?;
-        bind_keys_from_store(cx, &self.keybindings);
+        self.rebind_keys(cx);
         cx.notify();
         Ok(())
     }
@@ -3270,16 +3408,16 @@ impl DesktopController {
     // ---- Multi-Repository Git & Review (`PTD-017`, `PTD-020`, `PTD-021`, `PTD-AT-11`, `PTD-AT-14`) ----
 
     pub fn register_workspace_paths(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let mut repos = Vec::new();
+        let labels = disambiguated_repo_labels(paths);
+        let mut repos = Vec::with_capacity(paths.len());
         for (ix, path) in paths.iter().enumerate() {
-            let label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("repo")
-                .to_string();
-            let repo_id = RepositoryId::new(format!("repo-{ix}-{label}"));
+            let label = labels
+                .get(ix)
+                .cloned()
+                .unwrap_or_else(|| "repo".to_string());
+            let repo_id = canonical_repository_id(path);
             let root_id = self.files.admit_root(AdmittedRoot {
-                root_id: RootId::new(format!("project-{ix}-{label}")),
+                root_id: RootId::new(format!("project-{}", repo_id.as_str())),
                 environment_id: EnvironmentId::new("local"),
                 domain: FileRootDomain::ProjectCheckout,
                 label: label.clone(),
@@ -3298,13 +3436,63 @@ impl DesktopController {
             });
         }
         self.workspace_repos = repos;
-        if self.selected_repo_id.is_none() {
+        // Preserve selected_repo_id across reorderings if the physical worktree is still registered (`V2-02`).
+        let still_present = self
+            .selected_repo_id
+            .as_ref()
+            .is_some_and(|sel| self.workspace_repos.iter().any(|r| &r.repository_id == sel));
+        if !still_present {
             self.selected_repo_id = self
                 .workspace_repos
                 .first()
                 .map(|r| r.repository_id.clone());
         }
-        self.refresh_repo_diffs_sync()
+        let res = self.refresh_repo_diffs_sync();
+        self.reevaluate_active_review_grouping(None);
+        res
+    }
+
+    /// Resolve a project checkout hint against registered local worktrees without
+    /// silently guessing index `0` when multiple worktrees share basename/HEAD (`V2-02`).
+    pub fn resolve_project_checkout(&mut self, hint: &CheckoutHint) -> CheckoutBindingDecision {
+        let candidates: Vec<WorktreeCandidate> = self
+            .workspace_repos
+            .iter()
+            .map(|r| {
+                let canonical_path =
+                    std::fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone());
+                let basename = canonical_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo")
+                    .to_string();
+                let head = self
+                    .repo_statuses
+                    .get(&r.repository_id)
+                    .map(|s| s.head.clone())
+                    .or_else(|| self.scm.status(&r.path).ok().map(|s| s.head))
+                    .unwrap_or_default();
+                WorktreeCandidate {
+                    repository_id: r.repository_id.clone(),
+                    canonical_path,
+                    basename,
+                    head,
+                    label: r.label.clone(),
+                }
+            })
+            .collect();
+        let decision = resolve_project_worktree_binding(&candidates, hint);
+        if let CheckoutBindingDecision::AmbiguousRequiresUserDecision {
+            candidates: ref cands,
+            ..
+        } = decision
+        {
+            self.pending_checkout_ambiguity = Some(cands.clone());
+        } else if let CheckoutBindingDecision::Bound(ref rid) = decision {
+            self.pending_checkout_ambiguity = None;
+            self.selected_repo_id = Some(rid.clone());
+        }
+        decision
     }
 
     /// Unregister a repository root without touching files on disk (`PTD-017`).
@@ -3331,6 +3519,7 @@ impl DesktopController {
             .iter()
             .map(|r| (r.repository_id.clone(), r.label.clone(), r.path.clone()))
             .collect();
+        let drafts: Vec<AnchoredReviewDraft> = self.scm.review_drafts().cloned().collect();
         let (tx, rx) = std::sync::mpsc::channel();
         self.runtime.spawn_blocking(move || {
             // Git plumbing only: the review drafts file belongs to `self.scm`.
@@ -3338,6 +3527,7 @@ impl DesktopController {
             let groups = scm.multi_repo_diffs(&specs);
             let mut statuses = BTreeMap::new();
             let mut branches = BTreeMap::new();
+            let mut staleness = Vec::new();
             for (rid, _, path) in &specs {
                 if let Ok(st) = scm.status(path) {
                     statuses.insert(rid.clone(), st);
@@ -3345,8 +3535,11 @@ impl DesktopController {
                 if let Ok(br) = scm.list_branches(path) {
                     branches.insert(rid.clone(), br);
                 }
+                if let Ok(found) = scm.review_draft_staleness(&drafts, rid, path) {
+                    staleness.extend(found);
+                }
             }
-            let _ = tx.send((groups, statuses, branches));
+            let _ = tx.send((groups, statuses, branches, staleness));
         });
 
         let task = cx.spawn(async move |weak, cx| {
@@ -3365,23 +3558,43 @@ impl DesktopController {
                 if ctrl.git_refresh_gen != expected_gen {
                     return;
                 }
-                if let Some((Ok(groups), statuses, branches)) = outcome {
-                    let mut map = BTreeMap::new();
-                    for group in groups {
-                        map.insert(group.repository_id.clone(), group);
-                    }
-                    ctrl.repo_diffs = map;
-                    ctrl.repo_statuses = statuses;
-                    ctrl.repo_branches = branches;
+                let verified = std::mem::take(&mut ctrl.pending_verified_operation);
+                let Some((groups, statuses, branches, staleness)) = outcome else {
+                    ctrl.last_git_error = Some("Git refresh did not finish".to_string());
                     cx.notify();
+                    return;
+                };
+                ctrl.scm.apply_review_draft_staleness(&staleness);
+                match groups {
+                    Err(error) => {
+                        ctrl.last_git_error = Some(error.to_string());
+                        cx.notify();
+                    }
+                    Ok(groups) => {
+                        let mut map = BTreeMap::new();
+                        for group in groups {
+                            map.insert(group.repository_id.clone(), group);
+                        }
+                        ctrl.repo_diffs = map;
+                        ctrl.repo_statuses = statuses;
+                        ctrl.repo_branches = branches;
+                        ctrl.reevaluate_active_review_grouping(Some(cx));
+                        if let Some(operation) = verified {
+                            ctrl.record_verified_review_operation(operation);
+                        }
+                        cx.notify();
+                    }
                 }
             });
         });
         self._active_stream_tasks.push(task);
     }
 
+    /// Refresh on the calling thread. For tests and setup; interactive paths use
+    /// [`Self::refresh_repo_diffs_async`].
     pub fn refresh_repo_diffs(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let res = self.refresh_repo_diffs_sync();
+        self.reevaluate_active_review_grouping(Some(cx));
         cx.notify();
         res
     }
@@ -3411,6 +3624,7 @@ impl DesktopController {
         }
         self.repo_statuses = statuses;
         self.repo_branches = branches;
+        self.reevaluate_active_review_grouping(None);
         Ok(())
     }
 
@@ -3695,56 +3909,1038 @@ impl DesktopController {
         body: impl Into<String>,
         cx: &mut Context<Self>,
     ) -> Result<AnchoredReviewDraft> {
+        // Never derived from the count: a deletion would hand out a live id again.
+        let key = Self::fresh_idempotency_key(&EnvironmentId::new("local"));
+        let draft_id = format!("review-{}", key.as_str());
+        self.add_review_draft_with_id(draft_id, repo_id, file_path, line, body, Some(cx))
+    }
+
+    /// Create or update an anchored review draft with an explicit ID, checking cross-owner
+    /// conflicts and surfacing disk write failures while keeping the live draft in memory (`V2-03`).
+    pub fn add_review_draft_with_id(
+        &mut self,
+        draft_id: impl Into<String>,
+        repo_id: RepositoryId,
+        file_path: impl Into<String>,
+        line: u32,
+        body: impl Into<String>,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<AnchoredReviewDraft> {
         let repo = self
             .workspace_repos
             .iter()
             .find(|r| r.repository_id == repo_id)
-            .ok_or_else(|| anyhow!("unknown repository `{repo_id}`"))?;
+            .ok_or_else(|| anyhow!("unknown repository `{repo_id}`"))?
+            .clone();
         let status = self.scm.status(&repo.path)?;
-        let count = self.scm.review_drafts().count();
+        let path_str = file_path.into();
+        let line_content_digest = read_worktree_line(&repo.path, &path_str, line)
+            .map(|l| compute_line_content_digest(&l));
+        let account_id = self.active_account_id().map(|a| a.as_str().to_string());
         let draft = AnchoredReviewDraft {
-            draft_id: format!("review-{}", count + 1),
+            draft_id: draft_id.into(),
             repository_id: repo_id,
             base_head: status.head.clone(),
             head_sha: status.head,
-            path: file_path.into(),
+            path: path_str,
             side: ReviewSide::New,
             line,
             body: body.into(),
             stale: false,
+            account_id,
+            worktree_path: Some(repo.path),
+            line_content_digest,
+            updated_at_ms: 0,
         };
-        self.scm.upsert_review_draft(draft.clone());
-        cx.notify();
-        Ok(draft)
+        match self.scm.upsert_review_draft_checked(draft) {
+            Ok(saved) => {
+                self.last_git_error = None;
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+                Ok(saved)
+            }
+            Err(err) => {
+                self.last_git_error = Some(err.to_string());
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+                Err(err.into())
+            }
+        }
     }
 
     pub fn check_review_drafts_staleness(&mut self, cx: &mut Context<Self>) {
-        let repos = self.workspace_repos.clone();
-        for repo in repos {
-            if let Ok(status) = self.scm.status(&repo.path) {
-                self.scm
-                    .reconcile_review_head(&repo.repository_id, &status.head);
-            }
-        }
+        self.check_review_drafts_staleness_inner();
         cx.notify();
     }
 
+    fn check_review_drafts_staleness_inner(&mut self) {
+        let repos = self.workspace_repos.clone();
+        for repo in repos {
+            let _ = self
+                .scm
+                .reconcile_review_worktree(&repo.repository_id, &repo.path);
+        }
+    }
+
     pub fn reanchor_review_draft(&mut self, draft_id: &str, cx: &mut Context<Self>) {
-        let repo_id = self
+        let draft_info = self
             .scm
             .review_drafts()
             .find(|d| d.draft_id == draft_id)
-            .map(|d| d.repository_id.clone());
-        if let Some(repo_id) = repo_id
+            .map(|d| (d.repository_id.clone(), d.path.clone(), d.line));
+        if let Some((repo_id, path, line)) = draft_info
             && let Some(repo) = self
                 .workspace_repos
                 .iter()
                 .find(|r| r.repository_id == repo_id)
+                .cloned()
             && let Ok(status) = self.scm.status(&repo.path)
         {
-            self.scm.reanchor_review_draft(draft_id, status.head);
+            self.scm
+                .reanchor_review_draft(draft_id, status.head.clone());
+            let existing = self
+                .scm
+                .review_drafts()
+                .find(|d| d.draft_id == draft_id)
+                .cloned();
+            if let Some(mut existing) = existing {
+                existing.head_sha = status.head;
+                existing.line_content_digest = read_worktree_line(&repo.path, &path, line)
+                    .map(|l| compute_line_content_digest(&l));
+                existing.stale = false;
+                let _ = self.scm.upsert_review_draft_checked(existing);
+            }
             cx.notify();
         }
+    }
+
+    // ---- Native Customize, Portable Evaluation, Dynamic Operation Router & Panel Removal (`V2-01..08`, `BS-018..020`) ----
+
+    /// Active owner identifier for native customization scoping. Before a
+    /// connection is up this is the account saved with the last environment.
+    pub fn active_customize_owner(&self) -> String {
+        self.active_account_id()
+            .or_else(|| {
+                let state = self.connections.state();
+                state
+                    .active_environment
+                    .as_ref()
+                    .and_then(|id| state.environments.get(id))
+                    .map(|saved| saved.selected_account.clone())
+            })
+            .map(|a| a.as_str().to_string())
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    fn review_identity(&self) -> ReviewIdentity {
+        let project = self.active_project.clone().or_else(|| {
+            self.active_environment
+                .is_none()
+                .then(|| self.connections.state().active_project.clone())
+                .flatten()
+        });
+        ReviewIdentity {
+            account_id: self.active_customize_owner(),
+            project_id: project.map_or_else(|| "default".to_string(), |p| p.as_str().to_string()),
+        }
+    }
+
+    /// Instance id of the Review in the active project workspace.
+    pub fn active_review_instance_id(&self) -> String {
+        let identity = self.review_identity();
+        review_instance_id(&identity.project_id, &identity.workspace_id())
+    }
+
+    /// Keep the Review's customization state following account, project and
+    /// repository changes for as long as this controller lives.
+    pub fn watch_review_scope(&mut self, cx: &mut Context<Self>) {
+        if self.review_watching {
+            return;
+        }
+        self.review_watching = true;
+        // The saved bundle was restored before there was a keymap to bind in.
+        self.rebind_keys(cx);
+        cx.observe_self(|ctrl, cx| {
+            ctrl.ensure_review_context(Some(cx));
+        })
+        .detach();
+        self.ensure_review_context(Some(cx));
+    }
+
+    /// Reset and restore Review state if it belongs to another account,
+    /// instance or repository. Returns whether the account or instance changed.
+    fn ensure_review_context(&mut self, mut cx: Option<&mut Context<Self>>) -> bool {
+        let scope = ReviewScope {
+            owner: self.active_customize_owner(),
+            instance: self.active_review_instance_id(),
+            repository: self.selected_repo_id.clone(),
+        };
+        let previous = self.review_scope.replace(scope.clone());
+        let identity_changed = previous
+            .as_ref()
+            .is_none_or(|p| p.owner != scope.owner || p.instance != scope.instance);
+        let repository_changed = previous
+            .as_ref()
+            .is_none_or(|p| p.repository != scope.repository);
+        if identity_changed {
+            self.active_review_eval_error = None;
+            self.review_customize_notice = None;
+            self.selected_review_file = None;
+            self.selected_review_line = None;
+            self.historical_file_preview = None;
+            self.restore_review_customization();
+        }
+        let reevaluate =
+            identity_changed || repository_changed || (self.review_eval_stale && cx.is_some());
+        if reevaluate {
+            self.active_review_grouping = None;
+            self.reevaluate_active_review_grouping(cx.as_deref_mut());
+            if let Some(cx) = cx.as_deref_mut() {
+                cx.notify();
+            }
+        }
+        if identity_changed && let Some(cx) = cx {
+            self.rebind_keys(cx);
+            self.sync_review_customization(cx);
+        }
+        identity_changed
+    }
+
+    /// Load the saved choice from coordinator state and the bundle cache.
+    fn restore_review_customization(&mut self) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let state = self.customize.instance_state(&owner, &instance).cloned();
+        self.active_review_bundle = state
+            .as_ref()
+            .filter(|s| !s.use_original_override)
+            .and_then(|s| s.active_artifact_digest.as_deref())
+            .and_then(|digest| self.customize.load_cached_bundle(digest))
+            .filter(|b| NativeCustomizeCoordinator::validate_review_bundle(b).is_ok());
+        self.active_review_settings_values = state.map(|s| s.settings).unwrap_or_default();
+        self.sync_review_operations();
+    }
+
+    fn rebind_keys(&mut self, cx: &mut Context<Self>) {
+        let report = bind_keys_from_store(cx, &self.keybindings);
+        self.dynamic_shortcut_slots = report.dynamic_slots;
+    }
+
+    /// Customize client for the signed-in session of the active environment.
+    fn review_customize_client(&self) -> Option<TheoremCustomizeClient> {
+        let env_id = self.active_environment.as_ref()?;
+        let env = self.environments.get(env_id)?;
+        let token = self
+            .auth_client
+            .load_session_token(env_id, &env.selected_account)
+            .ok()??;
+        Some(TheoremCustomizeClient::new(env.base_url.clone(), token))
+    }
+
+    /// Exchange the Review's customization with Theorem off the UI thread:
+    /// pick up a variant chosen elsewhere and send local settings.
+    pub fn sync_review_customization(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.review_customize_client() else {
+            return;
+        };
+        let identity = self.review_identity();
+        let owner = identity.account_id.clone();
+        let workspace_id = identity.workspace_id();
+        let instance = review_instance_id(&identity.project_id, &workspace_id);
+        let base = self.customize.instance_state(&owner, &instance).cloned();
+        let mut snapshot = self.customize.detached_snapshot();
+        self.review_sync_gen += 1;
+        let expected_gen = self.review_sync_gen;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (job_owner, job_instance) = (owner.clone(), instance.clone());
+        self.runtime.spawn(async move {
+            let result = snapshot
+                .sync_review_instance(
+                    &client,
+                    &job_owner,
+                    &job_instance,
+                    &workspace_id,
+                    &identity.project_id,
+                )
+                .await;
+            let _ = tx.send((snapshot, result));
+        });
+        self.review_sync_task = Some(cx.spawn(async move |weak, cx| {
+            let (snapshot, result) = loop {
+                match rx.try_recv() {
+                    Ok(done) => break done,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.review_sync_gen != expected_gen
+                    || ctrl.active_customize_owner() != owner
+                    || ctrl.active_review_instance_id() != instance
+                {
+                    return;
+                }
+                match ctrl
+                    .customize
+                    .adopt(&snapshot, &owner, &instance, base.as_ref())
+                {
+                    // A local action landed while resolving: resolve again.
+                    Ok(false) => return ctrl.sync_review_customization(cx),
+                    Ok(true) => {
+                        ctrl.review_customize_notice = match result {
+                            Ok(outcome) => {
+                                outcome.fallback_message.or(outcome.last_observation_error)
+                            }
+                            Err(error) => Some(format!("Review customization not synced: {error}")),
+                        };
+                    }
+                    Err(error) => ctrl.review_customize_notice = Some(error.to_string()),
+                }
+                ctrl.restore_review_customization();
+                ctrl.rebind_keys(cx);
+                ctrl.reevaluate_active_review_grouping(Some(cx));
+                cx.notify();
+            });
+        }));
+    }
+
+    fn record_verified_review_operation(&mut self, operation: &str) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        // Refused while the stock Review is showing, which verifies nothing.
+        let _ = self
+            .customize
+            .record_verified_operation(&owner, &instance, operation);
+    }
+
+    /// Apply a verified portable `CustomizeArtifactBundle` to native Review, register its
+    /// declared operations dynamically (preserving personal shortcut overrides), and evaluate
+    /// grouped output for the currently selected worktree (`V2-01`, `V2-05`, `V2-06`, `V2-08`).
+    pub fn apply_review_customize_bundle(
+        &mut self,
+        revision: VariantRevisionRef,
+        bundle: CustomizeArtifactBundle,
+        attempt_id: &str,
+        epoch: u64,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<HostActivationReceipt, CustomizeError> {
+        self.ensure_review_context(None);
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let receipt = self
+            .customize
+            .apply_candidate_revision(&owner, &instance, revision, &bundle, attempt_id, epoch)?;
+        if let Some(st) = self.customize.instance_state(&owner, &instance) {
+            self.active_review_settings_values = st.settings.clone();
+        }
+        self.active_review_bundle = Some(bundle);
+        self.sync_review_operations();
+        match cx {
+            Some(cx) => {
+                self.rebind_keys(cx);
+                self.reevaluate_active_review_grouping(Some(cx));
+                cx.notify();
+            }
+            None => self.reevaluate_active_review_grouping(None),
+        }
+        Ok(receipt)
+    }
+
+    /// Offer what the active bundle declares and retire what only an earlier one
+    /// did. The role's required operations stay: the stock Review performs them.
+    fn sync_review_operations(&mut self) {
+        let declared = self
+            .active_review_bundle
+            .as_ref()
+            .map(|b| b.declared_operations.clone())
+            .unwrap_or_default();
+        let superseded: Vec<String> = self
+            .keybindings
+            .dynamic_actions()
+            .into_iter()
+            .filter(|def| def.category == REVIEW_OPERATION_CATEGORY)
+            .map(|def| def.action_id.clone())
+            .filter(|id| {
+                !declared.contains(id) && !REVIEW_REQUIRED_OPERATIONS.contains(&id.as_str())
+            })
+            .collect();
+        self.keybindings.retire_dynamic_actions(&superseded);
+        for op in &declared {
+            let (label, default_chord) = match op.as_str() {
+                "refresh" => ("Review: Refresh Diff".to_string(), String::new()),
+                "showDiff" => ("Review: Show Diff".to_string(), String::new()),
+                "selectedFile" => ("Review: Select File".to_string(), String::new()),
+                "editFile" => ("Review: Open Changed Line".to_string(), String::new()),
+                "inspectHistorical" => (
+                    "Review: Inspect Historical Revision".to_string(),
+                    String::new(),
+                ),
+                "attach" => (
+                    "Review: Attach Reference to Draft".to_string(),
+                    String::new(),
+                ),
+                custom => (format!("Review: {custom}"), String::new()),
+            };
+            self.keybindings
+                .register_dynamic_action(KeybindingDefinition {
+                    action_id: op.clone(),
+                    label,
+                    category: REVIEW_OPERATION_CATEGORY.to_string(),
+                    default_chord,
+                    context: BindingContext::Workbench,
+                });
+        }
+    }
+
+    /// Group the selected worktree with the active bundle on a background task.
+    /// Git and the guest function never run on the UI thread or during paint,
+    /// and a result whose inputs have since changed is dropped. Without a
+    /// context the evaluation is left for the next notification.
+    pub fn reevaluate_active_review_grouping(&mut self, cx: Option<&mut Context<Self>>) {
+        self.review_eval_gen += 1;
+        self.review_eval_task = None;
+        self.review_eval_stale = false;
+        if self.active_review_grouping_repo != self.selected_repo_id {
+            self.active_review_grouping = None;
+            self.active_review_eval_error = None;
+        }
+        let repo_path = self.selected_repo_id.as_ref().and_then(|rid| {
+            self.workspace_repos
+                .iter()
+                .find(|r| &r.repository_id == rid)
+                .map(|r| r.path.clone())
+        });
+        let (Some(bundle), Some(repo_path)) = (self.active_review_bundle.clone(), repo_path) else {
+            self.active_review_grouping = None;
+            self.active_review_eval_error = None;
+            return;
+        };
+        let Some(cx) = cx else {
+            self.active_review_grouping = None;
+            self.review_eval_stale = true;
+            return;
+        };
+        let expected_gen = self.review_eval_gen;
+        let repository = self.selected_repo_id.clone();
+        let identity = self.review_identity();
+        let settings = Value::Object(
+            self.active_review_settings_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let job = cx.background_spawn(async move {
+            let projection = review_projection(&repo_path, &identity).map_err(|e| e.to_string())?;
+            evaluate_review_grouping_bundle(&bundle, &projection, &settings)
+                .map_err(|e| e.to_string())
+        });
+        self.review_eval_task = Some(cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.review_eval_gen != expected_gen {
+                    return;
+                }
+                ctrl.active_review_grouping_repo = repository;
+                match result {
+                    Ok(output) => {
+                        ctrl.active_review_grouping = Some(output);
+                        ctrl.active_review_eval_error = None;
+                    }
+                    Err(error) => {
+                        ctrl.active_review_grouping = None;
+                        ctrl.active_review_eval_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Update a dynamic setting for the active Review customization, re-evaluate
+    /// and send it to Theorem (`V2-08`).
+    pub fn update_review_customize_setting(
+        &mut self,
+        key: impl Into<String>,
+        value: Value,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<()> {
+        let key = key.into();
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        self.customize
+            .set_setting_value(&owner, &instance, key.clone(), value.clone())?;
+        self.active_review_settings_values.insert(key, value);
+        match cx {
+            Some(cx) => {
+                self.reevaluate_active_review_grouping(Some(cx));
+                self.sync_review_customization(cx);
+                cx.notify();
+            }
+            None => self.reevaluate_active_review_grouping(None),
+        }
+        Ok(())
+    }
+
+    /// Show the local recovery's result, or why it did not happen.
+    fn finish_review_recovery(
+        &mut self,
+        result: std::result::Result<(), CustomizeError>,
+        notice: &str,
+        cx: Option<&mut Context<Self>>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.restore_review_customization();
+                self.active_review_eval_error = None;
+                self.review_customize_notice = None;
+                self.last_notice = Some(notice.to_string());
+            }
+            Err(error) => self.review_customize_notice = Some(error.to_string()),
+        }
+        match cx {
+            Some(cx) => {
+                self.rebind_keys(cx);
+                self.reevaluate_active_review_grouping(Some(cx));
+                cx.notify();
+            }
+            None => self.reevaluate_active_review_grouping(None),
+        }
+    }
+
+    /// Out-of-guest native recovery: mask customization with original stock Review (`V2-07`).
+    pub fn review_customize_use_original(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let result = self.customize.use_original(&owner, &instance);
+        self.finish_review_recovery(result, "Switched Review to original native view.", cx);
+    }
+
+    /// Out-of-guest native recovery: clear original mask and re-inherit saved customization (`V2-07`).
+    pub fn review_customize_inherit(&mut self, mut cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let result = self.customize.inherit(&owner, &instance);
+        self.finish_review_recovery(
+            result,
+            "Inherited Review customization binding.",
+            cx.as_deref_mut(),
+        );
+        if let Some(cx) = cx {
+            self.sync_review_customization(cx);
+        }
+    }
+
+    /// Out-of-guest native recovery: undo to the exact prior Review revision (`V2-06`, `V2-07`).
+    pub fn review_customize_undo(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let result = self.customize.undo(&owner, &instance).map(|_| ());
+        self.finish_review_recovery(result, "Restored previous Review revision.", cx);
+    }
+
+    /// Out-of-guest native recovery after a guest evaluation error (`V2-07`, `BS-020`).
+    pub fn review_customize_recover(&mut self, cx: Option<&mut Context<Self>>) {
+        let owner = self.active_customize_owner();
+        let instance = self.active_review_instance_id();
+        let err_msg = self
+            .active_review_eval_error
+            .clone()
+            .unwrap_or_else(|| "User triggered native host recovery.".to_string());
+        let result = self
+            .customize
+            .recover_from_evaluation_error(&owner, &instance, err_msg)
+            .map(|_| ());
+        self.finish_review_recovery(
+            result,
+            "Recovered native Review cleanly (open editors, drafts, and terminals preserved).",
+            cx,
+        );
+    }
+
+    /// Remove a panel enforcing optional-panel reflow + action retirement vs staged required-role
+    /// protection (`BS-019`). Leaves composer drafts, anchored review drafts, and PTY sessions intact.
+    pub fn remove_panel_with_policy(
+        &mut self,
+        placement_id: &PlacementId,
+        substitute: Option<(PanelPlacement, PanelRoleSpec)>,
+        active_focus: Option<&str>,
+        cx: Option<&mut Context<Self>>,
+    ) -> Result<RemovalOutcome> {
+        let outcome =
+            self.panels
+                .remove_panel_with_policy(placement_id, substitute, active_focus)?;
+        if let RemovalOutcome::Applied {
+            ref retired_actions,
+            ..
+        } = outcome
+        {
+            self.keybindings.retire_dynamic_actions(retired_actions);
+            if self.terminal_placement.as_ref() == Some(placement_id) {
+                self.terminal_drawer_open = false;
+                self.terminal_placement = None;
+                self._terminal_poll_task = None;
+                if let Some(ref session_id) = self.active_terminal {
+                    let _ = self.terminals.detach(session_id, placement_id.as_str());
+                }
+            }
+            if let Some(cx) = cx {
+                self.rebind_keys(cx);
+                cx.notify();
+            }
+        } else if let Some(cx) = cx {
+            cx.notify();
+        }
+        Ok(outcome)
+    }
+
+    /// How Files and Review share a window this wide, so neither is pushed past its
+    /// edge (`BS-019`). `None` when neither is open.
+    pub fn side_panels(&self, window_width: Pixels, rem_size: Pixels) -> Option<SidePanels> {
+        let files_min = self.files_panel_open.then_some(FILES_PANEL_MIN_WIDTH);
+        let review_min = self
+            .diff_panel_open
+            .then_some(rem_size * REVIEW_PANEL_MIN_REMS);
+        let widest = files_min.into_iter().chain(review_min).max()?;
+        let sidebar = if self.sidebar_visible {
+            SIDEBAR_WIDTH
+        } else {
+            px(0.0)
+        };
+        let main = sidebar + CENTER_MIN_WIDTH;
+        let abreast = files_min.unwrap_or_default() + review_min.unwrap_or_default();
+        let stacked = abreast > widest && window_width < main + abreast;
+        let panels_min = if stacked { widest } else { abreast };
+        Some(SidePanels {
+            stacked,
+            // The main area gives way before a panel leaves the window.
+            main_min: main.min(window_width - panels_min).max(px(0.0)),
+        })
+    }
+
+    /// Enumerate all active declared operations for the Command Palette (excluding retired commands).
+    pub fn active_declared_palette_operations(&self) -> Vec<DeclaredPaletteOperation> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for action in self.panels.active_declared_actions() {
+            if seen.insert(action.action_id.clone()) {
+                out.push(DeclaredPaletteOperation {
+                    action_id: action.action_id,
+                    label: action.label,
+                    category: action.category,
+                });
+            }
+        }
+        for def in self.keybindings.dynamic_actions() {
+            if !self.panels.is_action_retired(&def.action_id) && seen.insert(def.action_id.clone())
+            {
+                out.push(DeclaredPaletteOperation {
+                    action_id: def.action_id.clone(),
+                    label: def.label.clone(),
+                    category: def.category.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Unified declared-operation router shared by Command Palette, keyboard shortcuts, and
+    /// pointer controls (`V2-05`, `BS-019`). Never silently swallows unknown or retired actions
+    /// and contains zero hardcoded variant-ID branches.
+    pub fn dispatch_operation_by_id(
+        &mut self,
+        action_id: &str,
+        params: Value,
+        mut cx: Option<&mut Context<Self>>,
+    ) -> std::result::Result<OperationExecutionReceipt, OperationDispatchError> {
+        if self.panels.is_action_retired(action_id) || self.keybindings.is_action_retired(action_id)
+        {
+            let err = OperationDispatchError::UnknownOrRetiredAction {
+                action_id: action_id.to_string(),
+                retired: true,
+            };
+            self.last_error = Some(err.to_string());
+            if let Some(cx) = cx {
+                cx.notify();
+            }
+            return Err(err);
+        }
+
+        let requested_repo_id = params
+            .get("repositoryId")
+            .and_then(Value::as_str)
+            .map(RepositoryId::new)
+            .or_else(|| self.selected_repo_id.clone());
+        let requested_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.selected_review_file.clone())
+            .or_else(|| {
+                requested_repo_id.as_ref().and_then(|rid| {
+                    self.repo_statuses
+                        .get(rid)
+                        .and_then(|s| s.changes.first())
+                        .map(|c| c.path.clone())
+                })
+            });
+        let requested_line = params
+            .get("line")
+            .and_then(Value::as_u64)
+            .map(|l| l as u32)
+            .or(self.selected_review_line);
+
+        let receipt = match action_id {
+            "refresh" | "review.refresh" => {
+                let detail = match cx.as_deref_mut() {
+                    Some(cx) => {
+                        self.pending_verified_operation = Some("refresh");
+                        self.refresh_repo_diffs_async(cx);
+                        "Refreshing authorized repository status and diffs"
+                    }
+                    None => {
+                        self.refresh_repo_diffs_sync()
+                            .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                        self.check_review_drafts_staleness_inner();
+                        self.record_verified_review_operation("refresh");
+                        "Refreshed authorized repository status and diffs"
+                    }
+                };
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "scm".to_string(),
+                    repository_id: requested_repo_id,
+                    path: None,
+                    line: None,
+                    detail: detail.to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "showDiff" | "review.show_diff" => {
+                self.diff_panel_open = true;
+                if let Some(ref rid) = requested_repo_id {
+                    self.selected_repo_id = Some(rid.clone());
+                }
+                if let Some(ref p) = requested_path {
+                    self.selected_review_file = Some(p.clone());
+                }
+                match cx.as_deref_mut() {
+                    Some(cx) => {
+                        self.pending_verified_operation = Some("showDiff");
+                        self.refresh_repo_diffs_async(cx);
+                    }
+                    None => {
+                        self.refresh_repo_diffs_sync()
+                            .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                        self.record_verified_review_operation("showDiff");
+                    }
+                }
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "scm".to_string(),
+                    repository_id: requested_repo_id,
+                    path: requested_path,
+                    line: requested_line,
+                    detail: "Opened Review diff surface".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "selectedFile" | "review.selected_file" => {
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "selectedFile requires a file path".to_string(),
+                    )
+                })?;
+                self.selected_review_file = Some(path.clone());
+                self.selected_review_line = requested_line;
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "review".to_string(),
+                    repository_id: requested_repo_id,
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Updated active review file selection".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "editFile" | "review.edit_file" => {
+                let rid = requested_repo_id.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "editFile requires a registered repository".to_string(),
+                    )
+                })?;
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "editFile requires a target file path".to_string(),
+                    )
+                })?;
+                let repo = self
+                    .workspace_repos
+                    .iter()
+                    .find(|r| r.repository_id == rid)
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(format!(
+                            "repository `{rid}` is not registered"
+                        ))
+                    })?
+                    .clone();
+                let canon = std::fs::canonicalize(&repo.path).unwrap_or_else(|_| repo.path.clone());
+                let root_id = self
+                    .files
+                    .catalog
+                    .active_roots()
+                    .into_iter()
+                    .find(|r| r.root_path == canon)
+                    .map(|r| r.root_id.clone())
+                    .unwrap_or_else(|| {
+                        self.files.admit_root(AdmittedRoot {
+                            root_id: RootId::new(format!("project-{}", rid.as_str())),
+                            environment_id: EnvironmentId::new("local"),
+                            domain: FileRootDomain::ProjectCheckout,
+                            label: repo.label.clone(),
+                            root_path: repo.path.clone(),
+                            read_only: false,
+                            revoked: false,
+                        })
+                    });
+                let key = DocumentKey::new(root_id.clone(), &path);
+                self.files
+                    .open_document(&root_id, &path)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                self.active_file_root = Some(root_id);
+                self.active_document_key = Some(key);
+                self.active_file_preview = None;
+                self.files_panel_open = true;
+                self.selected_review_file = Some(path.clone());
+                self.selected_review_line = requested_line;
+                self.record_verified_review_operation("editFile");
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "editor".to_string(),
+                    repository_id: Some(rid),
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Opened changed file line in native editor".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "inspectHistorical" | "review.inspect_historical" => {
+                let rid = requested_repo_id.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "inspectHistorical requires a registered repository".to_string(),
+                    )
+                })?;
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "inspectHistorical requires a file path".to_string(),
+                    )
+                })?;
+                let repo = self
+                    .workspace_repos
+                    .iter()
+                    .find(|r| r.repository_id == rid)
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(format!(
+                            "repository `{rid}` is not registered"
+                        ))
+                    })?
+                    .clone();
+                let head_sha = self
+                    .scm
+                    .status(&repo.path)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?
+                    .head;
+                let content = read_head_file(&repo.path, &path)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                self.historical_file_preview = Some(HistoricalFilePreview {
+                    repository_id: rid.clone(),
+                    path: path.clone(),
+                    head_sha,
+                    content,
+                    read_only: true,
+                });
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "scm".to_string(),
+                    repository_id: Some(rid),
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Opened read-only historical HEAD revision".to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            "attach" | "review.attach" => {
+                let rid = requested_repo_id.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "attach requires a registered repository".to_string(),
+                    )
+                })?;
+                let path = requested_path.ok_or_else(|| {
+                    OperationDispatchError::InvalidParams(
+                        "attach requires a target file path".to_string(),
+                    )
+                })?;
+                let target_thread = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(|tid| {
+                        let env_id = self
+                            .active_environment
+                            .clone()
+                            .unwrap_or_else(|| EnvironmentId::new("local"));
+                        ScopedThreadKey::new(env_id, ThreadId::new(tid))
+                    })
+                    .or_else(|| self.active_thread.clone())
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(
+                            "no active thread draft available for attachment".to_string(),
+                        )
+                    })?;
+
+                let payload_fingerprint = format!(
+                    "{}::{}::{}::{:?}",
+                    target_thread.thread_id.as_str(),
+                    rid.as_str(),
+                    path,
+                    requested_line
+                );
+                if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
+                    if let Some(prev_fp) = self.last_attach_idempotency_keys.get(req_id) {
+                        if prev_fp != &payload_fingerprint {
+                            return Err(OperationDispatchError::IdempotencyPayloadMismatch {
+                                request_id: req_id.to_string(),
+                            });
+                        }
+                        let replay = OperationExecutionReceipt {
+                            action_id: action_id.to_string(),
+                            owner: "composer".to_string(),
+                            repository_id: Some(rid),
+                            path: Some(path),
+                            line: requested_line,
+                            detail:
+                                "Idempotent attach replay (draft already holds typed reference)"
+                                    .to_string(),
+                            idempotent_replay: true,
+                        };
+                        self.operation_receipts.push(replay.clone());
+                        return Ok(replay);
+                    }
+                }
+
+                let repo = self
+                    .workspace_repos
+                    .iter()
+                    .find(|r| r.repository_id == rid)
+                    .ok_or_else(|| {
+                        OperationDispatchError::ExecutionFailed(format!(
+                            "repository `{rid}` is not registered"
+                        ))
+                    })?
+                    .clone();
+                let canon = std::fs::canonicalize(&repo.path).unwrap_or_else(|_| repo.path.clone());
+                let root_id = self
+                    .files
+                    .catalog
+                    .active_roots()
+                    .into_iter()
+                    .find(|r| r.root_path == canon)
+                    .map(|r| r.root_id.clone())
+                    .unwrap_or_else(|| {
+                        self.files.admit_root(AdmittedRoot {
+                            root_id: RootId::new(format!("project-{}", rid.as_str())),
+                            environment_id: EnvironmentId::new("local"),
+                            domain: FileRootDomain::ProjectCheckout,
+                            label: repo.label.clone(),
+                            root_path: repo.path.clone(),
+                            read_only: false,
+                            revoked: false,
+                        })
+                    });
+                let line_range = requested_line.map(|ln| FileLineRange {
+                    start_line: ln,
+                    end_line: ln,
+                });
+                let mode = if line_range.is_some() {
+                    FileContextMode::SelectedRange
+                } else {
+                    FileContextMode::LiveReference
+                };
+                let binding = self
+                    .files
+                    .create_file_context_binding(&root_id, &path, mode, line_range)
+                    .map_err(|e| OperationDispatchError::ExecutionFailed(e.to_string()))?;
+                let label = match line_range {
+                    Some(r) => format!("{path}:{}", r.start_line),
+                    None => path.clone(),
+                };
+                let attachment = DraftAttachment {
+                    attachment_id: format!(
+                        "rev-attach-{}",
+                        Self::fresh_idempotency_key(&target_thread.environment_id).as_str()
+                    ),
+                    file_name: label,
+                    mime_type: "text/plain".to_string(),
+                    size_bytes: 0,
+                    context_binding: Some(binding),
+                };
+                self.drafts.add_attachment(&target_thread, attachment);
+                if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
+                    self.last_attach_idempotency_keys
+                        .insert(req_id.to_string(), payload_fingerprint);
+                }
+                self.record_verified_review_operation("attach");
+                OperationExecutionReceipt {
+                    action_id: action_id.to_string(),
+                    owner: "composer".to_string(),
+                    repository_id: Some(rid),
+                    path: Some(path),
+                    line: requested_line,
+                    detail: "Attached typed file reference to thread draft without sending"
+                        .to_string(),
+                    idempotent_replay: false,
+                }
+            }
+            custom => {
+                let declared_in_bundle = self
+                    .active_review_bundle
+                    .as_ref()
+                    .is_some_and(|b| b.declared_operations.iter().any(|op| op == custom));
+                let declared_in_panel = self
+                    .panels
+                    .active_declared_actions()
+                    .iter()
+                    .any(|a| a.action_id == custom);
+                // Declaring an operation does not implement it here.
+                let err = if declared_in_bundle || declared_in_panel {
+                    OperationDispatchError::ExecutionFailed(format!(
+                        "`{custom}` is declared, but this host has nothing that performs it"
+                    ))
+                } else {
+                    OperationDispatchError::UnknownOrRetiredAction {
+                        action_id: custom.to_string(),
+                        retired: false,
+                    }
+                };
+                self.last_error = Some(err.to_string());
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+                return Err(err);
+            }
+        };
+
+        self.last_error = None;
+        self.operation_receipts.push(receipt.clone());
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+        Ok(receipt)
     }
 
     // ---- Devices & Runtimes Topology (`T3 map + Theorem theorem-apps`) ----
