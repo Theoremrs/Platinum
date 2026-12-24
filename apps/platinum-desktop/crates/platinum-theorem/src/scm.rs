@@ -1321,7 +1321,7 @@ fn split_porcelain_rename(s: &str) -> Option<(&str, &str)> {
             i += 1;
             continue;
         }
-        if !in_quotes && s[i..].starts_with(" -> ") {
+        if !in_quotes && bytes[i..].starts_with(b" -> ") {
             return Some((&s[..i], &s[i + 4..]));
         }
         i += 1;
