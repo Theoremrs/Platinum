@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::{App, AppContext as _, Context, Task, Window};
+use gpui_kit::{App, AppContext as _, Context, Pixels, Task, Window, px};
 use platinum_core::appearance::{
     AppearanceConfig, AppearanceMode, AppearanceStore, DensityTier, SemanticTokenOverrides,
     ThemeImportOutcome, builtin_preset_for_side,
@@ -223,6 +223,24 @@ pub struct WorkbenchObservation {
     pub last_error: Option<String>,
     pub last_git_error: Option<String>,
     pub transport_audits: Vec<TransportAuditSnapshot>,
+}
+
+/// Preferred width of the work sidebar.
+pub const SIDEBAR_WIDTH: Pixels = px(248.0);
+/// Narrowest usable Files panel.
+pub const FILES_PANEL_MIN_WIDTH: Pixels = px(480.0);
+/// Narrowest usable Review panel, in rems because its text scales.
+pub const REVIEW_PANEL_MIN_REMS: f32 = 24.0;
+/// Room the conversation keeps before Files and Review stack.
+const CENTER_MIN_WIDTH: Pixels = px(360.0);
+
+/// Where the open side panels go. See [`DesktopController::side_panels`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePanels {
+    /// Files above Review in one column, because they do not fit side by side.
+    pub stacked: bool,
+    /// Least width for the sidebar and conversation together.
+    pub main_min: Pixels,
 }
 
 /// Single-owner GPUI entity coordinating Platinum Desktop state, Theorem HTTP+SSE
@@ -4480,6 +4498,30 @@ impl DesktopController {
             cx.notify();
         }
         Ok(outcome)
+    }
+
+    /// How Files and Review share a window this wide, so neither is pushed past its
+    /// edge (`BS-019`). `None` when neither is open.
+    pub fn side_panels(&self, window_width: Pixels, rem_size: Pixels) -> Option<SidePanels> {
+        let files_min = self.files_panel_open.then_some(FILES_PANEL_MIN_WIDTH);
+        let review_min = self
+            .diff_panel_open
+            .then_some(rem_size * REVIEW_PANEL_MIN_REMS);
+        let widest = files_min.into_iter().chain(review_min).max()?;
+        let sidebar = if self.sidebar_visible {
+            SIDEBAR_WIDTH
+        } else {
+            px(0.0)
+        };
+        let main = sidebar + CENTER_MIN_WIDTH;
+        let abreast = files_min.unwrap_or_default() + review_min.unwrap_or_default();
+        let stacked = abreast > widest && window_width < main + abreast;
+        let panels_min = if stacked { widest } else { abreast };
+        Some(SidePanels {
+            stacked,
+            // The main area gives way before a panel leaves the window.
+            main_min: main.min(window_width - panels_min).max(px(0.0)),
+        })
     }
 
     /// Enumerate all active declared operations for the Command Palette (excluding retired commands).

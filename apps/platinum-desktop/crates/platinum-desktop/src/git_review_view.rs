@@ -20,7 +20,7 @@ use platinum_theorem::scm::{ScmFileChange, ScmHunk};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::controller::DesktopController;
+use crate::controller::{DesktopController, REVIEW_PANEL_MIN_REMS};
 
 /// Multi-repository Code Review, Changed Files, Branch Switcher, Portable
 /// Customize Grouping & Out-of-Guest Native Recovery surface (`PTD-017`, `PTD-020`,
@@ -310,10 +310,15 @@ impl Render for GitReviewView {
             }
         };
 
+        let stacked = self
+            .controller
+            .read(cx)
+            .side_panels(window.viewport_size().width, window.rem_size())
+            .is_some_and(|panels| panels.stacked);
         v_flex()
             .id("platinum-git-review-panel")
-            .w(panel_width)
-            .min_w(rems(24.0))
+            .map(|el| if stacked { el.w_full() } else { el.w(panel_width) })
+            .min_w(rems(REVIEW_PANEL_MIN_REMS))
             .h_full()
             .min_h_0()
             .border_l_1()
@@ -475,6 +480,7 @@ impl Render for GitReviewView {
                             h_flex()
                                 .items_center()
                                 .justify_between()
+                                .flex_wrap()
                                 .gap_1()
                                 .child(Tag::secondary().xsmall().child(badge_label))
                                 .child(
@@ -1008,6 +1014,7 @@ impl Render for GitReviewView {
                         }),
                 )
             })
+            .test_support()
     }
 }
 

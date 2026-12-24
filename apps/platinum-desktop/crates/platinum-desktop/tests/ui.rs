@@ -6214,6 +6214,58 @@ exports.groupChanges = function (projection, settings) {
     });
 }
 
+/// Measured in the real window rather than from the stored placements, because the
+/// window is what a person sees. 880 px is the least width the app allows.
+#[gpui_kit::test]
+fn gate_v2_bs_019_files_and_review_stay_inside_the_window_at_every_width(cx: &mut TestAppContext) {
+    let profile = TempDir::new().expect("profile dir");
+    let (win, _view, ctrl) = mount_workbench(cx, profile.path(), Vec::new());
+
+    for (files, review) in [(true, false), (false, true), (true, true)] {
+        cx.update(|cx| {
+            ctrl.update(cx, |c, cx| {
+                c.files_panel_open = files;
+                c.diff_panel_open = review;
+                cx.notify();
+            })
+        });
+        for width in [880.0, 1280.0, 1471.0, 1472.0, 1920.0] {
+            cx.simulate_window_resize(win, size(px(width), px(820.0)));
+            cx.run_until_parked();
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.viewport_size().width, px(width));
+                let panel = |id: &'static str, open: bool, least: f32| {
+                    let found = window.try_find(id);
+                    assert_eq!(found.is_some(), open, "{id} at {width}");
+                    let bounds = found?.bounds();
+                    assert!(
+                        bounds.left() >= px(0.0) && bounds.right() <= px(width + 0.5),
+                        "{id} leaves a {width} px window: {bounds:?}"
+                    );
+                    assert!(
+                        bounds.size.width >= px(least - 0.5) && bounds.size.height >= px(200.0),
+                        "{id} is too small to use in a {width} px window: {bounds:?}"
+                    );
+                    Some(bounds)
+                };
+                let files = panel("platinum-files-panel", files, 480.0);
+                let review = panel("platinum-git-review-panel", review, 384.0);
+                if let (Some(files), Some(review)) = (files, review) {
+                    let abreast = files.right() <= review.left() + px(0.5);
+                    let stacked = files.bottom() <= review.top() + px(0.5);
+                    assert!(
+                        abreast || stacked,
+                        "the panels overlap in a {width} px window: {files:?} {review:?}"
+                    );
+                    assert_eq!(abreast, width >= 1472.0, "side by side only when both fit");
+                }
+            })
+            .unwrap();
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn gate_v2_bs_019_optional_panel_removal_retires_actions_and_stages_required_role(
     cx: &mut TestAppContext,
