@@ -142,10 +142,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<ProjectionFile> {
         let header = line
             .strip_prefix("diff --git ")
             .map(header_path)
-            .or_else(|| {
-                line.strip_prefix("diff --cc ")
-                    .map(|path| unquote_git_path(path))
-            });
+            .or_else(|| line.strip_prefix("diff --cc ").map(unquote_git_path));
         if old_left == 0
             && new_left == 0
             && let Some(path) = header

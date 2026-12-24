@@ -4810,27 +4810,26 @@ impl DesktopController {
                     path,
                     requested_line
                 );
-                if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
-                    if let Some(prev_fp) = self.last_attach_idempotency_keys.get(req_id) {
-                        if prev_fp != &payload_fingerprint {
-                            return Err(OperationDispatchError::IdempotencyPayloadMismatch {
-                                request_id: req_id.to_string(),
-                            });
-                        }
-                        let replay = OperationExecutionReceipt {
-                            action_id: action_id.to_string(),
-                            owner: "composer".to_string(),
-                            repository_id: Some(rid),
-                            path: Some(path),
-                            line: requested_line,
-                            detail:
-                                "Idempotent attach replay (draft already holds typed reference)"
-                                    .to_string(),
-                            idempotent_replay: true,
-                        };
-                        self.operation_receipts.push(replay.clone());
-                        return Ok(replay);
+                if let Some(req_id) = params.get("requestId").and_then(Value::as_str)
+                    && let Some(prev_fp) = self.last_attach_idempotency_keys.get(req_id)
+                {
+                    if prev_fp != &payload_fingerprint {
+                        return Err(OperationDispatchError::IdempotencyPayloadMismatch {
+                            request_id: req_id.to_string(),
+                        });
                     }
+                    let replay = OperationExecutionReceipt {
+                        action_id: action_id.to_string(),
+                        owner: "composer".to_string(),
+                        repository_id: Some(rid),
+                        path: Some(path),
+                        line: requested_line,
+                        detail: "Idempotent attach replay (draft already holds typed reference)"
+                            .to_string(),
+                        idempotent_replay: true,
+                    };
+                    self.operation_receipts.push(replay.clone());
+                    return Ok(replay);
                 }
 
                 let repo = self
