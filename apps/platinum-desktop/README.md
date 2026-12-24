@@ -1,6 +1,6 @@
 # Platinum Desktop 1.0 (Browser-Free Native Workbench)
 
-`apps/platinum-desktop/` is the standalone, browser-free native macOS desktop workbench for **Platinum** on **Theorem**, implementing **Layer 1 (`N0`–`N4`)** of `SPEC-PLATINUM-DESKTOP-1.0` using **GPUI Kit `0.12.0`** (`gpui-pre 0.3.15` family).
+`apps/platinum-desktop/` is the standalone, browser-free native macOS desktop workbench for **Platinum** on **Theorem**, implementing **Layer 1 (`N0`–`N4`)** of `SPEC-PLATINUM-DESKTOP-1.0` using **GPUI Kit `1.1.0`** (`gpui 0.3` family).
 
 It is intentionally isolated from the legacy root `frame` Cargo package (Servo + GStreamer) via `exclude = ["deps", "apps/platinum-desktop"]` in the root `Cargo.toml`. Legacy `frame` code, `FRAME_*` environment variables, and browser user profiles are left untouched.
 
@@ -8,13 +8,13 @@ It is intentionally isolated from the legacy root `frame` Cargo package (Servo +
 
 - `crates/platinum-core`: Browser-free domain state, typed IDs & immutable `IntentScope`, scoped `SettingsStore` (`Device` / `Environment` / `Project`) with captured-target failure retry, `AppearanceStore` with live theme switching and lossless unsupported CSS/JSON preservation, `DraftStore` with IME Enter guard and captured voice routing, `PanelLayoutStore` with panel role metadata, narrow/wide responsive reflow, atomic action retirement, staged required-role removal, and unknown panel preservation, `KeybindingStore` with dynamic action registration/retirement, `portable_eval` QuickJS (`rquickjs`) evaluation of a `CustomizeArtifactBundle`'s compiled CommonJS under memory, stack and time limits, idempotent `OnboardingStore`, generation-fenced `StreamProjector` + `ThreadCatalog`, idempotent legacy preference migration, and Layer 1 T3 parity inventory.
 - `crates/platinum-theorem`: Current typed Theorem transport (`theorem-chat/1` HTTP + SSE `/api/chat/v1/*`, `/v1/theorem/agent/stream/*`, `/api/resources/v1` `theorem.resource-ref/1`, and `/api/customize/v1/*` via `TheoremCustomizeClient` + durable `NativeCustomizeCoordinator` with offline fallback, epoch fencing, and in-place update validation), per-environment `ConnectionSupervisor` (zero cross-environment fallback on revocation), real OS PTY `TerminalRegistry` (`portable-pty` + `vt100`), real multi-repository Git/hunk/review `ScmService` with UTF-8/spaced path decoding, canonical worktree identity, ambiguity detection, and checked content-digest review draft continuity, and opt-in `local-server` loopback test harness (`--features local-server`, excluded from default `platinum-desktop` production builds).
-- `crates/platinum-desktop`: Native GPUI Kit `0.12.0` desktop workbench (`WorkbenchView`, `DesktopController` with unified declared-operation router, T3-derived `SidebarView`, `ThreadWorkspaceView`, `ComposerView`, `SettingsView`, `TerminalView`, `GitReviewView` with bundle grouping drawn inside the changed-file and hunk list (evaluated off the UI thread), dynamic `settingsSchema` controls, and out-of-guest native recovery bar) plus headless `#[gpui_kit::test]` UI integration tests (`tests/ui.rs`).
+- `crates/platinum-desktop`: Native GPUI Kit `1.1.0` desktop workbench (`WorkbenchView`, `DesktopController` with unified declared-operation router, T3-derived `SidebarView`, `ThreadWorkspaceView`, `ComposerView`, `SettingsView`, `TerminalView`, `GitReviewView` with bundle grouping drawn inside the changed-file and hunk list (evaluated off the UI thread), dynamic `settingsSchema` controls, and out-of-guest native recovery bar) plus headless `#[gpui_kit::test]` UI integration tests (`tests/ui.rs`).
 - `crates/platinum-t3-bridge`: Dev-only T3 Code oracle bridge pinned to commit `f6c4ee5e39181f11af4b1154c89312e40b581d75`, driving T3's `apps/server/scripts/dev-replay-agent.ts` over NDJSON JSON-RPC 2.0 (excluded from `platinum-desktop` production dependencies).
 - `crates/platinum-acceptance-driver`: Real `platinum-acceptance-driver/1` NDJSON driver for `acceptance/run_acceptance.py` (`PTD-AT-01`..`PTD-AT-15`).
 
 ## Toolchain & Commands
 
-`gpui-pre-macros 0.3.15` requires Rust `1.100.0`, pinned in `apps/platinum-desktop/rust-toolchain.toml`. Ensure rustup's `cargo` precedes Homebrew (`export PATH="$HOME/.cargo/bin:$PATH"`):
+The desktop workspace uses Rust `1.100.0`, pinned in `apps/platinum-desktop/rust-toolchain.toml`. Ensure rustup's `cargo` precedes Homebrew (`export PATH="$HOME/.cargo/bin:$PATH"`):
 
 ```bash
 cd apps/platinum-desktop
@@ -55,7 +55,7 @@ python3 /path/to/acceptance/run_acceptance.py \
 
 ## Explicit Scope, Operational Contracts & Deferred Boundaries
 
-- **Layer 1 (implemented):** Browser-free native GPUI Kit `0.12.0` workbench on current typed Theorem HTTP+SSE, owner-confirmed approvals & questions, resolved semantic theme v2 with density layout geometry, normal launch workspace recovery (`connections.json` non-secret descriptors + OS Keychain tokens), owner-projected model/account capabilities, async non-blocking network/Git operations, active-run cursor resume, uncertain-send idempotent retry, scoped Settings, multi-repository Git/hunk/review workflows, lossless unknown rich parts & unknown panel preservation, resumable onboarding, and idempotent legacy preference migration.
+- **Layer 1 (implemented):** Browser-free native GPUI Kit `1.1.0` workbench on current typed Theorem HTTP+SSE, owner-confirmed approvals & questions, resolved semantic theme v2 with density layout geometry, normal launch workspace recovery (`connections.json` non-secret descriptors + OS Keychain tokens), owner-projected model/account capabilities, async non-blocking network/Git operations, active-run cursor resume, uncertain-send idempotent retry, scoped Settings, multi-repository Git/hunk/review workflows, lossless unknown rich parts & unknown panel preservation, resumable onboarding, and idempotent legacy preference migration.
 - **Terminal Lifetime (`F15`):** Integrated terminal sessions are **in-process host OS PTYs** managed by Platinum's `TerminalRegistry`. Closing or detaching the terminal pane and switching themes keep running processes alive while Platinum stays open; exiting Platinum ends in-process PTYs (sessions do not survive full app restart unless backed by a remote/durable runner such as Herdr).
 - **macOS Packaging & Distribution Policy (`F14`, `P4-AT-24`):**
   - `./scripts/bundle-macos.sh` requires an explicit signing mode and treats all `codesign` / verification failures as fatal (no `|| true`):

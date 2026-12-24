@@ -139,7 +139,7 @@ fn build_hello(cfg: &DriverConfig) -> Result<Value> {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "rustc": rustc_ver,
-            "gpui_kit": "0.12.0",
+            "gpui_kit": "1.1.0",
             "native_build_path": cfg.native_build.display().to_string(),
         },
         "boundary_sources": {

@@ -1,4 +1,4 @@
-//! Platinum Desktop 1.0 — browser-free native GPUI Kit 0.12.0 workbench for Theorem.
+//! Platinum Desktop 1.0 — browser-free native GPUI Kit 1.1.0 workbench for Theorem.
 
 pub mod actions;
 pub mod command_palette;

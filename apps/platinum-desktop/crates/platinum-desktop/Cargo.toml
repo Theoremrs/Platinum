@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Native GPUI Kit 0.12.0 desktop workbench for Platinum on Theorem (browser-free Layer 1)."
+description = "Native GPUI Kit 1.1.0 desktop workbench for Platinum on Theorem (browser-free Layer 1)."
 
 [lints]
 workspace = true
@@ -28,7 +28,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-gpui-kit = { version = "=0.12.0", features = ["syntect", "speech", "test-support"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
 platinum-theorem = { path = "../platinum-theorem", features = ["local-server"] }
 platinum-t3-bridge.workspace = true
 tempfile.workspace = true

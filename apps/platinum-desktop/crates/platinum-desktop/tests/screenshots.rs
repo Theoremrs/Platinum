@@ -1,4 +1,4 @@
-//! Real Metal/WGPU offscreen GPUI Kit 0.12.0 screenshot generator for Platinum Desktop 1.0.
+//! Real Metal/WGPU offscreen GPUI Kit 1.1.0 screenshot generator for Platinum Desktop 1.0.
 //!
 //! Renders the actual compiled `WorkbenchView` across calm everyday working states,
 //! expanded multi-repo code review, direct-input persistent OS PTY, the first-class
@@ -25,7 +25,8 @@ use platinum_core::ids::{EnvironmentId, MessageId, PartId, RequestId, RunId};
 use platinum_core::panels::UnknownPanelRecord;
 use platinum_core::settings::SettingScope;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+    DecisionOption, MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage,
+    UnknownRichPart,
 };
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ObservationState, ResourceNodeId, ResourceOperationState,
@@ -403,7 +404,7 @@ fn capture_all(out_dir: &Path) {
         .expect("start studio server");
 
     let ctrl_for_win = controller.clone();
-    let (handle, view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -417,8 +418,11 @@ fn capture_all(out_dir: &Path) {
             cx,
             move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_for_win.clone(), window, cx)),
         )
-        .expect("open offscreen Metal window")
     });
+    let (handle, view) = cx
+        .foreground_executor()
+        .block_test(opening)
+        .expect("open offscreen Metal window");
 
     let main_thread_key = cx.update(|cx| {
         controller.update(cx, |ctrl, cx| {
@@ -515,9 +519,9 @@ fn capture_all(out_dir: &Path) {
                                 run_id: None,
                                 prompt: "Which hunks in stream_projector.rs should be committed now?".to_string(),
                                 options: vec![
-                                    "Commit reconnect fix only".to_string(),
-                                    "Commit both hunks".to_string(),
-                                    "Leave unstaged".to_string(),
+                                    DecisionOption::named("Commit reconnect fix only"),
+                                    DecisionOption::named("Commit both hunks"),
+                                    DecisionOption::named("Leave unstaged"),
                                 ],
                                 answered: Some("Commit reconnect fix only".to_string()),
                                 delivery: RequestDeliveryState::Acknowledged {
@@ -853,7 +857,7 @@ fn capture_all(out_dir: &Path) {
     // Shot 12: Compact Laptop Window (1024x700) with Enlarged 15px Text (`P4-AT-14`)
     // -------------------------------------------------------------------------
     let ctrl_compact = controller.clone();
-    let (compact_handle, _) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -867,8 +871,11 @@ fn capture_all(out_dir: &Path) {
             cx,
             move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_compact.clone(), window, cx)),
         )
-        .expect("open compact 1024x700 window")
     });
+    let (compact_handle, _) = cx
+        .foreground_executor()
+        .block_test(opening)
+        .expect("open compact 1024x700 window");
     cx.update_window(compact_handle, |_, window, cx| {
         controller.update(cx, |ctrl, cx| {
             if let Some(slate) = builtin_theme_presets()

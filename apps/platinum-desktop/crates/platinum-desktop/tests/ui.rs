@@ -104,7 +104,7 @@ fn mount_workbench_with_credentials(
     });
     let ctrl_clone = controller.clone();
 
-    let (handle, view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -116,8 +116,11 @@ fn mount_workbench_with_credentials(
             cx,
             move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_clone.clone(), window, cx)),
         )
-        .expect("open headless workbench window")
     });
+    let (handle, view) = cx
+        .foreground_executor()
+        .block_test(opening)
+        .expect("open headless workbench window");
 
     (handle, view, controller)
 }
@@ -3223,7 +3226,7 @@ fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
         })
     });
     let ctrl_clone = controller.clone();
-    let (window_handle, _view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -3235,8 +3238,11 @@ fn pass4_at_09_14_15_16_17_density_layout_compact_composer_review_and_settings(
             cx,
             move |window, cx| cx.new(|cx| WorkbenchView::new(ctrl_clone.clone(), window, cx)),
         )
-        .expect("open 1024x700 window")
     });
+    let (window_handle, _view) = cx
+        .foreground_executor()
+        .block_test(opening)
+        .expect("open 1024x700 window");
 
     let rt = cx.update(|cx| controller.read(cx).runtime_handle());
     let mut server = start_local_server(&rt, "tok-p4-layout", LocalProviderMode::default());
@@ -6037,7 +6043,7 @@ fn gate_v2_mounted_gpui_review_bundle_reordered_worktrees_operations_and_recover
     assert_ne!(id_a, id_b);
 
     // Reorder [wt_a, wt_b] -> [wt_b, wt_a]: canonical ID and selection stay bound to wt_a!
-    cx.update_window(win, |_, window, cx| {
+    cx.update_window(win, |_, _, cx| {
         ctrl.update(cx, |c, cx| {
             c.selected_repo_id = Some(id_a.clone());
             c.register_workspace_paths(&[wt_b, wt_a])

@@ -16,8 +16,8 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-# Exact coherent GPUI Kit 0.12.0 / gpui-pre 0.3.15 family (PTD-004).
-gpui-kit = { version = "=0.12.0", features = ["syntect", "speech"] }
+# Exact coherent GPUI Kit 1.1.0 / gpui 0.3 family (PTD-004).
+gpui-kit = { version = "=1.1.0", features = ["syntect", "speech"] }
 
 platinum-core = { path = "crates/platinum-core" }
 platinum-theorem = { path = "crates/platinum-theorem" }
@@ -58,9 +58,9 @@ resvg = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 smol = { opt-level = 3 }
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
-gpui-pre-sum-tree = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
 ropey = { opt-level = 3 }
 
 [profile.release]

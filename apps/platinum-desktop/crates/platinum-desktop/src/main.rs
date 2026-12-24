@@ -97,39 +97,40 @@ fn main() {
             };
 
             let ctrl_for_window = controller.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| WorkbenchView::new(ctrl_for_window.clone(), window, cx))
-            })
-            .expect("open platinum desktop window");
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| WorkbenchView::new(ctrl_for_window, window, cx))
+            });
 
-            cx.activate(true);
+            cx.spawn(async move |cx| {
+                // Kit 1.x opens asynchronously. Activate and verify only after mount.
+                opening.await.expect("open platinum desktop window");
+                cx.update(|cx| cx.activate(true));
+                if !verify_window {
+                    return;
+                }
 
-            if verify_window {
-                let ctrl_verify = controller.clone();
-                cx.spawn(async move |cx| {
-                    for _ in 0..80 {
-                        let still_connecting = cx
-                            .update(|cx| !ctrl_verify.read(cx).connecting_environments.is_empty());
-                        if !still_connecting {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(25))
-                            .await;
+                for _ in 0..80 {
+                    let still_connecting =
+                        cx.update(|cx| !controller.read(cx).connecting_environments.is_empty());
+                    if !still_connecting {
+                        break;
                     }
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(200))
+                        .timer(std::time::Duration::from_millis(25))
                         .await;
-                    cx.update(|cx| {
-                        let obs = ctrl_verify.read(cx).observe(cx);
-                        println!(
-                            "{}",
-                            serde_json::to_string(&obs).expect("serialize window verification")
-                        );
-                        cx.quit();
-                    });
-                })
-                .detach();
-            }
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                cx.update(|cx| {
+                    let obs = controller.read(cx).observe(cx);
+                    println!(
+                        "{}",
+                        serde_json::to_string(&obs).expect("serialize window verification")
+                    );
+                    cx.quit();
+                });
+            })
+            .detach();
         });
 }
