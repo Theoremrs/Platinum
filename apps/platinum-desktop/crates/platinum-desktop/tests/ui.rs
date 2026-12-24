@@ -6229,12 +6229,14 @@ fn gate_v2_bs_019_files_and_review_stay_inside_the_window_at_every_width(cx: &mu
                 cx.notify();
             })
         });
-        for width in [880.0, 1280.0, 1471.0, 1472.0, 1920.0] {
+        for width in [880.0, 1280.0, 1423.0, 1424.0, 1920.0] {
             cx.simulate_window_resize(win, size(px(width), px(820.0)));
             cx.run_until_parked();
             cx.update_window(win, |_, window, cx| {
                 window.render_frame(cx);
                 assert_eq!(window.viewport_size().width, px(width));
+                // Review's least width is 24 rems, and a rem follows the app's text size.
+                let review_least = f32::from(window.rem_size()) * 24.0;
                 let panel = |id: &'static str, open: bool, least: f32| {
                     let found = window.try_find(id);
                     assert_eq!(found.is_some(), open, "{id} at {width}");
@@ -6250,7 +6252,7 @@ fn gate_v2_bs_019_files_and_review_stay_inside_the_window_at_every_width(cx: &mu
                     Some(bounds)
                 };
                 let files = panel("platinum-files-panel", files, 480.0);
-                let review = panel("platinum-git-review-panel", review, 384.0);
+                let review = panel("platinum-git-review-panel", review, review_least);
                 if let (Some(files), Some(review)) = (files, review) {
                     let abreast = files.right() <= review.left() + px(0.5);
                     let stacked = files.bottom() <= review.top() + px(0.5);
@@ -6258,7 +6260,9 @@ fn gate_v2_bs_019_files_and_review_stay_inside_the_window_at_every_width(cx: &mu
                         abreast || stacked,
                         "the panels overlap in a {width} px window: {files:?} {review:?}"
                     );
-                    assert_eq!(abreast, width >= 1472.0, "side by side only when both fit");
+                    // Sidebar 248, conversation 360, Files 480, then Review.
+                    let both_fit = width >= 248.0 + 360.0 + 480.0 + review_least;
+                    assert_eq!(abreast, both_fit, "side by side at {width} px");
                 }
             })
             .unwrap();
