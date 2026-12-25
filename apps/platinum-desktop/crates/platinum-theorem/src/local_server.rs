@@ -228,6 +228,10 @@ pub(crate) struct ServerInner {
     pub state: PersistedOwnerState,
     /// Ephemeral turn-options inspection buffer (never flushed to disk).
     admitted_turn_options: Vec<AdmittedTurnOptionsRecord>,
+    /// Unpersisted Incognito runs so subsequent normal flushes NEVER serialize Incognito transcripts.
+    ephemeral_runs: BTreeMap<String, StoredRun>,
+    /// Unpersisted Incognito idempotency receipts.
+    ephemeral_idempotency_receipts: BTreeMap<String, (String, Value)>,
     send_unhold: Arc<Notify>,
     device_code_polls: BTreeMap<String, usize>,
     /// Bumped after every run event append; open SSE streams wait on it.
@@ -243,6 +247,26 @@ impl ServerInner {
         }
     }
 
+    fn run(&self, run_id: &str) -> Option<&StoredRun> {
+        self.ephemeral_runs
+            .get(run_id)
+            .or_else(|| self.state.runs.get(run_id))
+    }
+
+    fn run_mut(&mut self, run_id: &str) -> Option<&mut StoredRun> {
+        if self.ephemeral_runs.contains_key(run_id) {
+            self.ephemeral_runs.get_mut(run_id)
+        } else {
+            self.state.runs.get_mut(run_id)
+        }
+    }
+
+    fn lookup_idempotency(&self, key: &str) -> Option<&(String, Value)> {
+        self.ephemeral_idempotency_receipts
+            .get(key)
+            .or_else(|| self.state.idempotency_receipts.get(key))
+    }
+
     /// Append one owner event to a run and wake open streams. Returns its sequence.
     fn append_event(
         &mut self,
@@ -252,7 +276,8 @@ impl ServerInner {
         payload: Value,
         idempotency_key: Option<&str>,
     ) -> Option<u64> {
-        let run = self.state.runs.get_mut(run_id)?;
+        let is_ephemeral = self.ephemeral_runs.contains_key(run_id);
+        let run = self.run_mut(run_id)?;
         run.last_sequence += 1;
         let seq = run.last_sequence;
         run.events.push(owner_event(
@@ -264,12 +289,13 @@ impl ServerInner {
             idempotency_key,
         ));
         let thread_id = run.thread_id.clone();
-        if let Some(live) = self
-            .state
-            .threads
-            .get_mut(&thread_id)
-            .and_then(|st| st.live_run.as_mut())
-            .filter(|live| live.run_id == run_id)
+        if !is_ephemeral
+            && let Some(live) = self
+                .state
+                .threads
+                .get_mut(&thread_id)
+                .and_then(|st| st.live_run.as_mut())
+                .filter(|live| live.run_id == run_id)
         {
             live.cursor = seq;
         }
@@ -508,6 +534,8 @@ impl LocalTheoremServer {
             faults: LocalServerFaults::default(),
             state: persisted,
             admitted_turn_options: Vec::new(),
+            ephemeral_runs: BTreeMap::new(),
+            ephemeral_idempotency_receipts: BTreeMap::new(),
             send_unhold: Arc::new(Notify::new()),
             device_code_polls: BTreeMap::new(),
             events_changed: watch::Sender::new(0),
@@ -1396,7 +1424,7 @@ async fn handle_post_message(
     };
 
     let request_sig = serde_json::to_string(&body).unwrap_or_default();
-    if let Some((prev_sig, cached_resp)) = guard.state.idempotency_receipts.get(&idem) {
+    if let Some((prev_sig, cached_resp)) = guard.lookup_idempotency(&idem) {
         if prev_sig == &request_sig {
             return (StatusCode::CREATED, Json(cached_resp.clone())).into_response();
         }
@@ -1524,69 +1552,28 @@ async fn handle_post_message(
             cursor: 0,
         });
     }
-    guard.state.runs.insert(
-        run_id.clone(),
-        StoredRun {
-            run_id: run_id.clone(),
-            thread_id: thread_id.clone(),
-            status: "running".into(),
-            terminal: false,
-            events: Vec::new(),
-            last_sequence: 0,
-        },
-    );
-
-    let (chunks, completes) = match guard.provider_mode.clone() {
-        LocalProviderMode::FixedReply(reply) => (vec![reply], true),
-        LocalProviderMode::ChunkedReply(chunks) => (chunks, true),
-        LocalProviderMode::HeldActiveRun { partial_text } => (vec![partial_text], false),
+    let stored_run = StoredRun {
+        run_id: run_id.clone(),
+        thread_id: thread_id.clone(),
+        status: "running".into(),
+        terminal: false,
+        events: Vec::new(),
+        last_sequence: 0,
     };
-    guard.append_event(&run_id, "run", "RUN.CREATED", json!({}), Some(&idem));
-    if incognito || memory_fork_id.is_some() {
-        let manifest_part = json!({
-            "type": "context_manifest",
-            "partId": format!("cm-{run_id}"),
-            "schema": "theorem.life_context_manifest.v1",
-            "admittedRecordRefs": [],
-            "omittedReasons": if incognito { vec!["incognito_session"] } else { vec![] },
-            "memoryForkId": memory_fork_id,
-            "incognito": incognito,
-            "policyEpoch": guard.state.memory.policy_epoch,
-            "pendingAnalyses": if generative_models_disabled { vec!["generative_models_disabled"] } else { vec![] },
-        });
-        guard.append_event(
-            &run_id,
-            "message",
-            "CHAT.MESSAGE.PART",
-            json!({ "part": manifest_part }),
-            Some(&idem),
-        );
+    if incognito {
+        guard.ephemeral_runs.insert(run_id.clone(), stored_run);
+    } else {
+        guard.state.runs.insert(run_id.clone(), stored_run);
     }
-    let part_id = run_text_part_id(&run_id);
-    let mut streamed = String::new();
-    for chunk in &chunks {
-        streamed.push_str(chunk);
-        let payload = text_delta_payload(&part_id, &streamed, chunk);
-        guard.append_event(
-            &run_id,
-            "message",
-            "CHAT.MESSAGE.PART",
-            payload,
-            Some(&idem),
-        );
-    }
-    if completes {
-        if incognito {
-            let closed = json!({ "stopReason": "end_turn" });
-            guard.append_event(&run_id, "run", "RUN.CLOSED", closed, Some(&idem));
-            if let Some(run) = guard.state.runs.get_mut(&run_id) {
-                run.terminal = true;
-                run.status = "closed".into();
-            }
-        } else {
-            guard.close_run(&run_id, Some(&idem));
-        }
-    }
+
+    emit_turn_events(
+        &mut guard,
+        &run_id,
+        &idem,
+        incognito,
+        memory_fork_id.as_deref(),
+        generative_models_disabled,
+    );
 
     let response = WireTurnResponse {
         record: user_message,
@@ -1607,17 +1594,25 @@ async fn handle_post_message(
         thread_revision: new_rev,
     };
     let val = serde_json::to_value(&response).unwrap_or(Value::Null);
-    guard
-        .state
-        .idempotency_receipts
-        .insert(idem, (request_sig, val));
+    if incognito {
+        guard
+            .ephemeral_idempotency_receipts
+            .insert(idem, (request_sig, val));
+    } else {
+        guard
+            .state
+            .idempotency_receipts
+            .insert(idem, (request_sig, val));
+    }
     let drop_response = if guard.faults.drop_send_response_after_admit {
         guard.faults.drop_send_response_after_admit = false;
         true
     } else {
         false
     };
-    guard.flush();
+    if !incognito {
+        guard.flush();
+    }
 
     if drop_response {
         return problem(
@@ -1634,6 +1629,95 @@ async fn handle_post_message(
     resp
 }
 
+fn emit_context_manifest_event(
+    guard: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    incognito: bool,
+    memory_fork_id: Option<&str>,
+    generative_models_disabled: bool,
+) {
+    let omitted: Vec<&str> = incognito.then_some("incognito_session").into_iter().collect();
+    let pending: Vec<&str> = generative_models_disabled
+        .then_some("generative_models_disabled")
+        .into_iter()
+        .collect();
+    let manifest_part = json!({
+        "type": "context_manifest",
+        "partId": format!("cm-{run_id}"),
+        "schema": "theorem.life_context_manifest.v1",
+        "admittedRecordRefs": [],
+        "omittedReasons": omitted,
+        "memoryForkId": memory_fork_id,
+        "incognito": incognito,
+        "policyEpoch": guard.state.memory.policy_epoch,
+        "pendingAnalyses": pending,
+    });
+    guard.append_event(
+        run_id,
+        "message",
+        "CHAT.MESSAGE.PART",
+        json!({ "part": manifest_part }),
+        Some(idem),
+    );
+}
+
+fn emit_turn_events(
+    guard: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    incognito: bool,
+    memory_fork_id: Option<&str>,
+    generative_models_disabled: bool,
+) {
+    let (chunks, completes) = match guard.provider_mode.clone() {
+        LocalProviderMode::FixedReply(reply) => (vec![reply], true),
+        LocalProviderMode::ChunkedReply(chunks) => (chunks, true),
+        LocalProviderMode::HeldActiveRun { partial_text } => (vec![partial_text], false),
+    };
+    guard.append_event(run_id, "run", "RUN.CREATED", json!({}), Some(idem));
+    if incognito || memory_fork_id.is_some() {
+        emit_context_manifest_event(
+            guard,
+            run_id,
+            idem,
+            incognito,
+            memory_fork_id,
+            generative_models_disabled,
+        );
+    }
+    let part_id = run_text_part_id(run_id);
+    let mut streamed = String::new();
+    for chunk in &chunks {
+        streamed.push_str(chunk);
+        let payload = text_delta_payload(&part_id, &streamed, chunk);
+        guard.append_event(run_id, "message", "CHAT.MESSAGE.PART", payload, Some(idem));
+    }
+    finish_turn_events(guard, run_id, idem, incognito, completes);
+}
+
+fn finish_turn_events(
+    guard: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    incognito: bool,
+    completes: bool,
+) {
+    if !completes {
+        return;
+    }
+    if incognito {
+        let closed = json!({ "stopReason": "end_turn" });
+        guard.append_event(run_id, "run", "RUN.CLOSED", closed, Some(idem));
+        if let Some(run) = guard.run_mut(run_id) {
+            run.terminal = true;
+            run.status = "closed".into();
+        }
+    } else {
+        guard.close_run(run_id, Some(idem));
+    }
+}
+
 /// A send turn the owner would admit (`split_turn_request` plus the options it reads here).
 struct OwnerTurn {
     branch_id: String,
@@ -1646,39 +1730,47 @@ struct OwnerTurn {
     generative_models_disabled: bool,
 }
 
+fn validate_turn_keys(fields: &Map<String, Value>) -> Result<(), (&'static str, String)> {
+    let invalid = |detail: String| ("invalid_chat_request", detail);
+    if let Some(key) = fields
+        .keys()
+        .find(|key| !OWNER_TURN_KEYS.contains(&key.as_str()))
+    {
+        return Err(invalid(format!("unknown field `{key}`")));
+    }
+    if let Some(surface) = fields.get("clientSurface") {
+        let known = |key: &String| matches!(key.as_str(), "revision" | "capabilities");
+        if surface
+            .as_object()
+            .is_none_or(|surface| !surface.keys().all(known))
+        {
+            return Err(invalid(
+                "clientSurface takes only revision and capabilities".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_turn_model(fields: &Map<String, Value>) -> Result<Option<String>, (&'static str, String)> {
+    let Some(model) = fields.get("model") else {
+        return Ok(None);
+    };
+    let part = |key: &str| model.get(key).and_then(Value::as_str);
+    let (Some(provider), Some(name)) = (part("provider"), part("model")) else {
+        return Err(("invalid_chat_request", "model must be {provider, model}".into()));
+    };
+    Ok(Some(format!("{provider}/{name}")))
+}
+
 impl OwnerTurn {
     fn parse(body: &Value) -> Result<Self, (&'static str, String)> {
         let invalid = |detail: String| ("invalid_chat_request", detail);
         let fields = body
             .as_object()
             .ok_or_else(|| invalid("the turn must be a JSON object".into()))?;
-        if let Some(key) = fields
-            .keys()
-            .find(|key| !OWNER_TURN_KEYS.contains(&key.as_str()))
-        {
-            return Err(invalid(format!("unknown field `{key}`")));
-        }
-        if let Some(surface) = fields.get("clientSurface") {
-            let known = |key: &String| matches!(key.as_str(), "revision" | "capabilities");
-            if surface
-                .as_object()
-                .is_none_or(|surface| !surface.keys().all(known))
-            {
-                return Err(invalid(
-                    "clientSurface takes only revision and capabilities".into(),
-                ));
-            }
-        }
-        let model = match fields.get("model") {
-            None => None,
-            Some(model) => {
-                let part = |key: &str| model.get(key).and_then(Value::as_str);
-                let (Some(provider), Some(name)) = (part("provider"), part("model")) else {
-                    return Err(invalid("model must be {provider, model}".into()));
-                };
-                Some(format!("{provider}/{name}"))
-            }
-        };
+        validate_turn_keys(fields)?;
+        let model = parse_turn_model(fields)?;
         let context_references = fields
             .get("contextReferences")
             .and_then(Value::as_array)
@@ -1770,7 +1862,7 @@ async fn handle_get_run(
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
-    let Some(run) = guard.state.runs.get(&run_id) else {
+    let Some(run) = guard.run(&run_id) else {
         return problem(
             StatusCode::NOT_FOUND,
             "chat_resource_not_found",
@@ -1812,7 +1904,7 @@ async fn handle_stream_run(
         if let Err(resp) = check_auth(&headers, &guard, false) {
             return resp;
         }
-        let Some(run) = guard.state.runs.get(&run_id) else {
+        let Some(run) = guard.run(&run_id) else {
             return problem(
                 StatusCode::NOT_FOUND,
                 "chat_resource_not_found",
@@ -1878,7 +1970,7 @@ fn live_run_events(
                 }
                 let terminal = {
                     let guard = state.lock().expect("server lock poisoned");
-                    let run = guard.state.runs.get(&run_id)?;
+                    let run = guard.run(&run_id)?;
                     pending.extend(run.events.iter().filter(|e| e.seq > cursor).cloned());
                     run.terminal
                 };
@@ -1903,7 +1995,8 @@ async fn handle_cancel_run(
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
     }
-    let Some(run) = guard.state.runs.get_mut(&run_id) else {
+    let is_ephemeral = guard.ephemeral_runs.contains_key(&run_id);
+    let Some(run) = guard.run_mut(&run_id) else {
         return problem(
             StatusCode::NOT_FOUND,
             "chat_resource_not_found",
@@ -1917,13 +2010,17 @@ async fn handle_cancel_run(
         let seq = guard
             .append_event(&run_id, "run", "RUN.CANCELLED", cancel, None)
             .expect("verified run exists");
-        let cancel_ev = guard.state.runs[&run_id]
+        let cancel_ev = guard
+            .run(&run_id)
+            .expect("verified run exists")
             .events
             .iter()
             .find(|event| event.seq == seq)
             .cloned()
             .expect("the cancel event was just appended");
-        guard.flush();
+        if !is_ephemeral {
+            guard.flush();
+        }
         return Json(json!({
             "schema": THEOREM_CHAT_SCHEMA,
             "cancellation": {

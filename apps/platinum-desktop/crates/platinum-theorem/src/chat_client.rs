@@ -430,11 +430,32 @@ fn str_array_field(payload: &Value, key: &str) -> Vec<String> {
         .map(|items| {
             items
                 .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("recordRef").and_then(Value::as_str))
+                        .or_else(|| item.get("recordId").and_then(Value::as_str))
+                        .or_else(|| item.get("reason").and_then(Value::as_str))
+                        .or_else(|| item.get("label").and_then(Value::as_str))
+                        .or_else(|| item.get("id").and_then(Value::as_str))
+                        .map(ToString::to_string)
+                })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn first_non_empty_array(body: &Value, outer: &Value, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        let items = str_array_field(body, key);
+        if !items.is_empty() {
+            return items;
+        }
+        let fallback = str_array_field(outer, key);
+        if !fallback.is_empty() {
+            return fallback;
+        }
+    }
+    Vec::new()
 }
 
 fn opt_str_field(payload: &Value, key: &str) -> Option<String> {
@@ -444,42 +465,59 @@ fn opt_str_field(payload: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn opt_str_nested(body: &Value, outer: &Value, key: &str) -> Option<String> {
+    opt_str_field(body, key).or_else(|| opt_str_field(outer, key))
+}
+
 fn decode_context_manifest(part_id: String, payload: &Value) -> MessagePart {
-    MessagePart::ContextManifest(ContextManifestPart {
+    let body = payload.get("manifest").unwrap_or(payload);
+    MessagePart::ContextManifest(Box::new(ContextManifestPart {
         part_id: PartId::new(part_id),
-        schema: opt_str_field(payload, "schema")
+        schema: opt_str_nested(body, payload, "schema")
             .unwrap_or_else(|| "theorem.life_context_manifest.v1".into()),
-        admitted_record_refs: str_array_field(payload, "admittedRecordRefs"),
-        omitted_reasons: str_array_field(payload, "omittedReasons"),
-        memory_fork_id: opt_str_field(payload, "memoryForkId"),
-        incognito: payload
+        admitted_record_refs: first_non_empty_array(
+            body,
+            payload,
+            &["admittedRecordRefs", "included", "records"],
+        ),
+        omitted_reasons: first_non_empty_array(body, payload, &["omittedReasons", "withheld"]),
+        memory_fork_id: opt_str_nested(body, payload, "memoryForkId"),
+        incognito: body
             .get("incognito")
+            .or_else(|| payload.get("incognito"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        policy_epoch: payload.get("policyEpoch").and_then(Value::as_u64),
-        pending_analyses: str_array_field(payload, "pendingAnalyses"),
-    })
+        policy_epoch: body
+            .get("policyEpoch")
+            .or_else(|| payload.get("policyEpoch"))
+            .and_then(Value::as_u64),
+        pending_analyses: first_non_empty_array(body, payload, &["pendingAnalyses"]),
+    }))
 }
 
 fn decode_record_change_proposal(part_id: String, part_type: &str, payload: &Value) -> MessagePart {
-    let outcome = opt_str_field(payload, "outcome").or_else(|| {
+    let body = payload.get("proposal").unwrap_or(payload);
+    let outcome = opt_str_nested(body, payload, "outcome").or_else(|| {
         (part_type == "record_change_outcome").then(|| {
-            opt_str_field(payload, "status").unwrap_or_else(|| "applied".into())
+            opt_str_nested(body, payload, "status").unwrap_or_else(|| "applied".into())
         })
     });
-    MessagePart::RecordChangeProposal(RecordChangeProposalPart {
+    MessagePart::RecordChangeProposal(Box::new(RecordChangeProposalPart {
         part_id: PartId::new(part_id.clone()),
-        proposal_id: opt_str_field(payload, "proposalId").unwrap_or(part_id),
-        record_id: opt_str_field(payload, "recordId"),
-        field: opt_str_field(payload, "field"),
-        summary: opt_str_field(payload, "summary")
+        proposal_id: opt_str_nested(body, payload, "proposalId").unwrap_or(part_id),
+        record_id: opt_str_nested(body, payload, "recordId"),
+        field: opt_str_nested(body, payload, "field"),
+        summary: opt_str_nested(body, payload, "summary")
             .unwrap_or_else(|| "Record change proposal".into()),
-        status: opt_str_field(payload, "status").unwrap_or_else(|| "proposed".into()),
-        basis_assessment_id: opt_str_field(payload, "basisAssessmentId"),
-        basis_revision: payload.get("basisRevision").and_then(Value::as_u64),
-        stale_draft_ids: str_array_field(payload, "staleDraftIds"),
+        status: opt_str_nested(body, payload, "status").unwrap_or_else(|| "proposed".into()),
+        basis_assessment_id: opt_str_nested(body, payload, "basisAssessmentId"),
+        basis_revision: body
+            .get("basisRevision")
+            .or_else(|| payload.get("basisRevision"))
+            .and_then(Value::as_u64),
+        stale_draft_ids: first_non_empty_array(body, payload, &["staleDraftIds"]),
         outcome,
-    })
+    }))
 }
 
 fn decode_belief_change(part_id: String, payload: &Value) -> MessagePart {
@@ -490,7 +528,7 @@ fn decode_belief_change(part_id: String, payload: &Value) -> MessagePart {
         Some("no_longer_applies") => BeliefChangeCategory::NoLongerApplies,
         _ => BeliefChangeCategory::Used,
     };
-    MessagePart::BeliefChange(BeliefChangePart {
+    MessagePart::BeliefChange(Box::new(BeliefChangePart {
         part_id: PartId::new(part_id.clone()),
         receipt_id: opt_str_field(payload, "receiptId").unwrap_or(part_id),
         issue_key: opt_str_field(payload, "issueKey").unwrap_or_default(),
@@ -511,7 +549,7 @@ fn decode_belief_change(part_id: String, payload: &Value) -> MessagePart {
             .get("affectedCount")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-    })
+    }))
 }
 
 /// One owner ACP option `{optionId, kind, name}`; an option without an id cannot be answered.

@@ -1223,4 +1223,205 @@ mod local_server_fidelity {
             .expect_err("revoked credentials must fail closed");
         assert!(matches!(revoked_err, MemoryClientError::Unauthorized { .. }));
     }
+
+    #[test]
+    fn nested_real_server_context_manifest_and_proposal_payloads_decode_cleanly() {
+        let nested_cm = stored(json!({
+            "type": "context_manifest",
+            "partId": "cm-nested",
+            "schema": "theorem.life_context_manifest.v1",
+            "manifest": {
+                "included": [
+                    {"recordRef": "commitment:C@2"},
+                    {"id": "person:noor"}
+                ],
+                "withheld": [
+                    {"reason": "excluded by memory fork"}
+                ],
+                "memoryForkId": "fork-nested",
+                "incognito": false,
+                "policyEpoch": 9,
+                "pendingAnalyses": ["workshop-sync"]
+            }
+        }))
+        .into_domain_part();
+        let MessagePart::ContextManifest(manifest) = nested_cm else {
+            panic!("expected ContextManifest, got {nested_cm:?}");
+        };
+        assert_eq!(
+            manifest.admitted_record_refs,
+            vec!["commitment:C@2", "person:noor"]
+        );
+        assert_eq!(manifest.omitted_reasons, vec!["excluded by memory fork"]);
+        assert_eq!(manifest.memory_fork_id.as_deref(), Some("fork-nested"));
+        assert_eq!(manifest.policy_epoch, Some(9));
+
+        let nested_prop = stored(json!({
+            "type": "record_change_proposal",
+            "partId": "rcp-nested",
+            "proposal": {
+                "proposalId": "prop-nested-1",
+                "recordId": "commitment:C",
+                "field": "due",
+                "summary": "Nested deadline update to Friday",
+                "status": "proposed",
+                "basisAssessmentId": "asmt-nested",
+                "basisRevision": 4,
+                "staleDraftIds": ["draft-stale-1"]
+            }
+        }))
+        .into_domain_part();
+        let MessagePart::RecordChangeProposal(prop) = nested_prop else {
+            panic!("expected RecordChangeProposal, got {nested_prop:?}");
+        };
+        assert_eq!(prop.proposal_id, "prop-nested-1");
+        assert_eq!(prop.summary, "Nested deadline update to Friday");
+        assert_eq!(prop.basis_revision, Some(4));
+        assert_eq!(prop.stale_draft_ids, vec!["draft-stale-1"]);
+    }
+
+    #[tokio::test]
+    async fn local_only_and_unknown_preview_refuse_silent_remote_fallback() {
+        use platinum_theorem::memory::{
+            MemoryClientError, SourceConnectGrants, SourceConnectRequest, SourcePreviewRequest,
+            TheoremMemoryClient,
+        };
+
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let mem = TheoremMemoryClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-c"),
+            fx.server.base_url(),
+            TOKEN,
+        ))
+        .expect("memory client");
+
+        for mode in ["local_only", "paired_device"] {
+            let err = mem
+                .preview_source(&SourcePreviewRequest {
+                    adapter: "claude_code".into(),
+                    preset: "coding_history".into(),
+                    account_ref: Some("local".into()),
+                    device_ref: Some("mac-1".into()),
+                    partitions: None,
+                    since: None,
+                    until: None,
+                    processing_mode: mode.into(),
+                    allow_remote_model: Some(true),
+                })
+                .await
+                .expect_err("non-hosted processing_mode must refuse allow_remote_model");
+            assert!(
+                matches!(err, MemoryClientError::Problem { status: 422, .. }),
+                "expected 422 for {mode}, got {err:?}"
+            );
+        }
+
+        let missing = mem
+            .connect_source(&SourceConnectRequest {
+                preview_id: "prev-does-not-exist".into(),
+                operation_id: "op-missing-prev".into(),
+                grants: SourceConnectGrants::default(),
+                keep_up_to_date: false,
+                excluded_items: None,
+                retention: "local_only".into(),
+            })
+            .await
+            .expect_err("unknown previewId must be refused");
+        assert!(matches!(
+            missing,
+            MemoryClientError::Problem { status: 404 | 422, .. }
+        ));
+
+        let local_preview = mem
+            .preview_source(&SourcePreviewRequest {
+                adapter: "claude_code".into(),
+                preset: "coding_history".into(),
+                account_ref: Some("local".into()),
+                device_ref: Some("mac-1".into()),
+                partitions: None,
+                since: None,
+                until: None,
+                processing_mode: "local_only".into(),
+                allow_remote_model: Some(false),
+            })
+            .await
+            .expect("valid local preview");
+        let remote_grant_err = mem
+            .connect_source(&SourceConnectRequest {
+                preview_id: local_preview.preview_id,
+                operation_id: "op-remote-grant-on-local".into(),
+                grants: SourceConnectGrants {
+                    allow_remote_model: true,
+                    ..SourceConnectGrants::default()
+                },
+                keep_up_to_date: false,
+                excluded_items: None,
+                retention: "local_only".into(),
+            })
+            .await
+            .expect_err("local preview must refuse remote grant on connect");
+        assert!(matches!(
+            remote_grant_err,
+            MemoryClientError::Problem { status: 422, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn incognito_runs_never_persist_to_local_server_disk_even_after_later_normal_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_path = dir.path().join("owner_state.json");
+        let server = LocalTheoremServer::start(
+            "tenant-c",
+            "principal-c",
+            TOKEN,
+            Some(storage_path.clone()),
+            LocalProviderMode::FixedReply("Server reply text".into()),
+        )
+        .await
+        .expect("server");
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-c"),
+            server.base_url(),
+            TOKEN,
+        ))
+        .expect("client");
+        client.bootstrap().await.expect("bootstrap");
+        let created = client
+            .create_thread(
+                &ProjectId::new("proj-default"),
+                "Incognito Disk Leak Check",
+                &IdempotencyKey::new("k-thr-incog"),
+            )
+            .await
+            .expect("thread");
+        let thread = ThreadId::new(created.record.thread_id);
+        let branch = created.record.selected_branch_id;
+        let rev = created.record.revision;
+
+        let mut incog = admission(&thread, &branch, rev, LOCAL_DEFAULT_MODEL_REF);
+        incog.prompt_text = "ultra-secret-incognito-phrase".into();
+        incog.incognito = true;
+        let incog_resp = client.send_turn(&incog).await.expect("incognito turn");
+        let incog_run_id = incog_resp.run.run_id.clone();
+
+        // Stream the incognito run to confirm it still works live over SSE.
+        let snapshot = client
+            .get_run_snapshot(&RunId::new(incog_run_id.clone()), 0, 50)
+            .await
+            .expect("incognito run readable in memory");
+        assert!(snapshot.terminal);
+
+        // Now send a normal turn that flushes PersistedOwnerState to disk.
+        let mut normal = admission(&thread, &branch, rev, LOCAL_DEFAULT_MODEL_REF);
+        normal.prompt_text = "ordinary-public-phrase".into();
+        client.send_turn(&normal).await.expect("normal turn");
+
+        let persisted = std::fs::read_to_string(&storage_path).expect("owner_state.json exists");
+        assert!(persisted.contains("ordinary-public-phrase"));
+        assert!(
+            !persisted.contains("ultra-secret-incognito-phrase")
+                && !persisted.contains(&incog_run_id),
+            "incognito prompt and run_id must NEVER serialize to owner_state.json: {persisted}"
+        );
+    }
 }

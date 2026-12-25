@@ -898,26 +898,6 @@ impl TheoremMemoryClient {
         Self::decode_response(resp).await
     }
 
-    pub async fn preview_source(
-        &self,
-        req: &SourcePreviewRequest,
-    ) -> Result<SourcePreviewResponse, MemoryClientError> {
-        self.post_json("/api/memory/v1/sources/preview", None, req)
-            .await
-    }
-
-    pub async fn connect_source(
-        &self,
-        req: &SourceConnectRequest,
-    ) -> Result<SourceConnectResponse, MemoryClientError> {
-        self.post_json(
-            "/api/memory/v1/sources/connect",
-            Some(&req.operation_id),
-            req,
-        )
-        .await
-    }
-
     pub async fn list_sources(
         &self,
         person_id: Option<&str>,
@@ -929,19 +909,6 @@ impl TheoremMemoryClient {
         push_opt_param(&mut query, "projectId", project_id);
         push_opt_param(&mut query, "accountRef", account_ref);
         self.get_json("/api/memory/v1/sources", &query).await
-    }
-
-    pub async fn sync_source(
-        &self,
-        source_id: &str,
-        req: &SourceSyncRequest,
-    ) -> Result<SourceSyncResponse, MemoryClientError> {
-        self.post_json(
-            &format!("/api/memory/v1/sources/{source_id}/sync"),
-            Some(&req.operation_id),
-            req,
-        )
-        .await
     }
 
     pub async fn observe_run_events(
@@ -956,51 +923,12 @@ impl TheoremMemoryClient {
         .await
     }
 
-    pub async fn control_source(
-        &self,
-        source_id: &str,
-        req: &SourceControlRequest,
-    ) -> Result<SourceControlResponse, MemoryClientError> {
-        self.post_json(
-            &format!("/api/memory/v1/sources/{source_id}/control"),
-            Some(&req.operation_id),
-            req,
-        )
-        .await
-    }
-
-    pub async fn explain(&self, target_id: &str) -> Result<BeliefAssessmentView, MemoryClientError> {
-        self.get_json(&format!("/api/memory/v1/explain/{target_id}"), &[])
-            .await
-    }
-
     pub async fn query_beliefs(
         &self,
         q: &BeliefsQuery,
     ) -> Result<BeliefsResponse, MemoryClientError> {
         let query = build_beliefs_query(q);
         self.get_json("/api/memory/v1/beliefs", &query).await
-    }
-
-    pub async fn belief_history(
-        &self,
-        issue_key: &str,
-    ) -> Result<BeliefHistoryResponse, MemoryClientError> {
-        self.get_json(&format!("/api/memory/v1/beliefs/{issue_key}/history"), &[])
-            .await
-    }
-
-    pub async fn decide_belief(
-        &self,
-        issue_key: &str,
-        req: &BeliefDecideRequest,
-    ) -> Result<BeliefDecideResponse, MemoryClientError> {
-        self.post_json(
-            &format!("/api/memory/v1/beliefs/{issue_key}/decide"),
-            Some(&req.operation_id),
-            req,
-        )
-        .await
     }
 
     pub async fn list_reviews(
@@ -1018,43 +946,6 @@ impl TheoremMemoryClient {
         self.get_json("/api/memory/v1/reviews", &query).await
     }
 
-    pub async fn discovery_query(
-        &self,
-        req: &DiscoveryQueryRequest,
-    ) -> Result<DiscoveryQueryResponse, MemoryClientError> {
-        self.post_json("/api/memory/v1/discovery/query", None, req)
-            .await
-    }
-
-    pub async fn create_fork(
-        &self,
-        req: &CreateForkRequest,
-    ) -> Result<CreateForkResponse, MemoryClientError> {
-        self.post_json("/api/memory/v1/forks", Some(&req.operation_id), req)
-            .await
-    }
-
-    pub async fn compare_fork(
-        &self,
-        fork_id: &str,
-    ) -> Result<ForkCompareResponse, MemoryClientError> {
-        self.get_json(&format!("/api/memory/v1/forks/{fork_id}/compare"), &[])
-            .await
-    }
-
-    pub async fn apply_fork(
-        &self,
-        fork_id: &str,
-        req: &ForkApplyRequest,
-    ) -> Result<ForkApplyResponse, MemoryClientError> {
-        self.post_json(
-            &format!("/api/memory/v1/forks/{fork_id}/apply"),
-            Some(&req.operation_id),
-            req,
-        )
-        .await
-    }
-
     pub async fn delete_fork(
         &self,
         fork_id: &str,
@@ -1070,38 +961,72 @@ impl TheoremMemoryClient {
             .await?;
         Self::decode_response(resp).await
     }
+}
 
-    pub async fn export_archive(
-        &self,
-        req: &ArchiveExportRequest,
-    ) -> Result<ArchiveExportResponse, MemoryClientError> {
-        self.post_json(
-            "/api/memory/v1/archive/export",
-            Some(&req.operation_id),
-            req,
-        )
-        .await
-    }
+macro_rules! memory_route_methods {
+    (
+        $(
+            post_plain $plain_fn:ident ($plain_req:ty) -> $plain_res:ty => $plain_path:literal;
+        )*
+        $(
+            post_idempotent $idem_fn:ident ($idem_req:ty) -> $idem_res:ty => $idem_path:literal;
+        )*
+        $(
+            post_scoped $scoped_fn:ident ($scoped_id:ident, $scoped_req:ty) -> $scoped_res:ty => $scoped_fmt:literal;
+        )*
+        $(
+            get_scoped $get_fn:ident ($get_id:ident) -> $get_res:ty => $get_fmt:literal;
+        )*
+    ) => {
+        impl TheoremMemoryClient {
+            $(
+                pub async fn $plain_fn(&self, req: &$plain_req) -> Result<$plain_res, MemoryClientError> {
+                    self.post_json($plain_path, None, req).await
+                }
+            )*
+            $(
+                pub async fn $idem_fn(&self, req: &$idem_req) -> Result<$idem_res, MemoryClientError> {
+                    self.post_json($idem_path, Some(&req.operation_id), req).await
+                }
+            )*
+            $(
+                pub async fn $scoped_fn(
+                    &self,
+                    $scoped_id: &str,
+                    req: &$scoped_req,
+                ) -> Result<$scoped_res, MemoryClientError> {
+                    let path = format!($scoped_fmt, $scoped_id);
+                    self.post_json(&path, Some(&req.operation_id), req).await
+                }
+            )*
+            $(
+                pub async fn $get_fn(&self, $get_id: &str) -> Result<$get_res, MemoryClientError> {
+                    let path = format!($get_fmt, $get_id);
+                    self.get_json(&path, &[]).await
+                }
+            )*
+        }
+    };
+}
 
-    pub async fn preview_archive(
-        &self,
-        req: &ArchivePreviewRequest,
-    ) -> Result<ArchivePreviewResponse, MemoryClientError> {
-        self.post_json("/api/memory/v1/archive/preview", None, req)
-            .await
-    }
+memory_route_methods! {
+    post_plain preview_source(SourcePreviewRequest) -> SourcePreviewResponse => "/api/memory/v1/sources/preview";
+    post_plain discovery_query(DiscoveryQueryRequest) -> DiscoveryQueryResponse => "/api/memory/v1/discovery/query";
+    post_plain preview_archive(ArchivePreviewRequest) -> ArchivePreviewResponse => "/api/memory/v1/archive/preview";
 
-    pub async fn restore_archive(
-        &self,
-        req: &ArchiveRestoreRequest,
-    ) -> Result<ArchiveRestoreResponse, MemoryClientError> {
-        self.post_json(
-            "/api/memory/v1/archive/restore",
-            Some(&req.operation_id),
-            req,
-        )
-        .await
-    }
+    post_idempotent connect_source(SourceConnectRequest) -> SourceConnectResponse => "/api/memory/v1/sources/connect";
+    post_idempotent create_fork(CreateForkRequest) -> CreateForkResponse => "/api/memory/v1/forks";
+    post_idempotent export_archive(ArchiveExportRequest) -> ArchiveExportResponse => "/api/memory/v1/archive/export";
+    post_idempotent restore_archive(ArchiveRestoreRequest) -> ArchiveRestoreResponse => "/api/memory/v1/archive/restore";
+
+    post_scoped sync_source(source_id, SourceSyncRequest) -> SourceSyncResponse => "/api/memory/v1/sources/{}/sync";
+    post_scoped control_source(source_id, SourceControlRequest) -> SourceControlResponse => "/api/memory/v1/sources/{}/control";
+    post_scoped decide_belief(issue_key, BeliefDecideRequest) -> BeliefDecideResponse => "/api/memory/v1/beliefs/{}/decide";
+    post_scoped apply_fork(fork_id, ForkApplyRequest) -> ForkApplyResponse => "/api/memory/v1/forks/{}/apply";
+
+    get_scoped explain(target_id) -> BeliefAssessmentView => "/api/memory/v1/explain/{}";
+    get_scoped belief_history(issue_key) -> BeliefHistoryResponse => "/api/memory/v1/beliefs/{}/history";
+    get_scoped compare_fork(fork_id) -> ForkCompareResponse => "/api/memory/v1/forks/{}/compare";
 }
 
 fn push_opt_param(params: &mut Vec<(&'static str, String)>, key: &'static str, val: Option<&str>) {

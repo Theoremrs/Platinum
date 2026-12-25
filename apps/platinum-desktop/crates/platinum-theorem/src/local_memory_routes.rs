@@ -257,7 +257,19 @@ async fn handle_source_preview(
         return resp;
     }
     let preview_id = format!("prev-{}", uuid::Uuid::new_v4().simple());
-    let remote = req.processing_mode == "hosted_opt_in" || req.allow_remote_model.unwrap_or(false);
+    let hosted = req.processing_mode == "hosted_opt_in";
+    if !hosted && req.allow_remote_model.unwrap_or(false) {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "remote_fallback_forbidden",
+            "Remote model processing cannot be enabled on a local_only or paired_device path.",
+        );
+    }
+    let processing_location = match req.processing_mode.as_str() {
+        "hosted_opt_in" => "hosted",
+        "paired_device" => "paired_device",
+        _ => "local",
+    };
     let warnings = if req.preset == "coding_history" {
         vec![WireMixedContentWarning {
             item_ref: "session/personal-note.md".into(),
@@ -288,8 +300,8 @@ async fn handle_source_preview(
         mixed_content_warnings: warnings,
         sensitive_warnings: Vec::new(),
         storage_location: "Local owner store".into(),
-        processing_location: if remote { "hosted" } else { "local" }.into(),
-        remote_processing_disclosed: remote,
+        processing_location: processing_location.into(),
+        remote_processing_disclosed: hosted,
         samples: vec![SourcePreviewSample {
             native_id: "sess-1".into(),
             summary: "Workspace build session".into(),
@@ -328,16 +340,26 @@ async fn handle_source_connect(
         Ok(None) => {}
     }
 
-    let preview = guard.state.memory.previews.get(&req.preview_id).cloned();
-    let (adapter, preset, processing_location) = preview.map_or_else(
-        || {
-            (
-                "claude_code".to_string(),
-                "coding_history".to_string(),
-                "local".to_string(),
-            )
-        },
-        |p| (p.adapter, p.preset, p.processing_location),
+    let Some(preview) = guard.state.memory.previews.get(&req.preview_id).cloned() else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "preview_not_found",
+            "Unknown or expired previewId; run preview before connecting.",
+        );
+    };
+    if preview.processing_location != "hosted"
+        && (req.grants.allow_remote_model || req.grants.allow_server_storage)
+    {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "remote_fallback_forbidden",
+            "Remote model or server storage grants require an explicit hosted preview.",
+        );
+    }
+    let (adapter, preset, processing_location) = (
+        preview.adapter,
+        preview.preset,
+        preview.processing_location,
     );
     let source_id = format!("src-{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("mrun-{}", uuid::Uuid::new_v4().simple());
