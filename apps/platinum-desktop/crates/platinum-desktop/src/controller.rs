@@ -1456,11 +1456,20 @@ impl DesktopController {
             self.active_project = Some(thread.project_id.clone());
         }
         self.active_thread = Some(key.clone());
+        if self.incognito.is_active() {
+            self.incognito.register_ephemeral_thread(key.clone());
+            self.drafts.mark_ephemeral_thread(key.clone());
+            self.connections.mark_ephemeral_thread(key.clone());
+        }
         self.drafts.set_active_thread(key.clone());
-        self.notifications.mark_thread_read(&key);
+        if !self.incognito.is_active() {
+            self.notifications.mark_thread_read(&key);
+        }
         self.thread_scroll_locked = false;
         self.active_surface = ActiveSurface::Thread;
-        self.persist_active_selection();
+        if !self.incognito.is_active() {
+            self.persist_active_selection();
+        }
         cx.notify();
     }
 

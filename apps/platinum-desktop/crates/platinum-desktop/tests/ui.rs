@@ -6088,7 +6088,7 @@ fn thread_renders_typed_memory_parts_and_opens_belief_explanation_and_fork_compa
                     None,
                     1,
                     vec![
-                        MessagePart::ContextManifest(ContextManifestPart {
+                        MessagePart::ContextManifest(Box::new(ContextManifestPart {
                             part_id: PartId::new("cm-ui-1"),
                             schema: "theorem.life_context_manifest.v1".into(),
                             admitted_record_refs: vec!["commitment:C@2".into()],
@@ -6097,8 +6097,8 @@ fn thread_renders_typed_memory_parts_and_opens_belief_explanation_and_fork_compa
                             incognito: false,
                             policy_epoch: Some(1),
                             pending_analyses: vec![],
-                        }),
-                        MessagePart::RecordChangeProposal(RecordChangeProposalPart {
+                        })),
+                        MessagePart::RecordChangeProposal(Box::new(RecordChangeProposalPart {
                             part_id: PartId::new("rcp-ui-1"),
                             proposal_id: "prop-ui-1".into(),
                             record_id: Some("commitment:C".into()),
@@ -6109,8 +6109,8 @@ fn thread_renders_typed_memory_parts_and_opens_belief_explanation_and_fork_compa
                             basis_revision: Some(2),
                             stale_draft_ids: vec!["draft-wednesday".into()],
                             outcome: None,
-                        }),
-                        MessagePart::BeliefChange(BeliefChangePart {
+                        })),
+                        MessagePart::BeliefChange(Box::new(BeliefChangePart {
                             part_id: PartId::new("bc-ui-1"),
                             receipt_id: "rcpt-ui-1".into(),
                             issue_key: "avery:commitment:C:due".into(),
@@ -6128,7 +6128,7 @@ fn thread_renders_typed_memory_parts_and_opens_belief_explanation_and_fork_compa
                             record_ref: Some("commitment:C@2".into()),
                             stale_draft_ids: vec!["draft-wednesday".into()],
                             affected_count: 1,
-                        }),
+                        })),
                     ],
                 ));
             }
@@ -6246,10 +6246,15 @@ fn composer_incognito_toggle_boundary_warning_zero_disk_writes_and_ephemeral_tea
         LocalProviderMode::FixedReply("Ephemeral answer.".into()),
     );
     server.seed_thread("thr-incog-ui", "Incognito Check", Some("avery"));
+    server.seed_thread("thr-incog-ui-2", "Incognito Second Thread", Some("avery"));
 
     let key = platinum_core::ids::ScopedThreadKey::new(
         EnvironmentId::new("local"),
         ThreadId::new("thr-incog-ui"),
+    );
+    let key2 = platinum_core::ids::ScopedThreadKey::new(
+        EnvironmentId::new("local"),
+        ThreadId::new("thr-incog-ui-2"),
     );
 
     cx.update(|cx| {
@@ -6274,6 +6279,19 @@ fn composer_incognito_toggle_boundary_warning_zero_disk_writes_and_ephemeral_tea
         assert!(window.find("platinum-composer-incognito-banner").visible());
 
         ctrl.update(cx, |c, cx| {
+            c.select_thread(key2.clone(), cx);
+            c.sync_draft_from_editor(&key2, "incognito-second-thread-secret".into(), 0..0, false);
+            c.add_draft_attachment(
+                &key2,
+                platinum_core::drafts::DraftAttachment::simple(
+                    "att-incog",
+                    "secret-attachment.txt",
+                    "text/plain",
+                    12,
+                ),
+                cx,
+            );
+            c.select_thread(key.clone(), cx);
             c.sync_draft_from_editor(&key, "incognito-secret-message".into(), 0..0, false);
             c.scm.upsert_review_draft(AnchoredReviewDraft {
                 draft_id: "rev-incog-ui".into(),
@@ -6317,6 +6335,9 @@ fn composer_incognito_toggle_boundary_warning_zero_disk_writes_and_ephemeral_tea
             let content = std::fs::read_to_string(&p).expect("read profile file");
             assert!(
                 !content.contains("incognito-secret-message")
+                    && !content.contains("incognito-second-thread-secret")
+                    && !content.contains("secret-attachment.txt")
+                    && !content.contains("thr-incog-ui-2")
                     && !content.contains("incognito-secret-review"),
                 "{filename} leaked incognito data: {content}"
             );

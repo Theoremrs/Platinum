@@ -2407,7 +2407,7 @@ fn render_belief_inspector_panel(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let ctrl_close = controller.clone();
+    let ctrl_close = controller;
     v_flex()
         .id("platinum-belief-inspector")
         .test_support()

@@ -1224,8 +1224,8 @@ fn render_paired_processors_strip(
                 .text_color(theme.foreground)
                 .child("Paired Local Processors & Background Sync"),
         )
-        .children(devices.iter().cloned().map(|dev| {
-            let status_text = paired_status_summary(&dev);
+        .children(devices.iter().map(|dev| {
+            let status_text = paired_status_summary(dev);
             let is_disconnected = matches!(
                 dev.status,
                 PairedProcessorStatus::Disconnected { .. } | PairedProcessorStatus::Unavailable { .. }

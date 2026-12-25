@@ -84,6 +84,7 @@ impl DesktopController {
         let client = self.active_memory_client()?;
         let mode = self.onboarding.record().default_processing_mode;
         let perms = self.onboarding.record().default_permissions.clone();
+        perms.validate_for_mode(mode)?;
         let preview_req = SourcePreviewRequest {
             adapter: adapter.to_string(),
             preset: preset.wire_name().to_string(),
@@ -280,6 +281,8 @@ impl DesktopController {
         if !self.incognito.is_active() {
             self.incognito = IncognitoSessionState::enter(fresh_op_id("incog"));
         }
+        self.drafts.set_ephemeral_mode(true);
+        self.connections.set_ephemeral_mode(true);
         self.scm.set_ephemeral_mode(true);
         if let Some(key) = self.active_thread.clone() {
             self.incognito.register_ephemeral_thread(key.clone());
