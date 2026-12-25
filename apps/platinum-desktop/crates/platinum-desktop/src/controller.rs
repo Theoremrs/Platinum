@@ -25,6 +25,7 @@ use platinum_core::ids::{
     ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision, RunId,
     ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
+use platinum_core::incognito::IncognitoSessionState;
 use platinum_core::keybindings::{BindingContext, KeybindingStore};
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
 use platinum_core::notifications::{
@@ -35,6 +36,7 @@ use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
 use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
+use platinum_core::sources::{LocalSourceDiscoverer, SourcesState};
 use platinum_core::stream::{
     MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
     ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage, ThreadRecord,
@@ -57,6 +59,7 @@ use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
+use platinum_theorem::memory::{BeliefAssessmentView, ForkCompareResponse, ReviewQueueItem};
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
     AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
@@ -179,6 +182,17 @@ pub struct DesktopController {
     pub settings: SettingsStore,
     pub appearance: AppearanceStore,
     pub onboarding: OnboardingStore,
+    pub sources: SourcesState,
+    pub discoverer: LocalSourceDiscoverer,
+    pub incognito: IncognitoSessionState,
+    pub active_memory_fork_id: Option<String>,
+    pub active_memory_fork_label: Option<String>,
+    pub active_belief_explanation: Option<BeliefAssessmentView>,
+    pub active_fork_comparison: Option<ForkCompareResponse>,
+    pub memory_reviews: Vec<ReviewQueueItem>,
+    pub last_archive_summary: Option<String>,
+    pub last_archive_base64: Option<String>,
+    pub generative_models_disabled: bool,
     pub drafts: DraftStore,
     pub panels: PanelLayoutStore,
     pub keybindings: KeybindingStore,
@@ -364,6 +378,17 @@ impl DesktopController {
             settings,
             appearance,
             onboarding,
+            sources: SourcesState::new(),
+            discoverer: LocalSourceDiscoverer::new(),
+            incognito: IncognitoSessionState::default(),
+            active_memory_fork_id: None,
+            active_memory_fork_label: None,
+            active_belief_explanation: None,
+            active_fork_comparison: None,
+            memory_reviews: Vec::new(),
+            last_archive_summary: None,
+            last_archive_base64: None,
+            generative_models_disabled: false,
             drafts,
             panels,
             keybindings,
@@ -1782,6 +1807,12 @@ impl DesktopController {
         let context_receipts = self
             .resolve_draft_file_context_receipts(target)
             .map_err(|err| self.refuse_send(err, cx))?;
+        let is_incognito = self.incognito.is_active();
+        if is_incognito {
+            self.incognito.register_ephemeral_thread(target.clone());
+            self.drafts.mark_ephemeral_thread(target.clone());
+            self.connections.mark_ephemeral_thread(target.clone());
+        }
         let admission = TurnAdmission {
             thread_key: target.clone(),
             idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
@@ -1798,6 +1829,9 @@ impl DesktopController {
                 .clamp_to_ceiling(self.permission_mode_ceiling),
             context_receipts,
             upload_ids: Vec::new(),
+            incognito: is_incognito,
+            memory_fork_id: self.active_memory_fork_id.clone(),
+            generative_models_disabled: self.generative_models_disabled,
         };
         self.connections
             .record_pending_send(admission.clone())

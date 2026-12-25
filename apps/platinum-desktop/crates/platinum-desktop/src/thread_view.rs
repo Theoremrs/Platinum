@@ -14,12 +14,15 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::{EnvironmentId, RequestId, ScopedThreadKey};
-use platinum_core::onboarding::HelperOwnership;
+use platinum_core::onboarding::{HelperOwnership, IntakeStartingChoice};
+use platinum_core::sources::LocalDiscoveryPreview;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+    BeliefChangePart, ContextManifestPart, MessagePart, MessageRole, RecordChangeProposalPart,
+    RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
 };
 use platinum_theorem::auth::AuthFlowState;
 use platinum_theorem::chat_client::DecisionChoice;
+use platinum_theorem::memory::{BeliefAssessmentView, ForkCompareResponse};
 
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
@@ -618,12 +621,16 @@ impl ThreadWorkspaceView {
         let d = ctrl.appearance.resolved_density();
         let rec = ctrl.onboarding.record();
         let step = rec.current_step;
+        let starting_choice = rec.starting_choice;
+        let processing_mode = rec.default_processing_mode;
+        let last_preview = ctrl.sources.last_preview.clone();
         let auth_state = ctrl.auth_state.clone();
         let url_input = self.onboard_url_input.clone();
         let ctrl_signin = self.controller.clone();
         let ctrl_cancel = self.controller.clone();
         let ctrl_ready = self.controller.clone();
         let ctrl_finish = self.controller.clone();
+        let ctrl_sources = self.controller.clone();
 
         v_flex()
             .id("platinum-onboarding")
@@ -710,6 +717,13 @@ impl ThreadWorkspaceView {
                             Alert::error("platinum-onboard-auth-err", message).into_any_element()
                         }
                     })
+                    .child(render_onboarding_sources_section(
+                        starting_choice,
+                        processing_mode.wire_name(),
+                        last_preview,
+                        ctrl_sources,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
@@ -834,6 +848,9 @@ impl ThreadWorkspaceView {
             (files.len(), adds, dels)
         };
 
+        let active_belief = ctrl.active_belief_explanation.clone();
+        let active_fork_cmp = ctrl.active_fork_comparison.clone();
+        let ctrl_inspector = self.controller.clone();
         let ctrl_rows = self.controller.clone();
         let ctrl_find_prev = self.controller.clone();
         let ctrl_find_next = self.controller.clone();
@@ -1126,6 +1143,14 @@ impl ThreadWorkspaceView {
                                 ),
                         ),
                 )
+            })
+            .when(active_belief.is_some() || active_fork_cmp.is_some(), |el| {
+                el.child(render_belief_inspector_panel(
+                    active_belief.as_ref(),
+                    active_fork_cmp.as_ref(),
+                    ctrl_inspector.clone(),
+                    cx,
+                ))
             })
             .child(self.composer.clone())
             .into_any_element()
@@ -1997,6 +2022,19 @@ fn render_message_part(
         .title(code.clone())
         .into_any_element(),
 
+        MessagePart::ContextManifest(manifest) => {
+            render_context_manifest_part(manifest, msg_ix, part_ix, cx).into_any_element()
+        }
+
+        MessagePart::RecordChangeProposal(proposal) => {
+            render_record_change_proposal_part(proposal, msg_ix, part_ix, cx).into_any_element()
+        }
+
+        MessagePart::BeliefChange(belief) => {
+            render_belief_change_part(belief, msg_ix, part_ix, controller.clone(), cx)
+                .into_any_element()
+        }
+
         // Quiet single-line placeholder for unavailable future components (Details on demand, `F03`)
         MessagePart::Unknown(unknown) => {
             let ctrl_raw = controller.clone();
@@ -2080,4 +2118,364 @@ fn render_message_part(
                 .into_any_element()
         }
     }
+}
+
+fn render_onboarding_sources_section(
+    selected: Option<IntakeStartingChoice>,
+    processing_mode_label: &str,
+    last_preview: Option<LocalDiscoveryPreview>,
+    controller: Entity<DesktopController>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let choices = [
+        (
+            "platinum-onboard-choice-coding",
+            IntakeStartingChoice::CodingHistory,
+            "Selected coding tools & sessions only; withholds general life profile.",
+        ),
+        (
+            "platinum-onboard-choice-full",
+            IntakeStartingChoice::FullHistory,
+            "Selected coding, general chat archives, and personal sources after review.",
+        ),
+        (
+            "platinum-onboard-choice-fresh",
+            IntakeStartingChoice::StartFresh,
+            "No historical collection now; Sources stays available in Settings.",
+        ),
+    ];
+
+    v_flex()
+        .id("platinum-onboard-sources")
+        .test_support()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .child("Sources · Choose how to begin"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "Storage & processing: {processing_mode_label} (local owner store; no silent remote fallback, no automatic machine scan)."
+                )),
+        )
+        .child(h_flex().gap_2().flex_wrap().children(choices.into_iter().map(
+            |(id, choice, desc)| {
+                let c = controller.clone();
+                let is_active = selected == Some(choice);
+                Button::new(id)
+                    .xsmall()
+                    .when(is_active, |b| b.primary())
+                    .when(!is_active, |b| b.outline())
+                    .label(choice.title())
+                    .tooltip(desc)
+                    .on_click(move |_, _, cx| {
+                        c.update(cx, |ctrl, cx| {
+                            let _ = ctrl.choose_onboarding_starting_intake(choice, cx);
+                        });
+                    })
+            },
+        )))
+        .when_some(last_preview, |el, preview| {
+            let root_count = preview.roots.len();
+            let warning_count = preview.mixed_content_warnings.len();
+            el.child(
+                v_flex()
+                    .id("platinum-onboard-preview-summary")
+                    .test_support()
+                    .p_2()
+                    .gap_1()
+                    .rounded_sm()
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .child(format!(
+                        "Local preview: {root_count} opted-in root(s) · Storage: {} · Remote processing: {}",
+                        preview.storage_location,
+                        if preview.remote_processing_disclosed {
+                            "explicitly enabled"
+                        } else {
+                            "off (local-only)"
+                        }
+                    ))
+                    .when(warning_count > 0, |w| {
+                        w.child(
+                            div()
+                                .text_color(theme.warning)
+                                .child(format!(
+                                    "{warning_count} mixed personal item(s) flagged for exclusion; general life profile withheld."
+                                )),
+                        )
+                    }),
+            )
+        })
+}
+
+fn render_context_manifest_part(
+    manifest: &ContextManifestPart,
+    msg_ix: usize,
+    part_ix: usize,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let mode_tag = if manifest.incognito {
+        "Incognito (empty personal context)".to_string()
+    } else if let Some(ref fork_id) = manifest.memory_fork_id {
+        format!("Fork: {fork_id}")
+    } else {
+        format!("{} record(s) admitted", manifest.admitted_record_refs.len())
+    };
+    h_flex()
+        .id(SharedString::from(format!(
+            "context-manifest-part-{msg_ix}-{part_ix}"
+        )))
+        .test_support()
+        .px_2()
+        .py_1()
+        .gap_2()
+        .items_center()
+        .rounded_sm()
+        .bg(theme.secondary)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(Tag::secondary().xsmall().child("Context Manifest"))
+        .child(div().text_color(theme.foreground).child(mode_tag))
+        .when(!manifest.pending_analyses.is_empty(), |el| {
+            el.child(div().child(format!(
+                "Pending: {}",
+                manifest.pending_analyses.join(", ")
+            )))
+        })
+}
+
+fn render_record_change_proposal_part(
+    proposal: &RecordChangeProposalPart,
+    msg_ix: usize,
+    part_ix: usize,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let badge = if proposal.outcome.is_some() {
+        "Record Change Outcome"
+    } else {
+        "Record Change Proposal"
+    };
+    v_flex()
+        .id(SharedString::from(format!(
+            "record-change-proposal-part-{msg_ix}-{part_ix}"
+        )))
+        .test_support()
+        .p_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Tag::secondary().xsmall().child(badge))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(proposal.summary.clone()),
+                ),
+        )
+        .when(!proposal.stale_draft_ids.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(format!(
+                        "Stale draft notice: {} draft(s) need review ({})",
+                        proposal.stale_draft_ids.len(),
+                        proposal.stale_draft_ids.join(", ")
+                    )),
+            )
+        })
+}
+
+fn render_belief_change_part(
+    belief: &BeliefChangePart,
+    msg_ix: usize,
+    part_ix: usize,
+    controller: Entity<DesktopController>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let issue_explain = belief.issue_key.clone();
+    let issue_fork = belief.issue_key.clone();
+    let ctrl_explain = controller.clone();
+    let ctrl_fork = controller;
+
+    v_flex()
+        .id(SharedString::from(format!(
+            "belief-change-part-{msg_ix}-{part_ix}"
+        )))
+        .test_support()
+        .p_2()
+        .gap_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Tag::secondary().xsmall().child(belief.category.label()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(belief.summary.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "belief-explain-{msg_ix}-{part_ix}"
+                            )))
+                            .xsmall()
+                            .outline()
+                            .label("Explain belief")
+                            .on_click(move |_, _, cx| {
+                                let key = issue_explain.clone();
+                                ctrl_explain.update(cx, |ctrl, cx| {
+                                    let _ = ctrl.inspect_belief(&key, cx);
+                                });
+                            }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "belief-try-without-{msg_ix}-{part_ix}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .label("Try without")
+                            .on_click(move |_, _, cx| {
+                                let key = issue_fork.clone();
+                                ctrl_fork.update(cx, |ctrl, cx| {
+                                    let _ = ctrl.try_without_fork(
+                                        format!("Without {key}"),
+                                        vec![key],
+                                        cx,
+                                    );
+                                });
+                            }),
+                        ),
+                ),
+        )
+        .when(!belief.stale_draft_ids.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(format!(
+                        "{} unsent draft(s) marked stale ({})",
+                        belief.stale_draft_ids.len(),
+                        belief.stale_draft_ids.join(", ")
+                    )),
+            )
+        })
+}
+
+fn render_belief_inspector_panel(
+    belief: Option<&BeliefAssessmentView>,
+    fork_cmp: Option<&ForkCompareResponse>,
+    controller: Entity<DesktopController>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let ctrl_close = controller.clone();
+    v_flex()
+        .id("platinum-belief-inspector")
+        .test_support()
+        .mx_4()
+        .my_2()
+        .p_3()
+        .gap_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.primary)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child("Belief Inspector · What I think / Why / Try without"),
+                )
+                .child(
+                    Button::new("platinum-belief-inspector-close")
+                        .xsmall()
+                        .ghost()
+                        .label("Close")
+                        .on_click(move |_, _, cx| {
+                            ctrl_close.update(cx, |ctrl, cx| {
+                                ctrl.close_belief_inspector(cx);
+                            });
+                        }),
+                ),
+        )
+        .when_some(belief.cloned(), |el, b| {
+            el.child(
+                v_flex()
+                    .gap_0p5()
+                    .text_xs()
+                    .child(format!(
+                        "What I think: {} = {} ({})",
+                        b.predicate, b.display_value, b.epistemic_badge
+                    ))
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Why: {} · {} independent source(s) · Last changed {}",
+                                b.strength.summary,
+                                b.strength.independent_sources,
+                                b.dates.last_changed_at
+                            )),
+                    ),
+            )
+        })
+        .when_some(fork_cmp.cloned(), |el, cmp| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "Try without ({}, {}): {} lost support, {} retained independent support, {} stable.",
+                        cmp.fork_id,
+                        cmp.isolation_mode,
+                        cmp.lost_all_support.len(),
+                        cmp.retained_independent_support.len(),
+                        cmp.stable_count
+                    )),
+            )
+        })
 }

@@ -6,9 +6,10 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::EnvironmentId;
+use platinum_core::sources::{PairedDeviceState, PairedProcessorStatus};
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ResourceNodeId, ResourceOperationState, RouteVerification,
     RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
@@ -119,6 +120,8 @@ impl Render for DevicesView {
         let add_open = self.add_env_open;
         let add_error = self.add_env_error.clone();
         let connecting_count = ctrl.connecting_environments.len();
+        let paired_devices: Vec<PairedDeviceState> = ctrl.sources.paired_devices().cloned().collect();
+        let ctrl_paired = self.controller.clone();
 
         v_flex()
             .id("platinum-devices-view")
@@ -271,6 +274,13 @@ impl Render for DevicesView {
                             ),
                     ),
             )
+            .when(!paired_devices.is_empty(), |el| {
+                el.child(render_paired_processors_strip(
+                    &paired_devices,
+                    ctrl_paired.clone(),
+                    cx,
+                ))
+            })
             .when(add_open, |el| {
                 el.child(
                     v_flex()
@@ -1189,5 +1199,116 @@ fn render_operation_status(
                 .child(format!("{operation} failed: {error}"))
                 .into_any_element(),
         ),
+    }
+}
+
+fn render_paired_processors_strip(
+    devices: &[PairedDeviceState],
+    controller: Entity<DesktopController>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .id("platinum-devices-paired-strip")
+        .test_support()
+        .px_4()
+        .py_2()
+        .gap_1p5()
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child("Paired Local Processors & Background Sync"),
+        )
+        .children(devices.iter().cloned().map(|dev| {
+            let status_text = paired_status_summary(&dev);
+            let is_disconnected = matches!(
+                dev.status,
+                PairedProcessorStatus::Disconnected { .. } | PairedProcessorStatus::Unavailable { .. }
+            );
+            let dev_id = dev.device_id.clone();
+            let c_reconnect = controller.clone();
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(format!(
+                                    "{} · Background sync: {}",
+                                    dev.label,
+                                    if dev.background_sync_enabled {
+                                        "On"
+                                    } else {
+                                        "Paused/Off"
+                                    }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(status_text),
+                        ),
+                )
+                .when(is_disconnected, |row| {
+                    let id_for_click = dev_id.clone();
+                    row.child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "platinum-paired-reconnect-{dev_id}"
+                                )))
+                                .xsmall()
+                                .primary()
+                                .label("Reconnect paired device")
+                                .on_click(move |_, _, cx| {
+                                    let id = id_for_click.clone();
+                                    c_reconnect.update(cx, |ctrl, cx| {
+                                        ctrl.reconnect_paired_device(&id, cx);
+                                    });
+                                }),
+                            )
+                            .child(
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child("Wait offline · No silent remote upload"),
+                            ),
+                    )
+                })
+        }))
+}
+
+fn paired_status_summary(dev: &PairedDeviceState) -> String {
+    match &dev.status {
+        PairedProcessorStatus::Connected => {
+            format!(
+                "Connected ({}) · {} pending local change(s)",
+                dev.processing_mode.wire_name(),
+                dev.pending_local_changes
+            )
+        }
+        PairedProcessorStatus::Pairing => "Pairing local processor…".into(),
+        PairedProcessorStatus::Disconnected {
+            last_seen_at,
+            last_known_coverage,
+        } => {
+            let seen = last_seen_at.as_deref().unwrap_or("unknown");
+            format!(
+                "Disconnected (last seen {seen}) · {} last-known coverage interval(s) preserved",
+                last_known_coverage.len()
+            )
+        }
+        PairedProcessorStatus::Unavailable { reason } => format!("Unavailable: {reason}"),
     }
 }

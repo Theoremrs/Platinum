@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
 use platinum_core::ids::{AccountId, ScopedThreadKey};
+use platinum_core::incognito::{ExternalActionKind, IncognitoSessionState};
 
 use crate::controller::{DesktopController, ReasoningEffort};
 use crate::icons::{AppIcon, app_icon_name};
@@ -383,6 +384,12 @@ impl Render for ComposerView {
         let active_thread = ctrl.active_thread.clone();
         let active_rec = ctrl.active_thread_record().cloned();
         let is_archived = active_rec.as_ref().is_some_and(|t| !t.accepts_new_sends());
+        let is_incognito = ctrl.incognito.is_active();
+        let active_fork_id = ctrl.active_memory_fork_id.clone();
+        let active_fork_label = ctrl.active_memory_fork_label.clone();
+        let ctrl_incognito = self.controller.clone();
+        let ctrl_incognito_close = self.controller.clone();
+        let ctrl_fork_clear = self.controller.clone();
         let permission_mode = active_rec
             .as_ref()
             .map(|t| t.permission_mode)
@@ -521,6 +528,90 @@ impl Render for ComposerView {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
+                    .when(is_incognito, |el| {
+                        let warning = IncognitoSessionState::external_action_warning(
+                            ExternalActionKind::ExternalServiceRequest,
+                        );
+                        el.child(
+                            h_flex()
+                                .id("platinum-composer-incognito-banner")
+                                .test_support()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.warning)
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.warning)
+                                                .child("Incognito active · Empty personal context · Zero disk writes"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(warning.detail),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("platinum-composer-incognito-close")
+                                        .xsmall()
+                                        .outline()
+                                        .label("End Incognito")
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_incognito_close.update(cx, |ctrl, cx| {
+                                                let _ = ctrl.exit_incognito(cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                    })
+                    .when_some(active_fork_id.clone(), |el, fork_id| {
+                        let label = active_fork_label
+                            .clone()
+                            .unwrap_or_else(|| format!("Memory fork {fork_id}"));
+                        el.child(
+                            h_flex()
+                                .id("platinum-composer-fork-indicator")
+                                .test_support()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.primary)
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.primary)
+                                        .child(format!("Memory fork active: {label}")),
+                                )
+                                .child(
+                                    Button::new("platinum-composer-fork-clear")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Clear fork")
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_fork_clear.update(cx, |ctrl, cx| {
+                                                ctrl.clear_active_memory_fork(cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                    })
                     .when(is_archived, |el| {
                         el.child(
                             h_flex()
@@ -1019,6 +1110,25 @@ impl Render for ComposerView {
                                                     menu
                                                 },
                                             ),
+                                    )
+                                    .child(
+                                        Button::new("platinum-composer-incognito")
+                                            .xsmall()
+                                            .when(is_incognito, |b| b.secondary())
+                                            .when(!is_incognito, |b| b.ghost())
+                                            .label(if is_incognito {
+                                                "Incognito On"
+                                            } else {
+                                                "Incognito"
+                                            })
+                                            .tooltip(
+                                                "Toggle Incognito mode (empty personal context, zero durable memory or disk writes)",
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                ctrl_incognito.update(cx, |ctrl, cx| {
+                                                    ctrl.toggle_incognito(cx);
+                                                });
+                                            }),
                                     )
                                     .child(
                                         Button::new("platinum-composer-attach")

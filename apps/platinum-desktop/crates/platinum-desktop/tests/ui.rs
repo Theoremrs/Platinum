@@ -5977,3 +5977,359 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn onboarding_sources_starting_choices_explicit_preview_and_no_auto_scan(cx: &mut TestAppContext) {
+    use platinum_core::onboarding::{IntakeStartingChoice, ProcessingMode};
+    use platinum_core::sources::{CodingSourceKind, OptedInSourceRoot};
+
+    let tmp = TempDir::new().expect("temp dir");
+    let claude_root = tmp.path().join("claude-sessions");
+    std::fs::create_dir_all(&claude_root).expect("claude root");
+    std::fs::write(claude_root.join("session-01.jsonl"), "{}").expect("session");
+    std::fs::write(claude_root.join("personal-diary.md"), "private").expect("mixed");
+
+    let (win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+
+    cx.update_window(win, |_, window, cx| {
+        ctrl.update(cx, |c, cx| {
+            c.active_surface = ActiveSurface::Onboarding;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            ctrl.read(cx).discoverer.explicit_preview_count(),
+            0,
+            "opening onboarding must never scan the machine automatically"
+        );
+        assert!(window.find("platinum-onboard-choice-coding").visible());
+        assert!(window.find("platinum-onboard-choice-full").visible());
+        assert!(window.find("platinum-onboard-choice-fresh").visible());
+
+        window.click("platinum-onboard-choice-coding", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            ctrl.read(cx).onboarding.record().starting_choice,
+            Some(IntakeStartingChoice::CodingHistory)
+        );
+
+        ctrl.update(cx, |c, cx| {
+            c.preview_local_sources(
+                IntakeStartingChoice::CodingHistory,
+                ProcessingMode::LocalOnly,
+                "Local owner store",
+                vec![OptedInSourceRoot {
+                    kind: CodingSourceKind::ClaudeCode,
+                    path: claude_root.clone(),
+                }],
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let preview = ctrl
+            .read(cx)
+            .sources
+            .last_preview
+            .as_ref()
+            .expect("explicit preview stored");
+        assert!(preview.withholds_general_life_profile);
+        assert_eq!(preview.mixed_content_warnings.len(), 1);
+        assert!(window.find("platinum-onboard-preview-summary").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn thread_renders_typed_memory_parts_and_opens_belief_explanation_and_fork_compare(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::ThreadId;
+    use platinum_core::stream::{
+        BeliefChangeCategory, BeliefChangePart, ContextManifestPart, RecordChangeProposalPart,
+    };
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "mem-token",
+        LocalProviderMode::FixedReply("Acknowledged.".into()),
+    );
+    server.seed_thread("thr-mem-parts", "Memory Thread", Some("avery"));
+
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("mem-token".into()),
+                cx,
+            )
+            .expect("connect");
+        });
+    });
+
+    let key = platinum_core::ids::ScopedThreadKey::new(
+        EnvironmentId::new("local"),
+        ThreadId::new("thr-mem-parts"),
+    );
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.select_thread(key.clone(), cx);
+            if let Some(thread) = c.catalog.thread_mut(&key) {
+                thread.messages.push(ThreadMessage::new(
+                    MessageId::new("msg-typed-mem"),
+                    MessageRole::Assistant,
+                    None,
+                    None,
+                    1,
+                    vec![
+                        MessagePart::ContextManifest(ContextManifestPart {
+                            part_id: PartId::new("cm-ui-1"),
+                            schema: "theorem.life_context_manifest.v1".into(),
+                            admitted_record_refs: vec!["commitment:C@2".into()],
+                            omitted_reasons: vec![],
+                            memory_fork_id: None,
+                            incognito: false,
+                            policy_epoch: Some(1),
+                            pending_analyses: vec![],
+                        }),
+                        MessagePart::RecordChangeProposal(RecordChangeProposalPart {
+                            part_id: PartId::new("rcp-ui-1"),
+                            proposal_id: "prop-ui-1".into(),
+                            record_id: Some("commitment:C".into()),
+                            field: Some("due".into()),
+                            summary: "Deadline updated to Friday, Dec 4".into(),
+                            status: "proposed".into(),
+                            basis_assessment_id: Some("asmt-c2".into()),
+                            basis_revision: Some(2),
+                            stale_draft_ids: vec!["draft-wednesday".into()],
+                            outcome: None,
+                        }),
+                        MessagePart::BeliefChange(BeliefChangePart {
+                            part_id: PartId::new("bc-ui-1"),
+                            receipt_id: "rcpt-ui-1".into(),
+                            issue_key: "avery:commitment:C:due".into(),
+                            holder: "theorem".into(),
+                            subject_id: "commitment:C".into(),
+                            predicate: "due".into(),
+                            category: BeliefChangeCategory::Corrected,
+                            summary: "Avery corrected deadline from Wednesday to Friday.".into(),
+                            prior_value: Some(json!("Wednesday, Dec 2")),
+                            next_value: Some(json!("Friday, Dec 4")),
+                            valid_from: Some("2026-11-23".into()),
+                            valid_to: None,
+                            recorded_at: "2026-11-27T12:00:00Z".into(),
+                            occurred_at: Some("2026-11-27".into()),
+                            record_ref: Some("commitment:C@2".into()),
+                            stale_draft_ids: vec!["draft-wednesday".into()],
+                            affected_count: 1,
+                        }),
+                    ],
+                ));
+            }
+            cx.notify();
+        });
+    });
+
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+
+        assert!(window.find("context-manifest-part-0-0").visible());
+        assert!(window.find("record-change-proposal-part-0-1").visible());
+        assert!(window.find("belief-change-part-0-2").visible());
+
+        window.click("belief-explain-0-2", cx);
+        window.render_frame(cx);
+        assert!(ctrl.read(cx).active_belief_explanation.is_some());
+        assert!(window.find("platinum-belief-inspector").visible());
+
+        window.click("belief-try-without-0-2", cx);
+        window.render_frame(cx);
+        assert!(ctrl.read(cx).active_memory_fork_id.is_some());
+        assert!(ctrl.read(cx).active_fork_comparison.is_some());
+        assert!(window.find("platinum-composer-fork-indicator").visible());
+    })
+    .unwrap();
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn settings_sources_page_and_devices_paired_processor_recovery_over_real_server(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::onboarding::{IntakeStartingChoice, ProcessingMode};
+    use platinum_core::sources::{PairedDeviceState, PairedProcessorStatus};
+    use platinum_desktop::settings_view::SOURCES_PAGE_IX;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (win, view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "src-token",
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("src-token".into()),
+                cx,
+            )
+            .expect("connect");
+            c.connect_source_via_owner("claude_code", IntakeStartingChoice::CodingHistory, false, cx)
+                .expect("connect source");
+            c.refresh_memory_sources_and_reviews(cx)
+                .expect("refresh sources and reviews");
+            c.register_paired_device(
+                PairedDeviceState {
+                    device_id: "mac-paired".into(),
+                    label: "Paired MacBook".into(),
+                    status: PairedProcessorStatus::Connected,
+                    background_sync_enabled: true,
+                    processing_mode: ProcessingMode::PairedDevice,
+                    pending_local_changes: 0,
+                },
+                cx,
+            );
+        });
+    });
+
+    cx.update_window(win, |_, window, cx| {
+        window.click("platinum-nav-settings", cx);
+        let settings_view = view.read(cx).settings_view();
+        settings_view.update(cx, |sv, cx| sv.select_page(SOURCES_PAGE_IX, cx));
+        window.render_frame(cx);
+
+        assert!(window.find("platinum-sources-list").visible());
+        assert!(window.find("platinum-sources-reviews").visible());
+        assert!(window.find("platinum-sources-export-archive").visible());
+
+        window.click("platinum-sources-export-archive", cx);
+        window.render_frame(cx);
+        assert!(ctrl.read(cx).last_archive_summary.is_some());
+
+        ctrl.update(cx, |c, cx| {
+            c.disconnect_paired_device("mac-paired", Some("2026-11-29T12:00:00Z".into()), cx);
+            c.active_surface = ActiveSurface::Devices;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("platinum-devices-paired-strip").visible());
+        assert!(window.find("platinum-paired-reconnect-mac-paired").visible());
+    })
+    .unwrap();
+    server.shutdown();
+}
+
+#[gpui_kit::test]
+fn composer_incognito_toggle_boundary_warning_zero_disk_writes_and_ephemeral_teardown(
+    cx: &mut TestAppContext,
+) {
+    use platinum_core::ids::ThreadId;
+    use platinum_theorem::scm::{AnchoredReviewDraft, ReviewSide};
+
+    let tmp = TempDir::new().expect("temp dir");
+    let (win, _view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let mut server = start_local_server(
+        &rt,
+        "incog-token",
+        LocalProviderMode::FixedReply("Ephemeral answer.".into()),
+    );
+    server.seed_thread("thr-incog-ui", "Incognito Check", Some("avery"));
+
+    let key = platinum_core::ids::ScopedThreadKey::new(
+        EnvironmentId::new("local"),
+        ThreadId::new("thr-incog-ui"),
+    );
+
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.connect_environment(
+                EnvironmentId::new("local"),
+                "Local Theorem",
+                server.base_url(),
+                Some("incog-token".into()),
+                cx,
+            )
+            .expect("connect");
+            c.select_thread(key.clone(), cx);
+        });
+    });
+
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-composer-incognito", cx);
+        window.render_frame(cx);
+        assert!(ctrl.read(cx).incognito.is_active());
+        assert!(window.find("platinum-composer-incognito-banner").visible());
+
+        ctrl.update(cx, |c, cx| {
+            c.sync_draft_from_editor(&key, "incognito-secret-message".into(), 0..0, false);
+            c.scm.upsert_review_draft(AnchoredReviewDraft {
+                draft_id: "rev-incog-ui".into(),
+                repository_id: RepositoryId::new("r1"),
+                base_head: "abc".into(),
+                head_sha: "abc".into(),
+                path: "secret.rs".into(),
+                side: ReviewSide::New,
+                line: 1,
+                body: "incognito-secret-review".into(),
+                stale: false,
+            });
+            c.send_prompt_async(key.clone(), Some("incognito-secret-message".into()), cx)
+                .expect("send incognito turn");
+        });
+    })
+    .unwrap();
+
+    // Let async turn hit LocalTheoremServer.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        if !server
+            .read_owner_state(Some("thr-incog-ui"))
+            .admitted_turn_options
+            .is_empty()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let owner = server.read_owner_state(Some("thr-incog-ui"));
+    assert_eq!(owner.admitted_turn_options.len(), 1);
+    assert!(owner.admitted_turn_options[0].incognito);
+    assert!(owner.user_messages.is_empty());
+
+    for filename in ["drafts.json", "connections.json", "review_drafts.json"] {
+        let p = tmp.path().join(filename);
+        if p.exists() {
+            let content = std::fs::read_to_string(&p).expect("read profile file");
+            assert!(
+                !content.contains("incognito-secret-message")
+                    && !content.contains("incognito-secret-review"),
+                "{filename} leaked incognito data: {content}"
+            );
+        }
+    }
+
+    cx.update_window(win, |_, window, cx| {
+        window.click("platinum-composer-incognito-close", cx);
+        window.render_frame(cx);
+        assert!(!ctrl.read(cx).incognito.is_active());
+        assert_eq!(ctrl.read(cx).incognito.post_close_catchup_queued(), 0);
+        assert!(ctrl.read(cx).drafts.draft(&key).is_none());
+    })
+    .unwrap();
+    server.shutdown();
+}
