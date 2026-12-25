@@ -340,11 +340,11 @@ pub enum MessagePart {
         recoverable: bool,
     },
     /// Typed life context manifest (`theorem.life_context_manifest.v1`).
-    ContextManifest(ContextManifestPart),
+    ContextManifest(Box<ContextManifestPart>),
     /// Typed CRM record change proposal or outcome (`record_change_proposal` / `record_change_outcome`).
-    RecordChangeProposal(RecordChangeProposalPart),
+    RecordChangeProposal(Box<RecordChangeProposalPart>),
     /// Typed belief change receipt (`theorem.belief_change.v1`).
-    BeliefChange(BeliefChangePart),
+    BeliefChange(Box<BeliefChangePart>),
     /// Unrecognized rich part retained losslessly with original schema/payload/resource_ref.
     Unknown(UnknownRichPart),
 }
@@ -362,13 +362,19 @@ impl MessagePart {
     pub fn searchable_text(&self) -> Option<&str> {
         match self {
             Self::Text { text, .. } | Self::Reasoning { text, .. } => Some(text.as_str()),
-            Self::ToolActivity { detail, .. } => Some(detail.as_str()),
-            Self::CommandActivity { output_preview, .. } => Some(output_preview.as_str()),
-            Self::FileActivity { path, .. } => Some(path.as_str()),
             Self::Question { prompt, .. } => Some(prompt.as_str()),
             Self::Approval { action_summary, .. } => Some(action_summary.as_str()),
             Self::RecordChangeProposal(proposal) => Some(proposal.summary.as_str()),
             Self::BeliefChange(belief) => Some(belief.summary.as_str()),
+            other => other.searchable_activity_text(),
+        }
+    }
+
+    fn searchable_activity_text(&self) -> Option<&str> {
+        match self {
+            Self::ToolActivity { detail, .. } => Some(detail.as_str()),
+            Self::CommandActivity { output_preview, .. } => Some(output_preview.as_str()),
+            Self::FileActivity { path, .. } => Some(path.as_str()),
             _ => None,
         }
     }
@@ -1826,7 +1832,7 @@ mod tests {
             ThreadId::new("t-mem"),
             "Memory & Discovery",
         );
-        let manifest = MessagePart::ContextManifest(ContextManifestPart {
+        let manifest = MessagePart::ContextManifest(Box::new(ContextManifestPart {
             part_id: PartId::new("cm-1"),
             schema: "theorem.life_context_manifest.v1".into(),
             admitted_record_refs: vec!["commitment:C@2".into()],
@@ -1835,8 +1841,8 @@ mod tests {
             incognito: false,
             policy_epoch: Some(7),
             pending_analyses: vec!["workshop-followups".into()],
-        });
-        let proposal = MessagePart::RecordChangeProposal(RecordChangeProposalPart {
+        }));
+        let proposal = MessagePart::RecordChangeProposal(Box::new(RecordChangeProposalPart {
             part_id: PartId::new("rcp-1"),
             proposal_id: "prop-1".into(),
             record_id: Some("commitment:C".into()),
@@ -1847,8 +1853,8 @@ mod tests {
             basis_revision: Some(2),
             stale_draft_ids: vec!["draft-wednesday".into()],
             outcome: None,
-        });
-        let belief = MessagePart::BeliefChange(BeliefChangePart {
+        }));
+        let belief = MessagePart::BeliefChange(Box::new(BeliefChangePart {
             part_id: PartId::new("bc-1"),
             receipt_id: "rcpt-b1".into(),
             issue_key: "avery:commitment:C:due".into(),
@@ -1866,7 +1872,7 @@ mod tests {
             record_ref: Some("commitment:C@2".into()),
             stale_draft_ids: vec!["draft-wednesday".into()],
             affected_count: 1,
-        });
+        }));
 
         thread.messages.push(ThreadMessage::new(
             MessageId::new("m-mem"),

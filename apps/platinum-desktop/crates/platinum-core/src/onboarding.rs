@@ -45,20 +45,18 @@ pub enum IntakeStartingChoice {
 }
 
 impl IntakeStartingChoice {
+    const METADATA: [(&'static str, &'static str); 3] = [
+        ("coding_history", "Bring my coding history"),
+        ("full_history", "Bring my full history"),
+        ("start_fresh", "Start fresh"),
+    ];
+
     pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::CodingHistory => "coding_history",
-            Self::FullHistory => "full_history",
-            Self::StartFresh => "start_fresh",
-        }
+        Self::METADATA[self as usize].0
     }
 
     pub const fn title(self) -> &'static str {
-        match self {
-            Self::CodingHistory => "Bring my coding history",
-            Self::FullHistory => "Bring my full history",
-            Self::StartFresh => "Start fresh",
-        }
+        Self::METADATA[self as usize].1
     }
 
     pub const fn withholds_general_life_profile(self) -> bool {
@@ -77,12 +75,10 @@ pub enum ProcessingMode {
 }
 
 impl ProcessingMode {
+    const WIRE_NAMES: [&'static str; 3] = ["local_only", "paired_device", "hosted_opt_in"];
+
     pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::LocalOnly => "local_only",
-            Self::PairedDevice => "paired_device",
-            Self::HostedOptIn => "hosted_opt_in",
-        }
+        Self::WIRE_NAMES[self as usize]
     }
 
     pub const fn allows_remote_processing(self) -> bool {
@@ -457,7 +453,7 @@ mod tests {
                 "claude_code",
                 false,
                 ProcessingMode::LocalOnly,
-                perms.clone(),
+                perms,
             )
             .expect_err("local-only path must refuse silent remote model permission");
         assert!(matches!(err, OnboardingError::RemoteFallbackForbidden));

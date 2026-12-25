@@ -21,12 +21,20 @@ pub enum ExternalActionKind {
 }
 
 impl ExternalActionKind {
+    const CODES: [&'static str; 3] = [
+        "save_file",
+        "external_service_request",
+        "third_party_provider",
+    ];
+
     pub const fn code(self) -> &'static str {
-        match self {
-            Self::SaveFile => "save_file",
-            Self::ExternalServiceRequest => "external_service_request",
-            Self::ThirdPartyProvider => "third_party_provider",
-        }
+        Self::CODES[self as usize]
+    }
+}
+
+fn insert_if_active<T: Ord>(active: bool, set: &mut BTreeSet<T>, value: T) {
+    if active {
+        set.insert(value);
     }
 }
 
@@ -91,9 +99,7 @@ impl IncognitoSessionState {
 
     /// Register a thread as ephemeral for the duration of the Incognito session.
     pub fn register_ephemeral_thread(&mut self, key: ScopedThreadKey) {
-        if self.active {
-            self.ephemeral_threads.insert(key);
-        }
+        insert_if_active(self.active, &mut self.ephemeral_threads, key);
     }
 
     /// Whether persistence stores must refuse writing `key` to disk.
@@ -149,9 +155,7 @@ impl IncognitoSessionState {
 
     /// Acknowledge a boundary warning for this ephemeral session only.
     pub fn acknowledge_external_warning(&mut self, kind: ExternalActionKind) {
-        if self.active {
-            self.acknowledged_warnings.insert(kind);
-        }
+        insert_if_active(self.active, &mut self.acknowledged_warnings, kind);
     }
 
     /// Close the Incognito session, destroying all transient session state and queueing

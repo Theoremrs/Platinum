@@ -233,6 +233,7 @@ pub struct DraftStore {
     storage_path: Option<PathBuf>,
     quarantined: Option<QuarantinedFile>,
     drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
+    ephemeral_mode: bool,
     ephemeral_threads: BTreeSet<ScopedThreadKey>,
     active_thread: Option<ScopedThreadKey>,
     next_capture_id: u64,
@@ -265,14 +266,31 @@ impl DraftStore {
         self.quarantined.as_ref()
     }
 
+    /// Enable or disable ephemeral (Incognito) mode (`§9.2`, `M09`).
+    ///
+    /// While active, no operation writes to `drafts.json`, and every thread touched
+    /// during the session is tracked for clean in-memory teardown on close.
+    pub fn set_ephemeral_mode(&mut self, active: bool) {
+        self.ephemeral_mode = active;
+    }
+
+    fn note_ephemeral_if_active(&mut self, target: &ScopedThreadKey) {
+        if self.ephemeral_mode {
+            self.ephemeral_threads.insert(target.clone());
+        }
+    }
+
     /// Mark a thread as ephemeral (Incognito) so its drafts, queues, and recall history
     /// NEVER flush to `drafts.json` (`§9.2`, `M09`).
     pub fn mark_ephemeral_thread(&mut self, target: ScopedThreadKey) {
         self.ephemeral_threads.insert(target);
-        self.flush();
+        if !self.ephemeral_mode {
+            self.flush();
+        }
     }
 
-    /// Remove all ephemeral (Incognito) thread drafts, queues, and recall cursors from memory.
+    /// Remove all ephemeral (Incognito) thread drafts, queues, and recall cursors from memory
+    /// without touching `drafts.json` when no durable state changed.
     pub fn purge_ephemeral_threads(&mut self) -> usize {
         let keys: Vec<ScopedThreadKey> = self.ephemeral_threads.iter().cloned().collect();
         let mut purged = 0;
@@ -287,12 +305,13 @@ impl DraftStore {
             }
         }
         self.ephemeral_threads.clear();
-        self.flush();
+        self.ephemeral_mode = false;
         purged
     }
 
     /// Set the currently focused/selected thread in the UI.
     pub fn set_active_thread(&mut self, target: ScopedThreadKey) {
+        self.note_ephemeral_if_active(&target);
         self.drafts.entry(target.clone()).or_default();
         self.active_thread = Some(target);
     }
@@ -311,6 +330,7 @@ impl DraftStore {
 
     /// Replace a thread's draft text (clamping selection to valid bounds).
     pub fn set_text(&mut self, target: &ScopedThreadKey, text: impl Into<String>) {
+        self.note_ephemeral_if_active(target);
         let text = text.into();
         let len = text.chars().count();
         let entry = self.drafts.entry(target.clone()).or_default();
@@ -385,6 +405,7 @@ impl DraftStore {
 
     /// Attach a file/context item to a specific thread's draft (bound to `target`, never active selection).
     pub fn add_attachment(&mut self, target: &ScopedThreadKey, attachment: DraftAttachment) {
+        self.note_ephemeral_if_active(target);
         self.drafts
             .entry(target.clone())
             .or_default()
@@ -411,6 +432,7 @@ impl DraftStore {
 
     /// Enqueue a follow-up prompt capturing its exact model/account/mode/target/attachments (`P3-05 #9`).
     pub fn enqueue_prompt(&mut self, target: &ScopedThreadKey, queued: QueuedPrompt) {
+        self.note_ephemeral_if_active(target);
         self.drafts
             .entry(target.clone())
             .or_default()
@@ -550,6 +572,7 @@ impl DraftStore {
             return VoiceDeliveryOutcome::DiscardedCancelled;
         }
         let target = handle.target_thread.clone();
+        self.note_ephemeral_if_active(&target);
         let draft = self.drafts.entry(target.clone()).or_default();
         draft.text.push_str(transcript);
         let len = draft.text.chars().count();
@@ -559,6 +582,9 @@ impl DraftStore {
     }
 
     fn flush(&self) {
+        if self.ephemeral_mode {
+            return;
+        }
         let Some(ref path) = self.storage_path else {
             return;
         };
@@ -756,6 +782,38 @@ mod tests {
         assert_eq!(
             reopened.draft(&normal).map(|d| d.text.as_str()),
             Some("normal visible draft")
+        );
+    }
+
+    #[test]
+    fn ephemeral_mode_blocks_all_drafts_json_writes_across_threads_and_attachments() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("drafts.json");
+        let t1 = key("incog-1");
+        let t2 = key("incog-2");
+
+        let mut store = DraftStore::open(&path);
+        store.set_ephemeral_mode(true);
+        store.set_active_thread(t1.clone());
+        store.set_text(&t1, "secret one");
+        store.add_attachment(&t1, DraftAttachment::simple("a1", "secret.txt", "text/plain", 10));
+        store.set_active_thread(t2.clone());
+        store.set_text(&t2, "secret two");
+        let cap = store.begin_voice_capture(t2.clone());
+        let _ = store.complete_voice_capture(cap, " spoken-secret");
+
+        assert!(
+            !path.exists(),
+            "drafts.json must never be created or modified while ephemeral_mode is active"
+        );
+
+        let purged = store.purge_ephemeral_threads();
+        assert_eq!(purged, 2);
+        assert!(store.draft(&t1).is_none());
+        assert!(store.draft(&t2).is_none());
+        assert!(
+            !path.exists(),
+            "purging ephemeral drafts must not flush drafts.json when no durable state changed"
         );
     }
 }

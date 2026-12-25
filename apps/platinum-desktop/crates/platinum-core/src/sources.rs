@@ -28,28 +28,22 @@ pub enum CodingSourceKind {
 }
 
 impl CodingSourceKind {
+    const METADATA: [(&'static str, &'static str); 7] = [
+        ("claude_code", "Claude Code"),
+        ("codex", "Codex"),
+        ("opencode", "OpenCode"),
+        ("carry", "Carry"),
+        ("cursor_desktop", "Cursor desktop"),
+        ("cursor_cli", "Cursor CLI"),
+        ("general_archive", "General archive"),
+    ];
+
     pub const fn adapter_id(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "claude_code",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Carry => "carry",
-            Self::CursorDesktop => "cursor_desktop",
-            Self::CursorCli => "cursor_cli",
-            Self::GeneralArchive => "general_archive",
-        }
+        Self::METADATA[self as usize].0
     }
 
     pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "Claude Code",
-            Self::Codex => "Codex",
-            Self::OpenCode => "OpenCode",
-            Self::Carry => "Carry",
-            Self::CursorDesktop => "Cursor desktop",
-            Self::CursorCli => "Cursor CLI",
-            Self::GeneralArchive => "General archive",
-        }
+        Self::METADATA[self as usize].1
     }
 
     pub const fn is_coding_source(self) -> bool {
