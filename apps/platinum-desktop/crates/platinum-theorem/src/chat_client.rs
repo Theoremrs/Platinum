@@ -16,7 +16,8 @@ use platinum_core::ids::{
     RequestId, Revision, RunId, TenantId, ThreadId,
 };
 use platinum_core::stream::{
-    DecisionOption, MessagePart, MessageRole, RequestDeliveryState, RunPhase, StreamChunkEvent,
+    BeliefChangeCategory, BeliefChangePart, ContextManifestPart, DecisionOption, MessagePart,
+    MessageRole, RecordChangeProposalPart, RequestDeliveryState, RunPhase, StreamChunkEvent,
     StreamEventKind, ThreadMessage, ThreadRecord, UnknownRichPart,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -255,127 +256,108 @@ impl WireStoredPart {
 
     /// Convert a wire `ChatStoredPart` into a lossless [`MessagePart`].
     pub fn into_domain_part(self) -> MessagePart {
+        if let Some(memory_part) = self.try_decode_memory_part() {
+            return memory_part;
+        }
         match self.part_type.as_str() {
             "text" => MessagePart::Text {
                 part_id: PartId::new(self.part_id),
-                text: self
-                    .payload
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                text: opt_str_field(&self.payload, "text").unwrap_or_default(),
             },
             "reasoning" => MessagePart::Reasoning {
                 part_id: PartId::new(self.part_id),
-                summary: self
-                    .payload
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Reasoning")
-                    .to_string(),
-                text: self
-                    .payload
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                summary: opt_str_field(&self.payload, "summary")
+                    .unwrap_or_else(|| "Reasoning".into()),
+                text: opt_str_field(&self.payload, "text").unwrap_or_default(),
             },
             "tool_call" | "tool_result" => MessagePart::ToolActivity {
                 part_id: PartId::new(self.part_id),
-                tool_name: self
-                    .payload
-                    .get("name")
-                    .or_else(|| self.payload.get("toolName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string(),
-                status: self
-                    .payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("complete")
-                    .to_string(),
-                detail: self
-                    .payload
-                    .get("detail")
-                    .or_else(|| self.payload.get("summary"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                tool_name: opt_str_field(&self.payload, "name")
+                    .or_else(|| opt_str_field(&self.payload, "toolName"))
+                    .unwrap_or_else(|| "tool".into()),
+                status: opt_str_field(&self.payload, "status").unwrap_or_else(|| "complete".into()),
+                detail: opt_str_field(&self.payload, "detail")
+                    .or_else(|| opt_str_field(&self.payload, "summary"))
+                    .unwrap_or_default(),
             },
             "tool_approval" => self.into_decision_part(),
             "error" => MessagePart::ErrorNotice {
                 part_id: PartId::new(self.part_id),
-                code: self
-                    .payload
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error")
-                    .to_string(),
-                message: self
-                    .payload
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown error")
-                    .to_string(),
+                code: opt_str_field(&self.payload, "code").unwrap_or_else(|| "error".into()),
+                message: opt_str_field(&self.payload, "message")
+                    .unwrap_or_else(|| "Unknown error".into()),
                 recoverable: self
                     .payload
                     .get("recoverable")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             },
-            _ => {
-                // Unknown rich part: preserve schema_version, resource_ref, payload, and extra fields verbatim.
-                if let Some(obj) = self.payload.as_object()
-                    && obj.contains_key("schema_version")
-                    && obj.contains_key("payload")
-                {
-                    let mut extra = Map::new();
-                    for (k, v) in obj {
-                        if !matches!(
-                            k.as_str(),
-                            "kind" | "schema_version" | "resource_ref" | "payload"
-                        ) {
-                            extra.insert(k.clone(), v.clone());
-                        }
-                    }
-                    MessagePart::Unknown(UnknownRichPart {
-                        kind: obj
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&self.part_type)
-                            .to_string(),
-                        schema_version: obj
-                            .get("schema_version")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(1),
-                        resource_ref: obj
-                            .get("resource_ref")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                        payload: obj.get("payload").cloned().unwrap_or(Value::Null),
-                        extra,
-                    })
-                } else {
-                    MessagePart::Unknown(UnknownRichPart {
-                        kind: self.part_type,
-                        schema_version: 1,
-                        resource_ref: self
-                            .payload
-                            .get("resource_ref")
-                            .or_else(|| self.payload.get("resourceRef"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                        payload: self.payload,
-                        extra: Map::new(),
-                    })
+            _ => self.into_unknown_part(),
+        }
+    }
+
+    fn try_decode_memory_part(&self) -> Option<MessagePart> {
+        match self.part_type.as_str() {
+            "context_manifest" | "theorem.life_context_manifest.v1" => {
+                Some(decode_context_manifest(self.part_id.clone(), &self.payload))
+            }
+            "record_change_proposal" | "record_change_outcome" => Some(
+                decode_record_change_proposal(self.part_id.clone(), &self.part_type, &self.payload),
+            ),
+            "belief_change" | "theorem.belief_change.v1" => {
+                Some(decode_belief_change(self.part_id.clone(), &self.payload))
+            }
+            _ => None,
+        }
+    }
+
+    fn into_unknown_part(self) -> MessagePart {
+        if let Some(obj) = self.payload.as_object()
+            && obj.contains_key("schema_version")
+            && obj.contains_key("payload")
+        {
+            let mut extra = Map::new();
+            for (k, v) in obj {
+                if !matches!(
+                    k.as_str(),
+                    "kind" | "schema_version" | "resource_ref" | "payload"
+                ) {
+                    extra.insert(k.clone(), v.clone());
                 }
             }
+            return MessagePart::Unknown(UnknownRichPart {
+                kind: obj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.part_type)
+                    .to_string(),
+                schema_version: obj
+                    .get("schema_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+                resource_ref: obj
+                    .get("resource_ref")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                payload: obj.get("payload").cloned().unwrap_or(Value::Null),
+                extra,
+            });
         }
+        MessagePart::Unknown(UnknownRichPart {
+            kind: self.part_type,
+            schema_version: 1,
+            resource_ref: opt_str_field(&self.payload, "resource_ref")
+                .or_else(|| opt_str_field(&self.payload, "resourceRef")),
+            payload: self.payload,
+            extra: Map::new(),
+        })
     }
 
     /// Encode a domain [`MessagePart`] into wire `ChatStoredPart` without discarding unknown data.
     pub fn from_domain_part(part: &MessagePart) -> Self {
+        if let Some(encoded) = Self::try_encode_memory_part(part) {
+            return encoded;
+        }
         match part {
             MessagePart::Text { part_id, text } => Self {
                 part_id: part_id.to_string(),
@@ -391,20 +373,7 @@ impl WireStoredPart {
                 part_type: "reasoning".into(),
                 payload: serde_json::json!({ "summary": summary, "text": text }),
             },
-            MessagePart::Unknown(unknown) => {
-                let mut map = unknown.extra.clone();
-                map.insert("kind".into(), Value::String(unknown.kind.clone()));
-                map.insert("schema_version".into(), Value::from(unknown.schema_version));
-                if let Some(r) = &unknown.resource_ref {
-                    map.insert("resource_ref".into(), Value::String(r.clone()));
-                }
-                map.insert("payload".into(), unknown.payload.clone());
-                Self {
-                    part_id: format!("part-{}", uuid::Uuid::new_v4()),
-                    part_type: unknown.kind.clone(),
-                    payload: Value::Object(map),
-                }
-            }
+            MessagePart::Unknown(unknown) => Self::encode_unknown_part(unknown),
             other => Self {
                 part_id: format!("part-{}", uuid::Uuid::new_v4()),
                 part_type: "structured".into(),
@@ -412,6 +381,137 @@ impl WireStoredPart {
             },
         }
     }
+
+    fn try_encode_memory_part(part: &MessagePart) -> Option<Self> {
+        match part {
+            MessagePart::ContextManifest(manifest) => Some(Self {
+                part_id: manifest.part_id.to_string(),
+                part_type: "context_manifest".into(),
+                payload: serde_json::to_value(manifest).unwrap_or(Value::Null),
+            }),
+            MessagePart::RecordChangeProposal(proposal) => Some(Self {
+                part_id: proposal.part_id.to_string(),
+                part_type: if proposal.outcome.is_some() {
+                    "record_change_outcome".into()
+                } else {
+                    "record_change_proposal".into()
+                },
+                payload: serde_json::to_value(proposal).unwrap_or(Value::Null),
+            }),
+            MessagePart::BeliefChange(belief) => Some(Self {
+                part_id: belief.part_id.to_string(),
+                part_type: "belief_change".into(),
+                payload: serde_json::to_value(belief).unwrap_or(Value::Null),
+            }),
+            _ => None,
+        }
+    }
+
+    fn encode_unknown_part(unknown: &UnknownRichPart) -> Self {
+        let mut map = unknown.extra.clone();
+        map.insert("kind".into(), Value::String(unknown.kind.clone()));
+        map.insert("schema_version".into(), Value::from(unknown.schema_version));
+        if let Some(r) = &unknown.resource_ref {
+            map.insert("resource_ref".into(), Value::String(r.clone()));
+        }
+        map.insert("payload".into(), unknown.payload.clone());
+        Self {
+            part_id: format!("part-{}", uuid::Uuid::new_v4()),
+            part_type: unknown.kind.clone(),
+            payload: Value::Object(map),
+        }
+    }
+}
+
+fn str_array_field(payload: &Value, key: &str) -> Vec<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn opt_str_field(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn decode_context_manifest(part_id: String, payload: &Value) -> MessagePart {
+    MessagePart::ContextManifest(ContextManifestPart {
+        part_id: PartId::new(part_id),
+        schema: opt_str_field(payload, "schema")
+            .unwrap_or_else(|| "theorem.life_context_manifest.v1".into()),
+        admitted_record_refs: str_array_field(payload, "admittedRecordRefs"),
+        omitted_reasons: str_array_field(payload, "omittedReasons"),
+        memory_fork_id: opt_str_field(payload, "memoryForkId"),
+        incognito: payload
+            .get("incognito")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        policy_epoch: payload.get("policyEpoch").and_then(Value::as_u64),
+        pending_analyses: str_array_field(payload, "pendingAnalyses"),
+    })
+}
+
+fn decode_record_change_proposal(part_id: String, part_type: &str, payload: &Value) -> MessagePart {
+    let outcome = opt_str_field(payload, "outcome").or_else(|| {
+        (part_type == "record_change_outcome").then(|| {
+            opt_str_field(payload, "status").unwrap_or_else(|| "applied".into())
+        })
+    });
+    MessagePart::RecordChangeProposal(RecordChangeProposalPart {
+        part_id: PartId::new(part_id.clone()),
+        proposal_id: opt_str_field(payload, "proposalId").unwrap_or(part_id),
+        record_id: opt_str_field(payload, "recordId"),
+        field: opt_str_field(payload, "field"),
+        summary: opt_str_field(payload, "summary")
+            .unwrap_or_else(|| "Record change proposal".into()),
+        status: opt_str_field(payload, "status").unwrap_or_else(|| "proposed".into()),
+        basis_assessment_id: opt_str_field(payload, "basisAssessmentId"),
+        basis_revision: payload.get("basisRevision").and_then(Value::as_u64),
+        stale_draft_ids: str_array_field(payload, "staleDraftIds"),
+        outcome,
+    })
+}
+
+fn decode_belief_change(part_id: String, payload: &Value) -> MessagePart {
+    let category = match payload.get("category").and_then(Value::as_str) {
+        Some("learned") => BeliefChangeCategory::Learned,
+        Some("challenged") => BeliefChangeCategory::Challenged,
+        Some("corrected") => BeliefChangeCategory::Corrected,
+        Some("no_longer_applies") => BeliefChangeCategory::NoLongerApplies,
+        _ => BeliefChangeCategory::Used,
+    };
+    MessagePart::BeliefChange(BeliefChangePart {
+        part_id: PartId::new(part_id.clone()),
+        receipt_id: opt_str_field(payload, "receiptId").unwrap_or(part_id),
+        issue_key: opt_str_field(payload, "issueKey").unwrap_or_default(),
+        holder: opt_str_field(payload, "holder").unwrap_or_else(|| "theorem".into()),
+        subject_id: opt_str_field(payload, "subjectId").unwrap_or_default(),
+        predicate: opt_str_field(payload, "predicate").unwrap_or_default(),
+        category,
+        summary: opt_str_field(payload, "summary").unwrap_or_else(|| "Belief updated".into()),
+        prior_value: payload.get("priorValue").cloned(),
+        next_value: payload.get("nextValue").cloned(),
+        valid_from: opt_str_field(payload, "validFrom"),
+        valid_to: opt_str_field(payload, "validTo"),
+        recorded_at: opt_str_field(payload, "recordedAt").unwrap_or_default(),
+        occurred_at: opt_str_field(payload, "occurredAt"),
+        record_ref: opt_str_field(payload, "recordRef"),
+        stale_draft_ids: str_array_field(payload, "staleDraftIds"),
+        affected_count: payload
+            .get("affectedCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    })
 }
 
 /// One owner ACP option `{optionId, kind, name}`; an option without an id cannot be answered.
@@ -922,6 +1022,15 @@ pub fn turn_request_body(admission: &TurnAdmission) -> Value {
                     .collect(),
             ),
         );
+    }
+    if admission.incognito {
+        body.insert("incognito".into(), Value::Bool(true));
+    }
+    if let Some(ref fork_id) = admission.memory_fork_id {
+        body.insert("memoryForkId".into(), Value::String(fork_id.clone()));
+    }
+    if admission.generative_models_disabled {
+        body.insert("generativeModelsDisabled".into(), Value::Bool(true));
     }
     Value::Object(body)
 }

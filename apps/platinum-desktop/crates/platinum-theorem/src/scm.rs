@@ -163,6 +163,9 @@ pub struct ScmService {
     active_worktree_holders: BTreeMap<PathBuf, RunId>,
     /// Anchored review drafts keyed by draft ID (`PTD-021`, `P3-10`).
     review_drafts: BTreeMap<String, AnchoredReviewDraft>,
+    /// When true (Incognito), newly saved review drafts stay strictly in memory and never flush.
+    ephemeral_mode: bool,
+    ephemeral_review_draft_ids: BTreeSet<String>,
 }
 
 impl ScmService {
@@ -184,7 +187,28 @@ impl ScmService {
                 .into_iter()
                 .map(|d| (d.draft_id.clone(), d))
                 .collect(),
+            ephemeral_mode: false,
+            ephemeral_review_draft_ids: BTreeSet::new(),
         }
+    }
+
+    /// Enable or disable ephemeral Incognito guarding on `review_drafts.json` (`§9.2`, `M09`).
+    pub fn set_ephemeral_mode(&mut self, ephemeral: bool) {
+        self.ephemeral_mode = ephemeral;
+    }
+
+    /// Destroy all in-memory review drafts created during Incognito without flushing them.
+    pub fn purge_ephemeral_review_drafts(&mut self) -> usize {
+        let ids: Vec<String> = self.ephemeral_review_draft_ids.iter().cloned().collect();
+        let mut removed = 0;
+        for id in ids {
+            if self.review_drafts.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        self.ephemeral_review_draft_ids.clear();
+        self.ephemeral_mode = false;
+        removed
     }
 
     /// The damaged review-drafts file this service could not read at open, if any.
@@ -193,12 +217,20 @@ impl ScmService {
     }
 
     fn flush_review_drafts(&self) {
+        if self.ephemeral_mode {
+            return;
+        }
         let Some(ref path) = self.storage_path else {
             return;
         };
         let persisted = PersistedReviewDrafts {
             schema_version: 1,
-            drafts: self.review_drafts.values().cloned().collect(),
+            drafts: self
+                .review_drafts
+                .values()
+                .filter(|d| !self.ephemeral_review_draft_ids.contains(&d.draft_id))
+                .cloned()
+                .collect(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&persisted) {
             let _ = atomic_write(path, &bytes);
@@ -710,6 +742,10 @@ impl ScmService {
 
     /// Create or update an anchored review draft bound to exact `(repo, base, head, path, side, line)`.
     pub fn upsert_review_draft(&mut self, draft: AnchoredReviewDraft) {
+        if self.ephemeral_mode {
+            self.ephemeral_review_draft_ids
+                .insert(draft.draft_id.clone());
+        }
         self.review_drafts.insert(draft.draft_id.clone(), draft);
         self.flush_review_drafts();
     }
@@ -1179,5 +1215,30 @@ mod tests {
         let drafts: Vec<_> = reloaded.review_drafts().collect();
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].body, "Check edge case");
+    }
+
+    #[test]
+    fn incognito_review_drafts_never_write_to_review_drafts_json() {
+        let store_dir = tempdir().expect("store dir");
+        let drafts_file = store_dir.path().join("review_drafts.json");
+        let mut scm = ScmService::open(&drafts_file);
+        scm.set_ephemeral_mode(true);
+        scm.upsert_review_draft(AnchoredReviewDraft {
+            draft_id: "rev-incog".to_string(),
+            repository_id: RepositoryId::new("r1"),
+            base_head: "abc".into(),
+            head_sha: "abc".into(),
+            path: "secret.rs".into(),
+            side: ReviewSide::New,
+            line: 1,
+            body: "private-incognito-review-note".into(),
+            stale: false,
+        });
+        assert!(
+            !drafts_file.exists(),
+            "review_drafts.json must not be created during incognito"
+        );
+        assert_eq!(scm.purge_ephemeral_review_drafts(), 1);
+        assert_eq!(scm.review_drafts().count(), 0);
     }
 }

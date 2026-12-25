@@ -58,6 +58,9 @@ const OWNER_TURN_KEYS: &[&str] = &[
     "responseStyle",
     "clientOperations",
     "clientSurface",
+    "incognito",
+    "memoryForkId",
+    "generativeModelsDisabled",
 ];
 
 /// Fields (and aliases) `RunCommandRequest` declares; it refuses any other.
@@ -357,6 +360,9 @@ fn admission(thread: &ThreadId, branch: &str, revision: u64, model: &str) -> Tur
         permission_mode: ExecutionPermissionMode::FullAccess,
         context_receipts: vec![receipt()],
         upload_ids: Vec::new(),
+        incognito: false,
+        memory_fork_id: None,
+        generative_models_disabled: false,
     }
 }
 
@@ -920,5 +926,301 @@ mod local_server_fidelity {
             events.recv().await.is_none(),
             "a terminal run ends its stream"
         );
+    }
+
+    #[test]
+    fn memory_and_discovery_wire_parts_decode_into_typed_message_parts() {
+        let cm = stored(json!({
+            "type": "context_manifest",
+            "partId": "cm-1",
+            "schema": "theorem.life_context_manifest.v1",
+            "admittedRecordRefs": ["commitment:C@2"],
+            "omittedReasons": ["excluded by fork"],
+            "memoryForkId": "fork-1",
+            "incognito": false,
+            "policyEpoch": 3,
+            "pendingAnalyses": ["workshop-sync"]
+        }))
+        .into_domain_part();
+        let MessagePart::ContextManifest(manifest) = cm else {
+            panic!("expected typed ContextManifest, got {cm:?}");
+        };
+        assert_eq!(manifest.memory_fork_id.as_deref(), Some("fork-1"));
+        assert_eq!(manifest.policy_epoch, Some(3));
+
+        let proposal = stored(json!({
+            "type": "record_change_proposal",
+            "partId": "rcp-1",
+            "proposalId": "prop-1",
+            "recordId": "commitment:C",
+            "field": "due",
+            "summary": "Update deadline to Friday",
+            "status": "proposed",
+            "basisAssessmentId": "asmt-2",
+            "basisRevision": 2,
+            "staleDraftIds": ["draft-wed"]
+        }))
+        .into_domain_part();
+        let MessagePart::RecordChangeProposal(prop) = proposal else {
+            panic!("expected typed RecordChangeProposal, got {proposal:?}");
+        };
+        assert_eq!(prop.stale_draft_ids, vec!["draft-wed"]);
+        assert_eq!(prop.basis_revision, Some(2));
+
+        let belief = stored(json!({
+            "type": "belief_change",
+            "partId": "bc-1",
+            "receiptId": "rcpt-1",
+            "issueKey": "avery:commitment:C:due",
+            "holder": "theorem",
+            "subjectId": "commitment:C",
+            "predicate": "due",
+            "category": "corrected",
+            "summary": "Avery corrected deadline from Wednesday to Friday.",
+            "recordedAt": "2026-11-27T12:00:00Z",
+            "staleDraftIds": ["draft-wed"],
+            "affectedCount": 1
+        }))
+        .into_domain_part();
+        assert!(matches!(belief, MessagePart::BeliefChange(_)));
+    }
+
+    #[tokio::test]
+    async fn turn_options_carry_incognito_and_memory_fork_to_local_server() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, branch, revision) = fx.thread().await;
+        let mut incog_turn = admission(&thread, &branch, revision, LOCAL_DEFAULT_MODEL_REF);
+        incog_turn.incognito = true;
+        incog_turn.memory_fork_id = Some("fork-noor".into());
+        incog_turn.generative_models_disabled = true;
+
+        let body = turn_request_body(&incog_turn);
+        assert_eq!(body["incognito"], json!(true));
+        assert_eq!(body["memoryForkId"], json!("fork-noor"));
+        assert_eq!(body["generativeModelsDisabled"], json!(true));
+
+        fx.client
+            .send_turn(&incog_turn)
+            .await
+            .expect("owner admits incognito and fork turn options");
+        let owner = fx.server.read_owner_state(Some(thread.as_str()));
+        assert_eq!(owner.admitted_turn_options.len(), 1);
+        assert!(owner.admitted_turn_options[0].incognito);
+        assert_eq!(
+            owner.admitted_turn_options[0].memory_fork_id.as_deref(),
+            Some("fork-noor")
+        );
+        assert!(
+            owner.user_messages.is_empty(),
+            "incognito turns must not persist into durable thread messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_v1_client_round_trips_sources_beliefs_forks_archive_idempotency_and_revocation()
+    {
+        use platinum_theorem::memory::{
+            ArchiveExportRequest, ArchivePreviewRequest, ArchiveRestoreRequest,
+            BeliefDecideRequest, BeliefsQuery, CreateForkRequest, DiscoveryQueryRequest,
+            ForkApplyRequest, MemoryClientError, SourceConnectGrants, SourceConnectRequest,
+            SourceControlRequest, SourcePreviewRequest, SourceSyncRequest, TheoremMemoryClient,
+        };
+
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let mem = TheoremMemoryClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-c"),
+            fx.server.base_url(),
+            TOKEN,
+        ))
+        .expect("memory client");
+
+        let preview = mem
+            .preview_source(&SourcePreviewRequest {
+                adapter: "claude_code".into(),
+                preset: "coding_history".into(),
+                account_ref: Some("local".into()),
+                device_ref: Some("mac-1".into()),
+                partitions: Some(vec!["sessions".into()]),
+                since: None,
+                until: None,
+                processing_mode: "local_only".into(),
+                allow_remote_model: Some(false),
+            })
+            .await
+            .expect("preview");
+        assert_eq!(preview.adapter, "claude_code");
+        assert!(!preview.remote_processing_disclosed);
+
+        let connect_req = SourceConnectRequest {
+            preview_id: preview.preview_id.clone(),
+            operation_id: "op-connect-1".into(),
+            grants: SourceConnectGrants {
+                partitions: vec!["sessions".into()],
+                purposes: vec!["coding_context".into()],
+                allow_raw_storage: false,
+                allow_server_storage: false,
+                allow_cross_device_sync: false,
+                allow_remote_model: false,
+                allow_training: false,
+            },
+            keep_up_to_date: false,
+            excluded_items: None,
+            retention: "local_only".into(),
+        };
+        let connected = mem.connect_source(&connect_req).await.expect("connect");
+        let replayed = mem
+            .connect_source(&connect_req)
+            .await
+            .expect("exact retry returns original receipt");
+        assert_eq!(connected.connection.id, replayed.connection.id);
+
+        let mut conflicting = connect_req.clone();
+        conflicting.keep_up_to_date = true;
+        let conflict = mem
+            .connect_source(&conflicting)
+            .await
+            .expect_err("reused operationId with different payload must 409");
+        assert!(matches!(conflict, MemoryClientError::OperationIdConflict { .. }));
+
+        let listed = mem.list_sources(None, None, None).await.expect("list");
+        assert_eq!(listed.sources.len(), 1);
+
+        let synced = mem
+            .sync_source(
+                &connected.connection.id,
+                &SourceSyncRequest {
+                    operation_id: "op-sync-1".into(),
+                    expected_grant_revision: connected.connection.grant_revision,
+                    budget: None,
+                },
+            )
+            .await
+            .expect("sync");
+        let run_events = mem
+            .observe_run_events(&synced.run_id, 0)
+            .await
+            .expect("events");
+        assert!(run_events.completed);
+
+        let paused = mem
+            .control_source(
+                &connected.connection.id,
+                &SourceControlRequest {
+                    operation_id: "op-pause-1".into(),
+                    command: "pause".into(),
+                    retain_allowed_history: None,
+                    narrowed_partitions: None,
+                    basis_revision: None,
+                },
+            )
+            .await
+            .expect("pause");
+        assert_eq!(paused.connection.status, "paused");
+
+        let beliefs = mem
+            .query_beliefs(&BeliefsQuery::default())
+            .await
+            .expect("beliefs");
+        assert!(!beliefs.beliefs.is_empty());
+        let issue_key = beliefs.beliefs[0].issue_key.clone();
+        let _explained = mem.explain(&issue_key).await.expect("explain");
+        let _history = mem.belief_history(&issue_key).await.expect("history");
+        let decided = mem
+            .decide_belief(
+                &issue_key,
+                &BeliefDecideRequest {
+                    operation_id: "op-decide-1".into(),
+                    expected_revision: None,
+                    action: "confirm".into(),
+                    new_value: None,
+                    effective_mode: None,
+                    effective_from: None,
+                    scope_override: None,
+                    allow_personalization: Some(false),
+                    rationale: Some("verified".into()),
+                },
+            )
+            .await
+            .expect("decide");
+        assert_eq!(decided.receipt.issue_key, issue_key);
+
+        let reviews = mem.list_reviews(None, None, Some(5)).await.expect("reviews");
+        assert!(!reviews.items.is_empty());
+
+        let discovery = mem
+            .discovery_query(&DiscoveryQueryRequest {
+                question: "Which beliefs depend on one project?".into(),
+                scope: None,
+                project_id: None,
+                temporary_exploration: Some(true),
+            })
+            .await
+            .expect("discovery");
+        assert!(!discovery.answer.is_empty());
+
+        let fork = mem
+            .create_fork(&CreateForkRequest {
+                operation_id: "op-fork-1".into(),
+                label: Some("Without Noor".into()),
+                exclude_person_ids: Some(vec!["person:noor".into()]),
+                exclude_source_ids: None,
+                exclude_era: None,
+                exclude_issue_keys: None,
+                mode: "exclude_connected_evidence".into(),
+                strict: true,
+            })
+            .await
+            .expect("fork");
+        let cmp = mem.compare_fork(&fork.fork_id).await.expect("compare");
+        assert_eq!(cmp.fork_id, fork.fork_id);
+        let applied = mem
+            .apply_fork(
+                &fork.fork_id,
+                &ForkApplyRequest {
+                    operation_id: "op-apply-1".into(),
+                    expected_parent_version: fork.base_graph_version,
+                    reviewed_edits: Vec::new(),
+                },
+            )
+            .await
+            .expect("apply");
+        assert_eq!(applied.applied_count, 0);
+        let discarded = mem.delete_fork(&fork.fork_id).await.expect("discard");
+        assert!(discarded.discarded);
+
+        let exported = mem
+            .export_archive(&ArchiveExportRequest {
+                operation_id: "op-exp-1".into(),
+                include_raw_payloads: false,
+                passphrase: None,
+            })
+            .await
+            .expect("export");
+        let staged = mem
+            .preview_archive(&ArchivePreviewRequest {
+                archive_base64: exported.archive_base64,
+                target_owner_id: "owner-2".into(),
+                passphrase: None,
+            })
+            .await
+            .expect("preview archive");
+        assert!(staged.valid_integrity);
+        let restored = mem
+            .restore_archive(&ArchiveRestoreRequest {
+                operation_id: "op-rest-1".into(),
+                staging_id: staged.staging_id,
+                confirm_principal_remap: true,
+            })
+            .await
+            .expect("restore");
+        assert_eq!(restored.grants_restored, 0);
+
+        // Fail-closed revocation check
+        fx.server.update_faults(|f| f.revoked = true);
+        let revoked_err = mem
+            .list_sources(None, None, None)
+            .await
+            .expect_err("revoked credentials must fail closed");
+        assert!(matches!(revoked_err, MemoryClientError::Unauthorized { .. }));
     }
 }

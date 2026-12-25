@@ -15,6 +15,7 @@ use crate::chat_client::{
     WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
     WireTurnResponse,
 };
+use crate::local_memory_routes::{LocalMemoryState, attach_memory_routes};
 use crate::resources::{ResolvedResource, ResourceState, TypedResourceRef};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -70,6 +71,9 @@ const OWNER_TURN_KEYS: &[&str] = &[
     "responseStyle",
     "clientOperations",
     "clientSurface",
+    "incognito",
+    "memoryForkId",
+    "generativeModelsDisabled",
 ];
 
 /// Deterministic provider response configuration for controlled testing/fixtures.
@@ -182,9 +186,20 @@ struct StoredThread {
     live_run: Option<WireLiveRun>,
 }
 
+/// Recorded memory/incognito turn options for end-to-end wire inspection (`M08`, `M09`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmittedTurnOptionsRecord {
+    pub thread_id: String,
+    pub incognito: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fork_id: Option<String>,
+    pub generative_models_disabled: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedOwnerState {
-    projects: BTreeMap<String, WireChatProject>,
+pub(crate) struct PersistedOwnerState {
+    pub projects: BTreeMap<String, WireChatProject>,
     threads: BTreeMap<String, StoredThread>,
     runs: BTreeMap<String, StoredRun>,
     provider_invocations: u64,
@@ -198,17 +213,21 @@ struct PersistedOwnerState {
     admitted_approvals: Vec<AdmittedDecisionRecord>,
     #[serde(default)]
     model_catalog: LocalModelCatalog,
+    #[serde(default)]
+    pub memory: LocalMemoryState,
 }
 
-struct ServerInner {
-    tenant_id: String,
-    principal_id: String,
+pub(crate) struct ServerInner {
+    pub tenant_id: String,
+    pub principal_id: String,
     bearer_token: String,
     csrf_token: String,
     storage_path: Option<PathBuf>,
     provider_mode: LocalProviderMode,
-    faults: LocalServerFaults,
-    state: PersistedOwnerState,
+    pub faults: LocalServerFaults,
+    pub state: PersistedOwnerState,
+    /// Ephemeral turn-options inspection buffer (never flushed to disk).
+    admitted_turn_options: Vec<AdmittedTurnOptionsRecord>,
     send_unhold: Arc<Notify>,
     device_code_polls: BTreeMap<String, usize>,
     /// Bumped after every run event append; open SSE streams wait on it.
@@ -439,6 +458,8 @@ pub struct OwnerConversationReadback {
     pub admitted_context_references: Vec<Value>,
     #[serde(default)]
     pub admitted_approvals: Vec<AdmittedDecisionRecord>,
+    #[serde(default)]
+    pub admitted_turn_options: Vec<AdmittedTurnOptionsRecord>,
 }
 
 /// Handle to a live loopback Theorem HTTP/SSE server.
@@ -486,6 +507,7 @@ impl LocalTheoremServer {
             provider_mode,
             faults: LocalServerFaults::default(),
             state: persisted,
+            admitted_turn_options: Vec::new(),
             send_unhold: Arc::new(Notify::new()),
             device_code_polls: BTreeMap::new(),
             events_changed: watch::Sender::new(0),
@@ -519,8 +541,8 @@ impl LocalTheoremServer {
                 "/v1/theorem/agent/stream/{run_id}/commands",
                 post(handle_run_command),
             )
-            .route("/api/resources/v1/resolve", post(handle_resolve_resource))
-            .with_state(Arc::clone(&inner));
+            .route("/api/resources/v1/resolve", post(handle_resolve_resource));
+        let router = attach_memory_routes(router).with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -850,6 +872,7 @@ impl LocalTheoremServer {
             selected_model: target_thread.and_then(|st| st.thread.selected_model.clone()),
             admitted_context_references: guard.state.admitted_context_references.clone(),
             admitted_approvals: guard.state.admitted_approvals.clone(),
+            admitted_turn_options: guard.admitted_turn_options.clone(),
         }
     }
 
@@ -867,7 +890,7 @@ impl Drop for LocalTheoremServer {
     }
 }
 
-fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
+pub(crate) fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     let body = json!({
         "type": format!("/problems/{code}"),
         "title": code,
@@ -883,7 +906,7 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     resp
 }
 
-fn check_auth(
+pub(crate) fn check_auth(
     headers: &HeaderMap,
     inner: &ServerInner,
     require_csrf: bool,
@@ -1448,6 +1471,9 @@ async fn handle_post_message(
         text,
         model,
         context_references,
+        incognito,
+        memory_fork_id,
+        generative_models_disabled,
     } = turn;
     let user_msg_id = format!("msg-u-{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
@@ -1465,12 +1491,20 @@ async fn handle_post_message(
         }],
     };
 
+    guard.admitted_turn_options.push(AdmittedTurnOptionsRecord {
+        thread_id: thread_id.clone(),
+        incognito,
+        memory_fork_id: memory_fork_id.clone(),
+        generative_models_disabled,
+    });
     guard.state.provider_invocations += 1;
     guard.state.send_count += 1;
-    guard
-        .state
-        .admitted_context_references
-        .extend(context_references);
+    if !incognito {
+        guard
+            .state
+            .admitted_context_references
+            .extend(context_references);
+    }
     let st = guard
         .state
         .threads
@@ -1479,13 +1513,17 @@ async fn handle_post_message(
     if let Some(model) = model {
         st.thread.selected_model = Some(model);
     }
-    st.messages.push(user_message.clone());
-    st.thread.revision += 1;
+    if !incognito {
+        st.messages.push(user_message.clone());
+        st.thread.revision += 1;
+    }
     let new_rev = st.thread.revision;
-    st.live_run = Some(WireLiveRun {
-        run_id: run_id.clone(),
-        cursor: 0,
-    });
+    if !incognito {
+        st.live_run = Some(WireLiveRun {
+            run_id: run_id.clone(),
+            cursor: 0,
+        });
+    }
     guard.state.runs.insert(
         run_id.clone(),
         StoredRun {
@@ -1504,6 +1542,26 @@ async fn handle_post_message(
         LocalProviderMode::HeldActiveRun { partial_text } => (vec![partial_text], false),
     };
     guard.append_event(&run_id, "run", "RUN.CREATED", json!({}), Some(&idem));
+    if incognito || memory_fork_id.is_some() {
+        let manifest_part = json!({
+            "type": "context_manifest",
+            "partId": format!("cm-{run_id}"),
+            "schema": "theorem.life_context_manifest.v1",
+            "admittedRecordRefs": [],
+            "omittedReasons": if incognito { vec!["incognito_session"] } else { vec![] },
+            "memoryForkId": memory_fork_id,
+            "incognito": incognito,
+            "policyEpoch": guard.state.memory.policy_epoch,
+            "pendingAnalyses": if generative_models_disabled { vec!["generative_models_disabled"] } else { vec![] },
+        });
+        guard.append_event(
+            &run_id,
+            "message",
+            "CHAT.MESSAGE.PART",
+            json!({ "part": manifest_part }),
+            Some(&idem),
+        );
+    }
     let part_id = run_text_part_id(&run_id);
     let mut streamed = String::new();
     for chunk in &chunks {
@@ -1518,7 +1576,16 @@ async fn handle_post_message(
         );
     }
     if completes {
-        guard.close_run(&run_id, Some(&idem));
+        if incognito {
+            let closed = json!({ "stopReason": "end_turn" });
+            guard.append_event(&run_id, "run", "RUN.CLOSED", closed, Some(&idem));
+            if let Some(run) = guard.state.runs.get_mut(&run_id) {
+                run.terminal = true;
+                run.status = "closed".into();
+            }
+        } else {
+            guard.close_run(&run_id, Some(&idem));
+        }
     }
 
     let response = WireTurnResponse {
@@ -1574,6 +1641,9 @@ struct OwnerTurn {
     /// `provider/model` from the owner's `ChatResolvedModel`.
     model: Option<String>,
     context_references: Vec<Value>,
+    incognito: bool,
+    memory_fork_id: Option<String>,
+    generative_models_disabled: bool,
 }
 
 impl OwnerTurn {
@@ -1633,6 +1703,18 @@ impl OwnerTurn {
                 .to_string(),
             model,
             context_references,
+            incognito: fields
+                .get("incognito")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            memory_fork_id: fields
+                .get("memoryForkId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            generative_models_disabled: fields
+                .get("generativeModelsDisabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 }
@@ -2374,6 +2456,9 @@ mod tests {
             permission_mode: ExecutionPermissionMode::Supervised,
             context_receipts: Vec::new(),
             upload_ids: Vec::new(),
+            incognito: false,
+            memory_fork_id: None,
+            generative_models_disabled: false,
         };
 
         // Inject reordered + duplicated + early-dropped delivery on first stream pass.

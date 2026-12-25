@@ -1,0 +1,1096 @@
+//! Stateful `/api/memory/v1/*` handlers mounted by [`crate::local_server::LocalTheoremServer`]
+//! so `owner_contract.rs` and headless GPUI UI tests exercise real HTTP wire behavior end-to-end.
+
+use crate::local_server::{ServerInner, check_auth, problem};
+use crate::memory::{
+    ArchiveExportRequest, ArchiveExportResponse, ArchiveManifest, ArchivePreviewRequest,
+    ArchivePreviewResponse, ArchiveRestoreRequest, ArchiveRestoreResponse, BeliefActivityEntry,
+    BeliefAssessmentView, BeliefDatesView, BeliefDecideRequest, BeliefDecideResponse,
+    BeliefHistoryResponse, BeliefStrengthView, BeliefsQuery, BeliefsQueryMeta, BeliefsResponse,
+    CreateForkRequest, CreateForkResponse, DateCoverage, DependentIssueOutcome,
+    DiscoveryQueryRequest, DiscoveryQueryResponse, ForkApplyRequest, ForkApplyResponse,
+    ForkCompareResponse, ForkDiscardResponse, ForkScopePreview, JustificationPremiseView,
+    JustificationView, ReplicaErasureStatus, ReviewQueueItem, ReviewsResponse, RunEventItem,
+    RunEventsResponse, SourceCapabilities, SourceConnectRequest, SourceConnectResponse,
+    SourceConnectionView, SourceControlRequest, SourceControlResponse, SourceListResponse,
+    SourcePreviewRequest, SourcePreviewResponse, SourcePreviewSample, SourceSyncRequest,
+    SourceSyncResponse, WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
+};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// Stateful memory/discovery store inside `LocalTheoremServer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LocalMemoryState {
+    pub previews: BTreeMap<String, SourcePreviewResponse>,
+    pub sources: BTreeMap<String, SourceConnectionView>,
+    pub run_events: BTreeMap<String, Vec<RunEventItem>>,
+    pub beliefs: BTreeMap<String, BeliefAssessmentView>,
+    pub activity: Vec<BeliefActivityEntry>,
+    pub reviews: Vec<ReviewQueueItem>,
+    pub forks: BTreeMap<String, CreateForkResponse>,
+    pub staged_archives: BTreeMap<String, ArchivePreviewResponse>,
+    pub op_receipts: BTreeMap<String, (String, Value)>,
+    pub graph_version: u64,
+    pub policy_epoch: u64,
+}
+
+impl Default for LocalMemoryState {
+    fn default() -> Self {
+        let seeded_belief = default_seeded_belief();
+        let seeded_review = ReviewQueueItem {
+            issue_key: "avery:language_pref:cpp".into(),
+            prompt: "Do you prefer C++ for new projects?".into(),
+            evidence_summary: "Weak evidence · 12 sessions, all in one required codebase.".into(),
+            consequence_score: 0.82,
+            affected_decisions_count: 3,
+            why_now: "Needed before selecting a language for a new project.".into(),
+            options: vec![
+                "confirm".into(),
+                "had_to_use".into(),
+                "dislike".into(),
+                "it_depends".into(),
+                "edit".into(),
+                "skip".into(),
+            ],
+            current_assessment: seeded_belief.clone(),
+        };
+        let mut beliefs = BTreeMap::new();
+        beliefs.insert(seeded_belief.issue_key.clone(), seeded_belief);
+        Self {
+            previews: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            run_events: BTreeMap::new(),
+            beliefs,
+            activity: vec![default_seeded_activity()],
+            reviews: vec![seeded_review],
+            forks: BTreeMap::new(),
+            staged_archives: BTreeMap::new(),
+            op_receipts: BTreeMap::new(),
+            graph_version: 2,
+            policy_epoch: 1,
+        }
+    }
+}
+
+fn default_seeded_belief() -> BeliefAssessmentView {
+    BeliefAssessmentView {
+        issue_key: "avery:commitment:C:due".into(),
+        assessment_id: "asmt-c2".into(),
+        claim_id: "claim-c2".into(),
+        holder: "theorem".into(),
+        subject_id: "commitment:C".into(),
+        predicate: "due".into(),
+        value: json!("Friday, Dec 4"),
+        display_value: "Friday, Dec 4".into(),
+        scope: "project:workshop".into(),
+        branch: "main".into(),
+        epistemic_badge: "you_told_me".into(),
+        dates: BeliefDatesView {
+            occurred_at: Some("2026-11-27".into()),
+            first_proposed_at: Some("2026-11-25T10:00:00Z".into()),
+            accepted_at: Some("2026-11-27T12:00:00Z".into()),
+            first_ever_accepted_at: Some("2026-11-26T09:00:00Z".into()),
+            valid_from: Some("2026-11-23".into()),
+            valid_to: None,
+            last_changed_at: "2026-11-27T12:00:00Z".into(),
+            reported_formed_at: None,
+            reconstructed_at: None,
+            used_at: Some("2026-11-26T15:00:00Z".into()),
+        },
+        calibration: None,
+        strength: BeliefStrengthView {
+            level: "strong".into(),
+            independent_sources: 1,
+            counterexamples: 0,
+            summary: "Direct owner correction E2 supersedes E1.".into(),
+        },
+        crm_field_ref: None,
+        justifications: vec![JustificationView {
+            id: "just-e2".into(),
+            rule_id: "direct_statement_v1".into(),
+            status: "active".into(),
+            premises: vec![JustificationPremiseView {
+                evidence_id: "E2".into(),
+                origin_family: "orig-e2".into(),
+                source_ref: "chat:2026-11-27".into(),
+                quote: Some(
+                    "I promised Noor the workshop materials list for Friday, Dec 4.".into(),
+                ),
+                speaker: "avery".into(),
+                occurred_at: Some("2026-11-27".into()),
+            }],
+        }],
+        contradictions: Vec::new(),
+        uses: Vec::new(),
+    }
+}
+
+fn default_seeded_activity() -> BeliefActivityEntry {
+    BeliefActivityEntry {
+        receipt_id: "rcpt-seed-1".into(),
+        issue_key: "avery:commitment:C:due".into(),
+        holder: "theorem".into(),
+        subject_id: "commitment:C".into(),
+        predicate: "due".into(),
+        category: "corrected".into(),
+        summary: "Avery corrected the deadline from Wednesday to Friday.".into(),
+        prior_value: Some(json!("Wednesday, Dec 2")),
+        next_value: Some(json!("Friday, Dec 4")),
+        valid_from: Some("2026-11-23".into()),
+        valid_to: None,
+        recorded_at: "2026-11-27T12:00:00Z".into(),
+        occurred_at: Some("2026-11-27".into()),
+        record_ref: Some("commitment:C@2".into()),
+        stale_draft_ids: vec!["draft-wednesday".into()],
+        affected_count: 1,
+    }
+}
+
+/// Mount all `/api/memory/v1/*` routes onto the local Theorem Axum router.
+pub(crate) fn attach_memory_routes(
+    router: Router<Arc<Mutex<ServerInner>>>,
+) -> Router<Arc<Mutex<ServerInner>>> {
+    router
+        .route("/api/memory/v1/sources/preview", post(handle_source_preview))
+        .route("/api/memory/v1/sources/connect", post(handle_source_connect))
+        .route("/api/memory/v1/sources", get(handle_list_sources))
+        .route("/api/memory/v1/sources/{id}/sync", post(handle_source_sync))
+        .route("/api/memory/v1/runs/{run_id}/events", get(handle_run_events))
+        .route(
+            "/api/memory/v1/sources/{id}/control",
+            post(handle_source_control),
+        )
+        .route("/api/memory/v1/explain/{target_id}", get(handle_explain))
+        .route("/api/memory/v1/beliefs", get(handle_query_beliefs))
+        .route(
+            "/api/memory/v1/beliefs/{issue_key}/history",
+            get(handle_belief_history),
+        )
+        .route(
+            "/api/memory/v1/beliefs/{issue_key}/decide",
+            post(handle_belief_decide),
+        )
+        .route("/api/memory/v1/reviews", get(handle_list_reviews))
+        .route(
+            "/api/memory/v1/discovery/query",
+            post(handle_discovery_query),
+        )
+        .route("/api/memory/v1/forks", post(handle_create_fork))
+        .route(
+            "/api/memory/v1/forks/{fork_id}/compare",
+            get(handle_compare_fork),
+        )
+        .route(
+            "/api/memory/v1/forks/{fork_id}/apply",
+            post(handle_apply_fork),
+        )
+        .route("/api/memory/v1/forks/{fork_id}", delete(handle_delete_fork))
+        .route("/api/memory/v1/archive/export", post(handle_archive_export))
+        .route(
+            "/api/memory/v1/archive/preview",
+            post(handle_archive_preview),
+        )
+        .route(
+            "/api/memory/v1/archive/restore",
+            post(handle_archive_restore),
+        )
+}
+
+fn request_digest(command: &str, payload: &impl Serialize) -> String {
+    let raw = serde_json::to_vec(payload).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(command.as_bytes());
+    hasher.update(b":");
+    hasher.update(&raw);
+    format!("{:x}", hasher.finalize())
+}
+
+fn check_idempotency(
+    mem: &LocalMemoryState,
+    principal: &str,
+    command: &str,
+    operation_id: &str,
+    digest: &str,
+) -> Result<Option<Value>, Response> {
+    let key = format!("{principal}:{command}:{operation_id}");
+    if let Some((prev_digest, cached)) = mem.op_receipts.get(&key) {
+        if prev_digest == digest {
+            return Ok(Some(cached.clone()));
+        }
+        return Err(problem(
+            StatusCode::CONFLICT,
+            "operation_id_conflict",
+            "operationId reused with a different request payload.",
+        ));
+    }
+    Ok(None)
+}
+
+fn record_idempotency(
+    mem: &mut LocalMemoryState,
+    principal: &str,
+    command: &str,
+    operation_id: &str,
+    digest: String,
+    resp: Value,
+) {
+    let key = format!("{principal}:{command}:{operation_id}");
+    mem.op_receipts.insert(key, (digest, resp));
+}
+
+async fn handle_source_preview(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<SourcePreviewRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let preview_id = format!("prev-{}", uuid::Uuid::new_v4().simple());
+    let remote = req.processing_mode == "hosted_opt_in" || req.allow_remote_model.unwrap_or(false);
+    let warnings = if req.preset == "coding_history" {
+        vec![WireMixedContentWarning {
+            item_ref: "session/personal-note.md".into(),
+            reason: "Possible personal material in coding root".into(),
+            suggested_exclusion: true,
+        }]
+    } else {
+        Vec::new()
+    };
+    let mut approx_counts = BTreeMap::new();
+    approx_counts.insert("sessions".into(), 12);
+    let preview = SourcePreviewResponse {
+        preview_id: preview_id.clone(),
+        expires_at: "2026-12-31T23:59:59Z".into(),
+        adapter: req.adapter,
+        preset: req.preset,
+        capabilities: SourceCapabilities {
+            live_sync: true,
+            file_import_only: false,
+            incremental_cursor: true,
+        },
+        approx_counts,
+        date_coverage: DateCoverage {
+            earliest: Some("2026-11-20".into()),
+            latest: Some("2026-11-29".into()),
+        },
+        overlaps: Vec::new(),
+        mixed_content_warnings: warnings,
+        sensitive_warnings: Vec::new(),
+        storage_location: "Local owner store".into(),
+        processing_location: if remote { "hosted" } else { "local" }.into(),
+        remote_processing_disclosed: remote,
+        samples: vec![SourcePreviewSample {
+            native_id: "sess-1".into(),
+            summary: "Workspace build session".into(),
+            redacted: true,
+        }],
+        destinations: vec!["commonplace".into(), "user-model".into()],
+    };
+    guard
+        .state
+        .memory
+        .previews
+        .insert(preview_id, preview.clone());
+    (StatusCode::OK, Json(preview)).into_response()
+}
+
+async fn handle_source_connect(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<SourceConnectRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("sources.connect", &req);
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "sources.connect",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let preview = guard.state.memory.previews.get(&req.preview_id).cloned();
+    let (adapter, preset, processing_location) = preview.map_or_else(
+        || {
+            (
+                "claude_code".to_string(),
+                "coding_history".to_string(),
+                "local".to_string(),
+            )
+        },
+        |p| (p.adapter, p.preset, p.processing_location),
+    );
+    let source_id = format!("src-{}", uuid::Uuid::new_v4().simple());
+    let run_id = format!("mrun-{}", uuid::Uuid::new_v4().simple());
+    let conn = SourceConnectionView {
+        id: source_id.clone(),
+        adapter,
+        preset,
+        account_ref: principal.clone(),
+        device_ref: Some("local-mac".into()),
+        status: "active".into(),
+        keep_up_to_date: req.keep_up_to_date,
+        grant_revision: 1,
+        policy_epoch: guard.state.memory.policy_epoch,
+        last_success_at: Some("2026-11-29T12:00:00Z".into()),
+        covered_intervals: vec![WireCoverageInterval {
+            start: "2026-11-20".into(),
+            end: "2026-11-29".into(),
+        }],
+        gaps: Vec::new(),
+        next_check_at: req.keep_up_to_date.then(|| "2026-11-29T13:00:00Z".into()),
+        processing_location,
+        counts: WireSourceCounts {
+            read: 12,
+            filed: 12,
+            searchable: 12,
+            hypotheses_pending: 1,
+            applied: 1,
+            ..WireSourceCounts::default()
+        },
+        actionable_errors: Vec::new(),
+    };
+    guard.state.memory.sources.insert(source_id, conn.clone());
+    guard.state.memory.run_events.insert(
+        run_id.clone(),
+        vec![RunEventItem {
+            seq: 1,
+            stage: "filed".into(),
+            item_ref: Some("sess-1".into()),
+            disposition: "admitted".into(),
+            detail: Some("Initial backfill committed".into()),
+            at: "2026-11-29T12:00:00Z".into(),
+        }],
+    );
+    let response = SourceConnectResponse {
+        connection: conn,
+        initial_run_id: run_id,
+    };
+    let val = serde_json::to_value(&response).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "sources.connect",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::CREATED, Json(response)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ListSourcesQuery {
+    #[serde(default)]
+    account_ref: Option<String>,
+}
+
+async fn handle_list_sources(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Query(q): Query<ListSourcesQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let sources: Vec<SourceConnectionView> = guard
+        .state
+        .memory
+        .sources
+        .values()
+        .filter(|s| {
+            q.account_ref
+                .as_deref()
+                .is_none_or(|acc| s.account_ref == acc)
+        })
+        .cloned()
+        .collect();
+    Json(SourceListResponse { sources }).into_response()
+}
+
+async fn handle_source_sync(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SourceSyncRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("sources.sync", &(&id, &req));
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "sources.sync",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let Some(source) = guard.state.memory.sources.get_mut(&id) else {
+        return problem(StatusCode::NOT_FOUND, "source_not_found", "Source not found.");
+    };
+    source.counts.read += 2;
+    source.counts.filed += 2;
+    source.counts.searchable += 2;
+    let counts = source.counts.clone();
+    let run_id = format!("mrun-{}", uuid::Uuid::new_v4().simple());
+    guard.state.memory.run_events.insert(
+        run_id.clone(),
+        vec![RunEventItem {
+            seq: 1,
+            stage: "searchable".into(),
+            item_ref: Some("delta-1".into()),
+            disposition: "admitted".into(),
+            detail: Some("Delta sync completed".into()),
+            at: "2026-11-29T12:05:00Z".into(),
+        }],
+    );
+    let response = SourceSyncResponse {
+        run_id,
+        status: "completed".into(),
+        counts,
+        receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
+    };
+    let val = serde_json::to_value(&response).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "sources.sync",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct RunEventsQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn handle_run_events(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(run_id): Path<String>,
+    Query(q): Query<RunEventsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let events: Vec<RunEventItem> = guard
+        .state
+        .memory
+        .run_events
+        .get(&run_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.seq > q.after)
+        .collect();
+    let next_cursor = events.last().map_or(q.after, |e| e.seq);
+    Json(RunEventsResponse {
+        run_id,
+        next_cursor,
+        completed: true,
+        events,
+    })
+    .into_response()
+}
+
+async fn handle_source_control(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SourceControlRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("sources.control", &(&id, &req));
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "sources.control",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let Some(source) = guard.state.memory.sources.get_mut(&id) else {
+        return problem(StatusCode::NOT_FOUND, "source_not_found", "Source not found.");
+    };
+    let response = apply_source_control(source, &req);
+    let val = serde_json::to_value(&response).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "sources.control",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+fn apply_source_control(
+    source: &mut SourceConnectionView,
+    req: &SourceControlRequest,
+) -> SourceControlResponse {
+    let mut surviving = None;
+    let mut erasure_scheduled = None;
+    let mut replica_status = None;
+    match req.command.as_str() {
+        "pause" => source.status = "paused".into(),
+        "resume" | "retry" => source.status = "active".into(),
+        "narrow_scope" => source.grant_revision += 1,
+        "disconnect" => {
+            source.status = "disconnected".into();
+            source.keep_up_to_date = false;
+            if req.retain_allowed_history == Some(false) {
+                surviving = Some(vec!["commitment:C@2".into()]);
+            }
+        }
+        "stop_using" => {
+            source.status = "stopped".into();
+            source.keep_up_to_date = false;
+            source.policy_epoch += 1;
+        }
+        "remove_imported_data" => {
+            source.status = "erasing".into();
+            source.keep_up_to_date = false;
+            source.policy_epoch += 1;
+            surviving = Some(vec!["commitment:C@2".into()]);
+            erasure_scheduled = Some(true);
+            replica_status = Some(ReplicaErasureStatus {
+                local_cleared: true,
+                derivatives_cleared: true,
+                pending_backups: 0,
+            });
+        }
+        _ => {}
+    }
+    SourceControlResponse {
+        connection: source.clone(),
+        surviving_independent_records: surviving,
+        erasure_scheduled,
+        replica_status,
+    }
+}
+
+async fn handle_explain(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(target_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let Some(belief) = guard
+        .state
+        .memory
+        .beliefs
+        .get(&target_id)
+        .or_else(|| guard.state.memory.beliefs.values().next())
+    else {
+        return problem(StatusCode::NOT_FOUND, "belief_not_found", "Target not found.");
+    };
+    Json(belief.clone()).into_response()
+}
+
+async fn handle_query_beliefs(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Query(q): Query<BeliefsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let beliefs: Vec<BeliefAssessmentView> = guard
+        .state
+        .memory
+        .beliefs
+        .values()
+        .filter(|b| q.holder.as_deref().is_none_or(|h| b.holder == h))
+        .filter(|b| q.subject.as_deref().is_none_or(|s| b.subject_id == s))
+        .filter(|b| q.predicate.as_deref().is_none_or(|p| b.predicate == p))
+        .cloned()
+        .collect();
+    Json(BeliefsResponse {
+        beliefs,
+        activity: guard.state.memory.activity.clone(),
+        query_meta: BeliefsQueryMeta {
+            valid_on: q.valid_on,
+            known_at: q.known_at,
+            branch: q.branch.unwrap_or_else(|| "main".into()),
+            policy_epoch: guard.state.memory.policy_epoch,
+        },
+    })
+    .into_response()
+}
+
+async fn handle_belief_history(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(issue_key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let episodes: Vec<BeliefAssessmentView> = guard
+        .state
+        .memory
+        .beliefs
+        .values()
+        .filter(|b| b.issue_key == issue_key)
+        .cloned()
+        .collect();
+    let receipts: Vec<BeliefActivityEntry> = guard
+        .state
+        .memory
+        .activity
+        .iter()
+        .filter(|a| a.issue_key == issue_key)
+        .cloned()
+        .collect();
+    Json(BeliefHistoryResponse {
+        issue_key,
+        episodes,
+        receipts,
+    })
+    .into_response()
+}
+
+async fn handle_belief_decide(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(issue_key): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<BeliefDecideRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("beliefs.decide", &(&issue_key, &req));
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "beliefs.decide",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let updated = guard
+        .state
+        .memory
+        .beliefs
+        .get_mut(&issue_key)
+        .map(|belief| {
+            if let Some(val) = &req.new_value {
+                belief.value = val.clone();
+                belief.display_value = val.as_str().unwrap_or(&val.to_string()).to_string();
+            }
+            if req.action == "confirm" {
+                belief.epistemic_badge = "you_confirmed".into();
+            }
+            belief.clone()
+        });
+    let receipt = BeliefActivityEntry {
+        receipt_id: format!("rcpt-{}", uuid::Uuid::new_v4().simple()),
+        issue_key: issue_key.clone(),
+        holder: "theorem".into(),
+        subject_id: updated
+            .as_ref()
+            .map_or_else(|| issue_key.clone(), |b| b.subject_id.clone()),
+        predicate: updated
+            .as_ref()
+            .map_or_else(|| "preference".into(), |b| b.predicate.clone()),
+        category: "corrected".into(),
+        summary: format!("Recorded decision `{}` for {issue_key}", req.action),
+        prior_value: None,
+        next_value: req.new_value.clone(),
+        valid_from: req.effective_from.clone(),
+        valid_to: None,
+        recorded_at: "2026-11-29T12:10:00Z".into(),
+        occurred_at: None,
+        record_ref: None,
+        stale_draft_ids: Vec::new(),
+        affected_count: 1,
+    };
+    guard.state.memory.activity.push(receipt.clone());
+    let response = BeliefDecideResponse {
+        assessment: updated,
+        receipt,
+        stale_draft_ids: Vec::new(),
+    };
+    let val = serde_json::to_value(&response).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "beliefs.decide",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+async fn handle_list_reviews(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(ReviewsResponse {
+        items: guard.state.memory.reviews.clone(),
+    })
+    .into_response()
+}
+
+async fn handle_discovery_query(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<DiscoveryQueryRequest>,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(DiscoveryQueryResponse {
+        answer: format!(
+            "Audited permitted evidence for: {}",
+            req.question.trim()
+        ),
+        kind: "dependency_audit".into(),
+        covered_interval: Some(WireCoverageInterval {
+            start: "2026-11-20".into(),
+            end: "2026-11-29".into(),
+        }),
+        missing_contexts: vec!["offline personal notes".into()],
+        citations: Vec::new(),
+        counterexamples: Vec::new(),
+        rival_explanations: vec!["Required legacy project usage".into()],
+        suggested_experiment: Some("Try a fork excluding one project".into()),
+        dependent_issues: Some(vec![DependentIssueOutcome {
+            issue_key: "avery:commitment:C:due".into(),
+            predicate: "due".into(),
+            outcome_without_scope: "unchanged".into(),
+        }]),
+    })
+    .into_response()
+}
+
+async fn handle_create_fork(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateForkRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("forks.create", &req);
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "forks.create",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let fork_id = format!("fork-{}", uuid::Uuid::new_v4().simple());
+    let resp = CreateForkResponse {
+        fork_id: fork_id.clone(),
+        base_graph_version: guard.state.memory.graph_version,
+        policy_epoch: guard.state.memory.policy_epoch,
+        strict_isolation_verified: req.strict,
+        isolation_mode: if req.strict { "strict" } else { "limited" }.into(),
+        untraceable_reasons: Vec::new(),
+        scope_preview: ForkScopePreview {
+            resolved_aliases: req.exclude_person_ids.unwrap_or_default(),
+            linked_accounts: Vec::new(),
+            coauthored_items: 1,
+            indirect_dependents: 1,
+            ambiguous_matches: Vec::new(),
+        },
+        expires_at: "2026-12-31T23:59:59Z".into(),
+    };
+    guard.state.memory.forks.insert(fork_id, resp.clone());
+    let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "forks.create",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::CREATED, Json(resp)).into_response()
+}
+
+async fn handle_compare_fork(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(fork_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let Some(fork) = guard.state.memory.forks.get(&fork_id) else {
+        return problem(StatusCode::NOT_FOUND, "fork_not_found", "Memory fork not found.");
+    };
+    let beliefs: Vec<BeliefAssessmentView> = guard.state.memory.beliefs.values().cloned().collect();
+    Json(ForkCompareResponse {
+        fork_id,
+        isolation_mode: fork.isolation_mode.clone(),
+        lost_all_support: Vec::new(),
+        retained_independent_support: beliefs,
+        changed_scope_or_strength: Vec::new(),
+        newly_appeared: Vec::new(),
+        unresolved: Vec::new(),
+        stable_count: 1,
+        disclaimer: "Comparison shows support changes within permitted evidence, not counterfactual life history.".into(),
+    })
+    .into_response()
+}
+
+async fn handle_apply_fork(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(fork_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ForkApplyRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    if !guard.state.memory.forks.contains_key(&fork_id) {
+        return problem(StatusCode::NOT_FOUND, "fork_not_found", "Memory fork not found.");
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("forks.apply", &(&fork_id, &req));
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "forks.apply",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let applied_count = req.reviewed_edits.len() as u64;
+    if applied_count > 0 {
+        guard.state.memory.graph_version += 1;
+    }
+    let resp = ForkApplyResponse {
+        applied_count,
+        conflicts: Vec::new(),
+        new_graph_version: guard.state.memory.graph_version,
+    };
+    let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "forks.apply",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn handle_delete_fork(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(fork_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    guard.state.memory.forks.remove(&fork_id);
+    Json(ForkDiscardResponse {
+        discarded: true,
+        fork_id,
+    })
+    .into_response()
+}
+
+async fn handle_archive_export(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<ArchiveExportRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("archive.export", &req);
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "archive.export",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let mut counts = BTreeMap::new();
+    counts.insert("beliefs".into(), guard.state.memory.beliefs.len() as u64);
+    counts.insert("sources".into(), guard.state.memory.sources.len() as u64);
+    let resp = ArchiveExportResponse {
+        archive_base64: "dGhlb3JlbS1hcmNoaXZlLXYx".into(),
+        manifest: ArchiveManifest {
+            format_version: "theorem.memory_archive.v1".into(),
+            exported_at: "2026-11-29T12:15:00Z".into(),
+            owner_id: principal.clone(),
+            include_raw_payloads: req.include_raw_payloads,
+            encrypted: req.passphrase.is_some(),
+            counts,
+            offline_unreconstructable_refs: Vec::new(),
+            sha256: digest.clone(),
+        },
+    };
+    let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "archive.export",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn handle_archive_preview(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<ArchivePreviewRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let staging_id = format!("stg-{}", uuid::Uuid::new_v4().simple());
+    let mut principal_remap = BTreeMap::new();
+    principal_remap.insert(guard.principal_id.clone(), req.target_owner_id);
+    let mut counts = BTreeMap::new();
+    counts.insert("beliefs".into(), guard.state.memory.beliefs.len() as u64);
+    let preview = ArchivePreviewResponse {
+        staging_id: staging_id.clone(),
+        valid_integrity: !req.archive_base64.trim().is_empty(),
+        principal_remap,
+        collisions: Vec::new(),
+        counts,
+    };
+    guard
+        .state
+        .memory
+        .staged_archives
+        .insert(staging_id, preview.clone());
+    (StatusCode::OK, Json(preview)).into_response()
+}
+
+async fn handle_archive_restore(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(req): Json<ArchiveRestoreRequest>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let principal = guard.principal_id.clone();
+    let digest = request_digest("archive.restore", &req);
+    match check_idempotency(
+        &guard.state.memory,
+        &principal,
+        "archive.restore",
+        &req.operation_id,
+        &digest,
+    ) {
+        Ok(Some(cached)) => return (StatusCode::OK, Json(cached)).into_response(),
+        Err(resp) => return resp,
+        Ok(None) => {}
+    }
+
+    let restored = guard
+        .state
+        .memory
+        .staged_archives
+        .remove(&req.staging_id)
+        .and_then(|s| s.counts.get("beliefs").copied())
+        .unwrap_or(0);
+    let resp = ArchiveRestoreResponse {
+        restored_revisions: restored,
+        skipped_newer_local: 0,
+        preserved_deletions: 0,
+        grants_restored: 0,
+    };
+    let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+    record_idempotency(
+        &mut guard.state.memory,
+        &principal,
+        "archive.restore",
+        &req.operation_id,
+        digest,
+        val,
+    );
+    (StatusCode::OK, Json(resp)).into_response()
+}
