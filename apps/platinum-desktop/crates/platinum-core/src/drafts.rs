@@ -8,7 +8,7 @@ use crate::ids::{AccountId, EnvironmentId, ModelId, ScopedThreadKey};
 use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Execution & permission mode for a thread or queued turn (`T3-MODES`, `P3-05 #10`).
@@ -233,6 +233,7 @@ pub struct DraftStore {
     storage_path: Option<PathBuf>,
     quarantined: Option<QuarantinedFile>,
     drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
+    ephemeral_threads: BTreeSet<ScopedThreadKey>,
     active_thread: Option<ScopedThreadKey>,
     next_capture_id: u64,
     voice_captures: BTreeMap<u64, VoiceCaptureHandle>,
@@ -262,6 +263,32 @@ impl DraftStore {
     /// The damaged file this store could not read at open, if any.
     pub fn quarantined(&self) -> Option<&QuarantinedFile> {
         self.quarantined.as_ref()
+    }
+
+    /// Mark a thread as ephemeral (Incognito) so its drafts, queues, and recall history
+    /// NEVER flush to `drafts.json` (`§9.2`, `M09`).
+    pub fn mark_ephemeral_thread(&mut self, target: ScopedThreadKey) {
+        self.ephemeral_threads.insert(target);
+        self.flush();
+    }
+
+    /// Remove all ephemeral (Incognito) thread drafts, queues, and recall cursors from memory.
+    pub fn purge_ephemeral_threads(&mut self) -> usize {
+        let keys: Vec<ScopedThreadKey> = self.ephemeral_threads.iter().cloned().collect();
+        let mut purged = 0;
+        for key in &keys {
+            let removed_draft = self.drafts.remove(key).is_some();
+            self.recall_cursors.remove(key);
+            if self.active_thread.as_ref() == Some(key) {
+                self.active_thread = None;
+            }
+            if removed_draft {
+                purged += 1;
+            }
+        }
+        self.ephemeral_threads.clear();
+        self.flush();
+        purged
     }
 
     /// Set the currently focused/selected thread in the UI.
@@ -540,11 +567,12 @@ impl DraftStore {
             entries: self
                 .drafts
                 .iter()
-                .filter(|(_, d)| {
-                    !d.text.is_empty()
-                        || !d.attachments.is_empty()
-                        || !d.queued_prompts.is_empty()
-                        || !d.recall_history.is_empty()
+                .filter(|(k, d)| {
+                    !self.ephemeral_threads.contains(*k)
+                        && (!d.text.is_empty()
+                            || !d.attachments.is_empty()
+                            || !d.queued_prompts.is_empty()
+                            || !d.recall_history.is_empty())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
@@ -683,6 +711,51 @@ mod tests {
             ExecutionPermissionMode::Supervised
                 .clamp_to_ceiling(ExecutionPermissionMode::FullAccess),
             ExecutionPermissionMode::Supervised
+        );
+    }
+
+    #[test]
+    fn incognito_drafts_never_persist_to_disk_and_purge_on_close() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("drafts.json");
+        let normal = key("normal-thread");
+        let secret = key("incognito-thread");
+
+        let mut store = DraftStore::open(&path);
+        store.set_text(&normal, "normal visible draft");
+        store.mark_ephemeral_thread(secret.clone());
+        store.set_text(&secret, "top-secret-incognito-prompt");
+        store.enqueue_prompt(
+            &secret,
+            QueuedPrompt {
+                queue_id: "q-incog".into(),
+                text: "top-secret-queued".into(),
+                attachments: Vec::new(),
+                target_environment: EnvironmentId::new("local"),
+                model_id: ModelId::new("theorem/default"),
+                account_id: AccountId::new("acct-1"),
+                permission_mode: ExecutionPermissionMode::Supervised,
+                created_at_unix_ms: 42,
+            },
+        );
+        let _ = store.take_for_send(&secret, "top-secret-incognito-prompt");
+
+        let raw = std::fs::read_to_string(&path).expect("drafts.json exists for normal draft");
+        assert!(raw.contains("normal visible draft"));
+        assert!(
+            !raw.contains("top-secret-incognito-prompt") && !raw.contains("top-secret-queued"),
+            "incognito draft text/queue/recall must never be written to drafts.json"
+        );
+
+        let purged = store.purge_ephemeral_threads();
+        assert_eq!(purged, 1);
+        assert!(store.draft(&secret).is_none());
+
+        let reopened = DraftStore::open(&path);
+        assert!(reopened.draft(&secret).is_none());
+        assert_eq!(
+            reopened.draft(&normal).map(|d| d.text.as_str()),
+            Some("normal visible draft")
         );
     }
 }

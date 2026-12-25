@@ -362,6 +362,9 @@ pub fn projected_visible_kinds(thread: &platinum_core::stream::ThreadRecord) -> 
                 MessagePart::SubagentActivity { .. } => "subagent".to_string(),
                 MessagePart::Attachment { .. } => "attachment".to_string(),
                 MessagePart::ErrorNotice { .. } => "error".to_string(),
+                MessagePart::ContextManifest(_) => "context_manifest".to_string(),
+                MessagePart::RecordChangeProposal(_) => "record_change_proposal".to_string(),
+                MessagePart::BeliefChange(_) => "belief_change".to_string(),
                 MessagePart::Unknown(u) => u.kind.clone(),
             };
             kinds.push(kind);

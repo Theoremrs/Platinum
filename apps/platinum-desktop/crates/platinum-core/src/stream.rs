@@ -166,6 +166,104 @@ impl DecisionOption {
     }
 }
 
+/// Typed `context_manifest` (`theorem.life_context_manifest.v1`) stream part (`api-contract.md` §1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextManifestPart {
+    pub part_id: PartId,
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub admitted_record_refs: Vec<String>,
+    #[serde(default)]
+    pub omitted_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fork_id: Option<String>,
+    #[serde(default)]
+    pub incognito: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_epoch: Option<u64>,
+    #[serde(default)]
+    pub pending_analyses: Vec<String>,
+}
+
+/// Typed `record_change_proposal` / `record_change_outcome` stream part (`api-contract.md` §1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordChangeProposalPart {
+    pub part_id: PartId,
+    pub proposal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_assessment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_revision: Option<u64>,
+    #[serde(default)]
+    pub stale_draft_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+/// Activity category for a belief change receipt (`api-contract.md` §1, §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefChangeCategory {
+    Learned,
+    Challenged,
+    Corrected,
+    NoLongerApplies,
+    Used,
+}
+
+impl BeliefChangeCategory {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Learned => "Learned",
+            Self::Challenged => "Challenged",
+            Self::Corrected => "Corrected",
+            Self::NoLongerApplies => "No longer applies",
+            Self::Used => "Used",
+        }
+    }
+}
+
+/// Typed `belief_change` (`theorem.belief_change.v1`) stream part (`api-contract.md` §1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeliefChangePart {
+    pub part_id: PartId,
+    pub receipt_id: String,
+    pub issue_key: String,
+    pub holder: String,
+    pub subject_id: String,
+    pub predicate: String,
+    pub category: BeliefChangeCategory,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_ref: Option<String>,
+    #[serde(default)]
+    pub stale_draft_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_count: u64,
+}
+
 /// Typed message parts supporting both T3-derived workflows and forward-compatible Theorem parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -241,6 +339,12 @@ pub enum MessagePart {
         message: String,
         recoverable: bool,
     },
+    /// Typed life context manifest (`theorem.life_context_manifest.v1`).
+    ContextManifest(ContextManifestPart),
+    /// Typed CRM record change proposal or outcome (`record_change_proposal` / `record_change_outcome`).
+    RecordChangeProposal(RecordChangeProposalPart),
+    /// Typed belief change receipt (`theorem.belief_change.v1`).
+    BeliefChange(BeliefChangePart),
     /// Unrecognized rich part retained losslessly with original schema/payload/resource_ref.
     Unknown(UnknownRichPart),
 }
@@ -250,6 +354,21 @@ impl MessagePart {
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Self::Text { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Return the primary human-readable text searched by in-thread find.
+    pub fn searchable_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text, .. } | Self::Reasoning { text, .. } => Some(text.as_str()),
+            Self::ToolActivity { detail, .. } => Some(detail.as_str()),
+            Self::CommandActivity { output_preview, .. } => Some(output_preview.as_str()),
+            Self::FileActivity { path, .. } => Some(path.as_str()),
+            Self::Question { prompt, .. } => Some(prompt.as_str()),
+            Self::Approval { action_summary, .. } => Some(action_summary.as_str()),
+            Self::RecordChangeProposal(proposal) => Some(proposal.summary.as_str()),
+            Self::BeliefChange(belief) => Some(belief.summary.as_str()),
             _ => None,
         }
     }
@@ -747,17 +866,10 @@ impl ThreadRecord {
         let mut matches = Vec::new();
         for (message_ix, msg) in self.messages.iter().enumerate() {
             for (part_ix, part) in msg.parts.iter().enumerate() {
-                let text = match part {
-                    MessagePart::Text { text, .. } => text.as_str(),
-                    MessagePart::Reasoning { text, .. } => text.as_str(),
-                    MessagePart::ToolActivity { detail, .. } => detail.as_str(),
-                    MessagePart::CommandActivity { output_preview, .. } => output_preview.as_str(),
-                    MessagePart::FileActivity { path, .. } => path.as_str(),
-                    MessagePart::Question { prompt, .. } => prompt.as_str(),
-                    MessagePart::Approval { action_summary, .. } => action_summary.as_str(),
-                    _ => "",
-                };
-                if !text.is_empty() && fold_search_text(text).contains(&needle) {
+                if let Some(text) = part.searchable_text()
+                    && !text.is_empty()
+                    && fold_search_text(text).contains(&needle)
+                {
                     let excerpt = text.chars().take(120).collect::<String>();
                     matches.push(ThreadFindMatch {
                         message_ix,
@@ -1704,5 +1816,71 @@ mod tests {
                 receipt_seq: None
             })
         );
+    }
+
+    #[test]
+    fn memory_and_discovery_parts_round_trip_and_are_searchable() {
+        let mut thread = ThreadRecord::new(
+            EnvironmentId::new("local"),
+            ProjectId::new("proj-1"),
+            ThreadId::new("t-mem"),
+            "Memory & Discovery",
+        );
+        let manifest = MessagePart::ContextManifest(ContextManifestPart {
+            part_id: PartId::new("cm-1"),
+            schema: "theorem.life_context_manifest.v1".into(),
+            admitted_record_refs: vec!["commitment:C@2".into()],
+            omitted_reasons: vec!["excluded by memory fork".into()],
+            memory_fork_id: Some("fork-noor".into()),
+            incognito: false,
+            policy_epoch: Some(7),
+            pending_analyses: vec!["workshop-followups".into()],
+        });
+        let proposal = MessagePart::RecordChangeProposal(RecordChangeProposalPart {
+            part_id: PartId::new("rcp-1"),
+            proposal_id: "prop-1".into(),
+            record_id: Some("commitment:C".into()),
+            field: Some("due".into()),
+            summary: "Update workshop materials list due date to Friday, Dec 4".into(),
+            status: "proposed".into(),
+            basis_assessment_id: Some("asmt-2".into()),
+            basis_revision: Some(2),
+            stale_draft_ids: vec!["draft-wednesday".into()],
+            outcome: None,
+        });
+        let belief = MessagePart::BeliefChange(BeliefChangePart {
+            part_id: PartId::new("bc-1"),
+            receipt_id: "rcpt-b1".into(),
+            issue_key: "avery:commitment:C:due".into(),
+            holder: "theorem".into(),
+            subject_id: "commitment:C".into(),
+            predicate: "due".into(),
+            category: BeliefChangeCategory::Corrected,
+            summary: "Avery corrected the deadline from Wednesday to Friday.".into(),
+            prior_value: Some(json!("Wednesday, Dec 2")),
+            next_value: Some(json!("Friday, Dec 4")),
+            valid_from: Some("2026-11-23".into()),
+            valid_to: None,
+            recorded_at: "2026-11-27T12:00:00Z".into(),
+            occurred_at: Some("2026-11-27".into()),
+            record_ref: Some("commitment:C@2".into()),
+            stale_draft_ids: vec!["draft-wednesday".into()],
+            affected_count: 1,
+        });
+
+        thread.messages.push(ThreadMessage::new(
+            MessageId::new("m-mem"),
+            MessageRole::Assistant,
+            None,
+            None,
+            100,
+            vec![manifest, proposal, belief],
+        ));
+
+        let encoded = serde_json::to_string(&thread).expect("serialize");
+        let decoded: ThreadRecord = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.messages[0].parts.len(), 3);
+        assert!(decoded.all_unknown_parts().is_empty());
+        assert_eq!(decoded.find_matches("Friday").len(), 2);
     }
 }
