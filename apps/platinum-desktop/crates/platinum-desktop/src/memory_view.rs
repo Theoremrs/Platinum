@@ -18,16 +18,17 @@ use gpui_kit::{
 };
 use platinum_core::ids::EnvironmentId;
 use platinum_core::onboarding::IntakeStartingChoice;
-use platinum_core::sources::{SourceConnectionSummary, SourceStatus, StageCounts};
+use platinum_core::sources::{RemovalProgress, SourceConnectionSummary, SourceStatus, StageCounts};
 use platinum_theorem::memory::{
-    AdapterInfo, BeliefAssessmentView, ReviewQueueItem, SourcePreviewResponse,
+    AdapterInfo, BeliefAssessmentView, DiscoveryQueryResponse, ReviewQueueItem,
+    SourcePreviewResponse,
 };
 
 use crate::controller::DesktopController;
 use crate::counted;
 use crate::memory_controller::{
-    CHAT_EXPORT, Confirmation, Decision, MemoryAction, MemoryFailure, SourceCommand, SourceSetup,
-    value_like,
+    ActiveFork, CHAT_EXPORT, ChosenAdapter, Confirmation, Decision, MemoryAction, MemoryFailure,
+    SourceCommand, SourceSetup, value_like,
 };
 
 /// Where the view is mounted: onboarding offers only the way in.
@@ -541,185 +542,233 @@ impl MemorySourcesView {
                     });
                 }),
         );
-        if let Some(reason) = adapter.unavailable_reason.filter(|_| !adapter.available) {
+        if let Some(reason) = adapter
+            .unavailable_reason
+            .clone()
+            .filter(|_| !adapter.available)
+        {
             row = row.child(muted(reason, cx));
         }
         let Some(chosen) = chosen else {
             return row;
         };
-        let pick = self.controller.clone();
-        let pick_id = id.clone();
-        let keep = self.controller.clone();
-        let keep_id = id.clone();
-        row = row.child(
-            v_flex()
-                .pl_5()
-                .gap_1()
-                .children(chosen.roots.iter().map(|root| {
-                    let kind = if id == CHAT_EXPORT { "File" } else { "Folder" };
-                    muted(format!("{kind}: {}", root.display()), cx).into_any_element()
-                }))
-                .when(chosen.roots.is_empty() && id != CHAT_EXPORT, |el| {
-                    el.child(muted(
-                        "Folder: where this tool usually keeps its sessions",
-                        cx,
-                    ))
-                })
-                .child(
-                    h_flex().child(
-                        Button::new(SharedString::from(format!("platinum-setup-root-{id}")))
-                            .xsmall()
-                            .outline()
-                            .label(if id == CHAT_EXPORT {
-                                "Choose export file…"
-                            } else {
-                                "Choose folder…"
-                            })
-                            .on_click(move |_, _, cx| pick_roots(&pick, pick_id.clone(), cx)),
-                    ),
-                )
-                .child(
-                    Checkbox::new(SharedString::from(format!("platinum-setup-keep-{id}")))
-                        .checked(chosen.keep_up_to_date)
-                        .disabled(adapter.transport != "live")
-                        .label("Keep up to date")
-                        .on_click(move |checked, _, cx| {
-                            let (on, id) = (*checked, keep_id.clone());
-                            keep.update(cx, |ctrl, cx| {
-                                ctrl.edit_setup(
-                                    |setup| {
-                                        if let Some(chosen) = setup.chosen.get_mut(&id) {
-                                            chosen.keep_up_to_date = on;
-                                        }
-                                    },
-                                    cx,
-                                );
-                            });
-                        }),
-                ),
-        );
+        row = row.child(self.adapter_options(&adapter, chosen, cx));
         if let Some(preview) = &chosen.preview {
-            let counts = preview
-                .approx_counts
-                .iter()
-                .map(|(what, count)| format!("about {count} {what}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let dates = match (
-                &preview.date_coverage.earliest,
-                &preview.date_coverage.latest,
-            ) {
-                (Some(from), Some(to)) => format!("{} to {}", day(from), day(to)),
-                _ => "dates unknown".to_string(),
-            };
-            let items = preview_items(preview);
-            let left_out = chosen.excluded.len();
-            row = row.child(
-                card(format!("platinum-setup-preview-{id}"), cx)
-                    .child(div().text_xs().child(format!("{counts} · {dates}")))
-                    .child(muted(
-                        format!(
-                            "Kept {} · read on: {}{}",
-                            stored(&preview.storage_location),
-                            place(&preview.processing_location),
-                            if preview.remote_processing_disclosed {
-                                " · a remote model may read it"
-                            } else {
-                                ""
-                            }
-                        ),
-                        cx,
-                    ))
-                    .children(
-                        preview
-                            .overlaps
-                            .iter()
-                            .map(|text| muted(format!("Already held: {text}"), cx)),
-                    )
-                    .children(
-                        preview
-                            .sensitive_warnings
-                            .iter()
-                            .map(|text| muted(format!("Sensitive: {text}"), cx)),
-                    )
-                    .children(items.into_iter().enumerate().map(|(ix, (item, what))| {
-                        let controller = self.controller.clone();
-                        let adapter = id.clone();
-                        Checkbox::new(SharedString::from(format!(
-                            "platinum-setup-exclude-{id}-{ix}"
-                        )))
-                        .checked(chosen.excluded.contains(&item))
-                        .label(format!("Leave out: {what}"))
-                        .on_click(move |checked, _, cx| {
-                            let (out, item, adapter) = (*checked, item.clone(), adapter.clone());
-                            controller.update(cx, |ctrl, cx| {
-                                ctrl.edit_setup(
-                                    |setup| {
-                                        if let Some(chosen) = setup.chosen.get_mut(&adapter) {
-                                            if out {
-                                                chosen.excluded.insert(item);
-                                            } else {
-                                                chosen.excluded.remove(&item);
-                                            }
-                                        }
-                                    },
-                                    cx,
-                                );
-                            });
-                        })
-                    }))
-                    .when(left_out > 0, |el| {
-                        el.child(muted(
-                            format!("{} will be left out.", counted(left_out, "item")),
-                            cx,
-                        ))
-                    }),
-            );
+            row = row.child(self.preview_card(&id, chosen, preview, cx));
         }
         row
     }
 
-    fn source_row(&self, source: &SourceConnectionSummary, cx: &mut Context<Self>) -> AnyElement {
-        let ctrl = self.controller.read(cx);
-        let id = source.id.clone();
-        let offline = ctrl.memory.sources.offline;
-        let run = ctrl.memory.runs.get(&id).map(|run| {
-            let last = run
-                .events
-                .last()
-                .map(|event| event.disposition.replace('_', " "))
-                .unwrap_or_else(|| "starting".to_string());
-            if run.completed {
-                format!(
-                    "Last import finished ({})",
-                    counted(run.events.len(), "step")
-                )
-            } else {
-                format!("Importing: {last} ({})", counted(run.events.len(), "step"))
-            }
-        });
-        let covered = source
-            .covered_intervals
-            .iter()
-            .map(|c| c.end.as_str())
-            .max()
-            .and_then(|latest| {
-                let start = source
-                    .covered_intervals
-                    .iter()
-                    .map(|c| c.start.as_str())
-                    .min()?;
-                Some(format!("{} to {}", day(start), day(latest)))
+    /// The folders or file a chosen tool reads, and whether to keep up with it.
+    fn adapter_options(
+        &self,
+        adapter: &AdapterInfo,
+        chosen: &ChosenAdapter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = adapter.id.clone();
+        let pick = self.controller.clone();
+        let pick_id = id.clone();
+        let keep = self.controller.clone();
+        let keep_id = id.clone();
+        v_flex()
+            .pl_5()
+            .gap_1()
+            .children(chosen.roots.iter().map(|root| {
+                let kind = if id == CHAT_EXPORT { "File" } else { "Folder" };
+                muted(format!("{kind}: {}", root.display()), cx).into_any_element()
+            }))
+            .when(chosen.roots.is_empty() && id != CHAT_EXPORT, |el| {
+                el.child(muted(
+                    "Folder: where this tool usually keeps its sessions",
+                    cx,
+                ))
             })
-            .unwrap_or_else(|| "nothing yet".to_string());
-        let counts = &source.counts;
+            .child(
+                h_flex().child(
+                    Button::new(SharedString::from(format!("platinum-setup-root-{id}")))
+                        .xsmall()
+                        .outline()
+                        .label(if id == CHAT_EXPORT {
+                            "Choose export file…"
+                        } else {
+                            "Choose folder…"
+                        })
+                        .on_click(move |_, _, cx| pick_roots(&pick, pick_id.clone(), cx)),
+                ),
+            )
+            .child(
+                Checkbox::new(SharedString::from(format!("platinum-setup-keep-{id}")))
+                    .checked(chosen.keep_up_to_date)
+                    .disabled(adapter.transport != "live")
+                    .label("Keep up to date")
+                    .on_click(move |checked, _, cx| {
+                        let (on, id) = (*checked, keep_id.clone());
+                        keep.update(cx, |ctrl, cx| {
+                            ctrl.edit_setup(
+                                |setup| {
+                                    if let Some(chosen) = setup.chosen.get_mut(&id) {
+                                        chosen.keep_up_to_date = on;
+                                    }
+                                },
+                                cx,
+                            );
+                        });
+                    }),
+            )
+    }
+
+    /// What one tool holds, and what of it to leave out.
+    fn preview_card(
+        &self,
+        id: &str,
+        chosen: &ChosenAdapter,
+        preview: &SourcePreviewResponse,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = id.to_string();
+        let counts = preview
+            .approx_counts
+            .iter()
+            .map(|(what, count)| format!("about {count} {what}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dates = match (
+            &preview.date_coverage.earliest,
+            &preview.date_coverage.latest,
+        ) {
+            (Some(from), Some(to)) => format!("{} to {}", day(from), day(to)),
+            _ => "dates unknown".to_string(),
+        };
+        let items = preview_items(preview);
+        let left_out = chosen.excluded.len();
+        card(format!("platinum-setup-preview-{id}"), cx)
+            .child(div().text_xs().child(format!("{counts} · {dates}")))
+            .child(muted(
+                format!(
+                    "Kept {} · read on: {}{}",
+                    stored(&preview.storage_location),
+                    place(&preview.processing_location),
+                    if preview.remote_processing_disclosed {
+                        " · a remote model may read it"
+                    } else {
+                        ""
+                    }
+                ),
+                cx,
+            ))
+            .children(
+                preview
+                    .overlaps
+                    .iter()
+                    .map(|text| muted(format!("Already held: {text}"), cx)),
+            )
+            .children(
+                preview
+                    .sensitive_warnings
+                    .iter()
+                    .map(|text| muted(format!("Sensitive: {text}"), cx)),
+            )
+            .children(items.into_iter().enumerate().map(|(ix, (item, what))| {
+                let controller = self.controller.clone();
+                let adapter = id.clone();
+                Checkbox::new(SharedString::from(format!(
+                    "platinum-setup-exclude-{id}-{ix}"
+                )))
+                .checked(chosen.excluded.contains(&item))
+                .label(format!("Leave out: {what}"))
+                .on_click(move |checked, _, cx| {
+                    let (out, item, adapter) = (*checked, item.clone(), adapter.clone());
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.edit_setup(
+                            |setup| {
+                                if let Some(chosen) = setup.chosen.get_mut(&adapter) {
+                                    if out {
+                                        chosen.excluded.insert(item);
+                                    } else {
+                                        chosen.excluded.remove(&item);
+                                    }
+                                }
+                            },
+                            cx,
+                        );
+                    });
+                })
+            }))
+            .when(left_out > 0, |el| {
+                el.child(muted(
+                    format!("{} will be left out.", counted(left_out, "item")),
+                    cx,
+                ))
+            })
+    }
+
+    /// How far removing a source's material has got, and what stays.
+    fn removal_card(
+        &self,
+        id: &str,
+        removal: RemovalProgress,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = id.to_string();
+        let progress = match removal.state.as_deref() {
+            Some("done") => "Removal finished.",
+            Some("failed") => "Removal failed.",
+            Some(_) => "Removal is running.",
+            None if removal.erasure_scheduled => "Removal is scheduled.",
+            None => "Access has stopped.",
+        };
+        let derived = match removal.derivatives_cleared {
+            Some(true) => "cleared",
+            Some(false) => "not yet cleared",
+            None => "unknown",
+        };
+        let backups = removal
+            .pending_backups
+            .map_or("unknown".to_string(), |count| count.to_string());
+        let survivors = if removal.surviving_records.is_empty() {
+            "Nothing from it has other support.".to_string()
+        } else {
+            format!(
+                "Kept because something else supports it: {}.",
+                counted(removal.surviving_records.len(), "record")
+            )
+        };
+        card(format!("src-removal-{id}"), cx)
+            .child(div().text_xs().child(progress))
+            .child(muted(
+                format!("Derived material: {derived} · backup copies waiting: {backups}"),
+                cx,
+            ))
+            .child(muted(survivors, cx))
+            .when_some(removal.error, |el, error| el.child(muted(error, cx)))
+            .when(removal.unchecked, |el| {
+                el.child(muted(
+                    "The removal could not be checked. What is shown may be out of date.",
+                    cx,
+                ))
+                .child(h_flex().child(action_button(
+                    format!("src-removal-check-{id}"),
+                    "Check again",
+                    &self.controller,
+                    MemoryAction::CheckRemoval { source: id.clone() },
+                )))
+            })
+    }
+
+    fn source_actions(
+        &self,
+        source: &SourceConnectionSummary,
+        name: &str,
+    ) -> impl IntoElement + use<> {
+        let id = source.id.clone();
         let controller = &self.controller;
+        let status = source.status;
+        let working = matches!(status, SourceStatus::Active | SourceStatus::Paused);
         let command = |command| MemoryAction::Control {
             source: id.clone(),
             command,
         };
-        let status = source.status;
-        let working = matches!(status, SourceStatus::Active | SourceStatus::Paused);
         let review = {
             let controller = controller.clone();
             let id = id.clone();
@@ -736,110 +785,7 @@ impl MemorySourcesView {
                 })
         };
 
-        let name = adapter_label(&source.adapter);
-        let asking = ctrl
-            .memory
-            .confirmation
-            .as_ref()
-            .filter(|confirmation| confirmation.about.as_deref() == Some(id.as_str()))
-            .map(|confirmation| confirm_card(confirmation, controller, cx));
-
-        card(format!("src-row-{id}"), cx)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_xs().font_semibold().child(format!(
-                        "{} · {}",
-                        adapter_label(&source.adapter),
-                        source.account_ref
-                    )))
-                    .child(div().text_xs().child(format!(
-                        "{}{}",
-                        status.label(),
-                        if source.keep_up_to_date {
-                            " · kept up to date"
-                        } else {
-                            ""
-                        }
-                    ))),
-            )
-            .child(muted(
-                format!(
-                    "{} · last checked {} · covers {covered} · next check {}",
-                    place(&source.processing_location),
-                    source.last_success_at.as_deref().map_or("never", day),
-                    source.next_check_at.as_deref().map_or("not scheduled", day),
-                ),
-                cx,
-            ))
-            .child(muted(counts_line(counts, status), cx))
-            .when(offline, |el| {
-                el.child(muted("Offline: this is the last known coverage.", cx))
-            })
-            .when_some(run, |el, run| el.child(muted(run, cx)))
-            .children(source.gaps.iter().map(|gap| {
-                muted(
-                    format!("Gap {} to {}: {}", day(&gap.start), day(&gap.end), gap.reason),
-                    cx,
-                )
-            }))
-            .children(source.actionable_errors.iter().map(|error| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(error.message.clone())
-            }))
-            .when_some(source.removal.clone(), |el, removal| {
-                let progress = match removal.state.as_deref() {
-                    Some("done") => "Removal finished.",
-                    Some("failed") => "Removal failed.",
-                    Some(_) => "Removal is running.",
-                    None if removal.erasure_scheduled => "Removal is scheduled.",
-                    None => "Access has stopped.",
-                };
-                let derived = match removal.derivatives_cleared {
-                    Some(true) => "cleared",
-                    Some(false) => "not yet cleared",
-                    None => "unknown",
-                };
-                let backups = removal
-                    .pending_backups
-                    .map_or("unknown".to_string(), |count| count.to_string());
-                let survivors = if removal.surviving_records.is_empty() {
-                    "Nothing from it has other support.".to_string()
-                } else {
-                    format!(
-                        "Kept because something else supports it: {}.",
-                        counted(removal.surviving_records.len(), "record")
-                    )
-                };
-                el.child(
-                    card(format!("src-removal-{id}"), cx)
-                        .child(div().text_xs().child(progress))
-                        .child(muted(
-                            format!("Derived material: {derived} · backup copies waiting: {backups}"),
-                            cx,
-                        ))
-                        .child(muted(survivors, cx))
-                        .when_some(removal.error, |el, error| el.child(muted(error, cx)))
-                        .when(removal.unchecked, |el| {
-                            el.child(muted(
-                                "The removal could not be checked. What is shown may be out of date.",
-                                cx,
-                            ))
-                            .child(h_flex().child(action_button(
-                                format!("src-removal-check-{id}"),
-                                "Check again",
-                                &self.controller,
-                                MemoryAction::CheckRemoval {
-                                    source: id.clone(),
-                                },
-                            )))
-                        }),
-                )
-            })
-            .child(
-                h_flex()
+        h_flex()
                     .gap_2()
                     .flex_wrap()
                     .when(status == SourceStatus::Active, |row| {
@@ -936,8 +882,106 @@ impl MemorySourcesView {
                                 choices: vec![("Remove".into(), command(SourceCommand::Remove))],
                             },
                         ))
-                    }),
+                    })
+    }
+
+    fn source_row(&self, source: &SourceConnectionSummary, cx: &mut Context<Self>) -> AnyElement {
+        let ctrl = self.controller.read(cx);
+        let id = source.id.clone();
+        let offline = ctrl.memory.sources.offline;
+        let run = ctrl.memory.runs.get(&id).map(|run| {
+            let last = run
+                .events
+                .last()
+                .map(|event| event.disposition.replace('_', " "))
+                .unwrap_or_else(|| "starting".to_string());
+            if run.completed {
+                format!(
+                    "Last import finished ({})",
+                    counted(run.events.len(), "step")
+                )
+            } else {
+                format!("Importing: {last} ({})", counted(run.events.len(), "step"))
+            }
+        });
+        let covered = source
+            .covered_intervals
+            .iter()
+            .map(|c| c.end.as_str())
+            .max()
+            .and_then(|latest| {
+                let start = source
+                    .covered_intervals
+                    .iter()
+                    .map(|c| c.start.as_str())
+                    .min()?;
+                Some(format!("{} to {}", day(start), day(latest)))
+            })
+            .unwrap_or_else(|| "nothing yet".to_string());
+        let counts = &source.counts;
+        let status = source.status;
+        let name = adapter_label(&source.adapter);
+        let asking = ctrl
+            .memory
+            .confirmation
+            .as_ref()
+            .filter(|confirmation| confirmation.about.as_deref() == Some(id.as_str()))
+            .map(|confirmation| confirm_card(confirmation, &self.controller, cx));
+
+        card(format!("src-row-{id}"), cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(div().text_xs().font_semibold().child(format!(
+                        "{} · {}",
+                        adapter_label(&source.adapter),
+                        source.account_ref
+                    )))
+                    .child(div().text_xs().child(format!(
+                        "{}{}",
+                        status.label(),
+                        if source.keep_up_to_date {
+                            " · kept up to date"
+                        } else {
+                            ""
+                        }
+                    ))),
             )
+            .child(muted(
+                format!(
+                    "{} · last checked {} · covers {covered} · next check {}",
+                    place(&source.processing_location),
+                    source.last_success_at.as_deref().map_or("never", day),
+                    source.next_check_at.as_deref().map_or("not scheduled", day),
+                ),
+                cx,
+            ))
+            .child(muted(counts_line(counts, status), cx))
+            .when(offline, |el| {
+                el.child(muted("Offline: this is the last known coverage.", cx))
+            })
+            .when_some(run, |el, run| el.child(muted(run, cx)))
+            .children(source.gaps.iter().map(|gap| {
+                muted(
+                    format!(
+                        "Gap {} to {}: {}",
+                        day(&gap.start),
+                        day(&gap.end),
+                        gap.reason
+                    ),
+                    cx,
+                )
+            }))
+            .children(source.actionable_errors.iter().map(|error| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error.message.clone())
+            }))
+            .when_some(source.removal.clone(), |el, removal| {
+                el.child(self.removal_card(&id, removal, cx))
+            })
+            .child(self.source_actions(source, &name))
             .children(asking)
             .into_any_element()
     }
@@ -1509,6 +1553,110 @@ fn explanation_lines(view: &BeliefAssessmentView, cx: &App) -> Vec<AnyElement> {
     out
 }
 
+fn discovery_lines(question: &str, found: &DiscoveryQueryResponse, cx: &App) -> Option<AnyElement> {
+    let question = question.to_string();
+    Some(
+        v_flex()
+            .gap_1()
+            .child(div().text_xs().font_semibold().child(question))
+            .child(div().text_xs().child(found.answer.clone()))
+            .children(
+                found
+                    .citations
+                    .iter()
+                    .map(|citation| muted(format!("From: “{}”", citation.quote), cx)),
+            )
+            .children(
+                found
+                    .counterexamples
+                    .iter()
+                    .map(|text| muted(format!("Against: {text}"), cx)),
+            )
+            .children(
+                found
+                    .missing_contexts
+                    .iter()
+                    .map(|text| muted(format!("Not covered: {text}"), cx)),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The comparison: what it lost, what it kept, and each change that can be taken.
+fn fork_lines(
+    fork: &ActiveFork,
+    controller: &Entity<DesktopController>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let mut panel = v_flex()
+        .gap_1()
+        .child(div().text_xs().font_semibold().child(format!(
+            "{}{}",
+            fork.label,
+            if fork.isolation_mode == "strict" {
+                ""
+            } else {
+                " (limited)"
+            }
+        )));
+    if let Some(comparison) = &fork.comparison {
+        panel = panel
+                .child(muted(
+                    format!(
+                        "{} lost all support · {} kept independent support · {} unresolved · {} unchanged",
+                        comparison.lost_all_support.len(),
+                        comparison.retained_independent_support.len(),
+                        comparison.unresolved.len(),
+                        comparison.stable_count
+                    ),
+                    cx,
+                ))
+                .child(muted(comparison.disclaimer.clone(), cx))
+                .children(
+                    comparison
+                        .changed_scope_or_strength
+                        .iter()
+                        .chain(&comparison.newly_appeared)
+                        .enumerate()
+                        .map(|(ix, view)| {
+                            let conflict = fork.conflicts.get(&view.issue_key);
+                            v_flex()
+                                .gap_0p5()
+                                .child(div().text_xs().child(format!(
+                                    "{}: {}",
+                                    sentence(&view.predicate), view.display_value
+                                )))
+                                .when_some(conflict, |el, now| {
+                                    el.child(muted(
+                                        format!(
+                                            "Not kept. The comparison says {}; the record now says {now}.",
+                                            view.display_value
+                                        ),
+                                        cx,
+                                    ))
+                                })
+                                .child(h_flex().child(confirm_button(
+                                    format!("platinum-fork-apply-{ix}"),
+                                    "Keep this change…",
+                                    controller,
+                                    Confirmation {
+                                        about: None,
+                                        title: "Keep this in your memory?".into(),
+                                        detail: format!("{}: {}", sentence(&view.predicate), view.display_value),
+                                        choices: vec![(
+                                            "Keep".into(),
+                                            MemoryAction::ApplyFromFork {
+                                                issue_key: view.issue_key.clone(),
+                                            },
+                                        )],
+                                    },
+                                )))
+                        }),
+                );
+    }
+    Some(panel.into_any_element())
+}
+
 /// What the conversation is asking memory about, shown beside it.
 pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<AnyElement> {
     let memory = &controller.read(cx).memory;
@@ -1568,93 +1716,10 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
             );
     }
     if let Some((question, found)) = &memory.discovery {
-        panel = panel
-            .child(div().text_xs().font_semibold().child(question.clone()))
-            .child(div().text_xs().child(found.answer.clone()))
-            .children(
-                found
-                    .citations
-                    .iter()
-                    .map(|citation| muted(format!("From: “{}”", citation.quote), cx)),
-            )
-            .children(
-                found
-                    .counterexamples
-                    .iter()
-                    .map(|text| muted(format!("Against: {text}"), cx)),
-            )
-            .children(
-                found
-                    .missing_contexts
-                    .iter()
-                    .map(|text| muted(format!("Not covered: {text}"), cx)),
-            );
+        panel = panel.children(discovery_lines(question, found, cx));
     }
     if let Some(fork) = &memory.fork {
-        panel = panel.child(div().text_xs().font_semibold().child(format!(
-            "{}{}",
-            fork.label,
-            if fork.isolation_mode == "strict" {
-                ""
-            } else {
-                " (limited)"
-            }
-        )));
-        if let Some(comparison) = &fork.comparison {
-            panel = panel
-                .child(muted(
-                    format!(
-                        "{} lost all support · {} kept independent support · {} unresolved · {} unchanged",
-                        comparison.lost_all_support.len(),
-                        comparison.retained_independent_support.len(),
-                        comparison.unresolved.len(),
-                        comparison.stable_count
-                    ),
-                    cx,
-                ))
-                .child(muted(comparison.disclaimer.clone(), cx))
-                .children(
-                    comparison
-                        .changed_scope_or_strength
-                        .iter()
-                        .chain(&comparison.newly_appeared)
-                        .enumerate()
-                        .map(|(ix, view)| {
-                            let conflict = fork.conflicts.get(&view.issue_key);
-                            v_flex()
-                                .gap_0p5()
-                                .child(div().text_xs().child(format!(
-                                    "{}: {}",
-                                    sentence(&view.predicate), view.display_value
-                                )))
-                                .when_some(conflict, |el, now| {
-                                    el.child(muted(
-                                        format!(
-                                            "Not kept. The comparison says {}; the record now says {now}.",
-                                            view.display_value
-                                        ),
-                                        cx,
-                                    ))
-                                })
-                                .child(h_flex().child(confirm_button(
-                                    format!("platinum-fork-apply-{ix}"),
-                                    "Keep this change…",
-                                    controller,
-                                    Confirmation {
-                                        about: None,
-                                        title: "Keep this in your memory?".into(),
-                                        detail: format!("{}: {}", sentence(&view.predicate), view.display_value),
-                                        choices: vec![(
-                                            "Keep".into(),
-                                            MemoryAction::ApplyFromFork {
-                                                issue_key: view.issue_key.clone(),
-                                            },
-                                        )],
-                                    },
-                                )))
-                        }),
-                );
-        }
+        panel = panel.children(fork_lines(fork, controller, cx));
     }
     Some(
         panel

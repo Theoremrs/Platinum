@@ -880,6 +880,8 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
     click(cx, b.win, "platinum-memory-confirm-0");
     shown(cx, b.win, "platinum-composer-fork-indicator");
 
+    // The comparison is a second answer, after the fork itself.
+    shown(cx, b.win, "platinum-fork-apply-0");
     click(cx, b.win, "platinum-fork-apply-0");
     click(cx, b.win, "platinum-memory-confirm-0");
     let applied = || {

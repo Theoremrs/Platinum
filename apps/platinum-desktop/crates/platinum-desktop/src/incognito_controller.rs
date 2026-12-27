@@ -10,6 +10,9 @@ use gpui_kit::Context;
 use platinum_core::ids::{AccountId, EnvironmentId, ScopedThreadKey};
 use platinum_core::stream::RunPhase;
 
+use platinum_theorem::chat_client::{TheoremChatClient, WireThreadView};
+use platinum_theorem::memory::TheoremMemoryClient;
+
 use crate::controller::DesktopController;
 
 /// What the person was doing when the session had to end first.
@@ -78,18 +81,10 @@ impl DesktopController {
             self.forget_incognito(then, cx);
             return;
         }
-        let mut requests = Vec::new();
-        for key in self.incognito.threads().clone() {
-            let chat = self
-                .environments
-                .get(&key.environment_id)
-                .map(|env| env.client.clone());
-            match (self.memory_client(&key.environment_id), chat) {
-                (Ok(client), Some(chat)) => requests.push((key, client, chat)),
-                (Err(reason), _) => return self.incognito_not_ended(&reason, then, cx),
-                (_, None) => return self.incognito_not_ended("not connected", then, cx),
-            }
-        }
+        let requests = match self.ending_requests() {
+            Ok(requests) => requests,
+            Err(reason) => return self.incognito_not_ended(&reason, then, cx),
+        };
         self.incognito_closing = true;
         self.incognito_error = None;
         let (tx, rx) = channel();
@@ -117,18 +112,7 @@ impl DesktopController {
                     continue;
                 }
                 let done = this.update(cx, |ctrl, cx| match received {
-                    Ok((key, Ok(detail))) => {
-                        ctrl.incognito.thread_destroyed(&key);
-                        if let Some(detail) = detail {
-                            let fresh = detail.into_domain_thread(key.environment_id.clone());
-                            ctrl.private_before.insert(key, fresh);
-                        }
-                        false
-                    }
-                    Ok((_, Err(reason))) => {
-                        ctrl.incognito_not_ended(&reason, then.clone(), cx);
-                        true
-                    }
+                    Ok(ended) => ctrl.incognito_thread_ended(ended, &then, cx),
                     Err(_) => {
                         ctrl.incognito_closing = false;
                         ctrl.forget_incognito(then.clone(), cx);
@@ -142,6 +126,46 @@ impl DesktopController {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The clients that destroy each private thread and then read it again.
+    fn ending_requests(
+        &self,
+    ) -> Result<Vec<(ScopedThreadKey, TheoremMemoryClient, TheoremChatClient)>, String> {
+        let mut requests = Vec::new();
+        for key in self.incognito.threads().clone() {
+            let chat = self
+                .environments
+                .get(&key.environment_id)
+                .map(|env| env.client.clone())
+                .ok_or("not connected")?;
+            let client = self.memory_client(&key.environment_id)?;
+            requests.push((key, client, chat));
+        }
+        Ok(requests)
+    }
+
+    /// Take one owner's answer to ending a thread. True stops the wait.
+    fn incognito_thread_ended(
+        &mut self,
+        ended: (ScopedThreadKey, Result<Option<Box<WireThreadView>>, String>),
+        then: &AfterIncognito,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match ended {
+            (key, Ok(detail)) => {
+                self.incognito.thread_destroyed(&key);
+                if let Some(detail) = detail {
+                    let fresh = detail.into_domain_thread(key.environment_id.clone());
+                    self.private_before.insert(key, fresh);
+                }
+                false
+            }
+            (_, Err(reason)) => {
+                self.incognito_not_ended(&reason, then.clone(), cx);
+                true
+            }
+        }
     }
 
     fn incognito_not_ended(&mut self, reason: &str, then: AfterIncognito, cx: &mut Context<Self>) {

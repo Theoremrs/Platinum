@@ -13,7 +13,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::Context;
-use platinum_core::ids::{EnvironmentId, ScopedThreadKey};
+use platinum_core::ids::{EnvironmentId, ProjectId, ScopedThreadKey};
 use platinum_core::onboarding::{IntakeStartingChoice, ProcessingMode};
 use platinum_core::operations::OperationJournal;
 use platinum_core::sources::{
@@ -294,6 +294,61 @@ impl MemoryState {
     }
 }
 
+fn preview_requests(setup: &SourceSetup, mode: ProcessingMode) -> Vec<SourcePreviewRequest> {
+    setup
+        .chosen
+        .iter()
+        .map(|(adapter, chosen)| SourcePreviewRequest {
+            adapter: adapter.clone(),
+            preset: setup.preset.wire_name().to_string(),
+            account_ref: None,
+            device_ref: None,
+            partitions: None,
+            since: None,
+            until: None,
+            processing_mode: mode.wire_name().to_string(),
+            allow_remote_model: Some(setup.allow_remote_model),
+            roots: chosen
+                .roots
+                .iter()
+                .filter(|_| adapter != CHAT_EXPORT)
+                .map(|root| root.display().to_string())
+                .collect(),
+            upload_ids: Vec::new(),
+        })
+        .collect()
+}
+
+/// Ask for each preview, uploading the export files its own preview reads.
+async fn run_previews(
+    client: TheoremMemoryClient,
+    requests: Vec<SourcePreviewRequest>,
+    project: Option<ProjectId>,
+    files: Vec<PathBuf>,
+) -> Result<Vec<SourcePreviewResponse>, MemoryClientError> {
+    let mut previews = Vec::new();
+    for mut request in requests {
+        if request.adapter == CHAT_EXPORT {
+            let project = project.as_ref().map_or("", |p| p.as_str());
+            for file in &files {
+                let bytes = read_chosen(file).await?;
+                let name = file_name(file);
+                let id = client.upload_export(project, &name, bytes).await?;
+                request.upload_ids.push(id);
+            }
+        }
+        previews.push(client.preview_source(&request).await?);
+    }
+    Ok(previews)
+}
+
+fn stopped(action: &MemoryAction) -> MemoryFailure {
+    MemoryFailure {
+        message: format!("{}. The request stopped unexpectedly.", action.what()),
+        retry: Some(action.clone()),
+    }
+}
+
 /// A typed answer as the same kind of value the belief already holds, so an edit
 /// never turns a number or a yes-or-no into text.
 pub fn value_like(current: &Value, text: &str) -> Result<Value, &'static str> {
@@ -541,26 +596,27 @@ impl DesktopController {
                 ctrl.memory.busy.remove(&key);
                 match answer {
                     Some(answer) => {
-                        if let Err(err) = &answer {
-                            ctrl.memory.failure = Some(plain_failure(&action, err));
-                            ctrl.show_conflicting_value(&action, err, cx);
-                        }
+                        ctrl.note_failure(&action, &answer, cx);
                         done(ctrl, answer, cx);
                     }
-                    None => {
-                        ctrl.memory.failure = Some(MemoryFailure {
-                            message: format!(
-                                "{}. The request stopped unexpectedly.",
-                                action.what()
-                            ),
-                            retry: Some(action.clone()),
-                        });
-                    }
+                    None => ctrl.memory.failure = Some(stopped(&action)),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn note_failure<T>(
+        &mut self,
+        action: &MemoryAction,
+        answer: &Result<T, MemoryClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = answer {
+            self.memory.failure = Some(plain_failure(action, err));
+            self.show_conflicting_value(action, err, cx);
+        }
     }
 
     /// Send a journalled operation: the same request keeps its id and body until the
@@ -847,24 +903,46 @@ impl DesktopController {
         Ok((setup, mode))
     }
 
+    /// The project an export is uploaded into, on the owner being set up.
+    fn upload_project(&self, environment: &EnvironmentId) -> Option<ProjectId> {
+        self.active_project
+            .clone()
+            .filter(|_| self.active_environment.as_ref() == Some(environment))
+            .or_else(|| {
+                self.catalog
+                    .projects()
+                    .find(|p| &p.environment_id == environment)
+                    .map(|p| p.project_id.clone())
+            })
+    }
+
+    /// Show what each tool holds, with the flagged items already left out.
+    fn show_previews(&mut self, answer: Result<Vec<SourcePreviewResponse>, MemoryClientError>) {
+        let (Ok(previews), Some(setup)) = (answer, &mut self.memory.setup) else {
+            return;
+        };
+        for preview in previews {
+            if let Some(chosen) = setup.chosen.get_mut(&preview.adapter) {
+                chosen.excluded = preview
+                    .mixed_content_warnings
+                    .iter()
+                    .filter(|warning| warning.suggested_exclusion)
+                    .map(|warning| warning.item_ref.clone())
+                    .collect();
+                chosen.preview = Some(preview);
+            }
+        }
+    }
+
     fn preview_setup(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let (setup, mode) = self.setup_mode()?;
         if setup.chosen.is_empty() {
             return Err("Choose at least one tool.".into());
         }
         let client = self.memory_client(&setup.environment)?;
-        let project = self
-            .active_project
-            .clone()
-            .filter(|_| self.active_environment.as_ref() == Some(&setup.environment))
-            .or_else(|| {
-                self.catalog
-                    .projects()
-                    .find(|p| p.environment_id == setup.environment)
-                    .map(|p| p.project_id.clone())
-            });
-        if setup.chosen.contains_key(CHAT_EXPORT) {
-            if setup.chosen[CHAT_EXPORT].roots.is_empty() {
+        let project = self.upload_project(&setup.environment);
+        if let Some(export) = setup.chosen.get(CHAT_EXPORT) {
+            if export.roots.is_empty() {
                 return Err("Choose the export file first.".into());
             }
             if project.is_none() {
@@ -876,62 +954,11 @@ impl DesktopController {
             .get(CHAT_EXPORT)
             .map(|chosen| chosen.roots.clone())
             .unwrap_or_default();
-        let requests: Vec<SourcePreviewRequest> = setup
-            .chosen
-            .iter()
-            .map(|(adapter, chosen)| SourcePreviewRequest {
-                adapter: adapter.clone(),
-                preset: setup.preset.wire_name().to_string(),
-                account_ref: None,
-                device_ref: None,
-                partitions: None,
-                since: None,
-                until: None,
-                processing_mode: mode.wire_name().to_string(),
-                allow_remote_model: Some(setup.allow_remote_model),
-                roots: chosen
-                    .roots
-                    .iter()
-                    .filter(|_| adapter != CHAT_EXPORT)
-                    .map(|root| root.display().to_string())
-                    .collect(),
-                upload_ids: Vec::new(),
-            })
-            .collect();
+        let requests = preview_requests(&setup, mode);
         self.memory_call(
             MemoryAction::Preview,
-            async move {
-                let mut previews = Vec::new();
-                for mut request in requests {
-                    if request.adapter == CHAT_EXPORT {
-                        let project = project.as_ref().map_or("", |p| p.as_str());
-                        for file in &files {
-                            let bytes = read_chosen(file).await?;
-                            let name = file_name(file);
-                            let id = client.upload_export(project, &name, bytes).await?;
-                            request.upload_ids.push(id);
-                        }
-                    }
-                    previews.push(client.preview_source(&request).await?);
-                }
-                Ok(previews)
-            },
-            |ctrl, answer, _| {
-                let (Ok(previews), Some(setup)) = (answer, &mut ctrl.memory.setup) else {
-                    return;
-                };
-                for preview in previews {
-                    if let Some(chosen) = setup.chosen.get_mut(&preview.adapter) {
-                        chosen.excluded = preview
-                            .mixed_content_warnings
-                            .iter()
-                            .filter(|warning| warning.suggested_exclusion)
-                            .map(|warning| warning.item_ref.clone())
-                            .collect();
-                        chosen.preview = Some(preview);
-                    }
-                }
-            },
+            run_previews(client, requests, project, files),
+            |ctrl, answer, _| ctrl.show_previews(answer),
             cx,
         );
         Ok(())
