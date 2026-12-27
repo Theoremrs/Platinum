@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::mpsc::{TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -194,12 +195,16 @@ pub struct ChosenAdapter {
 }
 
 /// Choosing what to bring in: nothing is read until Preview, nothing is stored until Connect.
+/// The export files already sent to the owner during one setup, by path.
+pub type Uploads = Arc<Mutex<BTreeMap<PathBuf, String>>>;
+
 #[derive(Debug, Clone)]
 pub struct SourceSetup {
     pub preset: IntakeStartingChoice,
     pub environment: EnvironmentId,
     pub chosen: BTreeMap<String, ChosenAdapter>,
     pub allow_remote_model: bool,
+    pub uploads: Uploads,
 }
 
 #[derive(Debug, Clone)]
@@ -327,15 +332,31 @@ async fn run_previews(
     requests: Vec<SourcePreviewRequest>,
     project: Option<ProjectId>,
     files: Vec<PathBuf>,
+    uploads: Uploads,
 ) -> Result<Vec<SourcePreviewResponse>, MemoryClientError> {
     let mut previews = Vec::new();
     for mut request in requests {
         if request.adapter == CHAT_EXPORT {
             let project = project.as_ref().map_or("", |p| p.as_str());
             for file in &files {
-                let bytes = read_chosen(file).await?;
-                let name = file_name(file);
-                let id = client.upload_export(project, &name, bytes).await?;
+                let sent = uploads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(file)
+                    .cloned();
+                let id = match sent {
+                    Some(id) => id,
+                    None => {
+                        let bytes = read_chosen(file).await?;
+                        let name = file_name(file);
+                        let id = client.upload_export(project, &name, bytes).await?;
+                        uploads
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(file.clone(), id.clone());
+                        id
+                    }
+                };
                 request.upload_ids.push(id);
             }
         }
@@ -874,6 +895,7 @@ impl DesktopController {
             environment,
             chosen: BTreeMap::new(),
             allow_remote_model: false,
+            uploads: Uploads::default(),
         });
         self.memory.adapters = None;
         self.run_memory(MemoryAction::LoadAdapters, cx);
@@ -959,7 +981,7 @@ impl DesktopController {
         let requests = preview_requests(&setup, mode);
         self.memory_call(
             MemoryAction::Preview,
-            run_previews(client, requests, project, files),
+            run_previews(client, requests, project, files, setup.uploads.clone()),
             |ctrl, answer, _| ctrl.show_previews(answer),
             cx,
         );

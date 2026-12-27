@@ -1380,6 +1380,12 @@ fn pick_roots(controller: &Entity<DesktopController>, adapter: String, cx: &mut 
         controller.update(cx, |ctrl, cx| match outcome {
             Ok(Ok(Some(paths))) => ctrl.edit_setup(
                 |setup| {
+                    // Choosing a file again sends it again: it may have changed.
+                    setup
+                        .uploads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|sent, _| !paths.contains(sent));
                     if let Some(chosen) = setup.chosen.get_mut(&adapter) {
                         chosen.roots = paths;
                         chosen.preview = None;

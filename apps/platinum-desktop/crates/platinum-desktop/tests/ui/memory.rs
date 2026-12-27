@@ -593,6 +593,27 @@ fn an_export_file_is_uploaded_and_previewed_by_its_upload_id(cx: &mut TestAppCon
     let preview = asked(&b.server, "POST /api/memory/v1/sources/preview");
     assert_eq!(preview[0]["uploadIds"][0], "upload-1");
     assert!(preview[0].get("roots").is_none());
+
+    // Looking again reads the same upload; the file is not sent twice.
+    let sent = || {
+        b.server.memory(|m| {
+            m.requests
+                .iter()
+                .filter(|(line, _)| line.contains("/uploads"))
+                .count()
+        })
+    };
+    let once = sent();
+    assert!(once > 0, "the export was uploaded");
+    click(cx, b.win, "platinum-setup-preview");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        asked(&b.server, "POST /api/memory/v1/sources/preview").len() == 2
+    });
+    assert_eq!(sent(), once);
+    assert_eq!(
+        asked(&b.server, "POST /api/memory/v1/sources/preview")[1]["uploadIds"][0],
+        "upload-1"
+    );
 }
 
 #[gpui_kit::test]
