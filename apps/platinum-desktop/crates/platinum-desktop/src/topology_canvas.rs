@@ -235,6 +235,7 @@ impl TopologyCanvasView {
         let delta_y = match event.delta {
             ScrollDelta::Pixels(p) => f32::from(p.y),
             ScrollDelta::Lines(l) => l.y * 18.0,
+            ScrollDelta::Pages(p) => p.y * f32::from(_window.viewport_size().height),
         };
         if delta_y.abs() < 0.01 {
             return;

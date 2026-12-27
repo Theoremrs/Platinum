@@ -17,7 +17,7 @@ publish = false
 
 [workspace.dependencies]
 # Exact coherent GPUI Kit 1.1.0 / gpui 0.3 family (PTD-004).
-gpui-kit = { version = "=1.1.0", features = ["syntect", "speech"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "assets", "component", "speech", "syntect", "x11", "web-threads"] }
 
 platinum-core = { path = "crates/platinum-core" }
 platinum-theorem = { path = "crates/platinum-theorem" }
@@ -58,8 +58,8 @@ resvg = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 smol = { opt-level = 3 }
-gpui = { opt-level = 3 }
-gpui_platform = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
 gpui_sum_tree = { opt-level = 3 }
 ropey = { opt-level = 3 }
 
