@@ -1629,60 +1629,121 @@ fn fork_lines(
         )));
     if let Some(comparison) = &fork.comparison {
         panel = panel
-                .child(muted(
-                    format!(
-                        "{} lost all support · {} kept independent support · {} unresolved · {} unchanged",
-                        comparison.lost_all_support.len(),
-                        comparison.retained_independent_support.len(),
-                        comparison.unresolved.len(),
-                        comparison.stable_count
-                    ),
-                    cx,
-                ))
-                .child(muted(comparison.disclaimer.clone(), cx))
-                .children(
-                    comparison
-                        .changed_scope_or_strength
-                        .iter()
-                        .chain(&comparison.newly_appeared)
-                        .enumerate()
-                        .map(|(ix, view)| {
-                            let conflict = fork.conflicts.get(&view.issue_key);
-                            v_flex()
-                                .gap_0p5()
-                                .child(div().text_xs().child(format!(
-                                    "{}: {}",
-                                    sentence(&view.predicate), view.display_value
-                                )))
-                                .when_some(conflict, |el, now| {
-                                    el.child(muted(
-                                        format!(
-                                            "Not kept. The comparison says {}; the record now says {now}.",
-                                            view.display_value
-                                        ),
-                                        cx,
-                                    ))
-                                })
-                                .child(h_flex().child(confirm_button(
-                                    format!("platinum-fork-apply-{ix}"),
-                                    "Keep this change…",
-                                    controller,
-                                    Confirmation {
-                                        about: None,
-                                        title: "Keep this in your memory?".into(),
-                                        detail: format!("{}: {}", sentence(&view.predicate), view.display_value),
-                                        choices: vec![(
-                                            "Keep".into(),
-                                            MemoryAction::ApplyFromFork {
-                                                issue_key: view.issue_key.clone(),
-                                            },
-                                        )],
-                                    },
-                                )))
-                        }),
-                );
+            .child(muted(
+                format!(
+                    "{} lost all support · {} kept independent support · {} unresolved · {} unchanged",
+                    comparison.lost_all_support.len(),
+                    comparison.retained_independent_support.len(),
+                    comparison.unresolved.len(),
+                    comparison.stable_count
+                ),
+                cx,
+            ))
+            .child(muted(comparison.disclaimer.clone(), cx))
+            .children(named("Lost all support", &comparison.lost_all_support, cx))
+            .children(named("Unresolved", &comparison.unresolved, cx))
+            .children(
+                fork.changes()
+                    .enumerate()
+                    .map(|(ix, view)| change_row(ix, fork, view, controller, cx)),
+            )
+            .children(
+                fork.changes()
+                    .next()
+                    .is_some()
+                    .then(|| h_flex().child(keep_button(fork, controller))),
+            );
     }
     Some(panel.into_any_element())
+}
+
+/// The conclusions in one part of a comparison, by what they say.
+fn named(part: &str, views: &[BeliefAssessmentView], cx: &App) -> Option<gpui_kit::Div> {
+    let said: Vec<String> = views.iter().map(conclusion).collect();
+    (!said.is_empty()).then(|| muted(format!("{part}: {}", said.join("; ")), cx))
+}
+
+fn conclusion(view: &BeliefAssessmentView) -> String {
+    format!("{}: {}", sentence(&view.predicate), view.display_value)
+}
+
+/// One change that can be kept: what it would write, what is there now, and
+/// what became of it.
+fn change_row(
+    ix: usize,
+    fork: &ActiveFork,
+    view: &BeliefAssessmentView,
+    controller: &Entity<DesktopController>,
+    cx: &App,
+) -> gpui_kit::Div {
+    let issue = view.issue_key.clone();
+    let now = fork.now.get(&issue).map_or_else(
+        || "Nothing is recorded now".to_string(),
+        |held| format!("Now “{held}”"),
+    );
+    let row = v_flex().gap_1();
+    if fork.kept.contains(&issue) {
+        return row.child(
+            v_flex()
+                .id(SharedString::from(format!("platinum-fork-kept-{ix}")))
+                .test_support()
+                .child(muted(format!("Kept. {}", conclusion(view)), cx)),
+        );
+    }
+    let toggle = controller.clone();
+    let toggled = issue.clone();
+    row.child(
+        Checkbox::new(SharedString::from(format!("platinum-fork-keep-{ix}")))
+            .checked(fork.selected.contains(&issue))
+            .label(format!("Keep {}", conclusion(view)))
+            .on_click(move |keep, _, cx| {
+                let keep = *keep;
+                toggle.update(cx, |ctrl, cx| ctrl.choose_change(&toggled, keep, cx));
+            }),
+    )
+    .child(muted(now, cx))
+    .children(fork.conflicts.get(&issue).map(|held| {
+        v_flex()
+            .id(SharedString::from(format!("platinum-fork-conflict-{ix}")))
+            .test_support()
+            .child(muted(
+                format!(
+                    "Not kept. The comparison says “{}”; the record now says “{held}”.",
+                    view.display_value
+                ),
+                cx,
+            ))
+    }))
+}
+
+/// Writes the ticked changes, after listing what each would write.
+fn keep_button(fork: &ActiveFork, controller: &Entity<DesktopController>) -> Button {
+    let chosen: Vec<&BeliefAssessmentView> = fork
+        .changes()
+        .filter(|view| fork.selected.contains(&view.issue_key))
+        .collect();
+    let confirmation = Confirmation {
+        about: None,
+        title: "Keep these in your memory?".into(),
+        detail: chosen
+            .iter()
+            .map(|view| conclusion(view))
+            .collect::<Vec<_>>()
+            .join("; "),
+        choices: vec![(
+            "Keep".into(),
+            MemoryAction::ApplyFromFork {
+                issue_keys: chosen.iter().map(|view| view.issue_key.clone()).collect(),
+            },
+        )],
+    };
+    confirm_button(
+        "platinum-fork-apply",
+        "Keep selected…",
+        controller,
+        confirmation,
+    )
+    .disabled(chosen.is_empty())
 }
 
 /// What the conversation is asking memory about, shown beside it.

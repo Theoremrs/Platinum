@@ -914,8 +914,9 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
     shown(cx, b.win, "platinum-composer-fork-indicator");
 
     // The comparison is a second answer, after the fork itself.
-    shown(cx, b.win, "platinum-fork-apply-0");
-    click(cx, b.win, "platinum-fork-apply-0");
+    shown(cx, b.win, "platinum-fork-keep-0");
+    click(cx, b.win, "platinum-fork-keep-0");
+    click(cx, b.win, "platinum-fork-apply");
     click(cx, b.win, "platinum-memory-confirm-0");
     let applied = || {
         b.server.memory(|m| {
@@ -1011,4 +1012,137 @@ fn opening_a_source_shows_what_became_of_its_items_and_why_on_request(cx: &mut T
 
     click(cx, b.win, &format!("src-open-{id}"));
     assert!(!visible(cx, b.win, &format!("src-changes-{id}")));
+}
+
+const PROMISE: &str = "avery:commitment:C:due";
+const LANGUAGE: &str = "avery:language_pref:cpp";
+
+/// Start a comparison in which both conclusions come out differently.
+fn compare_two(cx: &mut TestAppContext, b: &Bench) {
+    b.server.memory(|m| {
+        m.seed_samples();
+        m.changed_in_fork = vec![PROMISE.into(), LANGUAGE.into()];
+    });
+    open_thread(cx, b, "thr-a");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::PreviewFork {
+                    issue_key: PROMISE.into(),
+                },
+                cx,
+            );
+        });
+    });
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    click(cx, b.win, "platinum-memory-confirm-0");
+    shown(cx, b.win, "platinum-fork-keep-1");
+}
+
+fn applies(b: &Bench) -> Vec<Value> {
+    b.server.memory(|m| {
+        m.requests
+            .iter()
+            .filter(|(line, _)| line.ends_with("/apply"))
+            .map(|(_, body)| body.clone())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn only_the_ticked_changes_are_written_after_saying_what_each_writes(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    compare_two(cx, &b);
+    // Nothing is ticked for the person.
+    click(cx, b.win, "platinum-fork-apply");
+    assert!(!visible(cx, b.win, "platinum-memory-confirm-0"));
+
+    click(cx, b.win, "platinum-fork-keep-1");
+    click(cx, b.win, "platinum-fork-apply");
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    let asked_for = cx.update(|cx| {
+        let confirmation = b.ctrl.read(cx).memory.confirmation.clone().expect("asks");
+        confirmation.detail
+    });
+    assert!(
+        asked_for.contains("C++"),
+        "says what it writes: {asked_for}"
+    );
+    assert!(
+        !asked_for.contains("Dec 4"),
+        "and nothing else: {asked_for}"
+    );
+    assert!(applies(&b).is_empty());
+    click(cx, b.win, "platinum-memory-confirm-0");
+    shown(cx, b.win, "platinum-fork-kept-1");
+
+    let edits = applies(&b)[0]["reviewedEdits"].clone();
+    assert_eq!(edits.as_array().map(Vec::len), Some(1));
+    assert_eq!(edits[0]["issueKey"], LANGUAGE);
+    assert!(
+        visible(cx, b.win, "platinum-fork-keep-0"),
+        "the other stays open"
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_the_record_moved_past_shows_what_it_says_now(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    compare_two(cx, &b);
+    b.server
+        .memory(|m| m.refused_on_apply = vec![PROMISE.into()]);
+    click(cx, b.win, "platinum-fork-keep-0");
+    click(cx, b.win, "platinum-fork-keep-1");
+    click(cx, b.win, "platinum-fork-apply");
+    click(cx, b.win, "platinum-memory-confirm-0");
+    shown(cx, b.win, "platinum-fork-conflict-0");
+    shown(cx, b.win, "platinum-fork-kept-1");
+    assert!(!visible(cx, b.win, "platinum-fork-kept-0"));
+    cx.update(|cx| {
+        let fork = b.ctrl.read(cx).memory.fork.clone().expect("open");
+        assert_eq!(
+            fork.conflicts.get(PROMISE).map(String::as_str),
+            Some("Monday")
+        );
+    });
+}
+
+/// Close this window and open the app again on the same profile.
+fn relaunch(cx: &mut TestAppContext, b: Bench) -> Bench {
+    close_workbench(cx, b.win, b.view, b.ctrl);
+    let (win, view, ctrl) = mount_workbench(cx, b.tmp.path(), Vec::new());
+    cx.simulate_window_resize(win, size(px(1280.0), px(3200.0)));
+    connect(cx, &ctrl, "local", b.server.base_url());
+    Bench {
+        win,
+        view,
+        ctrl,
+        ..b
+    }
+}
+
+#[gpui_kit::test]
+fn a_comparison_left_open_is_reopened_and_an_expired_one_is_forgotten(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    compare_two(cx, &b);
+    let b = relaunch(cx, b);
+    open_thread(cx, &b, "thr-a");
+    shown(cx, b.win, "platinum-composer-fork-indicator");
+    shown(cx, b.win, "platinum-fork-keep-1");
+
+    b.server.memory(|m| m.forks.clear());
+    let b = relaunch(cx, b);
+    open_thread(cx, &b, "thr-a");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            b.ctrl
+                .read(cx)
+                .memory
+                .notice
+                .as_deref()
+                .is_some_and(|said| said.contains("expired"))
+        })
+    });
+    assert!(!visible(cx, b.win, "platinum-composer-fork-indicator"));
+    assert!(!b.tmp.path().join("memory_fork.json").exists());
 }

@@ -90,7 +90,11 @@ pub enum MemoryAction {
     },
     DiscardFork,
     ApplyFromFork {
-        issue_key: String,
+        issue_keys: Vec<String>,
+    },
+    /// Take up the comparison this profile was in when the app last closed.
+    ReopenFork {
+        fork_id: String,
     },
     Discover {
         question: String,
@@ -129,6 +133,7 @@ impl MemoryAction {
             Self::PreviewFork { .. } | Self::CreateFork { .. } => "Couldn't start the comparison",
             Self::CompareFork { .. } => "Couldn't compare",
             Self::DiscardFork => "Couldn't discard the comparison",
+            Self::ReopenFork { .. } => "Couldn\'t reopen the comparison",
             Self::ApplyFromFork { .. } => "Couldn't keep that change",
             Self::Discover { .. } => "Couldn't ask about your history",
             Self::Export { .. } => "Couldn't export your memory",
@@ -228,6 +233,12 @@ pub struct ActiveFork {
     pub comparison: Option<ForkCompareResponse>,
     /// Records that changed since the comparison began, by issue.
     pub conflicts: BTreeMap<String, String>,
+    /// What the owner holds now, outside the comparison, by issue.
+    pub now: BTreeMap<String, String>,
+    /// The changes the person ticked to keep.
+    pub selected: BTreeSet<String>,
+    /// The changes already written.
+    pub kept: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +390,46 @@ fn stopped(action: &MemoryAction) -> MemoryFailure {
     MemoryFailure {
         message: format!("{}. The request stopped unexpectedly.", action.what()),
         retry: Some(action.clone()),
+    }
+}
+
+impl ActiveFork {
+    /// The conclusions that came out differently, which are the ones to keep.
+    pub fn changes(&self) -> impl Iterator<Item = &BeliefAssessmentView> {
+        self.comparison.iter().flat_map(|comparison| {
+            comparison
+                .changed_scope_or_strength
+                .iter()
+                .chain(&comparison.newly_appeared)
+        })
+    }
+
+    /// Record what an apply wrote and what it refused, and say so.
+    fn take_applied(&mut self, asked: Vec<String>, applied: ForkApplyResponse) -> String {
+        for issue in &asked {
+            self.selected.remove(issue);
+            if !applied.conflicts.contains(issue) {
+                self.kept.insert(issue.clone());
+                self.conflicts.remove(issue);
+            }
+        }
+        for issue in &applied.conflicts {
+            let now = match applied.current_values.get(issue) {
+                Some(Value::Null) => "nothing".to_string(),
+                Some(value) => value.as_str().map_or_else(|| value.to_string(), Into::into),
+                None => "something else".to_string(),
+            };
+            self.conflicts.insert(issue.clone(), now);
+        }
+        let kept = asked.len() - applied.conflicts.len().min(asked.len());
+        match applied.conflicts.len() {
+            0 => format!("Kept {}.", counted(kept, "change")),
+            refused => format!(
+                "Kept {}. Not kept: {}, changed since the comparison began.",
+                counted(kept, "change"),
+                counted(refused, "change")
+            ),
+        }
     }
 }
 
@@ -811,7 +862,10 @@ impl DesktopController {
             MemoryAction::CreateFork { issue_key } => self.create_fork(again, issue_key, cx),
             MemoryAction::CompareFork { fork_id } => self.compare_fork(again, fork_id, cx),
             MemoryAction::DiscardFork => self.discard_fork(cx),
-            MemoryAction::ApplyFromFork { issue_key } => self.apply_from_fork(again, issue_key, cx),
+            MemoryAction::ApplyFromFork { issue_keys } => {
+                self.apply_from_fork(again, issue_keys, cx)
+            }
+            MemoryAction::ReopenFork { fork_id } => self.reopen_fork(again, fork_id, cx),
             MemoryAction::Discover { question } => {
                 let (_, client) = self.active_client()?;
                 let asked = question.clone();
@@ -1568,14 +1622,8 @@ impl DesktopController {
             },
             move |ctrl, fork: CreateForkResponse, cx| {
                 let fork_id = fork.fork_id.clone();
-                ctrl.memory.fork = Some(ActiveFork {
-                    fork_id: fork.fork_id,
-                    label: "Trying without one conclusion".into(),
-                    base_graph_version: fork.base_graph_version,
-                    isolation_mode: fork.isolation_mode,
-                    comparison: None,
-                    conflicts: BTreeMap::new(),
-                });
+                ctrl.save_fork(&fork.fork_id);
+                ctrl.take_fork(fork);
                 ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
             },
             cx,
@@ -1591,10 +1639,18 @@ impl DesktopController {
         let (_, client) = self.active_client()?;
         self.memory_call(
             action,
-            async move { client.compare_fork(&fork_id).await },
+            async move {
+                let comparison = client.compare_fork(&fork_id).await?;
+                let now = client.query_beliefs(&BeliefsQuery::default()).await?;
+                Ok((comparison, now.beliefs))
+            },
             |ctrl, answer, _| {
-                if let (Ok(comparison), Some(fork)) = (answer, &mut ctrl.memory.fork) {
+                if let (Ok((comparison, now)), Some(fork)) = (answer, &mut ctrl.memory.fork) {
                     fork.comparison = Some(comparison);
+                    fork.now = now
+                        .into_iter()
+                        .map(|belief| (belief.issue_key, belief.display_value))
+                        .collect();
                 }
             },
             cx,
@@ -1621,6 +1677,7 @@ impl DesktopController {
             |ctrl, answer, _| {
                 if answer.is_ok() {
                     ctrl.memory.fork = None;
+                    ctrl.forget_saved_fork();
                 }
             },
             cx,
@@ -1631,7 +1688,7 @@ impl DesktopController {
     fn apply_from_fork(
         &mut self,
         action: MemoryAction,
-        issue_key: String,
+        issue_keys: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let (environment, _) = self.active_client()?;
@@ -1640,56 +1697,151 @@ impl DesktopController {
             .fork
             .as_ref()
             .ok_or("The comparison is closed.")?;
-        let comparison = fork
-            .comparison
-            .as_ref()
-            .ok_or("The comparison is not ready.")?;
-        let value = comparison
-            .changed_scope_or_strength
-            .iter()
-            .chain(&comparison.newly_appeared)
-            .find(|view| view.issue_key == issue_key)
-            .map(|view| view.value.clone())
-            .ok_or("That change is no longer in the comparison.")?;
+        let edits: Vec<ForkReviewedEdit> = fork
+            .changes()
+            .filter(|view| issue_keys.contains(&view.issue_key))
+            .map(|view| ForkReviewedEdit {
+                issue_key: view.issue_key.clone(),
+                value: view.value.clone(),
+                rationale: None,
+            })
+            .collect();
+        if edits.len() != issue_keys.len() {
+            return Err("A chosen change is no longer in the comparison.".into());
+        }
+        // Every apply names the version the comparison was made against.
         let version = fork.base_graph_version;
         let path = format!("/api/memory/v1/forks/{}/apply", segment(&fork.fork_id));
         self.memory_operation(
             action,
             &environment,
-            json!([issue_key, version]),
+            json!([issue_keys, version]),
             path,
             move |id| {
                 json!(ForkApplyRequest {
                     operation_id: id.to_string(),
                     expected_parent_version: version,
-                    reviewed_edits: vec![ForkReviewedEdit {
-                        issue_key,
-                        value,
-                        rationale: None,
-                    }],
+                    reviewed_edits: edits,
                 })
             },
-            |ctrl, applied: ForkApplyResponse, _| {
-                ctrl.memory.notice = Some(if applied.conflicts.is_empty() {
-                    "Kept in your memory.".into()
-                } else {
-                    "Not kept: it changed since the comparison began.".into()
-                });
+            move |ctrl, applied: ForkApplyResponse, _| {
                 if let Some(fork) = &mut ctrl.memory.fork {
-                    for issue in applied.conflicts {
-                        let now = applied
-                            .current_values
-                            .get(&issue)
-                            .map(|value| {
-                                value.as_str().map_or_else(|| value.to_string(), Into::into)
-                            })
-                            .unwrap_or_else(|| "something else".into());
-                        fork.conflicts.insert(issue, now);
-                    }
+                    ctrl.memory.notice = Some(fork.take_applied(issue_keys, applied));
                 }
             },
             cx,
         )
+    }
+
+    fn reopen_fork(
+        &mut self,
+        action: MemoryAction,
+        fork_id: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (_, client) = self.active_client()?;
+        self.memory_call(
+            action,
+            async move {
+                match client.fork(&fork_id).await {
+                    Err(MemoryClientError::Problem {
+                        status: 404 | 410, ..
+                    }) => Ok(None),
+                    other => other.map(Some),
+                }
+            },
+            |ctrl, answer, cx| match answer {
+                Ok(Some(fork)) => {
+                    let fork_id = fork.fork_id.clone();
+                    ctrl.take_fork(fork);
+                    ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
+                }
+                Ok(None) => {
+                    ctrl.forget_saved_fork();
+                    ctrl.memory.notice = Some("The comparison you left has expired.".to_string());
+                }
+                Err(_) => {}
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn take_fork(&mut self, fork: CreateForkResponse) {
+        self.memory.fork = Some(ActiveFork {
+            fork_id: fork.fork_id,
+            label: "Trying without one conclusion".into(),
+            base_graph_version: fork.base_graph_version,
+            isolation_mode: fork.isolation_mode,
+            comparison: None,
+            conflicts: BTreeMap::new(),
+            now: BTreeMap::new(),
+            selected: BTreeSet::new(),
+            kept: BTreeSet::new(),
+        });
+    }
+
+    /// Tick or untick one change of the comparison.
+    pub fn choose_change(&mut self, issue_key: &str, keep: bool, cx: &mut Context<Self>) {
+        if let Some(fork) = &mut self.memory.fork {
+            if keep {
+                fork.selected.insert(issue_key.to_string());
+            } else {
+                fork.selected.remove(issue_key);
+            }
+            cx.notify();
+        }
+    }
+
+    fn saved_fork_path(&self) -> PathBuf {
+        self.profile_dir().join("memory_fork.json")
+    }
+
+    /// Note the open comparison, so it can be reopened after a relaunch.
+    fn save_fork(&mut self, fork_id: &str) {
+        let Some(environment) = self.active_environment.as_ref() else {
+            return;
+        };
+        let note = json!({ "environment": environment.as_str(), "forkId": fork_id });
+        if let Err(err) = std::fs::write(self.saved_fork_path(), note.to_string()) {
+            self.last_error = Some(format!(
+                "The comparison will not reopen after a restart ({err})."
+            ));
+        }
+    }
+
+    fn forget_saved_fork(&mut self) {
+        match std::fs::remove_file(self.saved_fork_path()) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                self.last_error =
+                    Some(format!("A closed comparison could not be cleared ({err})."));
+            }
+            _ => {}
+        }
+    }
+
+    /// Ask the owner for the comparison left open on it, if there was one.
+    pub(crate) fn reopen_saved_fork(
+        &mut self,
+        environment: &EnvironmentId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory.fork.is_some()
+            || self.incognito.is_active()
+            || self.active_environment.as_ref() != Some(environment)
+        {
+            return;
+        }
+        let note = std::fs::read(self.saved_fork_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let Some(note) = note.filter(|note| note["environment"] == environment.as_str()) else {
+            return;
+        };
+        if let Some(fork_id) = note["forkId"].as_str() {
+            let fork_id = fork_id.to_string();
+            self.run_memory(MemoryAction::ReopenFork { fork_id }, cx);
+        }
     }
 
     // ---- Archive ----

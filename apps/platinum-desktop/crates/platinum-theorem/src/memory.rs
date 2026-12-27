@@ -1077,6 +1077,12 @@ impl TheoremMemoryClient {
             .await
     }
 
+    /// A fork the owner still holds, as it was when made.
+    pub async fn fork(&self, fork_id: &str) -> Result<CreateForkResponse, MemoryClientError> {
+        let path = format!("/api/memory/v1/forks/{}", segment(fork_id));
+        self.get_json(&path, &[]).await
+    }
+
     /// Destroy the owner's Incognito session for a thread. Repeating it is safe.
     pub async fn delete_incognito(
         &self,

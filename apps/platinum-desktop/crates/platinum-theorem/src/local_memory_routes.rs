@@ -57,6 +57,8 @@ pub struct LocalMemoryState {
     pub fail_source_detail: bool,
     /// Beliefs a comparison reports as changed.
     pub changed_in_fork: Vec<String>,
+    /// Edits an apply refuses because the record was written since the fork.
+    pub refused_on_apply: Vec<String>,
     /// Threads holding a session nobody closed: a normal turn on one is refused.
     pub live_incognito: std::collections::BTreeSet<String>,
 }
@@ -83,6 +85,7 @@ impl Default for LocalMemoryState {
             fail_incognito_delete: false,
             fail_source_detail: false,
             changed_in_fork: Vec::new(),
+            refused_on_apply: Vec::new(),
             live_incognito: Default::default(),
         }
     }
@@ -266,7 +269,10 @@ pub(crate) fn attach_memory_routes(
             "/api/memory/v1/forks/{fork_id}/apply",
             post(handle_apply_fork),
         )
-        .route("/api/memory/v1/forks/{fork_id}", delete(handle_delete_fork))
+        .route(
+            "/api/memory/v1/forks/{fork_id}",
+            delete(handle_delete_fork).get(handle_get_fork),
+        )
         .route("/api/memory/v1/archive/export", post(handle_archive_export))
         .route(
             "/api/memory/v1/archive/preview",
@@ -1288,14 +1294,23 @@ async fn handle_apply_fork(
         Ok(None) => {}
     }
 
-    let applied_count = req.reviewed_edits.len() as u64;
+    let refused: Vec<String> = req
+        .reviewed_edits
+        .iter()
+        .map(|edit| edit.issue_key.clone())
+        .filter(|issue| guard.state.memory.refused_on_apply.contains(issue))
+        .collect();
+    let applied_count = (req.reviewed_edits.len() - refused.len()) as u64;
     if applied_count > 0 {
         guard.state.memory.graph_version += 1;
     }
     let resp = ForkApplyResponse {
         applied_count,
-        conflicts: Vec::new(),
-        current_values: BTreeMap::new(),
+        current_values: refused
+            .iter()
+            .map(|issue| (issue.clone(), json!("Monday")))
+            .collect(),
+        conflicts: refused,
         new_graph_version: guard.state.memory.graph_version,
     };
     let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
@@ -1308,6 +1323,25 @@ async fn handle_apply_fork(
         val,
     );
     (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn handle_get_fork(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(fork_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    match guard.state.memory.forks.get(&fork_id) {
+        Some(fork) => Json(fork.clone()).into_response(),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            "fork_not_found",
+            "Memory fork not found.",
+        ),
+    }
 }
 
 async fn handle_delete_fork(

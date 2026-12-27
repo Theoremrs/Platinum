@@ -662,6 +662,7 @@ impl DesktopController {
         restore_saved_selection: bool,
         cx: &mut Context<Self>,
     ) {
+        let reopen = environment_id.clone();
         let EnvironmentSnapshot {
             bootstrap: resp,
             catalog,
@@ -841,6 +842,7 @@ impl DesktopController {
         self.last_error = None;
         self.rebuild_live_topology();
         cx.notify();
+        self.reopen_saved_fork(&reopen, cx);
     }
 
     /// Connect and bootstrap a Theorem environment asynchronously off the GPUI UI thread (`F11`, `P4-AT-21`).
@@ -1186,6 +1188,7 @@ impl DesktopController {
         }
         self.active_environment = Some(environment_id.clone());
         self.supervisor.select(&environment_id);
+        self.reopen_saved_fork(&environment_id, cx);
         self.active_project = self
             .catalog
             .projects()
