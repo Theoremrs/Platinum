@@ -703,6 +703,8 @@ pub struct WireChatBranch {
 pub struct WireChatMessage {
     pub message_id: String,
     pub thread_id: String,
+    /// `originBranchId` on a durable record, `branchId` on a private one.
+    #[serde(alias = "originBranchId")]
     pub branch_id: String,
     pub role: String,
     #[serde(default)]
@@ -782,6 +784,8 @@ impl WireThreadView {
 #[serde(rename_all = "camelCase")]
 pub struct WireMutationReceipt {
     pub receipt_id: String,
+    /// The owner sends a hash of the key, so this is usually absent.
+    #[serde(default)]
     pub idempotency_key: String,
     #[serde(default)]
     pub reused: bool,

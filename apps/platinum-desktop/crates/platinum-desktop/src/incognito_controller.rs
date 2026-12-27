@@ -37,11 +37,13 @@ impl DesktopController {
     }
 
     pub fn enter_incognito(&mut self, cx: &mut Context<Self>) {
+        // A run is in flight until its final update, which follows its last event.
         let running = self.active_thread_record().is_some_and(|thread| {
-            matches!(
-                thread.run_phase,
-                RunPhase::Accepted | RunPhase::ProviderActive | RunPhase::SettlementPending
-            )
+            thread.active_run_id.is_some()
+                || matches!(
+                    thread.run_phase,
+                    RunPhase::Accepted | RunPhase::ProviderActive | RunPhase::SettlementPending
+                )
         });
         let refusal = if self.memory.fork.is_some() {
             Some("Leave the comparison before turning Incognito on.")
@@ -78,20 +80,26 @@ impl DesktopController {
         }
         let mut requests = Vec::new();
         for key in self.incognito.threads().clone() {
-            match self.memory_client(&key.environment_id) {
-                Ok(client) => requests.push((key, client)),
-                Err(reason) => return self.incognito_not_ended(&reason, then, cx),
+            let chat = self
+                .environments
+                .get(&key.environment_id)
+                .map(|env| env.client.clone());
+            match (self.memory_client(&key.environment_id), chat) {
+                (Ok(client), Some(chat)) => requests.push((key, client, chat)),
+                (Err(reason), _) => return self.incognito_not_ended(&reason, then, cx),
+                (_, None) => return self.incognito_not_ended("not connected", then, cx),
             }
         }
         self.incognito_closing = true;
         self.incognito_error = None;
         let (tx, rx) = channel();
         self.runtime_handle().spawn(async move {
-            for (key, client) in requests {
-                let outcome = client
-                    .delete_incognito(key.thread_id.as_str())
-                    .await
-                    .map_err(|err| err.to_string());
+            for (key, client, chat) in requests {
+                let outcome = match client.delete_incognito(key.thread_id.as_str()).await {
+                    // The owner's own record says where the thread stands now.
+                    Ok(_) => Ok(chat.get_thread(&key.thread_id).await.ok().map(Box::new)),
+                    Err(err) => Err(err.to_string()),
+                };
                 let failed = outcome.is_err();
                 let _ = tx.send((key, outcome));
                 if failed {
@@ -109,8 +117,12 @@ impl DesktopController {
                     continue;
                 }
                 let done = this.update(cx, |ctrl, cx| match received {
-                    Ok((key, Ok(_))) => {
+                    Ok((key, Ok(detail))) => {
                         ctrl.incognito.thread_destroyed(&key);
+                        if let Some(detail) = detail {
+                            let fresh = detail.into_domain_thread(key.environment_id.clone());
+                            ctrl.private_before.insert(key, fresh);
+                        }
                         false
                     }
                     Ok((_, Err(reason))) => {
@@ -144,7 +156,8 @@ impl DesktopController {
     }
 
     fn forget_incognito(&mut self, then: AfterIncognito, cx: &mut Context<Self>) {
-        for (_, before) in std::mem::take(&mut self.private_before) {
+        for (key, mut before) in std::mem::take(&mut self.private_before) {
+            before.pinned = self.catalog.thread(&key).is_some_and(|t| t.pinned);
             self.catalog.upsert_thread(before);
         }
         self.drafts.leave_private();

@@ -1458,3 +1458,32 @@ mod local_server_fidelity {
         );
     }
 }
+
+/// The receipt a real owner sends names a hash of the idempotency key, not the key.
+#[test]
+fn a_mutation_receipt_decodes_as_the_owner_sends_it() {
+    let sent = json!({
+        "record": {},
+        "receipt": {
+            "receiptId": "r1", "schema": "theorem.chat_mutation.v1", "operation": "thread.create",
+            "requestHash": "h", "idempotencyKeyHash": "k", "resourceId": "t1",
+            "revision": 1, "createdAtMs": 1, "reused": false
+        }
+    });
+    let decoded: platinum_theorem::chat_client::WireChatMutation<Value> =
+        serde_json::from_value(sent).expect("the owner's receipt");
+    assert_eq!(decoded.receipt.receipt_id, "r1");
+}
+
+/// A durable message names the branch it began on; only a private one says `branchId`.
+#[test]
+fn a_durable_message_decodes_as_the_owner_sends_it() {
+    let sent = json!({
+        "schema": "theorem-chat/1", "messageId": "m1", "tenantId": "t", "threadId": "th",
+        "originBranchId": "br", "role": "user", "createdAtMs": 1,
+        "parts": [{ "partId": "text", "type": "text", "payload": { "text": "hi" } }]
+    });
+    let message: platinum_theorem::chat_client::WireChatMessage =
+        serde_json::from_value(sent).expect("the owner's message");
+    assert_eq!(message.branch_id, "br");
+}
