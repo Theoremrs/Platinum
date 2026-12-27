@@ -156,3 +156,196 @@ fn m09_incognito_leaves_nothing_behind_on_a_real_node(cx: &mut TestAppContext) {
     assert_eq!(private.0, RunPhase::Completed);
     assert_eq!(after.0, RunPhase::Completed);
 }
+
+/// A stand-in for `launchctl` that stops and starts the test's own node, so Stop
+/// and Start act on a real process without touching any job of the person's.
+fn node_jobs_for(stack: &Path, dir: &Path, port: u16) -> platinum_desktop::local_node::NodeJobs {
+    use std::os::unix::fs::PermissionsExt as _;
+    let agents = dir.join("agents");
+    std::fs::create_dir_all(&agents).expect("agents");
+    let job = json!({
+        "Label": "test.t5.node",
+        "ProgramArguments": ["theorem", "node", "run", "--port", port.to_string()],
+    });
+    std::fs::write(agents.join("node.plist"), job.to_string()).expect("plist");
+    let launchctl = dir.join("launchctl");
+    let stack = stack.display();
+    let script = format!(
+        "#!/bin/sh\n\
+         pid=$(cat '{stack}/server.pid')\n\
+         case \"$1\" in\n\
+         print) kill -0 $pid 2>/dev/null && echo \" pid = $pid\" || exit 1;;\n\
+         bootout) kill $pid;;\n\
+         bootstrap) sh '{stack}/start.sh' >/dev/null 2>&1 </dev/null;;\n\
+         esac\n"
+    );
+    std::fs::write(&launchctl, script).expect("script");
+    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    platinum_desktop::local_node::NodeJobs {
+        agents_dir: agents,
+        launchctl,
+        lsof: "/usr/sbin/lsof".into(),
+    }
+}
+
+/// M14. `THEOREM_REAL_STACK` is the node's own directory: its `data`, `server.pid`,
+/// `start.sh` and a made-up `home` holding one coding and one personal session.
+///
+/// `THEOREM_REAL_PRESELECTS=1` also requires the node to preselect the personal
+/// session, which builds before the screening change do not do.
+#[gpui_kit::test]
+#[ignore = "needs a real Theorem node: see the module comment"]
+fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let node = real();
+    let stack =
+        std::path::PathBuf::from(std::env::var("THEOREM_REAL_STACK").expect("THEOREM_REAL_STACK"));
+    let model_log = stack.join("logs/model-requests.jsonl");
+    let model_requests = || {
+        std::fs::read_to_string(&model_log)
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    };
+    let asked_before = model_requests();
+    let tmp = TempDir::new().expect("profile");
+    let (win, view, ctrl) = launch(cx, tmp.path(), &node);
+    let port: u16 = node.url.rsplit(':').next().unwrap().parse().expect("port");
+    let jobs = node_jobs_for(&stack, tmp.path(), port);
+    cx.update(|cx| ctrl.update(cx, |c, _| c.node_jobs = jobs));
+
+    click(cx, win, "platinum-nav-settings");
+    cx.update(|cx| {
+        let settings = view.read(cx).settings_view();
+        settings.update(cx, |sv, cx| {
+            sv.select_page(platinum_desktop::settings_view::SOURCES_PAGE_IX, cx)
+        });
+    });
+    shown(cx, win, "platinum-sources");
+    click(cx, win, "platinum-sources-add");
+    shown(cx, win, "platinum-setup-adapter-claude-code");
+    assert!(
+        !visible(cx, win, "platinum-setup-adapter-chat-export"),
+        "coding only"
+    );
+    click(cx, win, "platinum-setup-adapter-claude-code");
+    click(cx, win, "platinum-setup-preview");
+    shown(cx, win, "platinum-setup-preview-claude-code");
+    let preview = cx.update(|cx| {
+        let setup = ctrl.read(cx).memory.setup.clone().expect("setup");
+        setup.chosen["claude-code"].clone()
+    });
+    let seen = preview.preview.expect("preview");
+    assert_eq!(seen.processing_location, "local");
+    assert!(!seen.remote_processing_disclosed);
+    println!(
+        "counts {:?}; flagged {:?}; notes {:?}",
+        seen.approx_counts, seen.mixed_content_warnings, seen.sensitive_warnings
+    );
+    let personal = "22222222-2222-2222-2222-222222222222";
+    if std::env::var_os("THEOREM_REAL_PRESELECTS").is_some() {
+        assert!(
+            preview.excluded.contains(personal),
+            "the node preselects the personal session"
+        );
+    }
+    if !preview.excluded.contains(personal) {
+        // The person leaves it out, from the list of what was found.
+        let ix = seen.mixed_content_warnings.len()
+            + seen
+                .samples
+                .iter()
+                .position(|sample| sample.native_id == personal)
+                .expect("listed");
+        click(cx, win, &format!("platinum-setup-exclude-claude-code-{ix}"));
+    }
+    click(cx, win, "platinum-setup-connect");
+    pump_gpui_until(cx, Duration::from_secs(90), |cx| {
+        cx.update(|cx| {
+            let memory = &ctrl.read(cx).memory;
+            memory.failure.is_some()
+                || (memory.runs.values().any(|run| run.completed)
+                    && memory.sources.all_sources().any(|s| s.counts.read > 0))
+        })
+    });
+    cx.update(|cx| {
+        let memory = &ctrl.read(cx).memory;
+        println!("failure: {:?}", memory.failure);
+        for source in memory.sources.all_sources() {
+            println!(
+                "source {} {:?} {:?}",
+                source.adapter, source.status, source.counts
+            );
+        }
+        assert_eq!(memory.failure, None);
+        let counts = &memory.sources.all_sources().next().expect("listed").counts;
+        assert_eq!(
+            (counts.filed, counts.excluded, counts.failed),
+            (1, 1, 0),
+            "the screen shows the node's own counts"
+        );
+        let excluded: Vec<_> = memory
+            .runs
+            .values()
+            .flat_map(|run| &run.events)
+            .filter(|event| event.disposition == "excluded")
+            .collect();
+        println!("excluded by the node: {excluded:?}");
+        assert_eq!(excluded.len(), 1);
+    });
+    // Nothing about the person was concluded from a coding-only import.
+    let beliefs = std::process::Command::new("/usr/bin/curl")
+        .args(["-fsS", "-m", "20", "-H"])
+        .arg(format!("Authorization: Bearer {}", node.token))
+        .arg(format!("{}/api/memory/v1/beliefs", node.url))
+        .output()
+        .expect("curl");
+    assert!(beliefs.status.success());
+    let beliefs: serde_json::Value = serde_json::from_slice(&beliefs.stdout).expect("json");
+    println!("beliefs after import: {beliefs}");
+    assert_eq!(beliefs["beliefs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        model_requests(),
+        asked_before,
+        "nothing went to a model during import"
+    );
+    let pid = std::fs::read_to_string(stack.join("server.pid")).expect("pid");
+    let sockets = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", pid.trim(), "-i"])
+        .output()
+        .expect("lsof");
+    let remote: Vec<String> = String::from_utf8_lossy(&sockets.stdout)
+        .lines()
+        .skip(1)
+        .filter(|line| !line.contains("127.0.0.1") && !line.contains("[::1]"))
+        .map(str::to_string)
+        .collect();
+    println!("node sockets that are not loopback: {remote:?}");
+
+    // "Disconnect paired device": this computer's node stops, then starts again.
+    click(cx, win, "platinum-tb-back");
+    click(cx, win, "platinum-nav-devices");
+    shown(cx, win, "platinum-node-stop");
+    click(cx, win, "platinum-node-stop");
+    shown(cx, win, "platinum-memory-confirm-0");
+    click(cx, win, "platinum-memory-confirm-0");
+    shown(cx, win, "platinum-node-start");
+    let offline = cx.update(|cx| {
+        let sources = &ctrl.read(cx).memory.sources;
+        (sources.offline, sources.all_sources().count())
+    });
+    println!("stopped: (last known coverage shown, sources kept) = {offline:?}");
+    click(cx, win, "platinum-node-start");
+    pump_gpui_until(cx, Duration::from_secs(90), |cx| {
+        if !cx.update(|cx| {
+            ctrl.read(cx)
+                .memory
+                .is_busy(&platinum_desktop::memory_controller::MemoryAction::CheckNode)
+        }) {
+            click(cx, win, "platinum-node-check");
+        }
+        visible(cx, win, "platinum-node-stop")
+    });
+    println!("started again");
+    assert_eq!(model_requests(), asked_before, "nothing went to a model");
+    assert!(remote.is_empty(), "{remote:?}");
+}

@@ -18,7 +18,9 @@ use gpui_kit::{
 use platinum_core::ids::EnvironmentId;
 use platinum_core::onboarding::IntakeStartingChoice;
 use platinum_core::sources::{SourceConnectionSummary, SourceStatus};
-use platinum_theorem::memory::{AdapterInfo, BeliefAssessmentView, ReviewQueueItem};
+use platinum_theorem::memory::{
+    AdapterInfo, BeliefAssessmentView, ReviewQueueItem, SourcePreviewResponse,
+};
 
 use crate::controller::DesktopController;
 use crate::memory_controller::{
@@ -552,17 +554,7 @@ impl MemorySourcesView {
                 (Some(from), Some(to)) => format!("{} to {}", day(from), day(to)),
                 _ => "dates unknown".to_string(),
             };
-            let items: Vec<(String, String)> = preview
-                .mixed_content_warnings
-                .iter()
-                .map(|warning| (warning.item_ref.clone(), warning.reason.clone()))
-                .chain(
-                    preview
-                        .samples
-                        .iter()
-                        .map(|sample| (sample.native_id.clone(), sample.summary.clone())),
-                )
-                .collect();
+            let items = preview_items(preview);
             let left_out = chosen.excluded.len();
             row = row.child(
                 card(format!("platinum-setup-preview-{id}"), cx)
@@ -592,14 +584,14 @@ impl MemorySourcesView {
                             .iter()
                             .map(|text| muted(format!("Sensitive: {text}"), cx)),
                     )
-                    .children(items.into_iter().enumerate().map(|(ix, (item, why))| {
+                    .children(items.into_iter().enumerate().map(|(ix, (item, what))| {
                         let controller = self.controller.clone();
                         let adapter = id.clone();
                         Checkbox::new(SharedString::from(format!(
                             "platinum-setup-exclude-{id}-{ix}"
                         )))
                         .checked(chosen.excluded.contains(&item))
-                        .label(format!("Leave out: {why}"))
+                        .label(format!("Leave out: {what}"))
                         .on_click(move |checked, _, cx| {
                             let (out, item, adapter) = (*checked, item.clone(), adapter.clone());
                             controller.update(cx, |ctrl, cx| {
@@ -1195,6 +1187,36 @@ impl MemorySourcesView {
                 )
             }))
     }
+}
+
+/// What the person can leave out: each flagged item with why, then the other samples.
+/// An item's own summary names it; its id is never shown when a summary exists.
+fn preview_items(preview: &SourcePreviewResponse) -> Vec<(String, String)> {
+    let summary = |item: &str| {
+        preview
+            .samples
+            .iter()
+            .find(|sample| sample.native_id == item)
+            .map(|sample| sample.summary.clone())
+    };
+    let flagged = preview.mixed_content_warnings.iter().map(|warning| {
+        let what = summary(&warning.item_ref).map_or_else(
+            || warning.reason.clone(),
+            |summary| format!("{summary} ({})", warning.reason),
+        );
+        (warning.item_ref.clone(), what)
+    });
+    let rest = preview
+        .samples
+        .iter()
+        .filter(|sample| {
+            !preview
+                .mixed_content_warnings
+                .iter()
+                .any(|warning| warning.item_ref == sample.native_id)
+        })
+        .map(|sample| (sample.native_id.clone(), sample.summary.clone()));
+    flagged.chain(rest).collect()
 }
 
 /// Let the person choose the folders an adapter reads.
