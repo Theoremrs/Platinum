@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// Where launchd jobs are looked for and which `launchctl` controls them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +75,9 @@ fn serves(arguments: &[String], port: u16) -> bool {
     arguments.windows(2).any(|w| w == ["node", "run"])
         && arguments.windows(2).any(|w| w == ["--port", port.as_str()])
 }
+
+/// launchd gives a job 20 seconds to exit before it kills it.
+const EXIT_WAIT: Duration = Duration::from_secs(30);
 
 /// The launchd domain of the person signed in.
 fn domain() -> Option<String> {
@@ -143,8 +147,17 @@ impl NodeJobs {
             return Err("The job found is not what is answering, so it was left alone.".into());
         }
         let domain = domain().ok_or("Your user id could not be read.")?;
-        self.launchctl(&["bootout", &format!("{domain}/{}", job.label)])
-            .map(|_| ())
+        self.launchctl(&["bootout", &format!("{domain}/{}", job.label)])?;
+        // `bootout` returns while the node is still closing its data, and a
+        // second node cannot open it until the first has gone.
+        let deadline = Instant::now() + EXIT_WAIT;
+        while self.is_loaded(job) {
+            if Instant::now() > deadline {
+                return Err("It was told to stop and is still running.".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
     }
 
     pub fn start(&self, job: &NodeJob, port: u16) -> Result<(), String> {
@@ -177,5 +190,46 @@ mod tests {
         assert!(!serves(&words("other --port 8390"), 8390));
         assert_eq!(job_pid("\tstate = running\n\tpid = 42\n"), Some(42));
         assert_eq!(job_pid("\tstate = spawn scheduled\n"), None);
+    }
+
+    #[test]
+    fn stop_returns_only_once_the_job_has_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().expect("dir");
+        let script = |name: &str, body: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            path
+        };
+        // Still listed for two more looks after `bootout`, as a node that is
+        // still closing its data is.
+        let left = dir.path().join("left");
+        let jobs = NodeJobs {
+            agents_dir: dir.path().to_path_buf(),
+            launchctl: script(
+                "launchctl",
+                format!(
+                    "left='{}'\n\
+                     case \"$1\" in\n\
+                     bootout) echo 2 > \"$left\";;\n\
+                     print) n=$(cat \"$left\" 2>/dev/null || echo 9)\n\
+                     [ \"$n\" -gt 0 ] || exit 1\n\
+                     [ \"$n\" -eq 9 ] || echo $((n - 1)) > \"$left\"\n\
+                     echo ' pid = 42';;\n\
+                     esac\n",
+                    left.display()
+                ),
+            ),
+            lsof: script("lsof", "echo 42\n".into()),
+        };
+        let job = NodeJob {
+            label: "test.node".into(),
+            plist: dir.path().join("node.plist"),
+        };
+
+        jobs.stop(&job, 8390).expect("stopped");
+
+        assert!(!jobs.is_loaded(&job));
     }
 }
