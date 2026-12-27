@@ -627,7 +627,6 @@ impl ThreadWorkspaceView {
         let ctrl = self.controller.read(cx);
         let d = ctrl.appearance.resolved_density();
         let rec = ctrl.onboarding.record();
-        let step = rec.current_step;
         let auth_state = ctrl.auth_state.clone();
         let url_input = self.onboard_url_input.clone();
         let ctrl_signin = self.controller.clone();
@@ -666,11 +665,7 @@ impl ThreadWorkspaceView {
                             .child(Input::new(&self.onboard_url_input).small()),
                     )
                     .child(match auth_state {
-                        AuthFlowState::Idle => div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Step: {step:?}"))
-                            .into_any_element(),
+                        AuthFlowState::Idle => div().into_any_element(),
                         AuthFlowState::RequestingCode { origin, .. } => div()
                             .text_xs()
                             .text_color(theme.muted_foreground)

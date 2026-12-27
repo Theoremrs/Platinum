@@ -30,6 +30,9 @@ use crate::local_node::{LocalNodeView, NodeState};
 /// The adapter that reads export files the person uploads.
 pub const CHAT_EXPORT: &str = "chat-export";
 
+/// Said after connecting, until the first import ends.
+const IMPORT_RUNNING: &str = "Connected. The import is running.";
+
 /// How often a running import, a removal and a paired computer are asked again.
 const RUN_POLL: Duration = Duration::from_millis(500);
 const NODE_HEARTBEAT: Duration = Duration::from_secs(20);
@@ -979,7 +982,7 @@ impl DesktopController {
                     ctrl.run_memory(MemoryAction::Connect, cx);
                 } else {
                     ctrl.memory.setup = None;
-                    ctrl.memory.notice = Some("Connected. The import is running.".into());
+                    ctrl.memory.notice = Some(IMPORT_RUNNING.into());
                 }
             },
             cx,
@@ -1035,6 +1038,9 @@ impl DesktopController {
                 run.completed = found.completed;
                 run.events.extend(found.events);
                 if found.completed {
+                    if ctrl.memory.notice.as_deref() == Some(IMPORT_RUNNING) {
+                        ctrl.memory.notice = None;
+                    }
                     ctrl.run_memory(MemoryAction::LoadSources, cx);
                     ctrl.run_memory(MemoryAction::LoadReviews, cx);
                     return;

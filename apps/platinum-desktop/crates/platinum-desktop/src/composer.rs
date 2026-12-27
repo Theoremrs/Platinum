@@ -1336,6 +1336,8 @@ fn render_incognito_banner(controller: Entity<DesktopController>, cx: &App) -> i
         .gap_2()
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
                 .gap_0p5()
                 .child(
                     div()

@@ -84,11 +84,17 @@ fn place(processing_location: &str) -> &'static str {
 }
 
 fn adapter_label(adapter: &str) -> String {
-    let mut words = adapter.replace(['_', '-'], " ");
-    if let Some(first) = words.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
-    words
+    let capitalised = |word: &str| {
+        let mut letters = word.chars();
+        letters.next().map_or_else(String::new, |first| {
+            first.to_uppercase().chain(letters).collect()
+        })
+    };
+    adapter
+        .split(['_', '-'])
+        .map(capitalised)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn answer_label(option: &str, habit: bool) -> &'static str {
@@ -327,6 +333,10 @@ impl MemorySourcesView {
                 let controller = self.controller.clone();
                 v_flex()
                     .gap_0p5()
+                    .items_start()
+                    .max_w_full()
+                    // The chosen one explains itself, on a line of its own.
+                    .when(chosen == Some(choice), |column| column.w_full())
                     .child(
                         Button::new(*id)
                             .xsmall()

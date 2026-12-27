@@ -173,6 +173,12 @@ fn onboarding_choice_previews_the_chosen_folder_and_connects_without_the_left_ou
     let id = b
         .server
         .memory(|m| m.sources.keys().next().cloned().expect("source"));
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            let memory = &b.ctrl.read(cx).memory;
+            memory.runs.values().any(|run| run.completed) && memory.notice.is_none()
+        })
+    });
     open_sources(cx, &b);
     shown(cx, b.win, &format!("src-row-{id}"));
 }
@@ -431,6 +437,15 @@ fn incognito_keeps_the_normal_draft_and_destroys_the_owner_session_before_leavin
     shown(cx, b.win, "platinum-composer-incognito-banner");
     assert_eq!(draft(cx, &b, "thr-a"), "", "a private session starts empty");
     send_private(cx, &b, "private-words-zircon");
+    cx.update(|cx| {
+        let thread = b.ctrl.read(cx).active_thread_record().expect("thread");
+        let said = format!("{:?}", thread.messages);
+        assert!(
+            said.contains("private-words-zircon"),
+            "the message stays on screen"
+        );
+        assert!(said.contains("Ephemeral answer."), "and so does the reply");
+    });
 
     let written = profile_text(b.tmp.path());
     assert!(!written.contains("private-words-zircon"));
