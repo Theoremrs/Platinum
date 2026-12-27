@@ -626,7 +626,6 @@ impl ThreadWorkspaceView {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
         let d = ctrl.appearance.resolved_density();
-        let rec = ctrl.onboarding.record();
         let auth_state = ctrl.auth_state.clone();
         let url_input = self.onboard_url_input.clone();
         let ctrl_signin = self.controller.clone();

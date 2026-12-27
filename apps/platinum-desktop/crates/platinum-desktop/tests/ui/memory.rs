@@ -344,7 +344,7 @@ fn restore_takes_a_chosen_file_previews_it_and_asks(cx: &mut TestAppContext) {
     // Choosing again drops the preview until the new file has its own.
     click(cx, b.win, "platinum-archive-choose");
     assert!(!visible(cx, b.win, "platinum-archive-preview"));
-    let chosen = file.clone();
+    let chosen = file;
     cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
     shown(cx, b.win, "platinum-archive-restore");
 

@@ -88,7 +88,7 @@ mod tests {
 
         state.open();
         let first = state.session();
-        state.note_thread(key.clone());
+        state.note_thread(key);
         assert!(state.must_warn_external());
         state.acknowledge_external();
         assert!(!state.must_warn_external());

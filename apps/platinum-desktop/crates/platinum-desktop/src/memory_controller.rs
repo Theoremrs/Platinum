@@ -539,6 +539,7 @@ impl DesktopController {
 
     /// Send a journalled operation: the same request keeps its id and body until the
     /// owner answers, across failures and restarts.
+    #[allow(clippy::too_many_arguments)]
     fn memory_operation<T: DeserializeOwned + Send + 'static>(
         &mut self,
         action: MemoryAction,
@@ -1152,12 +1153,7 @@ impl DesktopController {
                 ctrl.memory.explanation = None;
                 ctrl.memory.discovery = None;
                 if removing {
-                    ctrl.run_memory(
-                        MemoryAction::CheckRemoval {
-                            source: source.clone(),
-                        },
-                        cx,
-                    );
+                    ctrl.run_memory(MemoryAction::CheckRemoval { source }, cx);
                 }
                 ctrl.run_memory(MemoryAction::LoadReviews, cx);
             },

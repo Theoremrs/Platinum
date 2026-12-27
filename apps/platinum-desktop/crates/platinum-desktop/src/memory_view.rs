@@ -1000,7 +1000,7 @@ impl MemorySourcesView {
         let chosen = cx.prompt_for_new_path(&directory, Some("theorem-memory.theorem-archive"));
         cx.spawn(async move |_, cx| {
             let outcome = chosen.await;
-            let _ = controller.update(cx, |ctrl, cx| match outcome {
+            controller.update(cx, |ctrl, cx| match outcome {
                 Ok(Ok(Some(path))) => ctrl.run_memory(
                     MemoryAction::Export {
                         path,

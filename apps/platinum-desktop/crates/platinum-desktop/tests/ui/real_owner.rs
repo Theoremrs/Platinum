@@ -107,6 +107,13 @@ fn m09_incognito_leaves_nothing_behind_on_a_real_node(cx: &mut TestAppContext) {
     println!("private turn: {private:?}");
     let again = turn(cx, &ctrl, &thread, "PRIVATEMARK-opal-again");
     println!("second private turn: {again:?}");
+    let shown = cx.update(|cx| {
+        let record = ctrl.read(cx).catalog.thread(&thread).expect("thread");
+        format!("{:?}", record.messages)
+    });
+    for said in ["PRIVATEMARK-opal", "PRIVATEMARK-opal-again"] {
+        assert!(shown.contains(said), "{said} left the screen");
+    }
     end_incognito(cx, win, &ctrl);
     println!("ended");
 
