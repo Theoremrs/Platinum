@@ -1,6 +1,6 @@
 # Platinum Desktop 1.0 (Browser-Free Native Workbench)
 
-`apps/platinum-desktop/` is the standalone, browser-free native macOS desktop workbench for **Platinum** on **Theorem**, implementing **Layer 1 (`N0`–`N4`)** of `SPEC-PLATINUM-DESKTOP-1.0` using **GPUI Kit `1.1.0`** (`gpui 0.3` family).
+`apps/platinum-desktop/` is the standalone, browser-free native macOS desktop workbench for **Platinum** on **Theorem**, implementing **Layer 1 (`N0`–`N4`)** of `SPEC-PLATINUM-DESKTOP-1.0` using **GPUI Kit `1.1.0`** with the **GPUI Fast** backend (`gpui-fast 0.1.24` in Cargo.lock).
 
 It is intentionally isolated from the legacy root `frame` Cargo package (Servo + GStreamer) via `exclude = ["deps", "apps/platinum-desktop"]` in the root `Cargo.toml`. Legacy `frame` code, `FRAME_*` environment variables, and browser user profiles are left untouched.
 

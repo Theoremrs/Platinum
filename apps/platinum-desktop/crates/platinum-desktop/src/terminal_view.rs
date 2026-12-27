@@ -149,7 +149,13 @@ impl TerminalView {
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let dy = match event.delta {
-            ScrollDelta::Pages(p) => (p.y * self.controller.read(cx).active_terminal_snapshot().map_or(0.0, |s| s.rows as f32)).round() as isize,
+            ScrollDelta::Pages(p) => (p.y
+                * self
+                    .controller
+                    .read(cx)
+                    .active_terminal_snapshot()
+                    .map_or(0.0, |s| s.rows as f32))
+            .round() as isize,
             ScrollDelta::Lines(p) => p.y.round() as isize * 3,
             ScrollDelta::Pixels(p) => (f32::from(p.y) / 14.0).round() as isize,
         };

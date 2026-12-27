@@ -16,7 +16,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-# Exact coherent GPUI Kit 1.1.0 / gpui 0.3 family (PTD-004).
+# GPUI Kit 1.1.0 with the GPUI Fast backend (PTD-004).
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "assets", "component", "speech", "syntect", "x11", "web-threads"] }
 
 platinum-core = { path = "crates/platinum-core" }
