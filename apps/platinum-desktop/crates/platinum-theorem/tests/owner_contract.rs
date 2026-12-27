@@ -1060,6 +1060,7 @@ mod local_server_fidelity {
                 processing_mode: "local_only".into(),
                 allow_remote_model: Some(false),
                 roots: Vec::new(),
+                upload_ids: Vec::new(),
             })
             .await
             .expect("preview");
@@ -1333,6 +1334,7 @@ mod local_server_fidelity {
                     processing_mode: mode.into(),
                     allow_remote_model: Some(true),
                     roots: Vec::new(),
+                    upload_ids: Vec::new(),
                 })
                 .await
                 .expect_err("non-hosted processing_mode must refuse allow_remote_model");
@@ -1373,6 +1375,7 @@ mod local_server_fidelity {
                 processing_mode: "local_only".into(),
                 allow_remote_model: Some(false),
                 roots: Vec::new(),
+                upload_ids: Vec::new(),
             })
             .await
             .expect("valid local preview");

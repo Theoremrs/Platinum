@@ -252,6 +252,11 @@ impl ComposerView {
         }
     }
 
+    /// The text in the composer box.
+    pub fn text(&self, cx: &App) -> String {
+        self.textarea.read(cx).value().to_string()
+    }
+
     pub fn textarea_state(&self) -> Entity<TextareaState> {
         self.textarea.clone()
     }

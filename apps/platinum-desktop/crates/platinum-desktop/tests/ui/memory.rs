@@ -562,3 +562,129 @@ fn a_paired_computer_is_shown_from_its_own_answer_and_cannot_be_faked_back(
     });
     assert!(visible(cx, b.win, "platinum-paired-reconnect-studio"));
 }
+
+#[gpui_kit::test]
+fn an_export_file_is_uploaded_and_previewed_by_its_upload_id(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_sources(cx, &b);
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.begin_setup(
+                platinum_core::onboarding::IntakeStartingChoice::FullHistory,
+                None,
+                cx,
+            );
+        });
+    });
+    shown(cx, b.win, "platinum-setup-adapter-chat-export");
+    click(cx, b.win, "platinum-setup-adapter-chat-export");
+    click(cx, b.win, "platinum-setup-root-chat-export");
+    let file = b.tmp.path().join("conversations.json");
+    std::fs::write(&file, b"[]").expect("export");
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.files && !options.directories);
+        Some(vec![file])
+    });
+    cx.run_until_parked();
+    click(cx, b.win, "platinum-setup-preview");
+    shown(cx, b.win, "platinum-setup-preview-chat-export");
+    let preview = asked(&b.server, "POST /api/memory/v1/sources/preview");
+    assert_eq!(preview[0]["uploadIds"][0], "upload-1");
+    assert!(preview[0].get("roots").is_none());
+}
+
+#[gpui_kit::test]
+fn a_message_stays_in_the_session_it_was_typed_in(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_thread(cx, &b, "thr-a");
+    let composer = cx.update(|cx| b.view.read(cx).composer(cx));
+    let on_screen = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update(|cx| composer.read(cx).text(cx))
+    };
+    type_draft(cx, &b, "thr-a", "normal words");
+    assert_eq!(on_screen(cx), "normal words");
+
+    click(cx, b.win, "platinum-composer-incognito");
+    assert_eq!(
+        on_screen(cx),
+        "",
+        "the normal draft is not in the private box"
+    );
+
+    // Queue a private message behind a running reply, then leave.
+    b.server
+        .set_provider_mode(LocalProviderMode::HeldActiveRun {
+            partial_text: "thinking".into(),
+        });
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.send_prompt_async(key("thr-a"), Some("private-first".into()), cx)
+                .expect("send");
+            c.enqueue_active_draft(&key("thr-a"), Some("private-queued".into()), cx)
+                .expect("queue");
+        });
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !b.server
+            .read_owner_state(Some("thr-a"))
+            .admitted_turn_options
+            .is_empty()
+    });
+    click(cx, b.win, "platinum-composer-incognito-close");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| !b.ctrl.read(cx).incognito.is_active())
+    });
+    assert_eq!(on_screen(cx), "normal words");
+    pump_gpui_for(cx, Duration::from_millis(300));
+    let owner = b.server.read_owner_state(Some("thr-a"));
+    assert_eq!(
+        owner.admitted_turn_options.len(),
+        1,
+        "nothing else was sent"
+    );
+    assert!(owner.user_messages.is_empty());
+    cx.update(|cx| {
+        assert!(
+            b.ctrl
+                .read(cx)
+                .drafts
+                .queued_prompts(&key("thr-a"))
+                .is_empty()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_new_thread_and_quitting_end_incognito_first(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_thread(cx, &b, "thr-a");
+    click(cx, b.win, "platinum-composer-incognito");
+    send_private(cx, &b, "private-words");
+    b.server.memory(|m| m.fail_incognito_delete = true);
+
+    let composer = cx.update(|cx| b.view.read(cx).composer(cx));
+    cx.update_window(b.win, |_, window, cx| {
+        composer.update(cx, |composer, cx| composer.focus_composer(window, cx));
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(platinum_desktop::actions::Quit), cx);
+    })
+    .expect("window");
+    shown(cx, b.win, "platinum-incognito-error");
+
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.create_thread_async(None, cx).expect("waits");
+        });
+    });
+    let deletes = "DELETE /api/memory/v1/incognito/thr-a";
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        asked(&b.server, deletes).len() == 2
+            && cx.update(|cx| b.ctrl.read(cx).incognito_error.is_some())
+    });
+    cx.update(|cx| {
+        let ctrl = b.ctrl.read(cx);
+        assert!(ctrl.incognito.is_active());
+        assert_eq!(ctrl.active_thread, Some(key("thr-a")));
+    });
+}

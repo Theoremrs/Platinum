@@ -212,6 +212,10 @@ pub(crate) fn attach_memory_routes(
         )
         .route("/api/memory/v1/forks/preview", post(handle_preview_fork))
         .route(
+            "/api/chat/v1/projects/{project_id}/uploads",
+            post(handle_upload),
+        )
+        .route(
             "/api/memory/v1/sources/preview",
             post(handle_source_preview),
         )
@@ -303,6 +307,28 @@ async fn record_request(
     response
 }
 
+async fn handle_upload(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let complete = ["x-file-name-b64", "x-file-size", "x-content-sha256"]
+        .iter()
+        .all(|name| headers.contains_key(*name));
+    if !complete {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "chat_upload_digest_required",
+            "Upload headers are missing.",
+        );
+    }
+    let record = json!({ "record": { "uploadId": "upload-1", "state": "ready" } });
+    (StatusCode::CREATED, Json(record)).into_response()
+}
+
 async fn handle_adapters(
     State(state): State<Arc<Mutex<ServerInner>>>,
     headers: HeaderMap,
@@ -323,7 +349,10 @@ async fn handle_adapters(
         local_processor_available: true,
         adapters: vec![
             adapter("claude_code", "Claude Code", "coding"),
-            adapter("chat-export", "Chat export", "general"),
+            AdapterInfo {
+                transport: "file_only".into(),
+                ..adapter("chat-export", "Chat export", "general")
+            },
         ],
     })
     .into_response()

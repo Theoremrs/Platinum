@@ -26,6 +26,9 @@ use serde_json::{Value, json};
 
 use crate::controller::{ActiveSurface, DesktopController};
 
+/// The adapter that reads export files the person uploads.
+pub const CHAT_EXPORT: &str = "chat-export";
+
 /// How often a running import, a removal and a paired computer are asked again.
 const RUN_POLL: Duration = Duration::from_millis(500);
 const NODE_HEARTBEAT: Duration = Duration::from_secs(20);
@@ -843,6 +846,29 @@ impl DesktopController {
             return Err("Choose at least one tool.".into());
         }
         let client = self.memory_client(&setup.environment)?;
+        let project = self
+            .active_project
+            .clone()
+            .filter(|_| self.active_environment.as_ref() == Some(&setup.environment))
+            .or_else(|| {
+                self.catalog
+                    .projects()
+                    .find(|p| p.environment_id == setup.environment)
+                    .map(|p| p.project_id.clone())
+            });
+        if setup.chosen.contains_key(CHAT_EXPORT) {
+            if setup.chosen[CHAT_EXPORT].roots.is_empty() {
+                return Err("Choose the export file first.".into());
+            }
+            if project.is_none() {
+                return Err("Create a project first; the export is uploaded into it.".into());
+            }
+        }
+        let files = setup
+            .chosen
+            .get(CHAT_EXPORT)
+            .map(|chosen| chosen.roots.clone())
+            .unwrap_or_default();
         let requests: Vec<SourcePreviewRequest> = setup
             .chosen
             .iter()
@@ -860,15 +886,26 @@ impl DesktopController {
                 roots: chosen
                     .roots
                     .iter()
+                    .filter(|_| adapter != CHAT_EXPORT)
                     .map(|root| root.display().to_string())
                     .collect(),
+                upload_ids: Vec::new(),
             })
             .collect();
         self.memory_call(
             MemoryAction::Preview,
             async move {
                 let mut previews = Vec::new();
-                for request in requests {
+                for mut request in requests {
+                    if request.adapter == CHAT_EXPORT {
+                        let project = project.as_ref().map_or("", |p| p.as_str());
+                        for file in &files {
+                            let bytes = read_chosen(file).await?;
+                            let name = file_name(file);
+                            let id = client.upload_export(project, &name, bytes).await?;
+                            request.upload_ids.push(id);
+                        }
+                    }
                     previews.push(client.preview_source(&request).await?);
                 }
                 Ok(previews)
@@ -1608,21 +1645,11 @@ impl DesktopController {
         self.forget_restore_preview(cx);
         self.memory.archive.summary = None;
         let selection = self.memory.archive.selection;
-        let file_name = path
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        let read = path.clone();
+        let name = file_name(&path);
         self.memory_call(
             action,
             async move {
-                let bytes =
-                    tokio::fs::read(&read)
-                        .await
-                        .map_err(|err| MemoryClientError::Problem {
-                            status: 400,
-                            code: "unreadable_file".into(),
-                            detail: format!("The file could not be read ({err})."),
-                        })?;
+                let bytes = read_chosen(&path).await?;
                 client
                     .preview_archive(&ArchivePreviewRequest {
                         archive_base64: BASE64.encode(bytes),
@@ -1636,7 +1663,10 @@ impl DesktopController {
                     return;
                 }
                 if let Ok(preview) = answer {
-                    ctrl.memory.archive.staged = Some(StagedRestore { file_name, preview });
+                    ctrl.memory.archive.staged = Some(StagedRestore {
+                        file_name: name,
+                        preview,
+                    });
                 }
             },
             cx,
@@ -1814,6 +1844,21 @@ impl DesktopController {
             .get_or_insert_default()
             .generative_models_disabled = true;
     }
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+async fn read_chosen(path: &std::path::Path) -> Result<Vec<u8>, MemoryClientError> {
+    tokio::fs::read(path)
+        .await
+        .map_err(|err| MemoryClientError::Problem {
+            status: 400,
+            code: "unreadable_file".into(),
+            detail: format!("{} could not be read ({err}).", file_name(path)),
+        })
 }
 
 fn source_summary(wire: SourceConnectionView) -> SourceConnectionSummary {

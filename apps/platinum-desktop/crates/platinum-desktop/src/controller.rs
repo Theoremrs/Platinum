@@ -1173,6 +1173,10 @@ impl DesktopController {
         if !self.environments.contains_key(&environment_id) {
             return Err(anyhow!("unknown environment `{environment_id}`"));
         }
+        if self.incognito.is_active() {
+            self.end_incognito(AfterIncognito::SelectEnvironment(environment_id), cx);
+            return Ok(());
+        }
         self.active_environment = Some(environment_id.clone());
         self.supervisor.select(&environment_id);
         self.active_project = self
@@ -1301,6 +1305,9 @@ impl DesktopController {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<ScopedThreadKey> {
+        if self.incognito.is_active() {
+            return Err(anyhow!("End Incognito before starting another thread."));
+        }
         let env_id = self
             .active_environment
             .clone()
@@ -1353,6 +1360,10 @@ impl DesktopController {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.incognito.is_active() {
+            self.end_incognito(AfterIncognito::NewThread(title), cx);
+            return Ok(());
+        }
         let env_id = self
             .active_environment
             .clone()
@@ -1708,6 +1719,10 @@ impl DesktopController {
     }
 
     pub fn delete_thread(&mut self, key: &ScopedThreadKey, cx: &mut Context<Self>) -> Result<()> {
+        if self.incognito.is_active() {
+            self.end_incognito(AfterIncognito::DeleteThread(key.clone()), cx);
+            return Ok(());
+        }
         if let Some(env) = self.environments.get(&key.environment_id) {
             let client = env.client.clone();
             let revision = self.catalog.thread(key).map_or(Revision(1), |t| t.revision);

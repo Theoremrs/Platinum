@@ -17,6 +17,9 @@ use crate::controller::DesktopController;
 pub enum AfterIncognito {
     Stay,
     SelectThread(ScopedThreadKey),
+    SelectEnvironment(EnvironmentId),
+    NewThread(Option<String>),
+    DeleteThread(ScopedThreadKey),
     SignOut {
         environment: EnvironmentId,
         account: AccountId,
@@ -162,6 +165,21 @@ impl DesktopController {
         match then {
             AfterIncognito::Stay => {}
             AfterIncognito::SelectThread(key) => self.select_thread(key, cx),
+            AfterIncognito::SelectEnvironment(environment) => {
+                if let Err(err) = self.select_environment(environment, cx) {
+                    self.last_error = Some(err.to_string());
+                }
+            }
+            AfterIncognito::NewThread(title) => {
+                if let Err(err) = self.create_thread_async(title, cx) {
+                    self.last_error = Some(err.to_string());
+                }
+            }
+            AfterIncognito::DeleteThread(key) => {
+                if let Err(err) = self.delete_thread(&key, cx) {
+                    self.last_error = Some(format!("The thread could not be deleted ({err})."));
+                }
+            }
             AfterIncognito::SignOut {
                 environment,
                 account,

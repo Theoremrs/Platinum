@@ -21,7 +21,9 @@ use platinum_core::sources::{PairedNodeStatus, SourceConnectionSummary, SourceSt
 use platinum_theorem::memory::{AdapterInfo, BeliefAssessmentView, ReviewQueueItem};
 
 use crate::controller::DesktopController;
-use crate::memory_controller::{Confirmation, Decision, MemoryAction, SourceCommand, SourceSetup};
+use crate::memory_controller::{
+    CHAT_EXPORT, Confirmation, Decision, MemoryAction, SourceCommand, SourceSetup,
+};
 
 /// Where the view is mounted: onboarding offers only the way in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,9 +536,10 @@ impl MemorySourcesView {
                 .pl_5()
                 .gap_1()
                 .children(chosen.roots.iter().map(|root| {
-                    muted(format!("Folder: {}", root.display()), cx).into_any_element()
+                    let kind = if id == CHAT_EXPORT { "File" } else { "Folder" };
+                    muted(format!("{kind}: {}", root.display()), cx).into_any_element()
                 }))
-                .when(chosen.roots.is_empty(), |el| {
+                .when(chosen.roots.is_empty() && id != CHAT_EXPORT, |el| {
                     el.child(muted(
                         "Folder: where this tool usually keeps its sessions",
                         cx,
@@ -547,7 +550,11 @@ impl MemorySourcesView {
                         Button::new(SharedString::from(format!("platinum-setup-root-{id}")))
                             .xsmall()
                             .ghost()
-                            .label("Choose folder…")
+                            .label(if id == CHAT_EXPORT {
+                                "Choose export file…"
+                            } else {
+                                "Choose folder…"
+                            })
                             .on_click(move |_, _, cx| pick_roots(&pick, pick_id.clone(), cx)),
                     ),
                 )
@@ -832,6 +839,30 @@ impl MemorySourcesView {
                         ))
                     })
                     .child(review)
+                    .when(source.adapter == CHAT_EXPORT, |row| {
+                        let controller = controller.clone();
+                        row.child(
+                            Button::new(SharedString::from(format!("src-newer-{id}")))
+                                .xsmall()
+                                .ghost()
+                                .label("Import a newer export…")
+                                .on_click(move |_, _, cx| {
+                                    controller.update(cx, |ctrl, cx| {
+                                        ctrl.begin_setup(
+                                            IntakeStartingChoice::FullHistory,
+                                            None,
+                                            cx,
+                                        );
+                                        ctrl.edit_setup(
+                                            |setup| {
+                                                setup.chosen.entry(CHAT_EXPORT.into()).or_default();
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                    })
                     .when(working || status == SourceStatus::Error, |row| {
                         row.child(confirm_button(
                             format!("src-disconnect-{id}"),
@@ -1208,9 +1239,10 @@ impl MemorySourcesView {
 
 /// Let the person choose the folders an adapter reads.
 fn pick_roots(controller: &Entity<DesktopController>, adapter: String, cx: &mut App) {
+    let export = adapter == CHAT_EXPORT;
     let chosen = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
+        files: export,
+        directories: !export,
         multiple: true,
         prompt: None,
     });

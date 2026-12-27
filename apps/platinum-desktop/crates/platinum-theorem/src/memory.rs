@@ -5,9 +5,12 @@
 //! and fail closed on 401/403 revocation or 409 `operation_id_conflict`.
 
 use crate::chat_client::{TheoremChatConfig, TheoremProblem};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -53,6 +56,9 @@ pub struct SourcePreviewRequest {
     /// Folders the person chose; empty means the adapter's usual location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<String>,
+    /// Finished chat uploads, for an export file the person chose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upload_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1097,6 +1103,41 @@ impl TheoremMemoryClient {
             .send()
             .await?;
         Self::decode_response(resp).await
+    }
+
+    /// Upload one chat export into a project and return its upload id.
+    pub async fn upload_export(
+        &self,
+        project_id: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, MemoryClientError> {
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let key = uuid::Uuid::new_v4().to_string();
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/chat/v1/projects/{}/uploads",
+                self.config.base_url,
+                segment(project_id)
+            ))
+            .headers(self.auth_headers(Some(&key)))
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-file-name-b64", URL_SAFE_NO_PAD.encode(file_name))
+            .header("x-file-size", bytes.len())
+            .header("x-content-sha256", digest)
+            .body(bytes)
+            .send()
+            .await?;
+        let uploaded: Value = Self::decode_response(resp).await?;
+        uploaded["record"]["uploadId"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| MemoryClientError::Problem {
+                status: 200,
+                code: "upload_failed".into(),
+                detail: "The upload was not accepted.".into(),
+            })
     }
 
     /// Send a journalled operation exactly as it was first recorded.
