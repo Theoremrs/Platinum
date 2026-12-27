@@ -498,9 +498,8 @@ fn decode_context_manifest(part_id: String, payload: &Value) -> MessagePart {
 fn decode_record_change_proposal(part_id: String, part_type: &str, payload: &Value) -> MessagePart {
     let body = payload.get("proposal").unwrap_or(payload);
     let outcome = opt_str_nested(body, payload, "outcome").or_else(|| {
-        (part_type == "record_change_outcome").then(|| {
-            opt_str_nested(body, payload, "status").unwrap_or_else(|| "applied".into())
-        })
+        (part_type == "record_change_outcome")
+            .then(|| opt_str_nested(body, payload, "status").unwrap_or_else(|| "applied".into()))
     });
     MessagePart::RecordChangeProposal(Box::new(RecordChangeProposalPart {
         part_id: PartId::new(part_id.clone()),

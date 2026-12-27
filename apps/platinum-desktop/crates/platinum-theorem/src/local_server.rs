@@ -15,7 +15,8 @@ use crate::chat_client::{
     WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
     WireTurnResponse,
 };
-use crate::local_memory_routes::{LocalMemoryState, attach_memory_routes};
+pub use crate::local_memory_routes::LocalMemoryState;
+use crate::local_memory_routes::attach_memory_routes;
 use crate::resources::{ResolvedResource, ResourceState, TypedResourceRef};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -570,7 +571,8 @@ impl LocalTheoremServer {
                 post(handle_run_command),
             )
             .route("/api/resources/v1/resolve", post(handle_resolve_resource));
-        let router = attach_memory_routes(router).with_state(Arc::clone(&inner));
+        let router =
+            attach_memory_routes(router, Arc::clone(&inner)).with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -593,6 +595,16 @@ impl LocalTheoremServer {
     /// Base HTTP URL (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Read or change the memory owner's state, for tests.
+    pub fn memory<T>(&self, f: impl FnOnce(&mut LocalMemoryState) -> T) -> T {
+        f(&mut self
+            .inner
+            .lock()
+            .expect("server lock poisoned")
+            .state
+            .memory)
     }
 
     /// Update deterministic provider response behavior.
@@ -1494,6 +1506,21 @@ async fn handle_post_message(
         );
     }
 
+    if turn.incognito && turn.memory_fork_id.is_some() {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "incognito_fork_conflict",
+            "Incognito and a memory fork do not combine",
+        );
+    }
+    if turn.generative_models_disabled || guard.state.memory.settings.generative_models_disabled {
+        return problem(
+            StatusCode::CONFLICT,
+            "generative_models_disabled",
+            "Generative models are switched off",
+        );
+    }
+
     let OwnerTurn {
         branch_id,
         text,
@@ -1637,7 +1664,10 @@ fn emit_context_manifest_event(
     memory_fork_id: Option<&str>,
     generative_models_disabled: bool,
 ) {
-    let omitted: Vec<&str> = incognito.then_some("incognito_session").into_iter().collect();
+    let omitted: Vec<&str> = incognito
+        .then_some("incognito_session")
+        .into_iter()
+        .collect();
     let pending: Vec<&str> = generative_models_disabled
         .then_some("generative_models_disabled")
         .into_iter()
@@ -1758,7 +1788,10 @@ fn parse_turn_model(fields: &Map<String, Value>) -> Result<Option<String>, (&'st
     };
     let part = |key: &str| model.get(key).and_then(Value::as_str);
     let (Some(provider), Some(name)) = (part("provider"), part("model")) else {
-        return Err(("invalid_chat_request", "model must be {provider, model}".into()));
+        return Err((
+            "invalid_chat_request",
+            "model must be {provider, model}".into(),
+        ));
     };
     Ok(Some(format!("{provider}/{name}")))
 }

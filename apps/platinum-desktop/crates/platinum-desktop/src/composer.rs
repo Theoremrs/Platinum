@@ -11,10 +11,12 @@ use gpui_kit::{
 };
 use platinum_core::drafts::{DraftAttachment, ExecutionPermissionMode};
 use platinum_core::ids::{AccountId, ScopedThreadKey};
-use platinum_core::incognito::{ExternalActionKind, IncognitoSessionState};
+use platinum_core::incognito::INCOGNITO_BOUNDARY;
 
 use crate::controller::{DesktopController, ReasoningEffort};
 use crate::icons::{AppIcon, app_icon_name};
+use crate::incognito_controller::AfterIncognito;
+use crate::memory_controller::{Confirmation, MemoryAction};
 
 /// Generous native multiline composer backed by GPUI Kit `TextareaState` and
 /// native `SpeechState` (`PTD-011`, `P3-05`, `P3-08`).
@@ -385,10 +387,17 @@ impl Render for ComposerView {
         let active_rec = ctrl.active_thread_record().cloned();
         let is_archived = active_rec.as_ref().is_some_and(|t| !t.accepts_new_sends());
         let is_incognito = ctrl.incognito.is_active();
-        let active_fork_id = ctrl.active_memory_fork_id.clone();
-        let active_fork_label = ctrl.active_memory_fork_label.clone();
+        let fork_label = ctrl.memory.fork.as_ref().map(|fork| fork.label.clone());
+        let incognito_error = ctrl.incognito_error.clone();
+        let models_off = ctrl
+            .memory
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.generative_models_disabled);
+        let ctrl_models = self.controller.clone();
         let ctrl_incognito = self.controller.clone();
         let ctrl_incognito_close = self.controller.clone();
+        let ctrl_incognito_retry = self.controller.clone();
         let ctrl_fork_clear = self.controller.clone();
         let permission_mode = active_rec
             .as_ref()
@@ -531,13 +540,59 @@ impl Render for ComposerView {
                     .when(is_incognito, |el| {
                         el.child(render_incognito_banner(ctrl_incognito_close.clone(), cx))
                     })
-                    .when_some(active_fork_id, |el, fork_id| {
-                        el.child(render_fork_indicator(
-                            fork_id,
-                            active_fork_label.clone(),
-                            ctrl_fork_clear.clone(),
-                            cx,
-                        ))
+                    .when_some(incognito_error, |el, (message, then)| {
+                        let controller = ctrl_incognito_retry.clone();
+                        el.child(
+                            h_flex()
+                                .id("platinum-incognito-error")
+                                .test_support()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_xs().text_color(theme.danger).child(message))
+                                .child(
+                                    Button::new("platinum-incognito-retry")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Retry")
+                                        .on_click(move |_, _, cx| {
+                                            let then = then.clone();
+                                            controller.update(cx, |ctrl, cx| {
+                                                ctrl.end_incognito(then, cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                    })
+                    .when_some(fork_label, |el, label| {
+                        el.child(render_fork_indicator(label, ctrl_fork_clear.clone(), cx))
+                    })
+                    .when(models_off, |el| {
+                        el.child(
+                            h_flex()
+                                .id("platinum-composer-models-off")
+                                .test_support()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Generative models are switched off."),
+                                )
+                                .child(
+                                    Button::new("platinum-composer-models-settings")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Open the setting")
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_models.update(cx, |ctrl, cx| {
+                                                ctrl.open_sources_settings(cx);
+                                            });
+                                        }),
+                                ),
+                        )
                     })
                     .when(is_archived, |el| {
                         el.child(
@@ -1048,9 +1103,7 @@ impl Render for ComposerView {
                                             } else {
                                                 "Incognito"
                                             })
-                                            .tooltip(
-                                                "Toggle Incognito mode (empty personal context, zero durable memory or disk writes)",
-                                            )
+                                            .tooltip("Incognito: nothing from this chat is saved or remembered")
                                             .on_click(move |_, _, cx| {
                                                 ctrl_incognito.update(cx, |ctrl, cx| {
                                                     ctrl.toggle_incognito(cx);
@@ -1238,13 +1291,8 @@ impl Render for ComposerView {
     }
 }
 
-fn render_incognito_banner(
-    controller: Entity<DesktopController>,
-    cx: &App,
-) -> impl IntoElement {
+fn render_incognito_banner(controller: Entity<DesktopController>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let warning =
-        IncognitoSessionState::external_action_warning(ExternalActionKind::ExternalServiceRequest);
     h_flex()
         .id("platinum-composer-incognito-banner")
         .test_support()
@@ -1265,13 +1313,13 @@ fn render_incognito_banner(
                         .text_xs()
                         .font_semibold()
                         .text_color(theme.warning)
-                        .child("Incognito active · Empty personal context · Zero disk writes"),
+                        .child("Incognito is on"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(warning.detail),
+                        .child(INCOGNITO_BOUNDARY),
                 ),
         )
         .child(
@@ -1281,20 +1329,18 @@ fn render_incognito_banner(
                 .label("End Incognito")
                 .on_click(move |_, _, cx| {
                     controller.update(cx, |ctrl, cx| {
-                        let _ = ctrl.exit_incognito(cx);
+                        ctrl.end_incognito(AfterIncognito::Stay, cx);
                     });
                 }),
         )
 }
 
 fn render_fork_indicator(
-    fork_id: String,
-    active_fork_label: Option<String>,
+    label: String,
     controller: Entity<DesktopController>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let label = active_fork_label.unwrap_or_else(|| format!("Memory fork {fork_id}"));
     h_flex()
         .id("platinum-composer-fork-indicator")
         .test_support()
@@ -1307,21 +1353,23 @@ fn render_fork_indicator(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .font_medium()
-                .text_color(theme.primary)
-                .child(format!("Memory fork active: {label}")),
-        )
+        .child(div().text_xs().font_medium().child(label))
         .child(
             Button::new("platinum-composer-fork-clear")
                 .xsmall()
                 .ghost()
-                .label("Clear fork")
+                .label("Discard comparison…")
                 .on_click(move |_, _, cx| {
                     controller.update(cx, |ctrl, cx| {
-                        ctrl.clear_active_memory_fork(cx);
+                        ctrl.ask_memory(
+                            Confirmation {
+                                title: "Discard this comparison?".into(),
+                                detail: "Its private changes are removed. Anything you kept stays."
+                                    .into(),
+                                choices: vec![("Discard".into(), MemoryAction::DiscardFork)],
+                            },
+                            cx,
+                        );
                     });
                 }),
         )

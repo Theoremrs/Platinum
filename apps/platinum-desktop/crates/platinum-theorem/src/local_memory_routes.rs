@@ -3,21 +3,24 @@
 
 use crate::local_server::{ServerInner, check_auth, problem};
 use crate::memory::{
-    ArchiveExportRequest, ArchiveExportResponse, ArchiveManifest, ArchivePreviewRequest,
-    ArchivePreviewResponse, ArchiveRestoreRequest, ArchiveRestoreResponse, BeliefActivityEntry,
-    BeliefAssessmentView, BeliefDatesView, BeliefDecideRequest, BeliefDecideResponse,
-    BeliefHistoryResponse, BeliefStrengthView, BeliefsQuery, BeliefsQueryMeta, BeliefsResponse,
-    CreateForkRequest, CreateForkResponse, DateCoverage, DependentIssueOutcome,
-    DiscoveryQueryRequest, DiscoveryQueryResponse, ForkApplyRequest, ForkApplyResponse,
-    ForkCompareResponse, ForkDiscardResponse, ForkScopePreview, JustificationPremiseView,
-    JustificationView, ReplicaErasureStatus, ReviewQueueItem, ReviewsResponse, RunEventItem,
-    RunEventsResponse, SourceCapabilities, SourceConnectRequest, SourceConnectResponse,
-    SourceConnectionView, SourceControlRequest, SourceControlResponse, SourceListResponse,
-    SourcePreviewRequest, SourcePreviewResponse, SourcePreviewSample, SourceSyncRequest,
-    SourceSyncResponse, WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
+    AdapterInfo, AdaptersResponse, ArchiveAccount, ArchiveCollision, ArchiveExportRequest,
+    ArchiveExportResponse, ArchiveManifest, ArchivePreviewRequest, ArchivePreviewResponse,
+    ArchiveRestoreRequest, ArchiveRestoreResponse, BeliefActivityEntry, BeliefAssessmentView,
+    BeliefDatesView, BeliefDecideRequest, BeliefDecideResponse, BeliefHistoryResponse,
+    BeliefStrengthView, BeliefsQuery, BeliefsQueryMeta, BeliefsResponse, CreateForkRequest,
+    CreateForkResponse, DateCoverage, DependentIssueOutcome, DiscoveryQueryRequest,
+    DiscoveryQueryResponse, ErasureView, ForkApplyRequest, ForkApplyResponse, ForkCompareResponse,
+    ForkDiscardResponse, ForkPreviewResponse, ForkScopePreview, IncognitoClosedResponse,
+    JustificationPremiseView, JustificationView, MemorySettings, ReplicaErasureStatus,
+    ReviewQueueItem, ReviewsResponse, RunEventItem, RunEventsResponse, SourceCapabilities,
+    SourceConnectRequest, SourceConnectResponse, SourceConnectionView, SourceControlRequest,
+    SourceControlResponse, SourceDetailResponse, SourceListResponse, SourcePreviewRequest,
+    SourcePreviewResponse, SourcePreviewSample, SourceSyncRequest, SourceSyncResponse,
+    WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
 };
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -29,7 +32,7 @@ use std::sync::{Arc, Mutex};
 
 /// Stateful memory/discovery store inside `LocalTheoremServer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct LocalMemoryState {
+pub struct LocalMemoryState {
     pub previews: BTreeMap<String, SourcePreviewResponse>,
     pub sources: BTreeMap<String, SourceConnectionView>,
     pub run_events: BTreeMap<String, Vec<RunEventItem>>,
@@ -41,43 +44,75 @@ pub(crate) struct LocalMemoryState {
     pub op_receipts: BTreeMap<String, (String, Value)>,
     pub graph_version: u64,
     pub policy_epoch: u64,
+    pub settings: MemorySettings,
+    /// Every memory request received, as `(METHOD path, body)`.
+    pub requests: Vec<(String, Value)>,
+    pub preview_bodies: BTreeMap<String, SourcePreviewRequest>,
+    /// Threads whose Incognito session was destroyed.
+    pub incognito_closed: Vec<String>,
+    /// Answer this many mutations with 503 after doing them, as a lost response.
+    pub lose_responses: u32,
+    pub fail_incognito_delete: bool,
 }
 
 impl Default for LocalMemoryState {
     fn default() -> Self {
-        let seeded_belief = default_seeded_belief();
-        let seeded_review = ReviewQueueItem {
-            issue_key: "avery:language_pref:cpp".into(),
-            prompt: "Do you prefer C++ for new projects?".into(),
-            evidence_summary: "Weak evidence · 12 sessions, all in one required codebase.".into(),
-            consequence_score: 0.82,
-            affected_decisions_count: 3,
-            why_now: "Needed before selecting a language for a new project.".into(),
-            options: vec![
-                "confirm".into(),
-                "had_to_use".into(),
-                "dislike".into(),
-                "it_depends".into(),
-                "edit".into(),
-                "skip".into(),
-            ],
-            current_assessment: seeded_belief.clone(),
-        };
-        let mut beliefs = BTreeMap::new();
-        beliefs.insert(seeded_belief.issue_key.clone(), seeded_belief);
         Self {
             previews: BTreeMap::new(),
             sources: BTreeMap::new(),
             run_events: BTreeMap::new(),
-            beliefs,
-            activity: vec![default_seeded_activity()],
-            reviews: vec![seeded_review],
+            beliefs: BTreeMap::new(),
+            activity: Vec::new(),
+            reviews: Vec::new(),
             forks: BTreeMap::new(),
             staged_archives: BTreeMap::new(),
             op_receipts: BTreeMap::new(),
             graph_version: 2,
             policy_epoch: 1,
+            settings: MemorySettings::default(),
+            requests: Vec::new(),
+            preview_bodies: BTreeMap::new(),
+            incognito_closed: Vec::new(),
+            lose_responses: 0,
+            fail_incognito_delete: false,
         }
+    }
+}
+
+impl LocalMemoryState {
+    /// Sample records for wire-shape tests: one accepted belief, its activity and
+    /// one tentative habit waiting for an answer. Nothing is present without this.
+    pub fn seed_samples(&mut self) {
+        let belief = default_seeded_belief();
+        let mut habit = belief.clone();
+        habit.issue_key = "avery:language_pref:cpp".into();
+        habit.predicate = "language_pref".into();
+        habit.display_value = "C++".into();
+        habit.value = json!("C++");
+        habit.epistemic_badge = "tentative".into();
+        self.reviews.push(ReviewQueueItem {
+            issue_key: habit.issue_key.clone(),
+            prompt: "Do you prefer C++ for new projects?".into(),
+            evidence_summary: "Weak evidence, 12 sessions in one codebase".into(),
+            consequence_score: 0.82,
+            affected_decisions_count: 3,
+            why_now: "Needed before choosing a language".into(),
+            answer_kind: "habit".into(),
+            options: [
+                "confirm",
+                "had_to_use",
+                "dislike",
+                "it_depends",
+                "edit",
+                "skip",
+            ]
+            .map(String::from)
+            .to_vec(),
+            current_assessment: habit.clone(),
+        });
+        self.beliefs.insert(belief.issue_key.clone(), belief);
+        self.beliefs.insert(habit.issue_key.clone(), habit);
+        self.activity.push(default_seeded_activity());
     }
 }
 
@@ -86,6 +121,7 @@ fn default_seeded_belief() -> BeliefAssessmentView {
         issue_key: "avery:commitment:C:due".into(),
         assessment_id: "asmt-c2".into(),
         claim_id: "claim-c2".into(),
+        revision: 2,
         holder: "theorem".into(),
         subject_id: "commitment:C".into(),
         predicate: "due".into(),
@@ -158,13 +194,37 @@ fn default_seeded_activity() -> BeliefActivityEntry {
 /// Mount all `/api/memory/v1/*` routes onto the local Theorem Axum router.
 pub(crate) fn attach_memory_routes(
     router: Router<Arc<Mutex<ServerInner>>>,
+    state: Arc<Mutex<ServerInner>>,
 ) -> Router<Arc<Mutex<ServerInner>>> {
-    router
-        .route("/api/memory/v1/sources/preview", post(handle_source_preview))
-        .route("/api/memory/v1/sources/connect", post(handle_source_connect))
+    let memory = Router::new()
+        .route("/api/memory/v1/sources/adapters", get(handle_adapters))
+        .route(
+            "/api/memory/v1/sources/connections/{id}",
+            get(handle_source_detail),
+        )
+        .route(
+            "/api/memory/v1/settings",
+            get(handle_get_settings).put(handle_put_settings),
+        )
+        .route(
+            "/api/memory/v1/incognito/{thread_id}",
+            delete(handle_delete_incognito),
+        )
+        .route("/api/memory/v1/forks/preview", post(handle_preview_fork))
+        .route(
+            "/api/memory/v1/sources/preview",
+            post(handle_source_preview),
+        )
+        .route(
+            "/api/memory/v1/sources/connect",
+            post(handle_source_connect),
+        )
         .route("/api/memory/v1/sources", get(handle_list_sources))
         .route("/api/memory/v1/sources/{id}/sync", post(handle_source_sync))
-        .route("/api/memory/v1/runs/{run_id}/events", get(handle_run_events))
+        .route(
+            "/api/memory/v1/runs/{run_id}/events",
+            get(handle_run_events),
+        )
         .route(
             "/api/memory/v1/sources/{id}/control",
             post(handle_source_control),
@@ -203,6 +263,164 @@ pub(crate) fn attach_memory_routes(
             "/api/memory/v1/archive/restore",
             post(handle_archive_restore),
         )
+        .layer(axum::middleware::from_fn_with_state(state, record_request));
+    router.merge(memory)
+}
+
+/// Record each memory request, and lose a mutation's response when asked to.
+async fn record_request(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let mutation = parts.method == axum::http::Method::POST;
+    state
+        .lock()
+        .expect("server lock poisoned")
+        .state
+        .memory
+        .requests
+        .push((
+            format!("{} {}", parts.method, parts.uri.path()),
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ));
+    let response = next
+        .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await;
+    let mut guard = state.lock().expect("server lock poisoned");
+    if mutation && guard.state.memory.lose_responses > 0 && response.status().is_success() {
+        guard.state.memory.lose_responses -= 1;
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "The response was lost.",
+        );
+    }
+    response
+}
+
+async fn handle_adapters(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let adapter = |id: &str, label: &str, kind: &str| AdapterInfo {
+        id: id.into(),
+        label: label.into(),
+        kind: kind.into(),
+        transport: "live".into(),
+        available: true,
+        unavailable_reason: None,
+    };
+    Json(AdaptersResponse {
+        local_processor_available: true,
+        adapters: vec![
+            adapter("claude_code", "Claude Code", "coding"),
+            adapter("chat-export", "Chat export", "general"),
+        ],
+    })
+    .into_response()
+}
+
+async fn handle_source_detail(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let erasing = guard
+        .state
+        .memory
+        .sources
+        .get(&id)
+        .is_some_and(|source| source.status == "erasing");
+    Json(SourceDetailResponse {
+        erasure: erasing.then(|| ErasureView {
+            state: "done".into(),
+            attempts: 1,
+            error: None,
+            derivatives_cleared: Some(true),
+            pending_backups: None,
+        }),
+    })
+    .into_response()
+}
+
+async fn handle_get_settings(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(guard.state.memory.settings.clone()).into_response()
+}
+
+async fn handle_put_settings(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+    Json(settings): Json<MemorySettings>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    guard.state.memory.settings.generative_models_disabled = settings.generative_models_disabled;
+    Json(guard.state.memory.settings.clone()).into_response()
+}
+
+async fn handle_delete_incognito(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(thread_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    if guard.state.memory.fail_incognito_delete {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "incognito_unavailable",
+            "The session could not be destroyed.",
+        );
+    }
+    guard.state.memory.incognito_closed.push(thread_id);
+    Json(IncognitoClosedResponse {
+        purged: true,
+        post_exit_catchup_queued: 0,
+    })
+    .into_response()
+}
+
+async fn handle_preview_fork(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(ForkPreviewResponse {
+        isolation_mode: "strict".into(),
+        untraceable_reasons: Vec::new(),
+        scope_preview: ForkScopePreview {
+            indirect_dependents: 1,
+            ..ForkScopePreview::default()
+        },
+    })
+    .into_response()
 }
 
 fn request_digest(command: &str, payload: &impl Serialize) -> String {
@@ -261,7 +479,7 @@ async fn handle_source_preview(
     if !hosted && req.allow_remote_model.unwrap_or(false) {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "remote_fallback_forbidden",
+            "local_only_remote_forbidden",
             "Remote model processing cannot be enabled on a local_only or paired_device path.",
         );
     }
@@ -284,8 +502,8 @@ async fn handle_source_preview(
     let preview = SourcePreviewResponse {
         preview_id: preview_id.clone(),
         expires_at: "2026-12-31T23:59:59Z".into(),
-        adapter: req.adapter,
-        preset: req.preset,
+        adapter: req.adapter.clone(),
+        preset: req.preset.clone(),
         capabilities: SourceCapabilities {
             live_sync: true,
             file_import_only: false,
@@ -309,6 +527,11 @@ async fn handle_source_preview(
         }],
         destinations: vec!["commonplace".into(), "user-model".into()],
     };
+    guard
+        .state
+        .memory
+        .preview_bodies
+        .insert(preview_id.clone(), req);
     guard
         .state
         .memory
@@ -342,8 +565,8 @@ async fn handle_source_connect(
 
     let Some(preview) = guard.state.memory.previews.get(&req.preview_id).cloned() else {
         return problem(
-            StatusCode::NOT_FOUND,
-            "preview_not_found",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "preview_not_found_or_expired",
             "Unknown or expired previewId; run preview before connecting.",
         );
     };
@@ -352,15 +575,12 @@ async fn handle_source_connect(
     {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "remote_fallback_forbidden",
+            "local_only_remote_forbidden",
             "Remote model or server storage grants require an explicit hosted preview.",
         );
     }
-    let (adapter, preset, processing_location) = (
-        preview.adapter,
-        preview.preset,
-        preview.processing_location,
-    );
+    let (adapter, preset, processing_location) =
+        (preview.adapter, preview.preset, preview.processing_location);
     let source_id = format!("src-{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("mrun-{}", uuid::Uuid::new_v4().simple());
     let conn = SourceConnectionView {
@@ -390,19 +610,27 @@ async fn handle_source_connect(
             ..WireSourceCounts::default()
         },
         actionable_errors: Vec::new(),
+        last_run_id: Some(run_id.clone()),
     };
     guard.state.memory.sources.insert(source_id, conn.clone());
-    guard.state.memory.run_events.insert(
-        run_id.clone(),
-        vec![RunEventItem {
-            seq: 1,
-            stage: "filed".into(),
-            item_ref: Some("sess-1".into()),
-            disposition: "admitted".into(),
-            detail: Some("Initial backfill committed".into()),
-            at: "2026-11-29T12:00:00Z".into(),
-        }],
-    );
+    let event = |seq: u64, stage: &str, item: String, disposition: &str| RunEventItem {
+        seq,
+        stage: stage.into(),
+        item_ref: Some(item),
+        disposition: disposition.into(),
+        detail: None,
+        at: "2026-11-29T12:00:00Z".into(),
+    };
+    let mut events = vec![event(1, "filed", "sess-1".into(), "admitted")];
+    for item in req.excluded_items.iter().flatten() {
+        events.push(event(
+            events.len() as u64 + 1,
+            "read",
+            item.clone(),
+            "excluded",
+        ));
+    }
+    guard.state.memory.run_events.insert(run_id.clone(), events);
     let response = SourceConnectResponse {
         connection: conn,
         initial_run_id: run_id,
@@ -475,7 +703,11 @@ async fn handle_source_sync(
     }
 
     let Some(source) = guard.state.memory.sources.get_mut(&id) else {
-        return problem(StatusCode::NOT_FOUND, "source_not_found", "Source not found.");
+        return problem(
+            StatusCode::NOT_FOUND,
+            "source_not_found",
+            "Source not found.",
+        );
     };
     source.counts.read += 2;
     source.counts.filed += 2;
@@ -572,7 +804,11 @@ async fn handle_source_control(
     }
 
     let Some(source) = guard.state.memory.sources.get_mut(&id) else {
-        return problem(StatusCode::NOT_FOUND, "source_not_found", "Source not found.");
+        return problem(
+            StatusCode::NOT_FOUND,
+            "source_not_found",
+            "Source not found.",
+        );
     };
     let response = apply_source_control(source, &req);
     let val = serde_json::to_value(&response).unwrap_or(Value::Null);
@@ -618,8 +854,8 @@ fn apply_source_control(
             erasure_scheduled = Some(true);
             replica_status = Some(ReplicaErasureStatus {
                 local_cleared: true,
-                derivatives_cleared: true,
-                pending_backups: 0,
+                derivatives_cleared: false,
+                pending_backups: None,
             });
         }
         _ => {}
@@ -641,14 +877,12 @@ async fn handle_explain(
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
-    let Some(belief) = guard
-        .state
-        .memory
-        .beliefs
-        .get(&target_id)
-        .or_else(|| guard.state.memory.beliefs.values().next())
-    else {
-        return problem(StatusCode::NOT_FOUND, "belief_not_found", "Target not found.");
+    let Some(belief) = guard.state.memory.beliefs.get(&target_id) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "belief_not_found",
+            "Target not found.",
+        );
     };
     Json(belief.clone()).into_response()
 }
@@ -742,6 +976,24 @@ async fn handle_belief_decide(
         Ok(None) => {}
     }
 
+    let stale = guard
+        .state
+        .memory
+        .beliefs
+        .get(&issue_key)
+        .is_some_and(|belief| req.expected_revision != Some(belief.revision));
+    if stale {
+        return problem(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            "The belief changed since it was read.",
+        );
+    }
+    guard
+        .state
+        .memory
+        .reviews
+        .retain(|item| item.issue_key != issue_key);
     let updated = guard
         .state
         .memory
@@ -821,10 +1073,7 @@ async fn handle_discovery_query(
         return resp;
     }
     Json(DiscoveryQueryResponse {
-        answer: format!(
-            "Audited permitted evidence for: {}",
-            req.question.trim()
-        ),
+        answer: format!("Audited permitted evidence for: {}", req.question.trim()),
         kind: "dependency_audit".into(),
         covered_interval: Some(WireCoverageInterval {
             start: "2026-11-20".into(),
@@ -907,7 +1156,11 @@ async fn handle_compare_fork(
         return resp;
     }
     let Some(fork) = guard.state.memory.forks.get(&fork_id) else {
-        return problem(StatusCode::NOT_FOUND, "fork_not_found", "Memory fork not found.");
+        return problem(
+            StatusCode::NOT_FOUND,
+            "fork_not_found",
+            "Memory fork not found.",
+        );
     };
     let beliefs: Vec<BeliefAssessmentView> = guard.state.memory.beliefs.values().cloned().collect();
     Json(ForkCompareResponse {
@@ -935,7 +1188,11 @@ async fn handle_apply_fork(
         return resp;
     }
     if !guard.state.memory.forks.contains_key(&fork_id) {
-        return problem(StatusCode::NOT_FOUND, "fork_not_found", "Memory fork not found.");
+        return problem(
+            StatusCode::NOT_FOUND,
+            "fork_not_found",
+            "Memory fork not found.",
+        );
     }
     let principal = guard.principal_id.clone();
     let digest = request_digest("forks.apply", &(&fork_id, &req));
@@ -958,6 +1215,7 @@ async fn handle_apply_fork(
     let resp = ForkApplyResponse {
         applied_count,
         conflicts: Vec::new(),
+        current_values: BTreeMap::new(),
         new_graph_version: guard.state.memory.graph_version,
     };
     let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
@@ -1058,7 +1316,15 @@ async fn handle_archive_preview(
         staging_id: staging_id.clone(),
         valid_integrity: !req.archive_base64.trim().is_empty(),
         principal_remap,
-        collisions: Vec::new(),
+        collisions: vec![ArchiveCollision {
+            id: "kept".into(),
+            resolution: "keep_newer_local".into(),
+        }],
+        accounts: vec![ArchiveAccount {
+            id: guard.principal_id.clone(),
+            label: "This account".into(),
+            counts: counts.clone(),
+        }],
         counts,
     };
     guard

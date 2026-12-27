@@ -1,0 +1,1559 @@
+//! Where memory appears on screen: the Sources section (Settings and onboarding)
+//! and the panel beside a conversation. Neither is a page of its own.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _,
+};
+use platinum_core::ids::EnvironmentId;
+use platinum_core::onboarding::IntakeStartingChoice;
+use platinum_core::sources::{PairedNodeStatus, SourceConnectionSummary, SourceStatus};
+use platinum_theorem::memory::{AdapterInfo, BeliefAssessmentView, ReviewQueueItem};
+
+use crate::controller::DesktopController;
+use crate::memory_controller::{Confirmation, Decision, MemoryAction, SourceCommand, SourceSetup};
+
+/// Where the view is mounted: onboarding offers only the way in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPlacement {
+    Onboarding,
+    Settings,
+}
+
+pub struct MemorySourcesView {
+    controller: Entity<DesktopController>,
+    placement: MemoryPlacement,
+    answer_value: Entity<InputState>,
+    answer_date: Entity<InputState>,
+    passphrase: Entity<InputState>,
+    /// The question whose written answer is being typed, and the answer it is.
+    answering: Option<(String, String)>,
+    /// The archive chosen for restore.
+    archive: Option<PathBuf>,
+    loaded_for: Option<EnvironmentId>,
+    _subscriptions: Vec<Subscription>,
+}
+
+const CHOICES: [(&str, IntakeStartingChoice, &str, &str); 3] = [
+    (
+        "platinum-onboard-choice-coding",
+        IntakeStartingChoice::CodingHistory,
+        "Coding tools, sessions, your instructions, edits and test results, to learn how you build.",
+        "General chats and a profile of your life. Personal material mixed in is marked so you can leave it out.",
+    ),
+    (
+        "platinum-onboard-choice-full",
+        IntakeStartingChoice::FullHistory,
+        "Coding and chat archives, files and other sources you pick.",
+        "Anything you do not pick, and anything collected without asking.",
+    ),
+    (
+        "platinum-onboard-choice-fresh",
+        IntakeStartingChoice::StartFresh,
+        "Normal chat with your memory settings. Add history later from Sources in Settings.",
+        "Your past history.",
+    ),
+];
+
+/// A day, from an owner timestamp.
+fn day(at: &str) -> &str {
+    at.get(..10).unwrap_or(at)
+}
+
+fn place(processing_location: &str) -> &'static str {
+    match processing_location {
+        "local" => "This computer",
+        "paired_device" => "Paired computer",
+        "hosted" => "Server",
+        _ => "Unknown location",
+    }
+}
+
+fn adapter_label(adapter: &str) -> String {
+    let mut words = adapter.replace(['_', '-'], " ");
+    if let Some(first) = words.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    words
+}
+
+fn answer_label(option: &str, habit: bool) -> &'static str {
+    match option {
+        "confirm" => "Yes",
+        "had_to_use" => "I had to use it",
+        "dislike" => "I dislike it",
+        "it_depends" => "It depends",
+        "edit" if habit => "Edit",
+        "edit" => "Correct it",
+        "skip" => "Skip",
+        "always_wrong" => "Always wrong",
+        "changed_on" => "It changed on a date",
+        "only_here" => "Only here",
+        "stop_using" => "Stop using",
+        "forget" => "Forget",
+        _ => "Answer",
+    }
+}
+
+/// What a destructive answer does, said before it is done.
+fn answer_warning(action: &str) -> Option<&'static str> {
+    match action {
+        "forget" => Some(
+            "Theorem erases this and what was derived from it. Anything independently supported \
+             stays. Importing the same material again can bring it back.",
+        ),
+        "always_wrong" => Some("Theorem marks this as never true and stops asking about it."),
+        "stop_using" => Some(
+            "Theorem stops using this at once, in answers and drafts. The record of it is kept.",
+        ),
+        _ => None,
+    }
+}
+
+fn muted(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+fn card<Id: Into<SharedString>>(
+    id: Id,
+    cx: &App,
+) -> impl ParentElement + IntoElement + Styled + use<Id> {
+    v_flex()
+        .id(id.into())
+        .test_support()
+        .w_full()
+        .p_2()
+        .gap_1()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+/// A button that asks the controller to do `action`, or to confirm it first.
+fn action_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    controller: &Entity<DesktopController>,
+    action: MemoryAction,
+) -> Button {
+    let controller = controller.clone();
+    Button::new(id.into())
+        .xsmall()
+        .outline()
+        .label(label.into())
+        .on_click(move |_, _, cx| {
+            controller.update(cx, |ctrl, cx| ctrl.run_memory(action.clone(), cx));
+        })
+}
+
+fn confirm_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    controller: &Entity<DesktopController>,
+    confirmation: Confirmation,
+) -> Button {
+    let controller = controller.clone();
+    Button::new(id.into())
+        .xsmall()
+        .outline()
+        .label(label.into())
+        .on_click(move |_, _, cx| {
+            controller.update(cx, |ctrl, cx| ctrl.ask_memory(confirmation.clone(), cx));
+        })
+}
+
+/// The failure with its retry, the pending yes-or-no, and the last outcome.
+pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<AnyElement> {
+    let memory = &controller.read(cx).memory;
+    let theme = cx.theme();
+    let mut out = Vec::new();
+    if let Some(failure) = &memory.failure {
+        let dismiss = controller.clone();
+        out.push(
+            card("platinum-memory-failure", cx)
+                .border_color(theme.danger)
+                .child(div().text_xs().child(failure.message.clone()))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .when_some(failure.retry.clone(), |row, retry| {
+                            row.child(action_button(
+                                "platinum-memory-retry",
+                                "Retry",
+                                controller,
+                                retry,
+                            ))
+                        })
+                        .child(
+                            Button::new("platinum-memory-dismiss")
+                                .xsmall()
+                                .ghost()
+                                .label("Dismiss")
+                                .on_click(move |_, _, cx| {
+                                    dismiss.update(cx, |ctrl, cx| {
+                                        ctrl.memory.failure = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+    if let Some(confirmation) = &memory.confirmation {
+        let cancel = controller.clone();
+        out.push(
+            card("platinum-memory-confirm", cx)
+                .border_color(theme.warning)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .child(confirmation.title.clone()),
+                )
+                .child(muted(confirmation.detail.clone(), cx))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(confirmation.choices.iter().enumerate().map(
+                            |(ix, (label, action))| {
+                                action_button(
+                                    format!("platinum-memory-confirm-{ix}"),
+                                    label.clone(),
+                                    controller,
+                                    action.clone(),
+                                )
+                            },
+                        ))
+                        .child(
+                            Button::new("platinum-memory-cancel")
+                                .xsmall()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(move |_, _, cx| {
+                                    cancel.update(cx, |ctrl, cx| ctrl.dismiss_confirmation(cx));
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+    if let Some(notice) = &memory.notice {
+        out.push(muted(notice.clone(), cx).into_any_element());
+    }
+    out
+}
+
+impl MemorySourcesView {
+    pub fn new(
+        controller: Entity<DesktopController>,
+        placement: MemoryPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let answer_value =
+            cx.new(|cx| InputState::new(window, cx).placeholder("What is right instead?"));
+        let answer_date =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Date it changed (YYYY-MM-DD)"));
+        let passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Passphrase (optional)")
+        });
+        let observe = cx.observe(&controller, |_, _, cx| cx.notify());
+        Self {
+            controller,
+            placement,
+            answer_value,
+            answer_date,
+            passphrase,
+            answering: None,
+            archive: None,
+            loaded_for: None,
+            _subscriptions: vec![observe],
+        }
+    }
+
+    /// Ask the owner for what this view shows, once per connection it is shown on.
+    fn load_once(&mut self, cx: &mut Context<Self>) {
+        let ctrl = self.controller.read(cx);
+        if self.placement != MemoryPlacement::Settings
+            || ctrl.incognito.is_active()
+            || ctrl.active_environment == self.loaded_for
+        {
+            return;
+        }
+        self.loaded_for = ctrl.active_environment.clone();
+        if self.loaded_for.is_some() {
+            let controller = self.controller.clone();
+            cx.defer(move |cx| {
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.probe_paired_nodes(cx);
+                    ctrl.run_memory(MemoryAction::LoadSources, cx);
+                    ctrl.run_memory(MemoryAction::LoadReviews, cx);
+                    ctrl.run_memory(MemoryAction::LoadSettings, cx);
+                });
+            });
+        }
+    }
+
+    fn choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ctrl = self.controller.read(cx);
+        let chosen = ctrl.onboarding.record().starting_choice;
+        h_flex()
+            .w_full()
+            .gap_2()
+            .flex_wrap()
+            .children(CHOICES.iter().map(|(id, choice, permits, leaves_out)| {
+                let choice = *choice;
+                let controller = self.controller.clone();
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        Button::new(*id)
+                            .xsmall()
+                            .when(chosen == Some(choice), |b| b.primary())
+                            .when(chosen != Some(choice), |b| b.outline())
+                            .label(choice.title())
+                            .on_click(move |_, _, cx| {
+                                controller.update(cx, |ctrl, cx| {
+                                    ctrl.choose_starting_intake(choice, cx);
+                                });
+                            }),
+                    )
+                    .when(chosen == Some(choice), |column| {
+                        column
+                            .child(muted(format!("Includes: {permits}"), cx))
+                            .child(muted(format!("Leaves out: {leaves_out}"), cx))
+                    })
+            }))
+    }
+
+    fn setup(&self, setup: &SourceSetup, cx: &mut Context<Self>) -> impl IntoElement {
+        let ctrl = self.controller.read(cx);
+        let adapters = ctrl.memory.adapters.clone();
+        let here = ctrl.runs_on_this_computer(&setup.environment);
+        let loading = ctrl.memory.is_busy(&MemoryAction::LoadAdapters);
+        let working = ctrl.memory.is_busy(&MemoryAction::Preview)
+            || ctrl.memory.is_busy(&MemoryAction::Connect);
+        let computers: Vec<(EnvironmentId, String)> = ctrl
+            .memory
+            .sources
+            .paired_nodes()
+            .filter(|node| node.status == PairedNodeStatus::Connected)
+            .map(|node| {
+                (
+                    EnvironmentId::new(node.environment_id.clone()),
+                    node.label.clone(),
+                )
+            })
+            .collect();
+        let active = ctrl.active_environment.clone();
+        let coding_only = setup.preset == IntakeStartingChoice::CodingHistory;
+        let offered: Vec<AdapterInfo> = adapters
+            .iter()
+            .flat_map(|found| found.adapters.iter())
+            .filter(|adapter| !coding_only || adapter.kind == "coding")
+            .cloned()
+            .collect();
+        let previewed = setup.chosen.values().any(|chosen| chosen.preview.is_some());
+        let controller = self.controller.clone();
+        let cancel = self.controller.clone();
+        let remote = self.controller.clone();
+        let preset = setup.preset;
+
+        card("platinum-setup", cx)
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child("What may Theorem read?"),
+            )
+            .when(!computers.is_empty(), |el| {
+                let targets = active
+                    .into_iter()
+                    .map(|environment| (environment, "The connected Theorem".to_string()))
+                    .chain(computers);
+                el.child(h_flex().gap_1().flex_wrap().children(targets.map(
+                    |(environment, label)| {
+                        let controller = controller.clone();
+                        let selected = environment == setup.environment;
+                        Button::new(SharedString::from(format!(
+                            "platinum-setup-env-{environment}"
+                        )))
+                        .xsmall()
+                        .when(selected, |b| b.primary())
+                        .when(!selected, |b| b.ghost())
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            let environment = environment.clone();
+                            controller.update(cx, |ctrl, cx| {
+                                ctrl.begin_setup(preset, Some(environment), cx);
+                            });
+                        })
+                    },
+                )))
+            })
+            .when(loading, |el| el.child(muted("Asking what can be read…", cx)))
+            .when(!loading && adapters.is_some() && offered.is_empty(), |el| {
+                el.child(muted("This server offers nothing to import for this choice.", cx))
+            })
+            .children(
+                offered
+                    .into_iter()
+                    .map(|adapter| self.adapter_row(setup, adapter, cx).into_any_element())
+                    .collect::<Vec<_>>(),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .when(here, |el| {
+                        el.child(
+                            Checkbox::new("platinum-setup-remote")
+                                .checked(setup.allow_remote_model)
+                                .label("Let a remote model read this")
+                                .on_click(move |checked, _, cx| {
+                                    let allow = *checked;
+                                    remote.update(cx, |ctrl, cx| {
+                                        ctrl.edit_setup(
+                                            |setup| {
+                                                setup.allow_remote_model = allow;
+                                                for chosen in setup.chosen.values_mut() {
+                                                    chosen.preview = None;
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                    }),
+            )
+            .child(muted(
+                if setup.allow_remote_model {
+                    "Theorem keeps the material here. What it uses in an answer is sent to the model's provider."
+                } else {
+                    "Without that permission this is used only with a model running on the computer that keeps it."
+                },
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        action_button(
+                            "platinum-setup-preview",
+                            "Preview",
+                            &self.controller,
+                            MemoryAction::Preview,
+                        )
+                        .loading(working && !previewed),
+                    )
+                    .when(previewed, |row| {
+                        row.child(
+                            action_button(
+                                "platinum-setup-connect",
+                                "Connect",
+                                &self.controller,
+                                MemoryAction::Connect,
+                            )
+                            .primary()
+                            .loading(working),
+                        )
+                    })
+                    .child(
+                        Button::new("platinum-setup-cancel")
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| {
+                                cancel.update(cx, |ctrl, cx| ctrl.cancel_setup(cx));
+                            }),
+                    ),
+            )
+    }
+
+    fn adapter_row(
+        &self,
+        setup: &SourceSetup,
+        adapter: AdapterInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = adapter.id.clone();
+        let chosen = setup.chosen.get(&id);
+        let toggle = self.controller.clone();
+        let toggle_id = id.clone();
+        let mut row = v_flex().w_full().gap_1().child(
+            Checkbox::new(SharedString::from(format!("platinum-setup-adapter-{id}")))
+                .checked(chosen.is_some())
+                .disabled(!adapter.available)
+                .label(adapter.label.clone())
+                .on_click(move |checked, _, cx| {
+                    let (on, id) = (*checked, toggle_id.clone());
+                    toggle.update(cx, |ctrl, cx| {
+                        ctrl.edit_setup(
+                            |setup| {
+                                if on {
+                                    setup.chosen.entry(id).or_default();
+                                } else {
+                                    setup.chosen.remove(&id);
+                                }
+                            },
+                            cx,
+                        );
+                    });
+                }),
+        );
+        if let Some(reason) = adapter.unavailable_reason.filter(|_| !adapter.available) {
+            row = row.child(muted(reason, cx));
+        }
+        let Some(chosen) = chosen else {
+            return row;
+        };
+        let pick = self.controller.clone();
+        let pick_id = id.clone();
+        let keep = self.controller.clone();
+        let keep_id = id.clone();
+        row = row.child(
+            v_flex()
+                .pl_5()
+                .gap_1()
+                .children(chosen.roots.iter().map(|root| {
+                    muted(format!("Folder: {}", root.display()), cx).into_any_element()
+                }))
+                .when(chosen.roots.is_empty(), |el| {
+                    el.child(muted(
+                        "Folder: where this tool usually keeps its sessions",
+                        cx,
+                    ))
+                })
+                .child(
+                    h_flex().child(
+                        Button::new(SharedString::from(format!("platinum-setup-root-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Choose folder…")
+                            .on_click(move |_, _, cx| pick_roots(&pick, pick_id.clone(), cx)),
+                    ),
+                )
+                .child(
+                    Checkbox::new(SharedString::from(format!("platinum-setup-keep-{id}")))
+                        .checked(chosen.keep_up_to_date)
+                        .disabled(adapter.transport != "live")
+                        .label("Keep up to date")
+                        .on_click(move |checked, _, cx| {
+                            let (on, id) = (*checked, keep_id.clone());
+                            keep.update(cx, |ctrl, cx| {
+                                ctrl.edit_setup(
+                                    |setup| {
+                                        if let Some(chosen) = setup.chosen.get_mut(&id) {
+                                            chosen.keep_up_to_date = on;
+                                        }
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                ),
+        );
+        if let Some(preview) = &chosen.preview {
+            let counts = preview
+                .approx_counts
+                .iter()
+                .map(|(what, count)| format!("about {count} {what}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let dates = match (
+                &preview.date_coverage.earliest,
+                &preview.date_coverage.latest,
+            ) {
+                (Some(from), Some(to)) => format!("{} to {}", day(from), day(to)),
+                _ => "dates unknown".to_string(),
+            };
+            let items: Vec<(String, String)> = preview
+                .mixed_content_warnings
+                .iter()
+                .map(|warning| (warning.item_ref.clone(), warning.reason.clone()))
+                .chain(
+                    preview
+                        .samples
+                        .iter()
+                        .map(|sample| (sample.native_id.clone(), sample.summary.clone())),
+                )
+                .collect();
+            let left_out = chosen.excluded.len();
+            row = row.child(
+                card(format!("platinum-setup-preview-{id}"), cx)
+                    .child(div().text_xs().child(format!("{counts} · {dates}")))
+                    .child(muted(
+                        format!(
+                            "Kept in {} · read on: {}{}",
+                            preview.storage_location,
+                            place(&preview.processing_location),
+                            if preview.remote_processing_disclosed {
+                                " · a remote model may read it"
+                            } else {
+                                ""
+                            }
+                        ),
+                        cx,
+                    ))
+                    .children(
+                        preview
+                            .overlaps
+                            .iter()
+                            .map(|text| muted(format!("Already held: {text}"), cx)),
+                    )
+                    .children(
+                        preview
+                            .sensitive_warnings
+                            .iter()
+                            .map(|text| muted(format!("Sensitive: {text}"), cx)),
+                    )
+                    .children(items.into_iter().enumerate().map(|(ix, (item, why))| {
+                        let controller = self.controller.clone();
+                        let adapter = id.clone();
+                        Checkbox::new(SharedString::from(format!(
+                            "platinum-setup-exclude-{id}-{ix}"
+                        )))
+                        .checked(chosen.excluded.contains(&item))
+                        .label(format!("Leave out: {why}"))
+                        .on_click(move |checked, _, cx| {
+                            let (out, item, adapter) = (*checked, item.clone(), adapter.clone());
+                            controller.update(cx, |ctrl, cx| {
+                                ctrl.edit_setup(
+                                    |setup| {
+                                        if let Some(chosen) = setup.chosen.get_mut(&adapter) {
+                                            if out {
+                                                chosen.excluded.insert(item);
+                                            } else {
+                                                chosen.excluded.remove(&item);
+                                            }
+                                        }
+                                    },
+                                    cx,
+                                );
+                            });
+                        })
+                    }))
+                    .when(left_out > 0, |el| {
+                        el.child(muted(format!("{left_out} item(s) will be left out."), cx))
+                    }),
+            );
+        }
+        row
+    }
+
+    fn source_row(&self, source: &SourceConnectionSummary, cx: &mut Context<Self>) -> AnyElement {
+        let ctrl = self.controller.read(cx);
+        let id = source.id.clone();
+        let offline = ctrl.memory.sources.offline;
+        let run = ctrl.memory.runs.get(&id).map(|run| {
+            let last = run
+                .events
+                .last()
+                .map(|event| event.disposition.replace('_', " "))
+                .unwrap_or_else(|| "starting".to_string());
+            if run.completed {
+                format!("Last import finished ({} step(s))", run.events.len())
+            } else {
+                format!("Importing: {last} ({} step(s))", run.events.len())
+            }
+        });
+        let covered = source
+            .covered_intervals
+            .iter()
+            .map(|c| c.end.as_str())
+            .max()
+            .and_then(|latest| {
+                let start = source
+                    .covered_intervals
+                    .iter()
+                    .map(|c| c.start.as_str())
+                    .min()?;
+                Some(format!("{} to {}", day(start), day(latest)))
+            })
+            .unwrap_or_else(|| "nothing yet".to_string());
+        let counts = &source.counts;
+        let controller = &self.controller;
+        let command = |command| MemoryAction::Control {
+            source: id.clone(),
+            command,
+        };
+        let status = source.status;
+        let working = matches!(status, SourceStatus::Active | SourceStatus::Paused);
+        let review = {
+            let controller = controller.clone();
+            let id = id.clone();
+            Button::new(SharedString::from(format!("src-review-{id}")))
+                .xsmall()
+                .ghost()
+                .label("Review assumptions")
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.memory.review_source = Some(id);
+                        ctrl.run_memory(MemoryAction::LoadReviews, cx);
+                    });
+                })
+        };
+
+        card(format!("src-row-{id}"), cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(div().text_xs().font_semibold().child(format!(
+                        "{} · {}",
+                        adapter_label(&source.adapter),
+                        source.account_ref
+                    )))
+                    .child(div().text_xs().child(format!(
+                        "{}{}",
+                        status.label(),
+                        if source.keep_up_to_date {
+                            " · kept up to date"
+                        } else {
+                            ""
+                        }
+                    ))),
+            )
+            .child(muted(
+                format!(
+                    "{} · last checked {} · covers {covered} · next check {}",
+                    place(&source.processing_location),
+                    source.last_success_at.as_deref().map_or("never", day),
+                    source.next_check_at.as_deref().map_or("not scheduled", day),
+                ),
+                cx,
+            ))
+            .child(muted(
+                format!(
+                    "{} read · {} filed · {} searchable · {} waiting for review · {} held · {} left out · {} failed",
+                    counts.read,
+                    counts.filed,
+                    counts.searchable,
+                    counts.hypotheses_pending,
+                    counts.held + counts.quarantined,
+                    counts.excluded,
+                    counts.failed
+                ),
+                cx,
+            ))
+            .when(offline, |el| {
+                el.child(muted("Offline: this is the last known coverage.", cx))
+            })
+            .when_some(run, |el, run| el.child(muted(run, cx)))
+            .children(source.gaps.iter().map(|gap| {
+                muted(
+                    format!("Gap {} to {}: {}", day(&gap.start), day(&gap.end), gap.reason),
+                    cx,
+                )
+            }))
+            .children(source.actionable_errors.iter().map(|error| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error.message.clone())
+            }))
+            .when_some(source.removal.clone(), |el, removal| {
+                let progress = match removal.state.as_deref() {
+                    Some("done") => "Removal finished.",
+                    Some("failed") => "Removal failed.",
+                    Some(_) => "Removal is running.",
+                    None if removal.erasure_scheduled => "Removal is scheduled.",
+                    None => "Access has stopped.",
+                };
+                let derived = match removal.derivatives_cleared {
+                    Some(true) => "cleared",
+                    Some(false) => "not yet cleared",
+                    None => "unknown",
+                };
+                let backups = removal
+                    .pending_backups
+                    .map_or("unknown".to_string(), |count| count.to_string());
+                let survivors = if removal.surviving_records.is_empty() {
+                    "Nothing from it has other support.".to_string()
+                } else {
+                    format!(
+                        "Kept because something else supports it: {} record(s).",
+                        removal.surviving_records.len()
+                    )
+                };
+                el.child(
+                    card(format!("src-removal-{id}"), cx)
+                        .child(div().text_xs().child(progress))
+                        .child(muted(
+                            format!("Derived material: {derived} · backup copies waiting: {backups}"),
+                            cx,
+                        ))
+                        .child(muted(survivors, cx))
+                        .when_some(removal.error, |el, error| el.child(muted(error, cx))),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .when(status == SourceStatus::Active, |row| {
+                        row.child(action_button(
+                            format!("src-sync-{id}"),
+                            "Sync now",
+                            controller,
+                            MemoryAction::Sync { source: id.clone() },
+                        ))
+                        .child(action_button(
+                            format!("src-pause-{id}"),
+                            "Pause",
+                            controller,
+                            command(SourceCommand::Pause),
+                        ))
+                    })
+                    .when(status == SourceStatus::Paused, |row| {
+                        row.child(action_button(
+                            format!("src-resume-{id}"),
+                            "Resume",
+                            controller,
+                            command(SourceCommand::Resume),
+                        ))
+                    })
+                    .child(review)
+                    .when(working || status == SourceStatus::Error, |row| {
+                        row.child(confirm_button(
+                            format!("src-disconnect-{id}"),
+                            "Disconnect…",
+                            controller,
+                            Confirmation {
+                                title: "Disconnect this source?".into(),
+                                detail: "Theorem stops reading it and forgets how to reach it. Choose whether the history already imported stays.".into(),
+                                choices: vec![
+                                    (
+                                        "Keep history".into(),
+                                        command(SourceCommand::Disconnect { keep_history: true }),
+                                    ),
+                                    (
+                                        "Remove its contributions".into(),
+                                        command(SourceCommand::Disconnect { keep_history: false }),
+                                    ),
+                                ],
+                            },
+                        ))
+                    })
+                    .when(!matches!(status, SourceStatus::Stopped | SourceStatus::Erasing), |row| {
+                        row.child(confirm_button(
+                            format!("src-stop-{id}"),
+                            "Stop using…",
+                            controller,
+                            Confirmation {
+                                title: "Stop using this material?".into(),
+                                detail: "Theorem stops using it at once, in answers and drafts. The imported copy stays until you remove it.".into(),
+                                choices: vec![("Stop using".into(), command(SourceCommand::StopUsing))],
+                            },
+                        ))
+                    })
+                    .when(status != SourceStatus::Erasing, |row| {
+                        row.child(confirm_button(
+                            format!("src-erase-{id}"),
+                            "Remove imported data…",
+                            controller,
+                            Confirmation {
+                                title: "Remove the imported data?".into(),
+                                detail: "Theorem stops using it and schedules it for erasure. Records another source also supports are kept, and listed.".into(),
+                                choices: vec![("Remove".into(), command(SourceCommand::Remove))],
+                            },
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn review_row(&self, ix: usize, item: &ReviewQueueItem, cx: &mut Context<Self>) -> AnyElement {
+        let habit = item.answer_kind == "habit";
+        let issue = item.issue_key.clone();
+        let revision = item.current_assessment.revision;
+        let conflict = self
+            .controller
+            .read(cx)
+            .memory
+            .review_conflicts
+            .get(&issue)
+            .cloned();
+        let answering = self
+            .answering
+            .as_ref()
+            .filter(|(key, _)| *key == issue)
+            .map(|(_, action)| action.clone());
+        let view = cx.entity();
+        card(format!("platinum-review-{ix}"), cx)
+            .child(div().text_xs().font_semibold().child(item.prompt.clone()))
+            .child(muted(
+                format!(
+                    "Now: {} · {} · {} · affects {} decision(s)",
+                    item.current_assessment.display_value,
+                    item.evidence_summary,
+                    item.why_now,
+                    item.affected_decisions_count
+                ),
+                cx,
+            ))
+            .when_some(conflict, |el, text| el.child(div().text_xs().child(text)))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(item.options.iter().map(|option| {
+                        let id = format!("review-{ix}-{option}");
+                        let label = answer_label(option, habit);
+                        let decision = Decision {
+                            issue_key: issue.clone(),
+                            action: option.clone(),
+                            expected_revision: revision,
+                            new_value: None,
+                            effective_from: None,
+                        };
+                        if matches!(option.as_str(), "edit" | "changed_on") {
+                            let view = view.clone();
+                            let issue = issue.clone();
+                            let option = option.clone();
+                            return Button::new(SharedString::from(id))
+                                .xsmall()
+                                .ghost()
+                                .label(label)
+                                .on_click(move |_, _, cx| {
+                                    let pending = (issue.clone(), option.clone());
+                                    view.update(cx, |this, cx| {
+                                        this.answering = Some(pending);
+                                        cx.notify();
+                                    });
+                                });
+                        }
+                        match answer_warning(option) {
+                            Some(warning) => confirm_button(
+                                id,
+                                format!("{label}…"),
+                                &self.controller,
+                                Confirmation {
+                                    title: format!("{label}: {}", item.prompt),
+                                    detail: warning.to_string(),
+                                    choices: vec![(
+                                        label.to_string(),
+                                        MemoryAction::Decide(decision),
+                                    )],
+                                },
+                            ),
+                            None => action_button(
+                                id,
+                                label,
+                                &self.controller,
+                                MemoryAction::Decide(decision),
+                            ),
+                        }
+                    })),
+            )
+            .when_some(answering, |el, action| {
+                let dated = action == "changed_on";
+                let value = self.answer_value.clone();
+                let date = self.answer_date.clone();
+                let controller = self.controller.clone();
+                el.child(Input::new(&self.answer_value).small())
+                    .when(dated, |el| el.child(Input::new(&self.answer_date).small()))
+                    .child(
+                        h_flex().child(
+                            Button::new("platinum-review-save")
+                                .xsmall()
+                                .primary()
+                                .label("Save answer")
+                                .on_click(move |_, _, cx| {
+                                    let text = value.read(cx).value().trim().to_string();
+                                    let from = date.read(cx).value().trim().to_string();
+                                    if text.is_empty() || (dated && from.is_empty()) {
+                                        return;
+                                    }
+                                    let decision = Decision {
+                                        issue_key: issue.clone(),
+                                        action: action.clone(),
+                                        expected_revision: revision,
+                                        new_value: Some(text),
+                                        effective_from: dated.then_some(from),
+                                    };
+                                    controller.update(cx, |ctrl, cx| {
+                                        ctrl.run_memory(MemoryAction::Decide(decision), cx);
+                                    });
+                                }),
+                        ),
+                    )
+            })
+            .into_any_element()
+    }
+
+    fn export_archive(&self, cx: &mut Context<Self>) {
+        let passphrase = self.passphrase.read(cx).value().to_string();
+        let controller = self.controller.clone();
+        let directory = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+        let chosen = cx.prompt_for_new_path(&directory, Some("theorem-memory.theorem-archive"));
+        cx.spawn(async move |_, cx| {
+            let outcome = chosen.await;
+            let _ = controller.update(cx, |ctrl, cx| match outcome {
+                Ok(Ok(Some(path))) => ctrl.run_memory(
+                    MemoryAction::Export {
+                        path,
+                        passphrase: (!passphrase.is_empty()).then_some(passphrase),
+                    },
+                    cx,
+                ),
+                Ok(Err(err)) => {
+                    ctrl.last_error = Some(format!("The save dialog could not open ({err})."));
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn choose_archive(&mut self, cx: &mut Context<Self>) {
+        // Whatever was previewed belonged to the previous choice.
+        self.archive = None;
+        self.controller
+            .update(cx, |ctrl, cx| ctrl.forget_restore_preview(cx));
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.archive = Some(path);
+                this.check_archive(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn check_archive(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.archive.clone() else {
+            return;
+        };
+        let passphrase = self.passphrase.read(cx).value().to_string();
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.run_memory(
+                MemoryAction::PreviewRestore {
+                    path,
+                    passphrase: (!passphrase.is_empty()).then_some(passphrase),
+                },
+                cx,
+            );
+        });
+    }
+
+    fn archive_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let archive = self.controller.read(cx).memory.archive.clone();
+        let export = cx.listener(|this, _, _, cx| this.export_archive(cx));
+        let choose = cx.listener(|this, _, _, cx| this.choose_archive(cx));
+        let recheck = cx.listener(|this, _, _, cx| this.check_archive(cx));
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().text_sm().font_semibold().child("Export and restore"))
+            .child(Input::new(&self.passphrase).small())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("platinum-archive-export")
+                            .xsmall()
+                            .outline()
+                            .label("Export memory…")
+                            .on_click(export),
+                    )
+                    .child(
+                        Button::new("platinum-archive-choose")
+                            .xsmall()
+                            .outline()
+                            .label("Restore from a file…")
+                            .on_click(choose),
+                    )
+                    .when(self.archive.is_some() && archive.staged.is_none(), |row| {
+                        row.child(
+                            Button::new("platinum-archive-recheck")
+                                .xsmall()
+                                .ghost()
+                                .label("Check the file again")
+                                .on_click(recheck),
+                        )
+                    }),
+            )
+            .when_some(archive.summary, |el, text| {
+                el.child(card("platinum-archive-summary", cx).child(div().text_xs().child(text)))
+            })
+            .when_some(archive.staged, |el, staged| {
+                let preview = staged.preview;
+                let collisions = |resolution: &str| {
+                    preview
+                        .collisions
+                        .iter()
+                        .filter(|c| c.resolution == resolution)
+                        .count()
+                };
+                let (newer, deleted, history) = (
+                    collisions("keep_newer_local"),
+                    collisions("keep_deletion"),
+                    collisions("import_history_only"),
+                );
+                el.child(
+                    card("platinum-archive-preview", cx)
+                        .child(div().text_xs().font_semibold().child(staged.file_name))
+                        .child(muted(
+                            if preview.valid_integrity {
+                                "Integrity verified."
+                            } else {
+                                "This file failed its integrity check and cannot be restored."
+                            },
+                            cx,
+                        ))
+                        .children(preview.accounts.iter().map(|account| {
+                            let counts = account
+                                .counts
+                                .iter()
+                                .map(|(what, count)| format!("{count} {what}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            muted(format!("{} becomes yours: {counts}", account.label), cx)
+                        }))
+                        .child(muted(
+                            format!(
+                                "Kept as they are: {newer} newer edit(s), {deleted} deletion(s). {history} item(s) go into history only. No permissions are restored."
+                            ),
+                            cx,
+                        ))
+                        .when(preview.valid_integrity, |el| {
+                            el.child(h_flex().child(confirm_button(
+                                "platinum-archive-restore",
+                                "Restore…",
+                                &self.controller,
+                                Confirmation {
+                                    title: "Restore this archive into your memory?".into(),
+                                    detail: "Its contents become yours as listed above.".into(),
+                                    choices: vec![("Restore".into(), MemoryAction::Restore)],
+                                },
+                            )))
+                        }),
+                )
+            })
+    }
+
+    fn models_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let memory = &self.controller.read(cx).memory;
+        let settings = memory.settings.clone();
+        let known = settings.is_some();
+        let disabled = settings
+            .as_ref()
+            .is_some_and(|s| s.generative_models_disabled);
+        let pending = settings.map(|s| s.pending_analyses).unwrap_or_default();
+        let controller = self.controller.clone();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                Switch::new("platinum-models-switch")
+                    .checked(known && !disabled)
+                    .disabled(!known)
+                    .label("Use generative models")
+                    .on_click(move |on, _, cx| {
+                        let disabled = !*on;
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.run_memory(MemoryAction::SaveModels { disabled }, cx);
+                        });
+                    }),
+            )
+            .child(muted(
+                if disabled {
+                    "Off: nothing is sent to a model. Records, search, history and archives still work."
+                } else if known {
+                    "On."
+                } else {
+                    "Not read from Theorem yet."
+                },
+                cx,
+            ))
+            .children(pending.iter().map(|item| {
+                muted(
+                    format!("Waiting: {} (since {})", item.label, day(&item.waiting_since)),
+                    cx,
+                )
+            }))
+    }
+}
+
+/// Let the person choose the folders an adapter reads.
+fn pick_roots(controller: &Entity<DesktopController>, adapter: String, cx: &mut App) {
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: true,
+        prompt: None,
+    });
+    let controller = controller.clone();
+    cx.spawn(async move |cx| {
+        let outcome = chosen.await;
+        controller.update(cx, |ctrl, cx| match outcome {
+            Ok(Ok(Some(paths))) => ctrl.edit_setup(
+                |setup| {
+                    if let Some(chosen) = setup.chosen.get_mut(&adapter) {
+                        chosen.roots = paths;
+                        chosen.preview = None;
+                    }
+                },
+                cx,
+            ),
+            Ok(Err(err)) => {
+                ctrl.last_error = Some(format!("The folder dialog could not open ({err})."));
+                cx.notify();
+            }
+            _ => {}
+        });
+    })
+    .detach();
+}
+
+impl Render for MemorySourcesView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_once(cx);
+        let ctrl = self.controller.read(cx);
+        let root = v_flex()
+            .id("platinum-sources")
+            .test_support()
+            .w_full()
+            .gap_3();
+        if ctrl.incognito.is_active() {
+            return root.child(muted("Memory is off in Incognito.", cx));
+        }
+        let setup = ctrl.memory.setup.clone();
+        let choice = ctrl.onboarding.record().starting_choice;
+        let sources: Vec<SourceConnectionSummary> =
+            ctrl.memory.sources.all_sources().cloned().collect();
+        let reviews = ctrl.memory.reviews.clone();
+        let filtered = ctrl.memory.review_source.is_some();
+        let notices = memory_notices(&self.controller, cx);
+
+        let root = root.children(notices);
+        if self.placement == MemoryPlacement::Onboarding {
+            return root
+                .child(div().text_sm().font_semibold().child("Bring your history"))
+                .child(self.choices(cx))
+                .when_some(setup, |el, setup| el.child(self.setup(&setup, cx)))
+                .when(!sources.is_empty(), |el| {
+                    el.child(muted(
+                        format!(
+                            "{} source(s) connected. See Sources in Settings.",
+                            sources.len()
+                        ),
+                        cx,
+                    ))
+                });
+        }
+
+        let add = self.controller.clone();
+        let all = self.controller.clone();
+        root.child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(match setup {
+                    Some(setup) => self.setup(&setup, cx).into_any_element(),
+                    None => h_flex()
+                        .child(
+                            Button::new("platinum-sources-add")
+                                .xsmall()
+                                .primary()
+                                .label("Add source")
+                                .on_click(move |_, _, cx| {
+                                    add.update(cx, |ctrl, cx| {
+                                        let preset = match choice {
+                                            Some(IntakeStartingChoice::FullHistory) => {
+                                                IntakeStartingChoice::FullHistory
+                                            }
+                                            _ => IntakeStartingChoice::CodingHistory,
+                                        };
+                                        ctrl.begin_setup(preset, None, cx);
+                                    });
+                                }),
+                        )
+                        .into_any_element(),
+                })
+                .when(sources.is_empty(), |el| {
+                    el.child(muted("No sources connected yet.", cx))
+                })
+                .children(
+                    sources
+                        .iter()
+                        .map(|source| self.source_row(source, cx))
+                        .collect::<Vec<_>>(),
+                ),
+        )
+        .child(
+            v_flex()
+                .id("platinum-sources-reviews")
+                .test_support()
+                .w_full()
+                .gap_1()
+                .child(div().text_sm().font_semibold().child("Questions for you"))
+                .when(filtered, |el| {
+                    el.child(
+                        h_flex().child(
+                            Button::new("platinum-review-all")
+                                .xsmall()
+                                .ghost()
+                                .label("Show questions from every source")
+                                .on_click(move |_, _, cx| {
+                                    all.update(cx, |ctrl, cx| {
+                                        ctrl.memory.review_source = None;
+                                        ctrl.run_memory(MemoryAction::LoadReviews, cx);
+                                    });
+                                }),
+                        ),
+                    )
+                })
+                .when(reviews.is_empty(), |el| {
+                    el.child(muted("Nothing to answer right now.", cx))
+                })
+                .children(
+                    reviews
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, item)| self.review_row(ix, item, cx))
+                        .collect::<Vec<_>>(),
+                ),
+        )
+        .child(self.archive_section(cx))
+        .child(self.models_section(cx))
+    }
+}
+
+fn explanation_lines(view: &BeliefAssessmentView, cx: &App) -> Vec<AnyElement> {
+    let premises = view.justifications.iter().flat_map(|j| j.premises.iter());
+    let mut out = vec![
+        div()
+            .text_xs()
+            .child(format!("{}: {}", view.predicate, view.display_value))
+            .into_any_element(),
+        muted(
+            format!(
+                "{} · {} independent source(s) · last changed {}",
+                view.strength.summary,
+                view.strength.independent_sources,
+                day(&view.dates.last_changed_at)
+            ),
+            cx,
+        )
+        .into_any_element(),
+    ];
+    out.extend(premises.map(|premise| {
+        muted(
+            format!(
+                "“{}” — {}{}",
+                premise.quote.as_deref().unwrap_or("(not quotable)"),
+                premise.speaker,
+                premise
+                    .occurred_at
+                    .as_deref()
+                    .map(|at| format!(", {}", day(at)))
+                    .unwrap_or_default()
+            ),
+            cx,
+        )
+        .into_any_element()
+    }));
+    out.extend(
+        view.contradictions
+            .iter()
+            .map(|c| muted(format!("Against: {}", c.summary), cx).into_any_element()),
+    );
+    out
+}
+
+/// What the conversation is asking memory about, shown beside it.
+pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<AnyElement> {
+    let memory = &controller.read(cx).memory;
+    if memory.explanation.is_none()
+        && memory.discovery.is_none()
+        && memory.fork.is_none()
+        && memory.failure.is_none()
+        && memory.confirmation.is_none()
+    {
+        return None;
+    }
+    let close = controller.clone();
+    let mut panel = v_flex()
+        .id("platinum-belief-inspector")
+        .test_support()
+        .mx_4()
+        .my_2()
+        .p_2()
+        .gap_1()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(memory_notices(controller, cx));
+    if let Some(view) = &memory.explanation {
+        let decision = |action: &str| Decision {
+            issue_key: view.issue_key.clone(),
+            action: action.to_string(),
+            expected_revision: view.revision,
+            new_value: None,
+            effective_from: None,
+        };
+        panel = panel
+            .children(explanation_lines(view, cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(["always_wrong", "stop_using", "forget"].map(|action| {
+                        let label = answer_label(action, false);
+                        confirm_button(
+                            format!("platinum-belief-{action}"),
+                            format!("{label}…"),
+                            controller,
+                            Confirmation {
+                                title: format!("{label}: {}", view.display_value),
+                                detail: answer_warning(action).unwrap_or_default().to_string(),
+                                choices: vec![(
+                                    label.to_string(),
+                                    MemoryAction::Decide(decision(action)),
+                                )],
+                            },
+                        )
+                    })),
+            );
+    }
+    if let Some((question, found)) = &memory.discovery {
+        panel = panel
+            .child(div().text_xs().font_semibold().child(question.clone()))
+            .child(div().text_xs().child(found.answer.clone()))
+            .children(
+                found
+                    .citations
+                    .iter()
+                    .map(|citation| muted(format!("From: “{}”", citation.quote), cx)),
+            )
+            .children(
+                found
+                    .counterexamples
+                    .iter()
+                    .map(|text| muted(format!("Against: {text}"), cx)),
+            )
+            .children(
+                found
+                    .missing_contexts
+                    .iter()
+                    .map(|text| muted(format!("Not covered: {text}"), cx)),
+            );
+    }
+    if let Some(fork) = &memory.fork {
+        panel = panel.child(div().text_xs().font_semibold().child(format!(
+            "{}{}",
+            fork.label,
+            if fork.isolation_mode == "strict" {
+                ""
+            } else {
+                " (limited)"
+            }
+        )));
+        if let Some(comparison) = &fork.comparison {
+            panel = panel
+                .child(muted(
+                    format!(
+                        "{} lost all support · {} kept independent support · {} unresolved · {} unchanged",
+                        comparison.lost_all_support.len(),
+                        comparison.retained_independent_support.len(),
+                        comparison.unresolved.len(),
+                        comparison.stable_count
+                    ),
+                    cx,
+                ))
+                .child(muted(comparison.disclaimer.clone(), cx))
+                .children(
+                    comparison
+                        .changed_scope_or_strength
+                        .iter()
+                        .chain(&comparison.newly_appeared)
+                        .enumerate()
+                        .map(|(ix, view)| {
+                            let conflict = fork.conflicts.get(&view.issue_key);
+                            v_flex()
+                                .gap_0p5()
+                                .child(div().text_xs().child(format!(
+                                    "{}: {}",
+                                    view.predicate, view.display_value
+                                )))
+                                .when_some(conflict, |el, now| {
+                                    el.child(muted(
+                                        format!(
+                                            "Not kept. The comparison says {}; the record now says {now}.",
+                                            view.display_value
+                                        ),
+                                        cx,
+                                    ))
+                                })
+                                .child(h_flex().child(confirm_button(
+                                    format!("platinum-fork-apply-{ix}"),
+                                    "Keep this change…",
+                                    controller,
+                                    Confirmation {
+                                        title: "Keep this in your memory?".into(),
+                                        detail: format!("{}: {}", view.predicate, view.display_value),
+                                        choices: vec![(
+                                            "Keep".into(),
+                                            MemoryAction::ApplyFromFork {
+                                                issue_key: view.issue_key.clone(),
+                                            },
+                                        )],
+                                    },
+                                )))
+                        }),
+                );
+        }
+    }
+    Some(
+        panel
+            .child(
+                h_flex().child(
+                    Button::new("platinum-belief-inspector-close")
+                        .xsmall()
+                        .ghost()
+                        .label("Close")
+                        .on_click(move |_, _, cx| {
+                            close.update(cx, |ctrl, cx| {
+                                ctrl.memory.explanation = None;
+                                ctrl.memory.discovery = None;
+                                ctrl.memory.failure = None;
+                                ctrl.memory.confirmation = None;
+                                cx.notify();
+                            });
+                        }),
+                ),
+            )
+            .into_any_element(),
+    )
+}

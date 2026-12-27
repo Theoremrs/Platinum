@@ -1,0 +1,564 @@
+//! Memory and discovery through the real window: click, read the screen, and
+//! check what the owner was asked (§1, §9.2, §10, M09, M14).
+
+use super::*;
+use platinum_core::ids::{ScopedThreadKey, ThreadId};
+use platinum_desktop::settings_view::SOURCES_PAGE_IX;
+use serde_json::Value;
+
+const TOKEN: &str = "memory-token";
+
+struct Bench {
+    tmp: TempDir,
+    win: AnyWindowHandle,
+    view: Entity<WorkbenchView>,
+    ctrl: Entity<DesktopController>,
+    server: LocalTheoremServer,
+    owner: tokio::runtime::Runtime,
+}
+
+fn connect(cx: &mut TestAppContext, ctrl: &Entity<DesktopController>, env: &str, url: String) {
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.connect_environment(
+                EnvironmentId::new(env),
+                "Theorem",
+                url,
+                Some(TOKEN.into()),
+                cx,
+            )
+            .expect("connect");
+        });
+    });
+}
+
+/// A workbench tall enough to show a whole settings page, connected to a local owner.
+fn bench(cx: &mut TestAppContext) -> Bench {
+    let tmp = TempDir::new().expect("temp dir");
+    let owner = owner_runtime();
+    let server = start_local_server(
+        owner.handle(),
+        TOKEN,
+        LocalProviderMode::FixedReply("Ephemeral answer.".into()),
+    );
+    server.seed_thread("thr-a", "Thread A", Some("avery"));
+    server.seed_thread("thr-b", "Thread B", Some("avery"));
+    let (win, view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    cx.simulate_window_resize(win, size(px(1280.0), px(3200.0)));
+    connect(cx, &ctrl, "local", server.base_url());
+    Bench {
+        tmp,
+        win,
+        view,
+        ctrl,
+        server,
+        owner,
+    }
+}
+
+fn key(thread: &str) -> ScopedThreadKey {
+    ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new(thread))
+}
+
+fn click(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
+    let id = id.to_string();
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(SharedString::from(id), cx);
+        window.render_frame(cx);
+    })
+    .expect("window");
+    cx.run_until_parked();
+}
+
+fn visible(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) -> bool {
+    let id = id.to_string();
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(SharedString::from(id)).is_some()
+    })
+    .expect("window")
+}
+
+/// Wait until `id` is on screen.
+fn shown(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| visible(cx, win, id));
+}
+
+fn asked(server: &LocalTheoremServer, request: &str) -> Vec<Value> {
+    server.memory(|m| {
+        m.requests
+            .iter()
+            .filter(|(line, _)| line == request)
+            .map(|(_, body)| body.clone())
+            .collect()
+    })
+}
+
+fn open_sources(cx: &mut TestAppContext, b: &Bench) {
+    click(cx, b.win, "platinum-nav-settings");
+    cx.update(|cx| {
+        let settings = b.view.read(cx).settings_view();
+        settings.update(cx, |sv, cx| sv.select_page(SOURCES_PAGE_IX, cx));
+    });
+    shown(cx, b.win, "platinum-sources");
+}
+
+/// Add one source through the screen and return its id.
+fn connect_source(cx: &mut TestAppContext, b: &Bench) -> String {
+    open_sources(cx, b);
+    click(cx, b.win, "platinum-sources-add");
+    shown(cx, b.win, "platinum-setup-adapter-claude_code");
+    click(cx, b.win, "platinum-setup-adapter-claude_code");
+    click(cx, b.win, "platinum-setup-preview");
+    shown(cx, b.win, "platinum-setup-connect");
+    click(cx, b.win, "platinum-setup-connect");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !b.server.memory(|m| m.sources.is_empty())
+    });
+    let id = b
+        .server
+        .memory(|m| m.sources.keys().next().cloned().expect("source"));
+    shown(cx, b.win, &format!("src-row-{id}"));
+    id
+}
+
+#[gpui_kit::test]
+fn onboarding_choice_previews_the_chosen_folder_and_connects_without_the_left_out_item(
+    cx: &mut TestAppContext,
+) {
+    let b = bench(cx);
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.active_surface = ActiveSurface::Onboarding;
+            cx.notify();
+        });
+    });
+    click(cx, b.win, "platinum-onboard-choice-coding");
+    shown(cx, b.win, "platinum-setup-adapter-claude_code");
+    assert!(
+        !visible(cx, b.win, "platinum-setup-adapter-chat-export"),
+        "coding-only setup offers no chat archive"
+    );
+    assert!(asked(&b.server, "POST /api/memory/v1/sources/preview").is_empty());
+
+    click(cx, b.win, "platinum-setup-adapter-claude_code");
+    click(cx, b.win, "platinum-setup-root-claude_code");
+    let folder = b.tmp.path().join("sessions");
+    let chosen = folder.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+    cx.run_until_parked();
+    click(cx, b.win, "platinum-setup-preview");
+    shown(cx, b.win, "platinum-setup-preview-claude_code");
+    let preview = asked(&b.server, "POST /api/memory/v1/sources/preview");
+    assert_eq!(preview[0]["roots"][0], folder.display().to_string());
+    assert_eq!(preview[0]["processingMode"], "local_only");
+
+    click(cx, b.win, "platinum-setup-connect");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !b.server.memory(|m| m.sources.is_empty())
+    });
+    let connect = asked(&b.server, "POST /api/memory/v1/sources/connect");
+    assert_eq!(connect[0]["excludedItems"][0], "session/personal-note.md");
+    assert_eq!(connect[0]["keepUpToDate"], false);
+    uuid::Uuid::parse_str(connect[0]["operationId"].as_str().expect("id")).expect("uuid");
+    assert!(
+        b.server
+            .memory(|m| m.run_events.values().flatten().any(|e| {
+                e.disposition == "excluded"
+                    && e.item_ref.as_deref() == Some("session/personal-note.md")
+            }))
+    );
+
+    let id = b
+        .server
+        .memory(|m| m.sources.keys().next().cloned().expect("source"));
+    open_sources(cx, &b);
+    shown(cx, b.win, &format!("src-row-{id}"));
+}
+
+#[gpui_kit::test]
+fn a_lost_answer_is_retried_as_the_same_operation_even_after_a_relaunch(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    let id = connect_source(cx, &b);
+    let control = format!("POST /api/memory/v1/sources/{id}/control");
+
+    b.server.memory(|m| m.lose_responses = 1);
+    click(cx, b.win, &format!("src-pause-{id}"));
+    shown(cx, b.win, "platinum-memory-failure");
+    let first = asked(&b.server, &control)[0]["operationId"].clone();
+
+    // Relaunch: the same request must reuse the operation on file.
+    let profile = b.tmp.path().to_path_buf();
+    close_workbench(cx, b.win, b.view, b.ctrl);
+    let (win, view, ctrl) = mount_workbench(cx, &profile, Vec::new());
+    cx.simulate_window_resize(win, size(px(1280.0), px(3200.0)));
+    connect(cx, &ctrl, "local", b.server.base_url());
+    let b = Bench {
+        win,
+        view,
+        ctrl,
+        ..b
+    };
+    b.server
+        .memory(|m| m.sources.get_mut(&id).expect("source").status = "active".into());
+    open_sources(cx, &b);
+    shown(cx, b.win, &format!("src-pause-{id}"));
+    click(cx, b.win, &format!("src-pause-{id}"));
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        asked(&b.server, &control).len() == 2
+    });
+    assert_eq!(asked(&b.server, &control)[1]["operationId"], first);
+
+    // Once answered, the next pause is a new operation.
+    b.server
+        .memory(|m| m.sources.get_mut(&id).expect("source").status = "active".into());
+    shown(cx, b.win, &format!("src-resume-{id}"));
+    click(cx, b.win, &format!("src-resume-{id}"));
+    shown(cx, b.win, &format!("src-pause-{id}"));
+    click(cx, b.win, &format!("src-pause-{id}"));
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        asked(&b.server, &control).len() == 4
+    });
+    assert_ne!(asked(&b.server, &control)[3]["operationId"], first);
+    let _ = &b.owner;
+}
+
+#[gpui_kit::test]
+fn destructive_source_controls_ask_first_and_report_what_is_unknown(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    let id = connect_source(cx, &b);
+    let control = format!("POST /api/memory/v1/sources/{id}/control");
+
+    click(cx, b.win, &format!("src-disconnect-{id}"));
+    shown(cx, b.win, "platinum-memory-confirm-1");
+    assert!(asked(&b.server, &control).is_empty(), "asks before it acts");
+    click(cx, b.win, "platinum-memory-cancel");
+
+    click(cx, b.win, &format!("src-erase-{id}"));
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    assert!(asked(&b.server, &control).is_empty());
+    click(cx, b.win, "platinum-memory-confirm-0");
+    shown(cx, b.win, &format!("src-removal-{id}"));
+    assert_eq!(
+        asked(&b.server, &control)[0]["command"],
+        "remove_imported_data"
+    );
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            let removal = b
+                .ctrl
+                .read(cx)
+                .memory
+                .sources
+                .source(&id)
+                .and_then(|s| s.removal.clone());
+            removal
+                .is_some_and(|r| r.state.as_deref() == Some("done") && r.pending_backups.is_none())
+        })
+    });
+
+    // A source the owner no longer lists leaves the screen on the next refresh.
+    b.server.memory(|m| m.sources.clear());
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::LoadSources,
+                cx,
+            );
+        });
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| b.ctrl.read(cx).memory.sources.source(&id).is_none())
+    });
+}
+
+#[gpui_kit::test]
+fn a_question_is_answered_with_its_revision_and_a_change_shows_both_values(
+    cx: &mut TestAppContext,
+) {
+    let b = bench(cx);
+    b.server.memory(|m| m.seed_samples());
+    open_sources(cx, &b);
+    shown(cx, b.win, "review-0-confirm");
+
+    let decide = "POST /api/memory/v1/beliefs/avery:language_pref:cpp/decide";
+    // The record moved on since the question was shown.
+    b.server.memory(|m| {
+        let belief = m
+            .beliefs
+            .get_mut("avery:language_pref:cpp")
+            .expect("belief");
+        belief.revision += 1;
+        belief.display_value = "Rust".into();
+    });
+    click(cx, b.win, "review-0-confirm");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| !b.ctrl.read(cx).memory.review_conflicts.is_empty())
+    });
+    cx.update(|cx| {
+        let text = b
+            .ctrl
+            .read(cx)
+            .memory
+            .review_conflicts
+            .values()
+            .next()
+            .cloned();
+        assert_eq!(text.as_deref(), Some("It now says: Rust"));
+    });
+
+    click(cx, b.win, "review-0-confirm");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        asked(&b.server, decide).len() == 2
+    });
+    assert_eq!(asked(&b.server, decide)[1]["expectedRevision"], 3);
+    assert_eq!(asked(&b.server, decide)[1]["action"], "confirm");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        !visible(cx, b.win, "review-0-confirm")
+    });
+}
+
+#[gpui_kit::test]
+fn restore_takes_a_chosen_file_previews_it_and_asks(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_sources(cx, &b);
+    let restore = "POST /api/memory/v1/archive/restore";
+    let file = b.tmp.path().join("mine.theorem-archive");
+    std::fs::write(&file, b"archive bytes").expect("archive");
+
+    assert!(!visible(cx, b.win, "platinum-archive-restore"));
+    click(cx, b.win, "platinum-archive-choose");
+    let chosen = file.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+    shown(cx, b.win, "platinum-archive-preview");
+    let preview = asked(&b.server, "POST /api/memory/v1/archive/preview");
+    assert_eq!(preview[0]["archiveBase64"], "YXJjaGl2ZSBieXRlcw==");
+
+    // Choosing again drops the preview until the new file has its own.
+    click(cx, b.win, "platinum-archive-choose");
+    assert!(!visible(cx, b.win, "platinum-archive-preview"));
+    let chosen = file.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+    shown(cx, b.win, "platinum-archive-restore");
+
+    click(cx, b.win, "platinum-archive-restore");
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    assert!(asked(&b.server, restore).is_empty());
+    click(cx, b.win, "platinum-memory-confirm-0");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        asked(&b.server, restore).len() == 1
+    });
+    shown(cx, b.win, "platinum-archive-summary");
+    assert!(!visible(cx, b.win, "platinum-archive-restore"));
+
+    click(cx, b.win, "platinum-archive-export");
+    let target = b.tmp.path().join("out.theorem-archive");
+    let chosen = target.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen));
+    pump_gpui_until(cx, Duration::from_secs(10), |_| target.exists());
+    assert_eq!(
+        std::fs::read(&target).expect("saved"),
+        b"theorem-archive-v1"
+    );
+}
+
+fn open_thread(cx: &mut TestAppContext, b: &Bench, thread: &str) {
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| c.select_thread(key(thread), cx));
+    });
+    cx.run_until_parked();
+}
+
+fn draft(cx: &mut TestAppContext, b: &Bench, thread: &str) -> String {
+    cx.update(|cx| {
+        let ctrl = b.ctrl.read(cx);
+        ctrl.drafts
+            .draft(&key(thread))
+            .map(|d| d.text.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn type_draft(cx: &mut TestAppContext, b: &Bench, thread: &str, text: &str) {
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.sync_draft_from_editor(&key(thread), text.into(), 0..0, false);
+            cx.notify();
+        });
+    });
+}
+
+fn send_private(cx: &mut TestAppContext, b: &Bench, text: &str) {
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.send_prompt_async(key("thr-a"), Some(text.into()), cx)
+                .expect("send");
+        });
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            let ctrl = b.ctrl.read(cx);
+            ctrl.active_thread_record()
+                .is_some_and(|t| t.run_phase == RunPhase::Completed)
+        })
+    });
+}
+
+fn profile_text(dir: &std::path::Path) -> String {
+    let mut all = String::new();
+    for entry in std::fs::read_dir(dir).expect("profile").flatten() {
+        if entry.path().is_file() {
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(entry.path()).unwrap_or_default(),
+            ));
+        }
+    }
+    all
+}
+
+#[gpui_kit::test]
+fn incognito_keeps_the_normal_draft_and_destroys_the_owner_session_before_leaving(
+    cx: &mut TestAppContext,
+) {
+    let b = bench(cx);
+    open_thread(cx, &b, "thr-a");
+    type_draft(cx, &b, "thr-a", "reply to Noor about the list");
+
+    click(cx, b.win, "platinum-composer-incognito");
+    shown(cx, b.win, "platinum-composer-incognito-banner");
+    assert_eq!(draft(cx, &b, "thr-a"), "", "a private session starts empty");
+    send_private(cx, &b, "private-words-zircon");
+
+    let written = profile_text(b.tmp.path());
+    assert!(!written.contains("private-words-zircon"));
+    assert!(!written.contains("run.completed") && !written.contains("\"category\""));
+    cx.update(|cx| {
+        assert_eq!(b.ctrl.read(cx).notifications.unread_count(None), 0);
+    });
+
+    // The owner cannot be told: the session stays, and says so.
+    b.server.memory(|m| m.fail_incognito_delete = true);
+    click(cx, b.win, "platinum-composer-incognito-close");
+    shown(cx, b.win, "platinum-incognito-error");
+    cx.update(|cx| assert!(b.ctrl.read(cx).incognito.is_active()));
+
+    // Changing thread waits for the same thing.
+    open_thread(cx, &b, "thr-b");
+    cx.update(|cx| assert_eq!(b.ctrl.read(cx).active_thread, Some(key("thr-a"))));
+
+    // Let that second attempt be refused before the owner recovers.
+    let deletes = "DELETE /api/memory/v1/incognito/thr-a";
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        asked(&b.server, deletes).len() == 2
+            && cx.update(|cx| b.ctrl.read(cx).incognito_error.is_some())
+    });
+    b.server.memory(|m| m.fail_incognito_delete = false);
+    shown(cx, b.win, "platinum-incognito-retry");
+    click(cx, b.win, "platinum-incognito-retry");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| !b.ctrl.read(cx).incognito.is_active())
+    });
+    assert_eq!(b.server.memory(|m| m.incognito_closed.clone()), ["thr-a"]);
+    open_thread(cx, &b, "thr-a");
+    assert_eq!(draft(cx, &b, "thr-a"), "reply to Noor about the list");
+    cx.update(|cx| {
+        let thread = b
+            .ctrl
+            .read(cx)
+            .catalog
+            .thread(&key("thr-a"))
+            .cloned()
+            .expect("thread");
+        assert!(
+            !format!("{:?}", thread.messages).contains("zircon"),
+            "private messages leave the screen with the session"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn memory_is_not_read_in_incognito(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.seed_samples());
+    open_thread(cx, &b, "thr-a");
+    click(cx, b.win, "platinum-composer-incognito");
+    let before = b.server.memory(|m| m.requests.len());
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::Explain {
+                    issue_key: "avery:commitment:C:due".into(),
+                },
+                cx,
+            );
+        });
+    });
+    shown(cx, b.win, "platinum-memory-failure");
+    assert_eq!(b.server.memory(|m| m.requests.len()), before);
+}
+
+#[gpui_kit::test]
+fn a_turn_refused_because_models_are_off_keeps_the_text_and_links_to_the_setting(
+    cx: &mut TestAppContext,
+) {
+    let b = bench(cx);
+    open_sources(cx, &b);
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| b.ctrl.read(cx).memory.settings.is_some())
+    });
+    click(cx, b.win, "platinum-models-switch");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        b.server.memory(|m| m.settings.generative_models_disabled)
+    });
+
+    open_thread(cx, &b, "thr-a");
+    type_draft(cx, &b, "thr-a", "please draft the list");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.send_prompt_async(key("thr-a"), None, cx)
+                .expect("admitted locally");
+        });
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| b.ctrl.read(cx).last_error.is_some())
+    });
+    assert_eq!(draft(cx, &b, "thr-a"), "please draft the list");
+    shown(cx, b.win, "platinum-composer-models-off");
+    click(cx, b.win, "platinum-composer-models-settings");
+    shown(cx, b.win, "platinum-models-switch");
+}
+
+#[gpui_kit::test]
+fn a_paired_computer_is_shown_from_its_own_answer_and_cannot_be_faked_back(
+    cx: &mut TestAppContext,
+) {
+    let b = bench(cx);
+    let mut other = start_local_server(
+        b.owner.handle(),
+        TOKEN,
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+    // Not a loopback name, so this Theorem counts as running somewhere else.
+    let url = other.base_url().replace("127.0.0.1", "0.0.0.0");
+    connect(cx, &b.ctrl, "studio", url);
+    click(cx, b.win, "platinum-nav-devices");
+    shown(cx, b.win, "platinum-paired-disconnect-studio");
+    assert!(!visible(cx, b.win, "platinum-paired-reconnect-studio"));
+
+    other.shutdown();
+    cx.background_executor
+        .advance_clock(Duration::from_secs(21));
+    shown(cx, b.win, "platinum-paired-reconnect-studio");
+    click(cx, b.win, "platinum-paired-reconnect-studio");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            !b.ctrl.read(cx).memory.is_busy(
+                &platinum_desktop::memory_controller::MemoryAction::ProbeNode {
+                    environment: EnvironmentId::new("studio"),
+                },
+            )
+        })
+    });
+    assert!(visible(cx, b.win, "platinum-paired-reconnect-studio"));
+}

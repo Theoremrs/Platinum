@@ -22,14 +22,13 @@ use platinum_core::ids::EnvironmentId;
 use platinum_core::keybindings::format_chord_macos;
 use platinum_core::parity::layer1_parity_inventory;
 use platinum_core::settings::SettingScope;
-use platinum_core::sources::{SourceConnectionSummary, SourceControlCommand};
-use platinum_theorem::memory::ReviewQueueItem;
 use serde_json::json;
 
 use crate::controller::{
     DesktopController, ThemePresetSpec, builtin_theme_presets, setting_display_name,
 };
 use crate::icons::{AppIcon, app_icon_name};
+use crate::memory_view::{MemoryPlacement, MemorySourcesView};
 
 /// The widest the settings form grows (page list plus its fields), so a wide window keeps each
 /// label beside its value instead of spreading them across the screen.
@@ -60,6 +59,7 @@ pub struct SettingsView {
     kb_editing_action: Option<String>,
     kb_error: Option<String>,
     conn_url_input: Entity<InputState>,
+    memory_view: Entity<MemorySourcesView>,
     /// Whether Appearance > Advanced shows the theme JSON importer.
     theme_json_open: bool,
     _subscriptions: Vec<Subscription>,
@@ -85,7 +85,16 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder("https://api.theorem.rs or http://127.0.0.1:8390")
         });
-        let ctrl_sub = cx.observe(&controller, |_, _, cx| cx.notify());
+        let memory_view = cx.new(|cx| {
+            MemorySourcesView::new(controller.clone(), MemoryPlacement::Settings, window, cx)
+        });
+        let ctrl_sub = cx.observe(&controller, |this: &mut Self, controller, cx| {
+            if controller.read(cx).sources_settings_requested {
+                controller.update(cx, |ctrl, _| ctrl.sources_settings_requested = false);
+                this.select_page(SOURCES_PAGE_IX, cx);
+            }
+            cx.notify();
+        });
         let json_sub = cx.subscribe(&theme_json_input, |_, _, _: &InputEvent, cx| cx.notify());
         let kb_search_sub = cx.subscribe(&kb_search_input, |_, _, _: &InputEvent, cx| cx.notify());
         let kb_chord_sub = cx.subscribe(&kb_chord_input, |_, _, _: &InputEvent, cx| cx.notify());
@@ -100,6 +109,7 @@ impl SettingsView {
             kb_editing_action: None,
             kb_error: None,
             conn_url_input,
+            memory_view,
             theme_json_open: false,
             _subscriptions: vec![ctrl_sub, json_sub, kb_search_sub, kb_chord_sub, state_sub],
         }
@@ -186,11 +196,7 @@ impl SettingsView {
         let kb_search_state = self.kb_search_input.clone();
         let kb_chord_state = self.kb_chord_input.clone();
         let conn_url_state = self.conn_url_input.clone();
-        let sources_list: Vec<SourceConnectionSummary> =
-            ctrl_read.sources.all_sources().cloned().collect();
-        let review_items: Vec<ReviewQueueItem> = ctrl_read.memory_reviews.clone();
-        let archive_summary = ctrl_read.last_archive_summary.clone();
-        let archive_b64 = ctrl_read.last_archive_base64.clone();
+        let memory_view = self.memory_view.clone();
         let this_view = cx.entity();
         let auth_state_label = format!("{:?}", ctrl_read.auth_state);
 
@@ -1385,320 +1391,17 @@ impl SettingsView {
                         ),
                     ]),
                 ]),
-            build_sources_page(
-                self.controller.clone(),
-                sources_list,
-                review_items,
-                archive_summary,
-                archive_b64,
-            ),
+            SettingPage::new("Sources")
+                .icon(IconName::FolderOpen)
+                .groups(vec![SettingGroup::new().items(vec![
+                    SettingItem::new(
+                        "Sources",
+                        SettingField::render(move |_, _, _| memory_view.clone()),
+                    )
+                    .layout(Axis::Vertical),
+                ])]),
         ]
     }
-}
-
-fn build_sources_page(
-    controller: Entity<DesktopController>,
-    sources_list: Vec<SourceConnectionSummary>,
-    review_items: Vec<ReviewQueueItem>,
-    archive_summary: Option<String>,
-    archive_b64: Option<String>,
-) -> SettingPage {
-    let ctrl_sources = controller.clone();
-    let ctrl_archive = controller;
-    SettingPage::new("Sources")
-        .icon(IconName::FolderOpen)
-        .groups(vec![
-            SettingGroup::new()
-                .title("Connected Sources & Coverage")
-                .items(vec![
-                    SettingItem::new(
-                        "Memory Sources",
-                        SettingField::render(move |_, _, cx| {
-                            render_sources_list_panel(&sources_list, ctrl_sources.clone(), cx)
-                        }),
-                    )
-                    .layout(Axis::Vertical),
-                ]),
-            SettingGroup::new()
-                .title("Review Queue")
-                .items(vec![
-                    SettingItem::new(
-                        "Pending Assumptions",
-                        SettingField::render(move |_, _, cx| {
-                            render_review_queue_panel(&review_items, cx)
-                        }),
-                    )
-                    .layout(Axis::Vertical),
-                ]),
-            SettingGroup::new()
-                .title("Portable Memory Archive")
-                .items(vec![
-                    SettingItem::new(
-                        "Export & Restore",
-                        SettingField::render(move |_, _, cx| {
-                            render_archive_controls_panel(
-                                archive_summary.clone(),
-                                archive_b64.clone(),
-                                ctrl_archive.clone(),
-                                cx,
-                            )
-                        }),
-                    )
-                    .layout(Axis::Vertical),
-                ]),
-        ])
-}
-
-fn render_sources_list_panel(
-    sources: &[SourceConnectionSummary],
-    controller: Entity<DesktopController>,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    v_flex()
-        .id("platinum-sources-list")
-        .test_support()
-        .w_full()
-        .gap_2()
-        .when(sources.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("No sources connected yet. Use Onboarding or Connect Source to begin."),
-            )
-        })
-        .children(
-            sources
-                .iter()
-                .cloned()
-                .map(|src| render_source_row(src, controller.clone(), cx)),
-        )
-}
-
-fn render_source_row(
-    src: SourceConnectionSummary,
-    controller: Entity<DesktopController>,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let coverage = src
-        .covered_intervals
-        .first()
-        .map(|c| format!("{} → {}", c.start, c.end))
-        .unwrap_or_else(|| "No coverage yet".into());
-    let gap_label = if src.gaps.is_empty() {
-        "0 gaps".to_string()
-    } else {
-        format!("{} gap(s)", src.gaps.len())
-    };
-    let stage_summary = format!(
-        "read {} · filed {} · searchable {} · pending {} · applied {}",
-        src.counts.read,
-        src.counts.filed,
-        src.counts.searchable,
-        src.counts.hypotheses_pending,
-        src.counts.applied
-    );
-    let sid = src.id.clone();
-    let c_pause = controller.clone();
-    let c_resume = controller.clone();
-    let c_disc = controller.clone();
-    let c_stop = controller.clone();
-    let c_erase = controller;
-
-    v_flex()
-        .p_2p5()
-        .gap_1p5()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.secondary)
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .child(format!("{} ({})", src.adapter, src.preset)),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(Tag::secondary().xsmall().child(src.status.label()))
-                        .child(Tag::secondary().xsmall().child(if src.keep_up_to_date {
-                            "Keep up to date: On"
-                        } else {
-                            "Keep up to date: Off"
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!(
-                    "Coverage: {coverage} · {gap_label} · {}",
-                    src.processing_location
-                )),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(stage_summary),
-        )
-        .child(
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .child(source_control_button(
-                    format!("src-pause-{sid}"),
-                    "Pause",
-                    sid.clone(),
-                    SourceControlCommand::Pause,
-                    c_pause,
-                ))
-                .child(source_control_button(
-                    format!("src-resume-{sid}"),
-                    "Resume",
-                    sid.clone(),
-                    SourceControlCommand::Resume,
-                    c_resume,
-                ))
-                .child(source_control_button(
-                    format!("src-disconnect-{sid}"),
-                    "Disconnect",
-                    sid.clone(),
-                    SourceControlCommand::Disconnect {
-                        retain_allowed_history: true,
-                    },
-                    c_disc,
-                ))
-                .child(source_control_button(
-                    format!("src-stop-{sid}"),
-                    "Stop using",
-                    sid.clone(),
-                    SourceControlCommand::StopUsing,
-                    c_stop,
-                ))
-                .child(source_control_button(
-                    format!("src-erase-{sid}"),
-                    "Remove imported data",
-                    sid,
-                    SourceControlCommand::RemoveImportedData,
-                    c_erase,
-                )),
-        )
-}
-
-fn source_control_button(
-    id: String,
-    label: &'static str,
-    source_id: String,
-    cmd: SourceControlCommand,
-    controller: Entity<DesktopController>,
-) -> impl IntoElement {
-    Button::new(SharedString::from(id))
-        .xsmall()
-        .outline()
-        .label(label)
-        .on_click(move |_, _, cx| {
-            let sid = source_id.clone();
-            let command = cmd.clone();
-            controller.update(cx, |ctrl, cx| {
-                let _ = ctrl.control_memory_source(&sid, command, cx);
-            });
-        })
-}
-
-fn render_review_queue_panel(
-    items: &[ReviewQueueItem],
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    v_flex()
-        .id("platinum-sources-reviews")
-        .test_support()
-        .w_full()
-        .gap_1p5()
-        .when(items.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Quiet queue — no pending belief reviews right now."),
-            )
-        })
-        .children(items.iter().map(|item| {
-            v_flex()
-                .p_2()
-                .gap_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .child(div().text_xs().font_semibold().child(item.prompt.clone()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{} · {}", item.evidence_summary, item.why_now)),
-                )
-        }))
-}
-
-fn render_archive_controls_panel(
-    summary: Option<String>,
-    last_b64: Option<String>,
-    controller: Entity<DesktopController>,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let ctrl_export = controller.clone();
-    let ctrl_restore = controller;
-    v_flex()
-        .gap_2()
-        .child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("platinum-sources-export-archive")
-                        .xsmall()
-                        .outline()
-                        .label("Export memory")
-                        .on_click(move |_, _, cx| {
-                            ctrl_export.update(cx, |ctrl, cx| {
-                                let _ = ctrl.export_memory_archive(false, cx);
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("platinum-sources-restore-archive")
-                        .xsmall()
-                        .ghost()
-                        .label("Restore archive")
-                        .on_click(move |_, _, cx| {
-                            let payload = last_b64
-                                .clone()
-                                .unwrap_or_else(|| "dGhlb3JlbS1hcmNoaXZlLXYx".into());
-                            ctrl_restore.update(cx, |ctrl, cx| {
-                                let _ = ctrl.restore_memory_archive(&payload, "local-owner", cx);
-                            });
-                        }),
-                ),
-        )
-        .when_some(summary, |el, text| {
-            el.child(
-                div()
-                    .id("platinum-sources-archive-summary")
-                    .test_support()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(text),
-            )
-        })
 }
 
 /// Visual mini-UI swatch card painted directly from the preset's canonical `ResolvedPalette`

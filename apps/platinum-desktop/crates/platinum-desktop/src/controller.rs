@@ -33,10 +33,10 @@ use platinum_core::notifications::{
     NotificationTarget,
 };
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
+use platinum_core::operations::OperationJournal;
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
 use platinum_core::profile_file::QuarantinedFile;
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
-use platinum_core::sources::{LocalSourceDiscoverer, SourcesState};
 use platinum_core::stream::{
     MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
     ThreadCatalog, ThreadFindMatch, ThreadLifecycleState, ThreadMessage, ThreadRecord,
@@ -59,7 +59,6 @@ use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
-use platinum_theorem::memory::{BeliefAssessmentView, ForkCompareResponse, ReviewQueueItem};
 use platinum_theorem::resources::TheoremResourcesClient;
 use platinum_theorem::scm::{
     AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
@@ -73,6 +72,8 @@ use serde_json::Value;
 
 use crate::actions::bind_keys_from_store;
 use crate::icons::IconRegistry;
+use crate::incognito_controller::AfterIncognito;
+use crate::memory_controller::MemoryState;
 use crate::theme_bridge::apply_appearance_to_theme;
 
 /// Which top-level center surface is active in the workbench.
@@ -182,17 +183,15 @@ pub struct DesktopController {
     pub settings: SettingsStore,
     pub appearance: AppearanceStore,
     pub onboarding: OnboardingStore,
-    pub sources: SourcesState,
-    pub discoverer: LocalSourceDiscoverer,
+    pub memory: MemoryState,
+    /// Settings is to open on its Sources page.
+    pub sources_settings_requested: bool,
     pub incognito: IncognitoSessionState,
-    pub active_memory_fork_id: Option<String>,
-    pub active_memory_fork_label: Option<String>,
-    pub active_belief_explanation: Option<BeliefAssessmentView>,
-    pub active_fork_comparison: Option<ForkCompareResponse>,
-    pub memory_reviews: Vec<ReviewQueueItem>,
-    pub last_archive_summary: Option<String>,
-    pub last_archive_base64: Option<String>,
-    pub generative_models_disabled: bool,
+    /// Threads as they were before their first private turn.
+    pub(crate) private_before: BTreeMap<ScopedThreadKey, ThreadRecord>,
+    pub(crate) incognito_closing: bool,
+    /// Why the session is still open, and what was to happen once it ended.
+    pub incognito_error: Option<(String, AfterIncognito)>,
     pub drafts: DraftStore,
     pub panels: PanelLayoutStore,
     pub keybindings: KeybindingStore,
@@ -343,6 +342,7 @@ impl DesktopController {
             TopologyLayoutStore::open(config.profile_dir.join("topology_layout.json"));
         let connections =
             WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
+        let journal = OperationJournal::open(config.profile_dir.join("memory_ops.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
         let profile_recoveries: Vec<QuarantinedFile> = [
@@ -355,6 +355,7 @@ impl DesktopController {
             notifications.quarantined(),
             topology_layout.quarantined(),
             connections.quarantined(),
+            journal.quarantined(),
             scm.quarantined(),
         ]
         .into_iter()
@@ -378,17 +379,12 @@ impl DesktopController {
             settings,
             appearance,
             onboarding,
-            sources: SourcesState::new(),
-            discoverer: LocalSourceDiscoverer::new(),
+            memory: MemoryState::open(journal),
+            sources_settings_requested: false,
             incognito: IncognitoSessionState::default(),
-            active_memory_fork_id: None,
-            active_memory_fork_label: None,
-            active_belief_explanation: None,
-            active_fork_comparison: None,
-            memory_reviews: Vec::new(),
-            last_archive_summary: None,
-            last_archive_base64: None,
-            generative_models_disabled: false,
+            private_before: BTreeMap::new(),
+            incognito_closing: false,
+            incognito_error: None,
             drafts,
             panels,
             keybindings,
@@ -551,7 +547,7 @@ impl DesktopController {
     }
 
     /// Tell the user a workspace record was not saved, and what that costs them.
-    fn report_unsaved(&mut self, consequence: &str, saved: std::io::Result<()>) {
+    pub(crate) fn report_unsaved(&mut self, consequence: &str, saved: std::io::Result<()>) {
         if let Err(err) = saved {
             self.last_error = Some(format!(
                 "Platinum could not save its workspace record ({err}), so {consequence}. \
@@ -1450,17 +1446,21 @@ impl DesktopController {
     }
 
     pub fn select_thread(&mut self, key: ScopedThreadKey, cx: &mut Context<Self>) {
+        // A message belongs to the session it was typed in, so changing thread ends it.
+        if self.incognito.is_active() && self.active_thread.as_ref() != Some(&key) {
+            self.end_incognito(AfterIncognito::SelectThread(key), cx);
+            return;
+        }
+        if self.active_environment.as_ref() != Some(&key.environment_id) {
+            self.memory.forget_derived();
+            self.memory.sources.clear();
+        }
         self.active_environment = Some(key.environment_id.clone());
         self.supervisor.select(&key.environment_id);
         if let Some(thread) = self.catalog.thread(&key) {
             self.active_project = Some(thread.project_id.clone());
         }
         self.active_thread = Some(key.clone());
-        if self.incognito.is_active() {
-            self.incognito.register_ephemeral_thread(key.clone());
-            self.drafts.mark_ephemeral_thread(key.clone());
-            self.connections.mark_ephemeral_thread(key.clone());
-        }
         self.drafts.set_active_thread(key.clone());
         if !self.incognito.is_active() {
             self.notifications.mark_thread_read(&key);
@@ -1817,11 +1817,6 @@ impl DesktopController {
             .resolve_draft_file_context_receipts(target)
             .map_err(|err| self.refuse_send(err, cx))?;
         let is_incognito = self.incognito.is_active();
-        if is_incognito {
-            self.incognito.register_ephemeral_thread(target.clone());
-            self.drafts.mark_ephemeral_thread(target.clone());
-            self.connections.mark_ephemeral_thread(target.clone());
-        }
         let admission = TurnAdmission {
             thread_key: target.clone(),
             idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
@@ -1839,12 +1834,18 @@ impl DesktopController {
             context_receipts,
             upload_ids: Vec::new(),
             incognito: is_incognito,
-            memory_fork_id: self.active_memory_fork_id.clone(),
-            generative_models_disabled: self.generative_models_disabled,
+            memory_fork_id: self.memory.fork.as_ref().map(|fork| fork.fork_id.clone()),
+            generative_models_disabled: false,
         };
         self.connections
             .record_pending_send(admission.clone())
             .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
+        if is_incognito {
+            self.incognito.note_thread(target.clone());
+            self.private_before
+                .entry(target.clone())
+                .or_insert_with(|| thread.clone());
+        }
         Ok(admission)
     }
 
@@ -1894,7 +1895,11 @@ impl DesktopController {
         let client = self.connected_client(&admission.thread_key.environment_id)?;
         self.mark_turn_accepted(&admission.thread_key);
         cx.notify();
-        let (updates, rx) = self.stream_updates(&admission.thread_key);
+        let (mut updates, rx) = self.stream_updates(&admission.thread_key);
+        updates.session = admission
+            .incognito
+            .then(|| self.incognito.session())
+            .flatten();
         self.runtime.spawn(run_turn(client, admission, updates));
         self.consume_stream_updates(rx, cx);
         Ok(())
@@ -1918,6 +1923,7 @@ impl DesktopController {
         let updates = StreamUpdates {
             target: target.clone(),
             generation: self.connection_generation(&target.environment_id),
+            session: None,
             tx,
         };
         (updates, rx)
@@ -1927,6 +1933,10 @@ impl DesktopController {
     /// still current (no newer connect, no revoked session), and an update about a run is
     /// about the run the thread follows. Which thread is open plays no part.
     fn speaks_for_now(&self, update: &StreamUpdate) -> bool {
+        // Nothing from an ended Incognito session may touch the normal one.
+        if update.session.is_some() && update.session != self.incognito.session() {
+            return false;
+        }
         self.connection_generation(&update.target.environment_id) == update.generation
             && update.msg.run_id().is_none_or(|run_id| {
                 self.connections
@@ -2011,7 +2021,12 @@ impl DesktopController {
         if !self.speaks_for_now(&update) {
             return;
         }
-        let StreamUpdate { target, msg, .. } = update;
+        let StreamUpdate {
+            target,
+            msg,
+            session,
+            ..
+        } = update;
         match msg {
             StreamUpdateMsg::Admitted {
                 user_msg,
@@ -2118,7 +2133,7 @@ impl DesktopController {
                     RunPhase::Failed => Some(NotificationCategory::RunFailed),
                     _ => None,
                 };
-                if let Some(cat) = notif_category {
+                if let Some(cat) = notif_category.filter(|_| session.is_none()) {
                     let event_key = NotificationEventKey {
                         environment_id: target.environment_id.clone(),
                         run_id: Some(run_id.clone()),
@@ -2176,8 +2191,21 @@ impl DesktopController {
                                 ..
                             }
                     );
+                let refused_text = matches!(
+                    &err,
+                    TheoremChatError::Problem { code, .. } if code == "generative_models_disabled"
+                )
+                .then(|| {
+                    self.connections
+                        .pending_send(&target)
+                        .map(|sent| sent.prompt_text.clone())
+                })
+                .flatten();
                 if !outcome_unknown {
                     self.resolve_pending_send(&target);
+                }
+                if let Some(text) = &refused_text {
+                    self.keep_refused_text(&target, text);
                 }
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     if outcome_unknown {
@@ -2187,7 +2215,13 @@ impl DesktopController {
                         thread.active_run_id = None;
                     }
                 }
-                self.last_error = Some(err.to_string());
+                self.last_error = Some(if refused_text.is_some() {
+                    "Your message was not sent: generative models are switched off. It is back \
+                     in the box."
+                        .into()
+                } else {
+                    err.to_string()
+                });
                 cx.notify();
             }
             StreamUpdateMsg::Interrupted { err, .. } => {
@@ -2213,7 +2247,11 @@ impl DesktopController {
         let admission = self.admit_turn(target, explicit_text, cx)?;
         let client = self.connected_client(&target.environment_id)?;
         self.mark_turn_accepted(target);
-        let (updates, rx) = self.stream_updates(target);
+        let (mut updates, rx) = self.stream_updates(target);
+        updates.session = admission
+            .incognito
+            .then(|| self.incognito.session())
+            .flatten();
         self.runtime.block_on(run_turn(client, admission, updates));
         let mut admitted = None;
         let mut refusal = None;
@@ -2477,6 +2515,7 @@ impl DesktopController {
     /// Export a thread losslessly as JSON, preserving all unknown rich parts and
     /// typed `ResourceRef`s (`PTD-009`, `PTD-AT-15`).
     pub fn export_thread(&mut self, target: &ScopedThreadKey, out_path: &Path) -> Result<PathBuf> {
+        self.explain_external_action()?;
         let thread = self
             .catalog
             .thread(target)
@@ -2975,7 +3014,25 @@ impl DesktopController {
         account_id: &AccountId,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.auth_client.revoke_session_token(env_id, account_id);
+        // A person's Incognito sessions end before their account does.
+        if self.incognito.is_active() {
+            self.end_incognito(
+                AfterIncognito::SignOut {
+                    environment: env_id.clone(),
+                    account: account_id.clone(),
+                },
+                cx,
+            );
+            return;
+        }
+        self.memory.forget_derived();
+        self.memory.sources.clear();
+        self.memory.settings = None;
+        if let Err(err) = self.auth_client.revoke_session_token(env_id, account_id) {
+            self.last_error = Some(format!(
+                "Signed out here, but the saved session could not be removed ({err})."
+            ));
+        }
         self.authenticated_sessions.remove(env_id);
         // A bootstrap still in flight for this environment belongs to the revoked session.
         self.next_connect_generation(env_id);
@@ -4076,6 +4133,7 @@ impl DesktopController {
         }
         self.topology_scope = TopologyScope::SupportingCurrentWork;
         self.active_surface = ActiveSurface::Devices;
+        self.probe_paired_nodes(cx);
         cx.notify();
     }
 
@@ -4641,6 +4699,11 @@ impl DesktopController {
     }
 
     pub fn save_active_document(&mut self, cx: &mut Context<Self>) -> Result<SaveReceipt> {
+        if let Err(explanation) = self.explain_external_action() {
+            self.last_error = Some(explanation.to_string());
+            cx.notify();
+            return Err(explanation);
+        }
         let Some(ref key) = self.active_document_key.clone() else {
             return Err(anyhow!("no open text file to save"));
         };
@@ -5049,6 +5112,7 @@ struct StreamUpdate {
     /// The environment's connection generation when the task started.
     generation: u64,
     msg: StreamUpdateMsg,
+    session: Option<u64>,
 }
 
 /// Where a run task sends its updates, each stamped with the authority it started under.
@@ -5056,6 +5120,7 @@ struct StreamUpdates {
     target: ScopedThreadKey,
     generation: u64,
     tx: std::sync::mpsc::Sender<StreamUpdate>,
+    session: Option<u64>,
 }
 
 impl StreamUpdates {
@@ -5063,6 +5128,7 @@ impl StreamUpdates {
         let _ = self.tx.send(StreamUpdate {
             target: self.target.clone(),
             generation: self.generation,
+            session: self.session,
             msg,
         });
     }

@@ -5,7 +5,7 @@
 //! Secret bearer tokens NEVER appear in this file; they live strictly in the OS
 //! Keychain / `CredentialStore` keyed by `(environment_id, account_id)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -156,7 +156,6 @@ pub struct WorkspaceConnectionsStore {
     state: SavedWorkspaceState,
     quarantined: Option<QuarantinedFile>,
     ephemeral_mode: bool,
-    ephemeral_threads: BTreeSet<String>,
     ephemeral_pending_sends: BTreeMap<String, TurnAdmission>,
     ephemeral_active_runs: BTreeMap<String, ActiveRunAttachment>,
 }
@@ -174,7 +173,6 @@ impl WorkspaceConnectionsStore {
             state: SavedWorkspaceState::default(),
             quarantined: None,
             ephemeral_mode: false,
-            ephemeral_threads: BTreeSet::new(),
             ephemeral_pending_sends: BTreeMap::new(),
             ephemeral_active_runs: BTreeMap::new(),
         }
@@ -190,7 +188,6 @@ impl WorkspaceConnectionsStore {
             state,
             quarantined,
             ephemeral_mode: false,
-            ephemeral_threads: BTreeSet::new(),
             ephemeral_pending_sends: BTreeMap::new(),
             ephemeral_active_runs: BTreeMap::new(),
         }
@@ -202,27 +199,16 @@ impl WorkspaceConnectionsStore {
         self.ephemeral_mode = active;
     }
 
-    /// Mark a thread ephemeral (Incognito) so its selection, pending sends, and active runs
-    /// stay strictly in memory and NEVER touch `connections.json` (`§9.2`, `M09`).
-    pub fn mark_ephemeral_thread(&mut self, thread_key: ScopedThreadKey) {
-        self.ephemeral_threads
-            .insert(scoped_thread_storage_key(&thread_key));
-    }
-
-    /// Destroy all in-memory ephemeral (Incognito) pending sends and active runs.
-    pub fn purge_ephemeral_threads(&mut self) -> usize {
-        let count = self.ephemeral_pending_sends.len()
-            + self.ephemeral_active_runs.len()
-            + self.ephemeral_threads.len();
+    /// Destroy all in-memory Incognito pending sends and active runs, then save what
+    /// the normal session changed meanwhile.
+    pub fn purge_ephemeral_threads(&mut self) -> io::Result<()> {
         self.ephemeral_pending_sends.clear();
         self.ephemeral_active_runs.clear();
-        self.ephemeral_threads.clear();
         self.ephemeral_mode = false;
-        count
-    }
-
-    fn is_ephemeral_key(&self, storage_key: &str) -> bool {
-        self.ephemeral_mode || self.ephemeral_threads.contains(storage_key)
+        if self.state == SavedWorkspaceState::default() {
+            return Ok(());
+        }
+        self.flush()
     }
 
     /// The damaged file this store could not read at open, if any.
@@ -256,14 +242,6 @@ impl WorkspaceConnectionsStore {
         thread_key: Option<ScopedThreadKey>,
     ) -> io::Result<()> {
         if self.ephemeral_mode {
-            if let Some(key) = thread_key {
-                self.mark_ephemeral_thread(key);
-            }
-            return Ok(());
-        }
-        if let Some(ref key) = thread_key
-            && self.is_ephemeral_key(&scoped_thread_storage_key(key))
-        {
             return Ok(());
         }
         self.state.active_environment = env_id;
@@ -282,8 +260,7 @@ impl WorkspaceConnectionsStore {
         admission: TurnAdmission,
     ) -> Result<(), AdmissionRefused> {
         let key = scoped_thread_storage_key(&admission.thread_key);
-        if admission.incognito || self.is_ephemeral_key(&key) {
-            self.ephemeral_threads.insert(key.clone());
+        if admission.incognito || self.ephemeral_mode {
             if let Some(unresolved) = self.ephemeral_pending_sends.get(&key) {
                 return Err(AdmissionRefused::Unresolved {
                     idempotency_key: unresolved.idempotency_key.clone(),
@@ -313,7 +290,7 @@ impl WorkspaceConnectionsStore {
     /// is running it; the error tells the caller it will not reattach after a relaunch.
     pub fn admit_active_run(&mut self, attachment: ActiveRunAttachment) -> io::Result<()> {
         let key = scoped_thread_storage_key(&attachment.thread_key);
-        if self.is_ephemeral_key(&key) {
+        if self.ephemeral_mode {
             self.ephemeral_pending_sends.remove(&key);
         } else {
             self.state.pending_sends.remove(&key);
@@ -323,8 +300,7 @@ impl WorkspaceConnectionsStore {
 
     pub fn record_active_run(&mut self, attachment: ActiveRunAttachment) -> io::Result<()> {
         let key = scoped_thread_storage_key(&attachment.thread_key);
-        if self.is_ephemeral_key(&key) {
-            self.ephemeral_threads.insert(key.clone());
+        if self.ephemeral_mode {
             self.ephemeral_active_runs.insert(key, attachment);
             return Ok(());
         }
@@ -345,53 +321,44 @@ impl WorkspaceConnectionsStore {
     }
 }
 
-macro_rules! thread_map_accessors {
-    ($($get_fn:ident, $clear_fn:ident, $ephemeral:ident, $persisted:ident, $val:ty;)*) => {
-        impl WorkspaceConnectionsStore {
-            $(
-                pub fn $get_fn(&self, thread_key: &ScopedThreadKey) -> Option<&$val> {
-                    lookup_thread_entry(&self.$ephemeral, &self.state.$persisted, thread_key)
-                }
-
-                pub fn $clear_fn(&mut self, thread_key: &ScopedThreadKey) -> io::Result<()> {
-                    if remove_thread_entry(
-                        &mut self.$ephemeral,
-                        &mut self.state.$persisted,
-                        thread_key,
-                    ) {
-                        return self.flush();
-                    }
-                    Ok(())
-                }
-            )*
-        }
-    };
-}
-
-thread_map_accessors! {
-    pending_send, clear_pending_send, ephemeral_pending_sends, pending_sends, TurnAdmission;
-    active_run, clear_active_run, ephemeral_active_runs, active_runs, ActiveRunAttachment;
-}
-
-fn lookup_thread_entry<'a, T>(
-    ephemeral: &'a BTreeMap<String, T>,
-    persisted: &'a BTreeMap<String, T>,
-    thread_key: &ScopedThreadKey,
-) -> Option<&'a T> {
-    let key = scoped_thread_storage_key(thread_key);
-    ephemeral.get(&key).or_else(|| persisted.get(&key))
-}
-
-fn remove_thread_entry<T>(
-    ephemeral: &mut BTreeMap<String, T>,
-    persisted: &mut BTreeMap<String, T>,
-    thread_key: &ScopedThreadKey,
-) -> bool {
-    let key = scoped_thread_storage_key(thread_key);
-    if ephemeral.remove(&key).is_some() {
-        return false;
+impl WorkspaceConnectionsStore {
+    /// The unresolved turn of the session in use: a private session never sees,
+    /// retries or clears a normal one, nor the other way round.
+    pub fn pending_send(&self, thread_key: &ScopedThreadKey) -> Option<&TurnAdmission> {
+        let sends = if self.ephemeral_mode {
+            &self.ephemeral_pending_sends
+        } else {
+            &self.state.pending_sends
+        };
+        sends.get(&scoped_thread_storage_key(thread_key))
     }
-    persisted.remove(&key).is_some()
+
+    pub fn clear_pending_send(&mut self, thread_key: &ScopedThreadKey) -> io::Result<()> {
+        let key = scoped_thread_storage_key(thread_key);
+        if self.ephemeral_mode {
+            self.ephemeral_pending_sends.remove(&key);
+        } else if self.state.pending_sends.remove(&key).is_some() {
+            return self.flush();
+        }
+        Ok(())
+    }
+
+    pub fn active_run(&self, thread_key: &ScopedThreadKey) -> Option<&ActiveRunAttachment> {
+        let key = scoped_thread_storage_key(thread_key);
+        self.ephemeral_active_runs
+            .get(&key)
+            .or_else(|| self.state.active_runs.get(&key))
+    }
+
+    pub fn clear_active_run(&mut self, thread_key: &ScopedThreadKey) -> io::Result<()> {
+        let key = scoped_thread_storage_key(thread_key);
+        if self.ephemeral_active_runs.remove(&key).is_none()
+            && self.state.active_runs.remove(&key).is_some()
+        {
+            return self.flush();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -625,7 +592,6 @@ mod tests {
             ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new("thr-normal"));
 
         let mut store = WorkspaceConnectionsStore::open(&path);
-        store.mark_ephemeral_thread(secret_key.clone());
         store
             .set_active_selection(
                 Some(EnvironmentId::new("local")),
@@ -633,6 +599,14 @@ mod tests {
                 Some(normal_key.clone()),
             )
             .expect("normal selection saved");
+        store
+            .record_pending_send(admission(&normal_key, "idem-normal"))
+            .expect("normal send on file");
+        store.set_ephemeral_mode(true);
+        assert!(
+            store.pending_send(&normal_key).is_none(),
+            "a private session never sees or retries a normal turn"
+        );
         store
             .set_active_selection(
                 Some(EnvironmentId::new("local")),
@@ -661,8 +635,8 @@ mod tests {
         assert!(!raw.contains("thr-incog"));
         assert!(!raw.contains("run-incog-1"));
 
-        let purged = store.purge_ephemeral_threads();
-        assert!(purged >= 1);
+        store.purge_ephemeral_threads().expect("saved");
+        assert!(store.pending_send(&normal_key).is_some());
         assert!(store.pending_send(&secret_key).is_none());
         assert!(store.active_run(&secret_key).is_none());
 
@@ -710,8 +684,7 @@ mod tests {
             "connections.json must never be written while ephemeral_mode is active"
         );
 
-        let purged = store.purge_ephemeral_threads();
-        assert!(purged >= 1);
+        store.purge_ephemeral_threads().expect("nothing to save");
         assert!(store.pending_send(&t2).is_none());
         assert!(store.active_run(&t2).is_none());
         assert!(

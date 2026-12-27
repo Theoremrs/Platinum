@@ -9,6 +9,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Errors produced by [`TheoremMemoryClient`].
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +50,9 @@ pub struct SourcePreviewRequest {
     pub processing_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_remote_model: Option<bool>,
+    /// Folders the person chose; empty means the adapter's usual location.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +182,8 @@ pub struct WireSourceCounts {
     #[serde(default)]
     pub excluded: u64,
     #[serde(default)]
+    pub held: u64,
+    #[serde(default)]
     pub quarantined: u64,
     #[serde(default)]
     pub failed: u64,
@@ -218,6 +224,8 @@ pub struct SourceConnectionView {
     pub counts: WireSourceCounts,
     #[serde(default)]
     pub actionable_errors: Vec<WireActionableError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,7 +310,8 @@ pub struct SourceControlRequest {
 pub struct ReplicaErasureStatus {
     pub local_cleared: bool,
     pub derivatives_cleared: bool,
-    pub pending_backups: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_backups: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +460,9 @@ pub struct BeliefAssessmentView {
     pub issue_key: String,
     pub assessment_id: String,
     pub claim_id: String,
+    /// The belief revision `decide.expectedRevision` is compared with.
+    #[serde(default)]
+    pub revision: u64,
     pub holder: String,
     pub subject_id: String,
     pub predicate: String,
@@ -548,6 +560,8 @@ pub struct BeliefDecideRequest {
     pub allow_personalization: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverts_receipt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -569,6 +583,9 @@ pub struct ReviewQueueItem {
     pub consequence_score: f64,
     pub affected_decisions_count: u64,
     pub why_now: String,
+    /// `fact` or `habit`: what is being asked about.
+    #[serde(default)]
+    pub answer_kind: String,
     pub options: Vec<String>,
     pub current_assessment: BeliefAssessmentView,
 }
@@ -728,6 +745,9 @@ pub struct ForkApplyResponse {
     #[serde(default)]
     pub conflicts: Vec<String>,
     pub new_graph_version: u64,
+    /// What a record says now, for each edit refused because it changed.
+    #[serde(default)]
+    pub current_values: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,6 +817,17 @@ pub struct ArchivePreviewResponse {
     pub collisions: Vec<ArchiveCollision>,
     #[serde(default)]
     pub counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub accounts: Vec<ArchiveAccount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveAccount {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub counts: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -816,6 +847,84 @@ pub struct ArchiveRestoreResponse {
     pub grants_restored: u64,
 }
 
+// ---- §6 Adapters, settings, Incognito and removal progress ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterInfo {
+    pub id: String,
+    pub label: String,
+    /// `coding` or `general`.
+    pub kind: String,
+    /// `live` or `file_only`.
+    pub transport: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptersResponse {
+    pub local_processor_available: bool,
+    pub adapters: Vec<AdapterInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAnalysis {
+    pub id: String,
+    pub label: String,
+    pub waiting_since: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySettings {
+    pub generative_models_disabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_analyses: Vec<PendingAnalysis>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncognitoClosedResponse {
+    pub purged: bool,
+    #[serde(default)]
+    pub post_exit_catchup_queued: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErasureView {
+    /// `running`, `done` or `failed`.
+    pub state: String,
+    #[serde(default)]
+    pub attempts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivatives_cleared: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_backups: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceDetailResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure: Option<ErasureView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkPreviewResponse {
+    pub isolation_mode: String,
+    #[serde(default)]
+    pub untraceable_reasons: Vec<String>,
+    pub scope_preview: ForkScopePreview,
+}
+
 /// Typed native HTTP client for `/api/memory/v1/*`.
 #[derive(Clone)]
 pub struct TheoremMemoryClient {
@@ -825,7 +934,10 @@ pub struct TheoremMemoryClient {
 
 impl TheoremMemoryClient {
     pub fn new(config: TheoremChatConfig) -> Result<Self, MemoryClientError> {
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(180))
+            .build()?;
         Ok(Self { http, config })
     }
 
@@ -917,7 +1029,7 @@ impl TheoremMemoryClient {
         after: u64,
     ) -> Result<RunEventsResponse, MemoryClientError> {
         self.get_json(
-            &format!("/api/memory/v1/runs/{run_id}/events"),
+            &format!("/api/memory/v1/runs/{}/events", segment(run_id)),
             &[("after", after.to_string())],
         )
         .await
@@ -936,9 +1048,11 @@ impl TheoremMemoryClient {
         context_task: Option<&str>,
         project_id: Option<&str>,
         limit: Option<u32>,
+        connection_id: Option<&str>,
     ) -> Result<ReviewsResponse, MemoryClientError> {
         let mut query = Vec::new();
         push_opt_param(&mut query, "contextTask", context_task);
+        push_opt_param(&mut query, "connectionId", connection_id);
         push_opt_param(&mut query, "projectId", project_id);
         if let Some(lim) = limit {
             query.push(("limit", lim.to_string()));
@@ -950,17 +1064,90 @@ impl TheoremMemoryClient {
         &self,
         fork_id: &str,
     ) -> Result<ForkDiscardResponse, MemoryClientError> {
+        self.delete_json(&format!("/api/memory/v1/forks/{}", segment(fork_id)))
+            .await
+    }
+
+    /// Destroy the owner's Incognito session for a thread. Repeating it is safe.
+    pub async fn delete_incognito(
+        &self,
+        thread_id: &str,
+    ) -> Result<IncognitoClosedResponse, MemoryClientError> {
+        self.delete_json(&format!("/api/memory/v1/incognito/{}", segment(thread_id)))
+            .await
+    }
+
+    pub async fn list_adapters(&self) -> Result<AdaptersResponse, MemoryClientError> {
+        self.get_json("/api/memory/v1/sources/adapters", &[]).await
+    }
+
+    pub async fn settings(&self) -> Result<MemorySettings, MemoryClientError> {
+        self.get_json("/api/memory/v1/settings", &[]).await
+    }
+
+    pub async fn save_settings(
+        &self,
+        generative_models_disabled: bool,
+    ) -> Result<MemorySettings, MemoryClientError> {
         let resp = self
             .http
-            .delete(format!(
-                "{}/api/memory/v1/forks/{fork_id}",
-                self.config.base_url
-            ))
+            .put(format!("{}/api/memory/v1/settings", self.config.base_url))
+            .headers(self.auth_headers(None))
+            .json(&serde_json::json!({ "generativeModelsDisabled": generative_models_disabled }))
+            .send()
+            .await?;
+        Self::decode_response(resp).await
+    }
+
+    /// Send a journalled operation exactly as it was first recorded.
+    pub async fn send_operation<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        operation_id: &str,
+        body: &Value,
+    ) -> Result<T, MemoryClientError> {
+        self.post_json(path, Some(operation_id), body).await
+    }
+
+    async fn delete_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<T, MemoryClientError> {
+        let resp = self
+            .http
+            .delete(format!("{}{path}", self.config.base_url))
             .headers(self.auth_headers(None))
             .send()
             .await?;
         Self::decode_response(resp).await
     }
+}
+
+/// Whether `base_url` names this computer, so nothing sent to it leaves it.
+pub fn is_this_computer(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// One URL path segment: an id may hold `/`, `?`, `#` or `|`.
+pub fn segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~:@".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 macro_rules! memory_route_methods {
@@ -995,13 +1182,13 @@ macro_rules! memory_route_methods {
                     $scoped_id: &str,
                     req: &$scoped_req,
                 ) -> Result<$scoped_res, MemoryClientError> {
-                    let path = format!($scoped_fmt, $scoped_id);
+                    let path = format!($scoped_fmt, segment($scoped_id));
                     self.post_json(&path, Some(&req.operation_id), req).await
                 }
             )*
             $(
                 pub async fn $get_fn(&self, $get_id: &str) -> Result<$get_res, MemoryClientError> {
-                    let path = format!($get_fmt, $get_id);
+                    let path = format!($get_fmt, segment($get_id));
                     self.get_json(&path, &[]).await
                 }
             )*
@@ -1013,6 +1200,7 @@ memory_route_methods! {
     post_plain preview_source(SourcePreviewRequest) -> SourcePreviewResponse => "/api/memory/v1/sources/preview";
     post_plain discovery_query(DiscoveryQueryRequest) -> DiscoveryQueryResponse => "/api/memory/v1/discovery/query";
     post_plain preview_archive(ArchivePreviewRequest) -> ArchivePreviewResponse => "/api/memory/v1/archive/preview";
+    post_plain preview_fork(Value) -> ForkPreviewResponse => "/api/memory/v1/forks/preview";
 
     post_idempotent connect_source(SourceConnectRequest) -> SourceConnectResponse => "/api/memory/v1/sources/connect";
     post_idempotent create_fork(CreateForkRequest) -> CreateForkResponse => "/api/memory/v1/forks";
@@ -1024,6 +1212,7 @@ memory_route_methods! {
     post_scoped decide_belief(issue_key, BeliefDecideRequest) -> BeliefDecideResponse => "/api/memory/v1/beliefs/{}/decide";
     post_scoped apply_fork(fork_id, ForkApplyRequest) -> ForkApplyResponse => "/api/memory/v1/forks/{}/apply";
 
+    get_scoped source_detail(source_id) -> SourceDetailResponse => "/api/memory/v1/sources/connections/{}";
     get_scoped explain(target_id) -> BeliefAssessmentView => "/api/memory/v1/explain/{}";
     get_scoped belief_history(issue_key) -> BeliefHistoryResponse => "/api/memory/v1/beliefs/{}/history";
     get_scoped compare_fork(fork_id) -> ForkCompareResponse => "/api/memory/v1/forks/{}/compare";
@@ -1087,5 +1276,29 @@ fn map_error_status(status: u16, bytes: &[u8]) -> MemoryClientError {
         status,
         code: "http_error".into(),
         detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_is_this_computer_and_ids_stay_one_segment() {
+        for here in [
+            "http://127.0.0.1:4100",
+            "http://localhost:1",
+            "http://[::1]:9",
+        ] {
+            assert!(is_this_computer(here), "{here}");
+        }
+        for elsewhere in [
+            "https://theorem.example",
+            "http://192.168.1.4:4100",
+            "nonsense",
+        ] {
+            assert!(!is_this_computer(elsewhere), "{elsewhere}");
+        }
+        assert_eq!(segment("t|o|a/b?c#d"), "t%7Co%7Ca%2Fb%3Fc%23d");
     }
 }

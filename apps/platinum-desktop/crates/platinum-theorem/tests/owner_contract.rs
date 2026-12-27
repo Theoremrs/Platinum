@@ -999,17 +999,30 @@ mod local_server_fidelity {
         assert_eq!(body["memoryForkId"], json!("fork-noor"));
         assert_eq!(body["generativeModelsDisabled"], json!(true));
 
+        // The owner refuses the combination, then a turn that asks for no model.
+        let refused = |err: platinum_theorem::chat_client::TheoremChatError| format!("{err:?}");
+        let both = fx
+            .client
+            .send_turn(&incog_turn)
+            .await
+            .expect_err("combined");
+        assert!(refused(both).contains("incognito_fork_conflict"));
+        incog_turn.memory_fork_id = None;
+        let models = fx
+            .client
+            .send_turn(&incog_turn)
+            .await
+            .expect_err("no model");
+        assert!(refused(models).contains("generative_models_disabled"));
+
+        incog_turn.generative_models_disabled = false;
         fx.client
             .send_turn(&incog_turn)
             .await
-            .expect("owner admits incognito and fork turn options");
+            .expect("owner admits the incognito turn");
         let owner = fx.server.read_owner_state(Some(thread.as_str()));
         assert_eq!(owner.admitted_turn_options.len(), 1);
         assert!(owner.admitted_turn_options[0].incognito);
-        assert_eq!(
-            owner.admitted_turn_options[0].memory_fork_id.as_deref(),
-            Some("fork-noor")
-        );
         assert!(
             owner.user_messages.is_empty(),
             "incognito turns must not persist into durable thread messages"
@@ -1027,6 +1040,7 @@ mod local_server_fidelity {
         };
 
         let fx = Fixture::start(LocalProviderMode::default()).await;
+        fx.server.memory(|memory| memory.seed_samples());
         let mem = TheoremMemoryClient::new(TheoremChatConfig::new(
             EnvironmentId::new("env-c"),
             fx.server.base_url(),
@@ -1045,6 +1059,7 @@ mod local_server_fidelity {
                 until: None,
                 processing_mode: "local_only".into(),
                 allow_remote_model: Some(false),
+                roots: Vec::new(),
             })
             .await
             .expect("preview");
@@ -1080,7 +1095,10 @@ mod local_server_fidelity {
             .connect_source(&conflicting)
             .await
             .expect_err("reused operationId with different payload must 409");
-        assert!(matches!(conflict, MemoryClientError::OperationIdConflict { .. }));
+        assert!(matches!(
+            conflict,
+            MemoryClientError::OperationIdConflict { .. }
+        ));
 
         let listed = mem.list_sources(None, None, None).await.expect("list");
         assert_eq!(listed.sources.len(), 1);
@@ -1129,8 +1147,9 @@ mod local_server_fidelity {
             .decide_belief(
                 &issue_key,
                 &BeliefDecideRequest {
+                    reverts_receipt_id: None,
                     operation_id: "op-decide-1".into(),
-                    expected_revision: None,
+                    expected_revision: Some(2),
                     action: "confirm".into(),
                     new_value: None,
                     effective_mode: None,
@@ -1144,7 +1163,10 @@ mod local_server_fidelity {
             .expect("decide");
         assert_eq!(decided.receipt.issue_key, issue_key);
 
-        let reviews = mem.list_reviews(None, None, Some(5)).await.expect("reviews");
+        let reviews = mem
+            .list_reviews(None, None, Some(5), None)
+            .await
+            .expect("reviews");
         assert!(!reviews.items.is_empty());
 
         let discovery = mem
@@ -1221,7 +1243,10 @@ mod local_server_fidelity {
             .list_sources(None, None, None)
             .await
             .expect_err("revoked credentials must fail closed");
-        assert!(matches!(revoked_err, MemoryClientError::Unauthorized { .. }));
+        assert!(matches!(
+            revoked_err,
+            MemoryClientError::Unauthorized { .. }
+        ));
     }
 
     #[test]
@@ -1307,6 +1332,7 @@ mod local_server_fidelity {
                     until: None,
                     processing_mode: mode.into(),
                     allow_remote_model: Some(true),
+                    roots: Vec::new(),
                 })
                 .await
                 .expect_err("non-hosted processing_mode must refuse allow_remote_model");
@@ -1329,7 +1355,10 @@ mod local_server_fidelity {
             .expect_err("unknown previewId must be refused");
         assert!(matches!(
             missing,
-            MemoryClientError::Problem { status: 404 | 422, .. }
+            MemoryClientError::Problem {
+                status: 404 | 422,
+                ..
+            }
         ));
 
         let local_preview = mem
@@ -1343,6 +1372,7 @@ mod local_server_fidelity {
                 until: None,
                 processing_mode: "local_only".into(),
                 allow_remote_model: Some(false),
+                roots: Vec::new(),
             })
             .await
             .expect("valid local preview");

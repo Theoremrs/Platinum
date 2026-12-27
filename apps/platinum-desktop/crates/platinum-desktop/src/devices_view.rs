@@ -9,7 +9,7 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::EnvironmentId;
-use platinum_core::sources::{PairedDeviceState, PairedProcessorStatus};
+use platinum_core::sources::{PairedNode, PairedNodeStatus};
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ResourceNodeId, ResourceOperationState, RouteVerification,
     RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
@@ -18,6 +18,7 @@ use platinum_core::topology::{
 
 use crate::controller::DesktopController;
 use crate::icons::{AppIcon, app_icon_name};
+use crate::memory_controller::MemoryAction;
 use crate::topology_canvas::TopologyCanvasView;
 
 /// First-class **Devices & Runtimes** interactive spatial map, accessible list view,
@@ -120,7 +121,7 @@ impl Render for DevicesView {
         let add_open = self.add_env_open;
         let add_error = self.add_env_error.clone();
         let connecting_count = ctrl.connecting_environments.len();
-        let paired_devices: Vec<PairedDeviceState> = ctrl.sources.paired_devices().cloned().collect();
+        let paired_devices: Vec<PairedNode> = ctrl.memory.sources.paired_nodes().cloned().collect();
         let ctrl_paired = self.controller.clone();
 
         v_flex()
@@ -1203,7 +1204,7 @@ fn render_operation_status(
 }
 
 fn render_paired_processors_strip(
-    devices: &[PairedDeviceState],
+    nodes: &[PairedNode],
     controller: Entity<DesktopController>,
     cx: &App,
 ) -> impl IntoElement {
@@ -1222,16 +1223,21 @@ fn render_paired_processors_strip(
                 .text_xs()
                 .font_semibold()
                 .text_color(theme.foreground)
-                .child("Paired Local Processors & Background Sync"),
+                .child("Paired computers"),
         )
-        .children(devices.iter().map(|dev| {
-            let status_text = paired_status_summary(dev);
-            let is_disconnected = matches!(
-                dev.status,
-                PairedProcessorStatus::Disconnected { .. } | PairedProcessorStatus::Unavailable { .. }
-            );
-            let dev_id = dev.device_id.clone();
-            let c_reconnect = controller.clone();
+        .children(nodes.iter().map(|node| {
+            let status = match &node.status {
+                PairedNodeStatus::Connected => "Connected".to_string(),
+                PairedNodeStatus::Unreachable { reason } => format!(
+                    "Offline. {reason} Its sources keep their last known coverage; nothing is uploaded elsewhere."
+                ),
+            };
+            let id = node.environment_id.clone();
+            let offline = node.status != PairedNodeStatus::Connected;
+            let reconnect = controller.clone();
+            let reconnect_id = id.clone();
+            let disconnect = controller.clone();
+            let disconnect_id = id.clone();
             h_flex()
                 .justify_between()
                 .items_center()
@@ -1239,76 +1245,50 @@ fn render_paired_processors_strip(
                 .child(
                     v_flex()
                         .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .child(format!(
-                                    "{} · Background sync: {}",
-                                    dev.label,
-                                    if dev.background_sync_enabled {
-                                        "On"
-                                    } else {
-                                        "Paused/Off"
-                                    }
-                                )),
-                        )
+                        .child(div().text_xs().font_medium().child(node.label.clone()))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(status_text),
+                                .child(status),
                         ),
                 )
-                .when(is_disconnected, |row| {
-                    let id_for_click = dev_id.clone();
-                    row.child(
-                        h_flex()
-                            .gap_1()
-                            .child(
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .when(offline, |row| {
+                            row.child(
                                 Button::new(SharedString::from(format!(
-                                    "platinum-paired-reconnect-{dev_id}"
+                                    "platinum-paired-reconnect-{id}"
                                 )))
                                 .xsmall()
                                 .primary()
-                                .label("Reconnect paired device")
+                                .label("Reconnect")
                                 .on_click(move |_, _, cx| {
-                                    let id = id_for_click.clone();
-                                    c_reconnect.update(cx, |ctrl, cx| {
-                                        ctrl.reconnect_paired_device(&id, cx);
+                                    let environment = EnvironmentId::new(reconnect_id.clone());
+                                    reconnect.update(cx, |ctrl, cx| {
+                                        ctrl.run_memory(
+                                            MemoryAction::ProbeNode { environment },
+                                            cx,
+                                        );
                                     });
                                 }),
                             )
-                            .child(
-                                Tag::secondary()
-                                    .xsmall()
-                                    .child("Wait offline · No silent remote upload"),
-                            ),
-                    )
-                })
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "platinum-paired-disconnect-{id}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .label("Disconnect")
+                            .on_click(move |_, _, cx| {
+                                let environment = EnvironmentId::new(disconnect_id.clone());
+                                disconnect.update(cx, |ctrl, cx| {
+                                    ctrl.disconnect_paired(&environment, cx);
+                                });
+                            }),
+                        ),
+                )
         }))
-}
-
-fn paired_status_summary(dev: &PairedDeviceState) -> String {
-    match &dev.status {
-        PairedProcessorStatus::Connected => {
-            format!(
-                "Connected ({}) · {} pending local change(s)",
-                dev.processing_mode.wire_name(),
-                dev.pending_local_changes
-            )
-        }
-        PairedProcessorStatus::Pairing => "Pairing local processor…".into(),
-        PairedProcessorStatus::Disconnected {
-            last_seen_at,
-            last_known_coverage,
-        } => {
-            let seen = last_seen_at.as_deref().unwrap_or("unknown");
-            format!(
-                "Disconnected (last seen {seen}) · {} last-known coverage interval(s) preserved",
-                last_known_coverage.len()
-            )
-        }
-        PairedProcessorStatus::Unavailable { reason } => format!("Unavailable: {reason}"),
-    }
 }

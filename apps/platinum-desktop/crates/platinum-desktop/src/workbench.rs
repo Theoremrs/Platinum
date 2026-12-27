@@ -29,6 +29,7 @@ use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
+use crate::incognito_controller::AfterIncognito;
 use crate::settings_view::SettingsView;
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
@@ -120,7 +121,14 @@ impl WorkbenchView {
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
+        self.controller.update(cx, |ctrl, cx| {
+            if ctrl.quit_needs_incognito_end() {
+                ctrl.active_surface = ActiveSurface::Thread;
+                ctrl.end_incognito(AfterIncognito::Quit, cx);
+            } else {
+                cx.quit();
+            }
+        });
     }
 
     fn on_open_command_palette(

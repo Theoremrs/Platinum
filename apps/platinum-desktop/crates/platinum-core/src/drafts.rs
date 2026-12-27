@@ -8,7 +8,7 @@ use crate::ids::{AccountId, EnvironmentId, ModelId, ScopedThreadKey};
 use crate::profile_file::{QuarantinedFile, load_or_quarantine};
 use crate::settings::atomic_write;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Execution & permission mode for a thread or queued turn (`T3-MODES`, `P3-05 #10`).
@@ -226,6 +226,12 @@ struct PersistedDrafts {
     entries: Vec<(ScopedThreadKey, ThreadDraft)>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct HeldDrafts {
+    drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
+    recall_cursors: BTreeMap<ScopedThreadKey, usize>,
+}
+
 /// Owns all per-thread drafts, IME composition state, queued prompts, prompt recall,
 /// and captured voice/async-attachment routing.
 #[derive(Debug, Clone, Default)]
@@ -233,8 +239,8 @@ pub struct DraftStore {
     storage_path: Option<PathBuf>,
     quarantined: Option<QuarantinedFile>,
     drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
-    ephemeral_mode: bool,
-    ephemeral_threads: BTreeSet<ScopedThreadKey>,
+    /// The normal session's drafts while an Incognito session is typing into `drafts`.
+    held: Option<Box<HeldDrafts>>,
     active_thread: Option<ScopedThreadKey>,
     next_capture_id: u64,
     voice_captures: BTreeMap<u64, VoiceCaptureHandle>,
@@ -266,52 +272,40 @@ impl DraftStore {
         self.quarantined.as_ref()
     }
 
-    /// Enable or disable ephemeral (Incognito) mode (`§9.2`, `M09`).
-    ///
-    /// While active, no operation writes to `drafts.json`, and every thread touched
-    /// during the session is tracked for clean in-memory teardown on close.
-    pub fn set_ephemeral_mode(&mut self, active: bool) {
-        self.ephemeral_mode = active;
+    /// Begin an Incognito session: it starts from empty drafts, queues and recall
+    /// history, nothing it types reaches `drafts.json`, and the normal session's
+    /// drafts are held exactly as they were (`§9.2`, `M09`).
+    pub fn enter_private(&mut self) {
+        if self.held.is_some() {
+            return;
+        }
+        self.cancel_open_captures();
+        self.held = Some(Box::new(HeldDrafts {
+            drafts: std::mem::take(&mut self.drafts),
+            recall_cursors: std::mem::take(&mut self.recall_cursors),
+        }));
     }
 
-    fn note_ephemeral_if_active(&mut self, target: &ScopedThreadKey) {
-        if self.ephemeral_mode {
-            self.ephemeral_threads.insert(target.clone());
-        }
+    /// End the Incognito session: what it typed and queued is destroyed and the
+    /// normal session's drafts come back.
+    pub fn leave_private(&mut self) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        self.cancel_open_captures();
+        self.drafts = held.drafts;
+        self.recall_cursors = held.recall_cursors;
     }
 
-    /// Mark a thread as ephemeral (Incognito) so its drafts, queues, and recall history
-    /// NEVER flush to `drafts.json` (`§9.2`, `M09`).
-    pub fn mark_ephemeral_thread(&mut self, target: ScopedThreadKey) {
-        self.ephemeral_threads.insert(target);
-        if !self.ephemeral_mode {
-            self.flush();
+    /// Dictation started in one session must not land in the other.
+    fn cancel_open_captures(&mut self) {
+        for capture in self.voice_captures.values_mut() {
+            capture.cancelled |= !capture.completed;
         }
-    }
-
-    /// Remove all ephemeral (Incognito) thread drafts, queues, and recall cursors from memory
-    /// without touching `drafts.json` when no durable state changed.
-    pub fn purge_ephemeral_threads(&mut self) -> usize {
-        let keys: Vec<ScopedThreadKey> = self.ephemeral_threads.iter().cloned().collect();
-        let mut purged = 0;
-        for key in &keys {
-            let removed_draft = self.drafts.remove(key).is_some();
-            self.recall_cursors.remove(key);
-            if self.active_thread.as_ref() == Some(key) {
-                self.active_thread = None;
-            }
-            if removed_draft {
-                purged += 1;
-            }
-        }
-        self.ephemeral_threads.clear();
-        self.ephemeral_mode = false;
-        purged
     }
 
     /// Set the currently focused/selected thread in the UI.
     pub fn set_active_thread(&mut self, target: ScopedThreadKey) {
-        self.note_ephemeral_if_active(&target);
         self.drafts.entry(target.clone()).or_default();
         self.active_thread = Some(target);
     }
@@ -330,7 +324,6 @@ impl DraftStore {
 
     /// Replace a thread's draft text (clamping selection to valid bounds).
     pub fn set_text(&mut self, target: &ScopedThreadKey, text: impl Into<String>) {
-        self.note_ephemeral_if_active(target);
         let text = text.into();
         let len = text.chars().count();
         let entry = self.drafts.entry(target.clone()).or_default();
@@ -405,7 +398,6 @@ impl DraftStore {
 
     /// Attach a file/context item to a specific thread's draft (bound to `target`, never active selection).
     pub fn add_attachment(&mut self, target: &ScopedThreadKey, attachment: DraftAttachment) {
-        self.note_ephemeral_if_active(target);
         self.drafts
             .entry(target.clone())
             .or_default()
@@ -432,7 +424,6 @@ impl DraftStore {
 
     /// Enqueue a follow-up prompt capturing its exact model/account/mode/target/attachments (`P3-05 #9`).
     pub fn enqueue_prompt(&mut self, target: &ScopedThreadKey, queued: QueuedPrompt) {
-        self.note_ephemeral_if_active(target);
         self.drafts
             .entry(target.clone())
             .or_default()
@@ -572,7 +563,6 @@ impl DraftStore {
             return VoiceDeliveryOutcome::DiscardedCancelled;
         }
         let target = handle.target_thread.clone();
-        self.note_ephemeral_if_active(&target);
         let draft = self.drafts.entry(target.clone()).or_default();
         draft.text.push_str(transcript);
         let len = draft.text.chars().count();
@@ -582,7 +572,7 @@ impl DraftStore {
     }
 
     fn flush(&self) {
-        if self.ephemeral_mode {
+        if self.held.is_some() {
             return;
         }
         let Some(ref path) = self.storage_path else {
@@ -593,12 +583,11 @@ impl DraftStore {
             entries: self
                 .drafts
                 .iter()
-                .filter(|(k, d)| {
-                    !self.ephemeral_threads.contains(*k)
-                        && (!d.text.is_empty()
-                            || !d.attachments.is_empty()
-                            || !d.queued_prompts.is_empty()
-                            || !d.recall_history.is_empty())
+                .filter(|(_, d)| {
+                    !d.text.is_empty()
+                        || !d.attachments.is_empty()
+                        || !d.queued_prompts.is_empty()
+                        || !d.recall_history.is_empty()
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
@@ -741,79 +730,28 @@ mod tests {
     }
 
     #[test]
-    fn incognito_drafts_never_persist_to_disk_and_purge_on_close() {
+    fn an_incognito_session_starts_empty_writes_nothing_and_gives_normal_drafts_back() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("drafts.json");
-        let normal = key("normal-thread");
-        let secret = key("incognito-thread");
+        let a = key("A");
 
         let mut store = DraftStore::open(&path);
-        store.set_text(&normal, "normal visible draft");
-        store.mark_ephemeral_thread(secret.clone());
-        store.set_text(&secret, "top-secret-incognito-prompt");
-        store.enqueue_prompt(
-            &secret,
-            QueuedPrompt {
-                queue_id: "q-incog".into(),
-                text: "top-secret-queued".into(),
-                attachments: Vec::new(),
-                target_environment: EnvironmentId::new("local"),
-                model_id: ModelId::new("theorem/default"),
-                account_id: AccountId::new("acct-1"),
-                permission_mode: ExecutionPermissionMode::Supervised,
-                created_at_unix_ms: 42,
-            },
-        );
-        let _ = store.take_for_send(&secret, "top-secret-incognito-prompt");
+        store.set_text(&a, "reply to Noor about the list");
+        let before = std::fs::read(&path).expect("saved");
 
-        let raw = std::fs::read_to_string(&path).expect("drafts.json exists for normal draft");
-        assert!(raw.contains("normal visible draft"));
-        assert!(
-            !raw.contains("top-secret-incognito-prompt") && !raw.contains("top-secret-queued"),
-            "incognito draft text/queue/recall must never be written to drafts.json"
-        );
+        store.enter_private();
+        store.set_active_thread(a.clone());
+        assert_eq!(store.draft(&a).map(|d| d.text.as_str()), Some(""));
+        store.set_text(&a, "private words");
+        assert_eq!(std::fs::read(&path).expect("unchanged"), before);
 
-        let purged = store.purge_ephemeral_threads();
-        assert_eq!(purged, 1);
-        assert!(store.draft(&secret).is_none());
-
-        let reopened = DraftStore::open(&path);
-        assert!(reopened.draft(&secret).is_none());
+        store.leave_private();
         assert_eq!(
-            reopened.draft(&normal).map(|d| d.text.as_str()),
-            Some("normal visible draft")
+            store.draft(&a).map(|d| d.text.as_str()),
+            Some("reply to Noor about the list")
         );
-    }
-
-    #[test]
-    fn ephemeral_mode_blocks_all_drafts_json_writes_across_threads_and_attachments() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("drafts.json");
-        let t1 = key("incog-1");
-        let t2 = key("incog-2");
-
-        let mut store = DraftStore::open(&path);
-        store.set_ephemeral_mode(true);
-        store.set_active_thread(t1.clone());
-        store.set_text(&t1, "secret one");
-        store.add_attachment(&t1, DraftAttachment::simple("a1", "secret.txt", "text/plain", 10));
-        store.set_active_thread(t2.clone());
-        store.set_text(&t2, "secret two");
-        let cap = store.begin_voice_capture(t2.clone());
-        let _ = store.complete_voice_capture(cap, " spoken-secret");
-
-        assert!(
-            !path.exists(),
-            "drafts.json must never be created or modified while ephemeral_mode is active"
-        );
-
-        let purged = store.purge_ephemeral_threads();
-        assert_eq!(purged, 2);
-        assert!(store.draft(&t1).is_none());
-        assert!(store.draft(&t2).is_none());
-        assert!(
-            !path.exists(),
-            "purging ephemeral drafts must not flush drafts.json when no durable state changed"
-        );
+        store.set_text(&key("B"), "later");
+        let after = std::fs::read_to_string(&path).expect("saved");
+        assert!(after.contains("reply to Noor") && !after.contains("private words"));
     }
 }

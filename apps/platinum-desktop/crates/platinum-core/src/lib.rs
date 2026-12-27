@@ -15,6 +15,7 @@ pub mod keybindings;
 pub mod migration;
 pub mod notifications;
 pub mod onboarding;
+pub mod operations;
 pub mod panels;
 pub mod parity;
 pub mod profile_file;

@@ -114,18 +114,6 @@ impl SourcePermissionGrants {
     }
 }
 
-/// Per-source configuration recorded during onboarding (`keep_up_to_date` defaults `false`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnboardingSourceSelection {
-    pub adapter: String,
-    #[serde(default)]
-    pub keep_up_to_date: bool,
-    #[serde(default)]
-    pub processing_mode: ProcessingMode,
-    #[serde(default)]
-    pub grants: SourcePermissionGrants,
-}
-
 /// Resumable onboarding step progression (`PTD-016`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,8 +146,6 @@ pub struct OnboardingRecord {
     pub default_processing_mode: ProcessingMode,
     #[serde(default)]
     pub default_permissions: SourcePermissionGrants,
-    #[serde(default)]
-    pub source_selections: Vec<OnboardingSourceSelection>,
 }
 
 impl Default for OnboardingRecord {
@@ -178,7 +164,6 @@ impl Default for OnboardingRecord {
             starting_choice: None,
             default_processing_mode: ProcessingMode::LocalOnly,
             default_permissions: SourcePermissionGrants::default(),
-            source_selections: Vec::new(),
         }
     }
 }
@@ -288,47 +273,6 @@ impl OnboardingStore {
         self.flush()
     }
 
-    /// Update default processing mode and explicit permission flags without silent remote fallback.
-    pub fn set_default_source_policy(
-        &mut self,
-        mode: ProcessingMode,
-        grants: SourcePermissionGrants,
-    ) -> Result<(), OnboardingError> {
-        grants.validate_for_mode(mode)?;
-        self.record.default_processing_mode = mode;
-        self.record.default_permissions = grants;
-        self.flush()
-    }
-
-    /// Upsert one source selection idempotently, enforcing local-only boundary rules.
-    pub fn configure_source_selection(
-        &mut self,
-        adapter: impl Into<String>,
-        keep_up_to_date: bool,
-        processing_mode: ProcessingMode,
-        grants: SourcePermissionGrants,
-    ) -> Result<(), OnboardingError> {
-        grants.validate_for_mode(processing_mode)?;
-        let adapter = adapter.into();
-        let entry = OnboardingSourceSelection {
-            adapter: adapter.clone(),
-            keep_up_to_date,
-            processing_mode,
-            grants,
-        };
-        if let Some(existing) = self
-            .record
-            .source_selections
-            .iter_mut()
-            .find(|item| item.adapter == adapter)
-        {
-            *existing = entry;
-        } else {
-            self.record.source_selections.push(entry);
-        }
-        self.flush()
-    }
-
     /// Step 3: Register an initial project idempotently.
     pub fn register_project(
         &mut self,
@@ -427,7 +371,6 @@ mod tests {
         assert!(!rec.default_permissions.allow_cross_device_sync);
         assert!(!rec.default_permissions.allow_remote_model);
         assert!(!rec.default_permissions.allow_training);
-        assert!(rec.source_selections.is_empty());
     }
 
     #[test]
@@ -445,30 +388,18 @@ mod tests {
         );
         assert_eq!(store.record().current_step, OnboardingStep::ChooseSources);
 
-        let mut perms = SourcePermissionGrants::default();
-        assert!(!perms.allow_remote_model);
-        perms.allow_remote_model = true;
-        let err = store
-            .configure_source_selection(
-                "claude_code",
-                false,
-                ProcessingMode::LocalOnly,
-                perms,
-            )
-            .expect_err("local-only path must refuse silent remote model permission");
-        assert!(matches!(err, OnboardingError::RemoteFallbackForbidden));
-
-        store
-            .configure_source_selection(
-                "claude_code",
-                false,
-                ProcessingMode::LocalOnly,
-                SourcePermissionGrants::default(),
-            )
-            .expect("local-only selection with default permissions succeeds");
-        let reopened = OnboardingStore::open(&path);
-        assert_eq!(reopened.record().source_selections.len(), 1);
-        assert!(!reopened.record().source_selections[0].keep_up_to_date);
-        assert!(!reopened.record().source_selections[0].grants.allow_raw_storage);
+        let remote = SourcePermissionGrants {
+            allow_remote_model: true,
+            ..SourcePermissionGrants::default()
+        };
+        assert!(matches!(
+            remote.validate_for_mode(ProcessingMode::LocalOnly),
+            Err(OnboardingError::RemoteFallbackForbidden)
+        ));
+        assert!(
+            remote
+                .validate_for_mode(ProcessingMode::HostedOptIn)
+                .is_ok()
+        );
     }
 }

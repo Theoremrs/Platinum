@@ -1,399 +1,1843 @@
-//! Memory, Sources, Beliefs, Forks, Archive, Paired Devices, and Incognito
-//! controller methods on [`DesktopController`].
+//! Memory, sources, review, archive and paired computers on [`DesktopController`].
+//!
+//! Every call to an owner goes through [`DesktopController::run_memory`]: it runs off
+//! the UI thread, a failure keeps the action so it can be retried, and nothing is
+//! read or written while an Incognito session is open.
 
-use anyhow::{Result, anyhow};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::mpsc::{TryRecvError, channel};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::Context;
-use platinum_core::incognito::{
-    ExternalActionKind, IncognitoSessionState, IncognitoTeardownReceipt,
-};
+use platinum_core::ids::{EnvironmentId, ScopedThreadKey};
 use platinum_core::onboarding::{IntakeStartingChoice, ProcessingMode};
+use platinum_core::operations::OperationJournal;
 use platinum_core::sources::{
-    ActionableSourceError, CoverageGap, CoverageInterval, LocalDiscoveryPreview, OptedInSourceRoot,
-    PairedDeviceState, PairedProcessorStatus, SourceConnectionSummary, SourceControlCommand,
-    SourceStatus, StageCounts,
+    ActionableSourceError, CoverageGap, CoverageInterval, PairedNode, PairedNodeStatus,
+    RemovalProgress, SourceConnectionSummary, SourceStatus, SourcesState, StageCounts,
 };
-use platinum_theorem::memory::{
-    ArchiveExportRequest, ArchivePreviewRequest, ArchiveRestoreRequest, CreateForkRequest,
-    SourceConnectGrants, SourceConnectRequest, SourceConnectionView, SourceControlRequest,
-    SourcePreviewRequest, TheoremMemoryClient,
-};
+use platinum_theorem::memory::*;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::controller::{ActiveSurface, DesktopController};
 
-use crate::controller::DesktopController;
+/// How often a running import, a removal and a paired computer are asked again.
+const RUN_POLL: Duration = Duration::from_millis(500);
+const NODE_HEARTBEAT: Duration = Duration::from_secs(20);
 
-static NEXT_MEMORY_OP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Something the person (or the screen on their behalf) asked of an owner. It is
+/// plain data so that Retry and Confirm run exactly what was asked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemoryAction {
+    LoadSources,
+    LoadAdapters,
+    LoadReviews,
+    LoadSettings,
+    SaveModels {
+        disabled: bool,
+    },
+    ProbeNode {
+        environment: EnvironmentId,
+    },
+    Preview,
+    Connect,
+    Sync {
+        source: String,
+    },
+    ObserveRun {
+        source: String,
+        run_id: String,
+    },
+    Control {
+        source: String,
+        command: SourceCommand,
+    },
+    CheckRemoval {
+        source: String,
+    },
+    Decide(Decision),
+    Explain {
+        issue_key: String,
+    },
+    PreviewFork {
+        issue_key: String,
+    },
+    CreateFork {
+        issue_key: String,
+    },
+    CompareFork {
+        fork_id: String,
+    },
+    DiscardFork,
+    ApplyFromFork {
+        issue_key: String,
+    },
+    Discover {
+        question: String,
+    },
+    Export {
+        path: PathBuf,
+        passphrase: Option<String>,
+    },
+    PreviewRestore {
+        path: PathBuf,
+        passphrase: Option<String>,
+    },
+    Restore,
+}
 
-fn fresh_op_id(prefix: &str) -> String {
-    let seq = NEXT_MEMORY_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("op-{prefix}-{seq}")
+impl MemoryAction {
+    /// What the person was doing, for a failure message.
+    pub const fn what(&self) -> &'static str {
+        match self {
+            Self::LoadSources => "Couldn't read your sources",
+            Self::LoadAdapters => "Couldn't read which tools can be imported",
+            Self::LoadReviews => "Couldn't read the questions waiting for you",
+            Self::LoadSettings => "Couldn't read your memory settings",
+            Self::SaveModels { .. } => "Couldn't change the model setting",
+            Self::ProbeNode { .. } => "Couldn't reach the paired computer",
+            Self::Preview => "Couldn't preview the import",
+            Self::Connect => "Couldn't connect the source",
+            Self::Sync { .. } => "Couldn't sync the source",
+            Self::ObserveRun { .. } => "Couldn't read the import's progress",
+            Self::Control { .. } => "Couldn't change the source",
+            Self::CheckRemoval { .. } => "Couldn't read the removal's progress",
+            Self::Decide(_) => "Couldn't save your answer",
+            Self::Explain { .. } => "Couldn't read why",
+            Self::PreviewFork { .. } | Self::CreateFork { .. } => "Couldn't start the comparison",
+            Self::CompareFork { .. } => "Couldn't compare",
+            Self::DiscardFork => "Couldn't discard the comparison",
+            Self::ApplyFromFork { .. } => "Couldn't keep that change",
+            Self::Discover { .. } => "Couldn't ask about your history",
+            Self::Export { .. } => "Couldn't export your memory",
+            Self::PreviewRestore { .. } => "Couldn't read that archive",
+            Self::Restore => "Couldn't restore the archive",
+        }
+    }
+
+    fn busy_key(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceCommand {
+    Pause,
+    Resume,
+    Disconnect { keep_history: bool },
+    StopUsing,
+    Remove,
+}
+
+impl SourceCommand {
+    const fn wire(&self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Disconnect { .. } => "disconnect",
+            Self::StopUsing => "stop_using",
+            Self::Remove => "remove_imported_data",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub issue_key: String,
+    pub action: String,
+    pub expected_revision: u64,
+    pub new_value: Option<String>,
+    pub effective_from: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryFailure {
+    pub message: String,
+    /// Absent when trying again cannot help.
+    pub retry: Option<MemoryAction>,
+}
+
+/// A destructive step waiting for the person's yes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Confirmation {
+    pub title: String,
+    pub detail: String,
+    /// The button label and what it does; a removal offers two.
+    pub choices: Vec<(String, MemoryAction)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChosenAdapter {
+    pub roots: Vec<PathBuf>,
+    pub preview: Option<SourcePreviewResponse>,
+    pub excluded: BTreeSet<String>,
+    pub keep_up_to_date: bool,
+}
+
+/// Choosing what to bring in: nothing is read until Preview, nothing is stored until Connect.
+#[derive(Debug, Clone)]
+pub struct SourceSetup {
+    pub preset: IntakeStartingChoice,
+    pub environment: EnvironmentId,
+    pub chosen: BTreeMap<String, ChosenAdapter>,
+    pub allow_remote_model: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunView {
+    pub run_id: String,
+    pub completed: bool,
+    pub events: Vec<RunEventItem>,
+    cursor: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveFork {
+    pub fork_id: String,
+    pub label: String,
+    pub base_graph_version: u64,
+    pub isolation_mode: String,
+    pub comparison: Option<ForkCompareResponse>,
+    /// Records that changed since the comparison began, by issue.
+    pub conflicts: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedRestore {
+    pub file_name: String,
+    pub preview: ArchivePreviewResponse,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveState {
+    pub summary: Option<String>,
+    pub staged: Option<StagedRestore>,
+    /// Advances whenever the chosen file or passphrase changes, so a late preview is dropped.
+    selection: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryState {
+    pub sources: SourcesState,
+    /// Which owner holds each listed source.
+    source_environment: BTreeMap<String, EnvironmentId>,
+    journal: OperationJournal,
+    busy: BTreeSet<String>,
+    /// Advances when what is shown stops belonging to the person looking at it.
+    generation: u64,
+    pub failure: Option<MemoryFailure>,
+    pub notice: Option<String>,
+    pub confirmation: Option<Confirmation>,
+    pub adapters: Option<AdaptersResponse>,
+    pub setup: Option<SourceSetup>,
+    pub runs: BTreeMap<String, RunView>,
+    pub reviews: Vec<ReviewQueueItem>,
+    /// "Review assumptions" narrows the questions to one source.
+    pub review_source: Option<String>,
+    /// The person's value and the record's, for an answer that met a change.
+    pub review_conflicts: BTreeMap<String, String>,
+    pub explanation: Option<BeliefAssessmentView>,
+    pub discovery: Option<(String, DiscoveryQueryResponse)>,
+    pub fork: Option<ActiveFork>,
+    pub archive: ArchiveState,
+    pub settings: Option<MemorySettings>,
+    heartbeat: bool,
+}
+
+impl MemoryState {
+    pub fn open(journal: OperationJournal) -> Self {
+        Self {
+            journal,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_busy(&self, action: &MemoryAction) -> bool {
+        self.busy.contains(&action.busy_key())
+    }
+
+    /// Drop everything derived from what an owner said; it is asked again when needed.
+    pub fn forget_derived(&mut self) {
+        self.generation += 1;
+        self.busy.clear();
+        self.explanation = None;
+        self.discovery = None;
+        self.fork = None;
+        self.reviews.clear();
+        self.review_conflicts.clear();
+        self.confirmation = None;
+        self.failure = None;
+        self.setup = None;
+        self.archive.staged = None;
+    }
+}
+
+/// Where a source is read and kept, given which computer the node runs on.
+pub fn processing_mode_for(
+    this_computer: bool,
+    own_machine: bool,
+    remote_model: bool,
+) -> Result<ProcessingMode, &'static str> {
+    match (this_computer, own_machine, remote_model) {
+        (true, _, false) => Ok(ProcessingMode::LocalOnly),
+        (true, _, true) => Ok(ProcessingMode::HostedOptIn),
+        (false, true, false) => Ok(ProcessingMode::PairedDevice),
+        (false, true, true) => {
+            Err("A paired computer's source can't also be given to a remote model.")
+        }
+        (false, false, _) => {
+            Err("That server is not on your computer, so it can't read files from it.")
+        }
+    }
+}
+
+/// An owner's refusal in words a person can act on.
+fn plain_failure(action: &MemoryAction, err: &MemoryClientError) -> MemoryFailure {
+    let what = action.what();
+    let mut retry = Some(action.clone());
+    let why = match err {
+        MemoryClientError::Transport(_) => {
+            "Theorem could not be reached. Check that it is running, then retry.".to_string()
+        }
+        MemoryClientError::Unauthorized { .. } => {
+            retry = None;
+            "This account is no longer signed in or allowed to do that.".to_string()
+        }
+        MemoryClientError::OperationIdConflict { .. } => {
+            "Theorem already holds a different request under this one. Retry to send it afresh."
+                .to_string()
+        }
+        MemoryClientError::Decode(_) => {
+            "Theorem answered in a way this version of Platinum can't read.".to_string()
+        }
+        MemoryClientError::Problem {
+            status,
+            code,
+            detail,
+        } => match code.as_str() {
+            "revision_conflict" | "belief_revision_conflict" => {
+                retry = None;
+                "It changed since you saw it. Look at what it says now, then answer again."
+                    .to_string()
+            }
+            "grant_revision_mismatch" => {
+                retry = None;
+                "The source changed since you saw it. Refresh, then try again.".to_string()
+            }
+            "preview_not_found_or_expired" => {
+                retry = Some(MemoryAction::Preview);
+                "The preview expired. Preview again.".to_string()
+            }
+            "export_expired" => "That export is no longer available. Make it again.".to_string(),
+            "archive_too_large" => {
+                retry = None;
+                "The archive is larger than this server accepts.".to_string()
+            }
+            "archive_decryption_failed" => "The passphrase does not open this archive.".to_string(),
+            "local_only_remote_forbidden" => {
+                retry = None;
+                "A source kept on this computer can't be given to a remote model or stored on a \
+                 server."
+                    .to_string()
+            }
+            "fork_expired" => {
+                retry = None;
+                "The comparison expired. Start it again.".to_string()
+            }
+            _ if *status == 404 && matches!(action, MemoryAction::LoadAdapters) => {
+                retry = None;
+                "This Theorem server does not support imports yet.".to_string()
+            }
+            _ => detail.clone(),
+        },
+    };
+    MemoryFailure {
+        message: format!("{what}. {why}"),
+        retry,
+    }
+}
+
+/// Whether the owner has decided about an operation, so it must not be replayed.
+fn is_answered(err: &MemoryClientError) -> bool {
+    !matches!(
+        err,
+        MemoryClientError::Transport(_)
+            | MemoryClientError::Decode(_)
+            | MemoryClientError::Problem {
+                status: 500..=599,
+                ..
+            }
+    )
 }
 
 impl DesktopController {
-    fn active_memory_client(&self) -> Result<TheoremMemoryClient> {
-        let env_id = self
-            .active_environment
+    /// Do what was asked. Returns at once; the screen follows the state.
+    pub fn run_memory(&mut self, action: MemoryAction, cx: &mut Context<Self>) {
+        // Only what this action answers goes away: a refresh running behind the
+        // person must not clear a failure or a question they are looking at.
+        if self.memory.failure.as_ref().is_some_and(|failure| {
+            failure.retry.as_ref().is_none_or(|retry| {
+                std::mem::discriminant(retry) == std::mem::discriminant(&action)
+            })
+        }) {
+            self.memory.failure = None;
+        }
+        if self
+            .memory
+            .confirmation
             .as_ref()
-            .ok_or_else(|| anyhow!("no connected Theorem environment"))?;
+            .is_some_and(|confirmation| {
+                confirmation
+                    .choices
+                    .iter()
+                    .any(|(_, choice)| *choice == action)
+            })
+        {
+            self.memory.confirmation = None;
+        }
+        if self.incognito.is_active() {
+            self.memory.failure = Some(MemoryFailure {
+                message: "Memory is off in Incognito. End Incognito to use it.".into(),
+                retry: None,
+            });
+            cx.notify();
+            return;
+        }
+        if let Err(reason) = self.start_memory(action.clone(), cx) {
+            self.memory.failure = Some(MemoryFailure {
+                message: format!("{}. {reason}", action.what()),
+                retry: Some(action),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Record the §1 starting choice; anything but starting fresh goes on to choosing.
+    pub fn choose_starting_intake(&mut self, choice: IntakeStartingChoice, cx: &mut Context<Self>) {
+        if let Err(err) = self.onboarding.choose_starting_intake(choice) {
+            self.last_error = Some(format!("Your choice could not be saved ({err})."));
+        }
+        if choice == IntakeStartingChoice::StartFresh {
+            self.cancel_setup(cx);
+        } else {
+            self.begin_setup(choice, None, cx);
+        }
+    }
+
+    /// Ask for a yes before a step that removes or replaces something.
+    pub fn ask_memory(&mut self, confirmation: Confirmation, cx: &mut Context<Self>) {
+        self.memory.confirmation = Some(confirmation);
+        cx.notify();
+    }
+
+    pub fn dismiss_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.memory.confirmation = None;
+        cx.notify();
+    }
+
+    pub fn memory_environment_of(&self, source: &str) -> Option<EnvironmentId> {
+        self.memory
+            .source_environment
+            .get(source)
+            .cloned()
+            .or_else(|| self.active_environment.clone())
+    }
+
+    pub(crate) fn memory_client(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Result<TheoremMemoryClient, String> {
         let entry = self
             .environments
-            .get(env_id)
-            .ok_or_else(|| anyhow!("environment `{env_id}` not connected"))?;
-        Ok(TheoremMemoryClient::new(entry.client.config().clone())?)
+            .get(environment)
+            .ok_or("Theorem is not connected.")?;
+        TheoremMemoryClient::new(entry.client.config().clone()).map_err(|err| err.to_string())
     }
 
-    /// Record the §1 starting choice (`CodingHistory`, `FullHistory`, `StartFresh`).
-    pub fn choose_onboarding_starting_intake(
+    fn active_client(&self) -> Result<(EnvironmentId, TheoremMemoryClient), String> {
+        let environment = self
+            .active_environment
+            .clone()
+            .ok_or("Theorem is not connected.")?;
+        let client = self.memory_client(&environment)?;
+        Ok((environment, client))
+    }
+
+    pub fn runs_on_this_computer(&self, environment: &EnvironmentId) -> bool {
+        self.environments
+            .get(environment)
+            .is_some_and(|env| is_this_computer(&env.base_url))
+    }
+
+    /// Run `request` on the Tokio runtime and apply its answer on the UI entity. The
+    /// answer of a request made before the memory on screen was forgotten is dropped.
+    fn memory_call<T: Send + 'static>(
         &mut self,
-        choice: IntakeStartingChoice,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        self.onboarding.choose_starting_intake(choice)?;
-        cx.notify();
-        Ok(())
-    }
-
-    /// Run read-only local discovery ONLY on explicitly opted-in roots (`§3.4`, `M14`).
-    pub fn preview_local_sources(
-        &mut self,
-        preset: IntakeStartingChoice,
-        processing_mode: ProcessingMode,
-        storage_location: impl Into<String>,
-        roots: Vec<OptedInSourceRoot>,
-        cx: &mut Context<Self>,
-    ) -> LocalDiscoveryPreview {
-        let preview = self.discoverer.preview_explicit_roots(
-            preset,
-            processing_mode,
-            storage_location,
-            &roots,
-        );
-        self.sources.last_preview = Some(preview.clone());
-        cx.notify();
-        preview
-    }
-
-    /// Preview + connect a source over `/api/memory/v1/sources/*` and update local state.
-    pub fn connect_source_via_owner(
-        &mut self,
-        adapter: &str,
-        preset: IntakeStartingChoice,
-        keep_up_to_date: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<SourceConnectionSummary> {
-        let client = self.active_memory_client()?;
-        let mode = self.onboarding.record().default_processing_mode;
-        let perms = self.onboarding.record().default_permissions.clone();
-        perms.validate_for_mode(mode)?;
-        let preview_req = SourcePreviewRequest {
-            adapter: adapter.to_string(),
-            preset: preset.wire_name().to_string(),
-            account_ref: Some("local".into()),
-            device_ref: Some("local-mac".into()),
-            partitions: Some(vec!["sessions".into()]),
-            since: None,
-            until: None,
-            processing_mode: mode.wire_name().to_string(),
-            allow_remote_model: Some(perms.allow_remote_model),
-        };
-        let connected = self.runtime_handle().block_on(async {
-            let preview = client.preview_source(&preview_req).await?;
-            let connect_req = SourceConnectRequest {
-                preview_id: preview.preview_id,
-                operation_id: fresh_op_id("connect"),
-                grants: SourceConnectGrants {
-                    partitions: vec!["sessions".into()],
-                    purposes: vec!["coding_context".into()],
-                    allow_raw_storage: perms.allow_raw_storage,
-                    allow_server_storage: perms.allow_server_storage,
-                    allow_cross_device_sync: perms.allow_cross_device_sync,
-                    allow_remote_model: perms.allow_remote_model,
-                    allow_training: perms.allow_training,
-                },
-                keep_up_to_date,
-                excluded_items: None,
-                retention: mode.wire_name().to_string(),
-            };
-            client.connect_source(&connect_req).await
-        })?;
-        let summary = source_summary_from_wire(connected.connection);
-        self.sources.upsert_source(summary.clone());
-        cx.notify();
-        Ok(summary)
-    }
-
-    /// Refresh connected sources and review queue from `/api/memory/v1/sources` & `/reviews`.
-    pub fn refresh_memory_sources_and_reviews(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let client = self.active_memory_client()?;
-        let (sources_resp, reviews_resp) = self.runtime_handle().block_on(async {
-            let s = client.list_sources(None, None, None).await?;
-            let r = client.list_reviews(None, None, Some(10)).await?;
-            Ok::<_, platinum_theorem::memory::MemoryClientError>((s, r))
-        })?;
-        for wire in sources_resp.sources {
-            self.sources.upsert_source(source_summary_from_wire(wire));
-        }
-        self.memory_reviews = reviews_resp.items;
-        cx.notify();
-        Ok(())
-    }
-
-    /// Send a lifecycle control command (`Pause`, `Resume`, `Disconnect`, `StopUsing`, `RemoveImportedData`).
-    pub fn control_memory_source(
-        &mut self,
-        source_id: &str,
-        command: SourceControlCommand,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let client = self.active_memory_client()?;
-        let req = build_control_request(&command);
-        let resp = self
-            .runtime_handle()
-            .block_on(client.control_source(source_id, &req))?;
-        let mut summary = source_summary_from_wire(resp.connection);
-        if let Some(surviving) = resp.surviving_independent_records {
-            summary.surviving_independent_records = surviving;
-        }
-        self.sources.upsert_source(summary);
-        cx.notify();
-        Ok(())
-    }
-
-    /// Export a portable one-file memory archive via `/api/memory/v1/archive/export`.
-    pub fn export_memory_archive(
-        &mut self,
-        include_raw_payloads: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let client = self.active_memory_client()?;
-        let req = ArchiveExportRequest {
-            operation_id: fresh_op_id("export"),
-            include_raw_payloads,
-            passphrase: None,
-        };
-        let resp = self.runtime_handle().block_on(client.export_archive(&req))?;
-        self.last_archive_base64 = Some(resp.archive_base64);
-        self.last_archive_summary = Some(format!(
-            "Exported {} ({} belief(s), sha256 {}…)",
-            resp.manifest.format_version,
-            resp.manifest.counts.get("beliefs").copied().unwrap_or(0),
-            resp.manifest.sha256.chars().take(12).collect::<String>()
-        ));
-        cx.notify();
-        Ok(())
-    }
-
-    /// Preview and restore a staged memory archive without restoring grants (`M13`).
-    pub fn restore_memory_archive(
-        &mut self,
-        archive_base64: &str,
-        target_owner_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let client = self.active_memory_client()?;
-        let restored = self.runtime_handle().block_on(async {
-            let preview = client
-                .preview_archive(&ArchivePreviewRequest {
-                    archive_base64: archive_base64.to_string(),
-                    target_owner_id: target_owner_id.to_string(),
-                    passphrase: None,
-                })
-                .await?;
-            client
-                .restore_archive(&ArchiveRestoreRequest {
-                    operation_id: fresh_op_id("restore"),
-                    staging_id: preview.staging_id,
-                    confirm_principal_remap: true,
-                })
-                .await
-        })?;
-        self.last_archive_summary = Some(format!(
-            "Restored {} revision(s), preserved {} deletion(s), grants restored: {}",
-            restored.restored_revisions, restored.preserved_deletions, restored.grants_restored
-        ));
-        cx.notify();
-        Ok(())
-    }
-
-    /// Fetch a Belief explanation via `GET /api/memory/v1/explain/:target_id`.
-    pub fn inspect_belief(&mut self, issue_key: &str, cx: &mut Context<Self>) -> Result<()> {
-        let client = self.active_memory_client()?;
-        let view = self.runtime_handle().block_on(client.explain(issue_key))?;
-        self.active_belief_explanation = Some(view);
-        cx.notify();
-        Ok(())
-    }
-
-    /// Create and compare a `Try without` memory fork via `/api/memory/v1/forks`.
-    pub fn try_without_fork(
-        &mut self,
-        label: impl Into<String>,
-        exclude_issue_keys: Vec<String>,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let label = label.into();
-        let client = self.active_memory_client()?;
-        let (fork, cmp) = self.runtime_handle().block_on(async {
-            let fork = client
-                .create_fork(&CreateForkRequest {
-                    operation_id: fresh_op_id("fork"),
-                    label: Some(label.clone()),
-                    exclude_person_ids: None,
-                    exclude_source_ids: None,
-                    exclude_era: None,
-                    exclude_issue_keys: Some(exclude_issue_keys),
-                    mode: "exclude_connected_evidence".into(),
-                    strict: true,
-                })
-                .await?;
-            let cmp = client.compare_fork(&fork.fork_id).await?;
-            Ok::<_, platinum_theorem::memory::MemoryClientError>((fork, cmp))
-        })?;
-        self.active_memory_fork_id = Some(fork.fork_id);
-        self.active_memory_fork_label = Some(label);
-        self.active_fork_comparison = Some(cmp);
-        cx.notify();
-        Ok(())
-    }
-
-    /// Discard and clear the active Memory Fork indicator and comparison summary.
-    pub fn clear_active_memory_fork(&mut self, cx: &mut Context<Self>) {
-        if let Some(fork_id) = self.active_memory_fork_id.take()
-            && let Ok(client) = self.active_memory_client()
-        {
-            let _ = self.runtime_handle().block_on(client.delete_fork(&fork_id));
-        }
-        self.active_memory_fork_label = None;
-        self.active_fork_comparison = None;
-        cx.notify();
-    }
-
-    /// Close the inline belief inspector drawer.
-    pub fn close_belief_inspector(&mut self, cx: &mut Context<Self>) {
-        self.active_belief_explanation = None;
-        cx.notify();
-    }
-
-    // ---- Incognito mode (`§9.2`, `M09`) ----
-
-    /// Enter Incognito mode, enforcing zero disk persistence across drafts, connections, and reviews.
-    pub fn enter_incognito(&mut self, cx: &mut Context<Self>) {
-        if !self.incognito.is_active() {
-            self.incognito = IncognitoSessionState::enter(fresh_op_id("incog"));
-        }
-        self.drafts.set_ephemeral_mode(true);
-        self.connections.set_ephemeral_mode(true);
-        self.scm.set_ephemeral_mode(true);
-        if let Some(key) = self.active_thread.clone() {
-            self.incognito.register_ephemeral_thread(key.clone());
-            self.drafts.mark_ephemeral_thread(key.clone());
-            self.connections.mark_ephemeral_thread(key);
-        }
-        cx.notify();
-    }
-
-    /// Exit Incognito mode, destroying all transient session drafts/connections/reviews
-    /// and queueing zero post-close catch-up (`M09`).
-    pub fn exit_incognito(&mut self, cx: &mut Context<Self>) -> IncognitoTeardownReceipt {
-        let destroyed_drafts = self.drafts.purge_ephemeral_threads();
-        let destroyed_connections = self.connections.purge_ephemeral_threads();
-        let _ = self.scm.purge_ephemeral_review_drafts();
-        let receipt = self.incognito.close(destroyed_drafts, destroyed_connections);
-        cx.notify();
-        receipt
-    }
-
-    /// Toggle Incognito mode from the composer control.
-    pub fn toggle_incognito(&mut self, cx: &mut Context<Self>) {
-        if self.incognito.is_active() {
-            let _ = self.exit_incognito(cx);
-        } else {
-            self.enter_incognito(cx);
-        }
-    }
-
-    /// Acknowledge an external-action boundary warning for this ephemeral Incognito session.
-    pub fn acknowledge_incognito_warning(&mut self, kind: ExternalActionKind, cx: &mut Context<Self>) {
-        self.incognito.acknowledge_external_warning(kind);
-        cx.notify();
-    }
-
-    // ---- Paired local processor devices (`M14`) ----
-
-    pub fn register_paired_device(&mut self, device: PairedDeviceState, cx: &mut Context<Self>) {
-        self.sources.upsert_paired_device(device);
-        cx.notify();
-    }
-
-    pub fn disconnect_paired_device(
-        &mut self,
-        device_id: &str,
-        last_seen_at: Option<String>,
+        action: MemoryAction,
+        request: impl Future<Output = Result<T, MemoryClientError>> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<T, MemoryClientError>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.sources
-            .mark_paired_device_disconnected(device_id, last_seen_at);
+        let key = action.busy_key();
+        if !self.memory.busy.insert(key.clone()) {
+            return;
+        }
+        let generation = self.memory.generation;
+        let (tx, rx) = channel();
+        self.runtime_handle().spawn(async move {
+            let _ = tx.send(request.await);
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = loop {
+                match rx.try_recv() {
+                    Ok(answer) => break Some(answer),
+                    Err(TryRecvError::Disconnected) => break None,
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                }
+            };
+            let _ = this.update(cx, |ctrl, cx| {
+                if ctrl.memory.generation != generation {
+                    return;
+                }
+                ctrl.memory.busy.remove(&key);
+                match answer {
+                    Some(answer) => {
+                        if let Err(err) = &answer {
+                            ctrl.memory.failure = Some(plain_failure(&action, err));
+                            ctrl.show_conflicting_value(&action, err, cx);
+                        }
+                        done(ctrl, answer, cx);
+                    }
+                    None => {
+                        ctrl.memory.failure = Some(MemoryFailure {
+                            message: format!(
+                                "{}. The request stopped unexpectedly.",
+                                action.what()
+                            ),
+                            retry: Some(action.clone()),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Send a journalled operation: the same request keeps its id and body until the
+    /// owner answers, across failures and restarts.
+    fn memory_operation<T: DeserializeOwned + Send + 'static>(
+        &mut self,
+        action: MemoryAction,
+        environment: &EnvironmentId,
+        intent: Value,
+        path: String,
+        body: impl FnOnce(&str) -> Value,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let client = self.memory_client(environment)?;
+        let intent = json!([environment.as_str(), path, intent]).to_string();
+        let pending = self
+            .memory
+            .journal
+            .begin(&intent, uuid::Uuid::new_v4().to_string(), body)
+            .map_err(|err| format!("It could not be recorded on this computer ({err})."))?;
+        let request = async move {
+            client
+                .send_operation::<T>(&path, &pending.operation_id, &pending.body)
+                .await
+        };
+        self.memory_call(
+            action,
+            request,
+            move |ctrl, answer, cx| {
+                let answered = answer.as_ref().map_or_else(is_answered, |_| true);
+                if answered && let Err(err) = ctrl.memory.journal.settle(&intent) {
+                    ctrl.last_error = Some(format!(
+                        "Platinum could not update its operation record ({err})."
+                    ));
+                }
+                if let Ok(value) = answer {
+                    done(ctrl, value, cx);
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn start_memory(&mut self, action: MemoryAction, cx: &mut Context<Self>) -> Result<(), String> {
+        let again = action.clone();
+        match action {
+            MemoryAction::LoadSources => self.load_sources(cx),
+            MemoryAction::LoadAdapters => {
+                let environment = match &self.memory.setup {
+                    Some(setup) => setup.environment.clone(),
+                    None => self.active_client()?.0,
+                };
+                let client = self.memory_client(&environment)?;
+                self.memory_call(
+                    again,
+                    async move { client.list_adapters().await },
+                    |ctrl, answer, _| ctrl.memory.adapters = answer.ok(),
+                    cx,
+                );
+                Ok(())
+            }
+            MemoryAction::LoadReviews => {
+                let (_, client) = self.active_client()?;
+                let source = self.memory.review_source.clone();
+                self.memory_call(
+                    again,
+                    async move {
+                        client
+                            .list_reviews(None, None, Some(10), source.as_deref())
+                            .await
+                    },
+                    |ctrl, answer, _| {
+                        if let Ok(reviews) = answer {
+                            ctrl.memory.reviews = reviews.items;
+                        }
+                    },
+                    cx,
+                );
+                Ok(())
+            }
+            MemoryAction::LoadSettings => {
+                let (_, client) = self.active_client()?;
+                self.memory_call(
+                    again,
+                    async move { client.settings().await },
+                    |ctrl, answer, _| {
+                        if let Ok(settings) = answer {
+                            ctrl.memory.settings = Some(settings);
+                        }
+                    },
+                    cx,
+                );
+                Ok(())
+            }
+            MemoryAction::SaveModels { disabled } => {
+                let (_, client) = self.active_client()?;
+                self.memory_call(
+                    again,
+                    async move {
+                        client.save_settings(disabled).await?;
+                        client.settings().await
+                    },
+                    |ctrl, answer, _| {
+                        if let Ok(settings) = answer {
+                            ctrl.memory.settings = Some(settings);
+                        }
+                    },
+                    cx,
+                );
+                Ok(())
+            }
+            MemoryAction::ProbeNode { environment } => self.probe_node(environment, cx),
+            MemoryAction::Preview => self.preview_setup(cx),
+            MemoryAction::Connect => self.connect_setup(cx),
+            MemoryAction::Sync { source } => self.sync_source(again, source, cx),
+            MemoryAction::ObserveRun { source, run_id } => {
+                self.observe_run(again, source, run_id, cx)
+            }
+            MemoryAction::Control { source, command } => {
+                self.control_source(again, source, command, cx)
+            }
+            MemoryAction::CheckRemoval { source } => self.check_removal(again, source, cx),
+            MemoryAction::Decide(decision) => self.decide(again, decision, cx),
+            MemoryAction::Explain { issue_key } => {
+                let (_, client) = self.active_client()?;
+                self.memory_call(
+                    again,
+                    async move { client.explain(&issue_key).await },
+                    |ctrl, answer, _| {
+                        if let Ok(view) = answer {
+                            ctrl.memory.explanation = Some(view);
+                        }
+                    },
+                    cx,
+                );
+                Ok(())
+            }
+            MemoryAction::PreviewFork { issue_key } => self.preview_fork(again, issue_key, cx),
+            MemoryAction::CreateFork { issue_key } => self.create_fork(again, issue_key, cx),
+            MemoryAction::CompareFork { fork_id } => self.compare_fork(again, fork_id, cx),
+            MemoryAction::DiscardFork => self.discard_fork(cx),
+            MemoryAction::ApplyFromFork { issue_key } => self.apply_from_fork(again, issue_key, cx),
+            MemoryAction::Discover { question } => {
+                let (_, client) = self.active_client()?;
+                let asked = question.clone();
+                self.memory_call(
+                    again,
+                    async move {
+                        client
+                            .discovery_query(&DiscoveryQueryRequest {
+                                question,
+                                scope: None,
+                                project_id: None,
+                                temporary_exploration: Some(true),
+                            })
+                            .await
+                    },
+                    |ctrl, answer, _| {
+                        if let Ok(found) = answer {
+                            ctrl.memory.discovery = Some((asked, found));
+                        }
+                    },
+                    cx,
+                );
+                Ok(())
+            }
+            MemoryAction::Export { path, passphrase } => self.export(again, path, passphrase, cx),
+            MemoryAction::PreviewRestore { path, passphrase } => {
+                self.preview_restore(again, path, passphrase, cx)
+            }
+            MemoryAction::Restore => self.restore(cx),
+        }
+    }
+
+    // ---- Sources ----
+
+    fn load_sources(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (active, client) = self.active_client()?;
+        let mut owners = vec![(active, client)];
+        for node in self.memory.sources.paired_nodes() {
+            let environment = EnvironmentId::new(node.environment_id.clone());
+            if node.status == PairedNodeStatus::Connected
+                && environment != owners[0].0
+                && let Ok(client) = self.memory_client(&environment)
+            {
+                owners.push((environment, client));
+            }
+        }
+        self.memory_call(
+            MemoryAction::LoadSources,
+            async move {
+                let mut listed = Vec::new();
+                for (environment, client) in owners {
+                    for source in client.list_sources(None, None, None).await?.sources {
+                        listed.push((environment.clone(), source));
+                    }
+                }
+                Ok(listed)
+            },
+            |ctrl, answer, cx| match answer {
+                Ok(listed) => ctrl.show_sources(listed, cx),
+                Err(_) => ctrl.memory.sources.offline = true,
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn show_sources(
+        &mut self,
+        listed: Vec<(EnvironmentId, SourceConnectionView)>,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.memory.sources.policy_epoch();
+        let before = self.memory.sources.all_sources().count();
+        self.memory.source_environment = listed
+            .iter()
+            .map(|(environment, source)| (source.id.clone(), environment.clone()))
+            .collect();
+        self.memory.sources.replace_sources(
+            listed
+                .into_iter()
+                .map(|(_, source)| source_summary(source))
+                .collect(),
+        );
+        let after = self.memory.sources.all_sources().count();
+        // Access stopped somewhere: nothing derived before it may stay on screen (§10).
+        if self.memory.sources.policy_epoch() > epoch && before > 0 || after < before {
+            self.memory.explanation = None;
+            self.memory.discovery = None;
+            if let Some(fork) = &mut self.memory.fork {
+                fork.comparison = None;
+            }
+            self.run_memory(MemoryAction::LoadReviews, cx);
+        }
+        let waiting: Vec<(String, String)> = self
+            .memory
+            .sources
+            .all_sources()
+            .filter(|source| source.status == SourceStatus::Erasing)
+            .map(|source| (source.id.clone(), String::new()))
+            .collect();
+        for (source, _) in waiting {
+            self.run_memory(MemoryAction::CheckRemoval { source }, cx);
+        }
+    }
+
+    /// Start choosing what to bring in, on the connected Theorem or a paired computer.
+    pub fn begin_setup(
+        &mut self,
+        preset: IntakeStartingChoice,
+        environment: Option<EnvironmentId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(environment) = environment.or_else(|| self.active_environment.clone()) else {
+            self.memory.failure = Some(MemoryFailure {
+                message: "Connect to Theorem first, then choose what to bring in.".into(),
+                retry: None,
+            });
+            cx.notify();
+            return;
+        };
+        self.memory.setup = Some(SourceSetup {
+            preset,
+            environment,
+            chosen: BTreeMap::new(),
+            allow_remote_model: false,
+        });
+        self.memory.adapters = None;
+        self.run_memory(MemoryAction::LoadAdapters, cx);
+    }
+
+    pub fn cancel_setup(&mut self, cx: &mut Context<Self>) {
+        self.memory.setup = None;
         cx.notify();
     }
 
-    pub fn reconnect_paired_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
-        if let Some(mut dev) = self.sources.paired_device(device_id).cloned() {
-            dev.status = PairedProcessorStatus::Connected;
-            dev.background_sync_enabled = true;
-            self.sources.upsert_paired_device(dev);
-            cx.notify();
+    /// Change the choices. Anything previewed no longer describes them.
+    pub fn edit_setup(&mut self, edit: impl FnOnce(&mut SourceSetup), cx: &mut Context<Self>) {
+        if let Some(setup) = &mut self.memory.setup {
+            edit(setup);
+        }
+        cx.notify();
+    }
+
+    fn setup_mode(&self) -> Result<(SourceSetup, ProcessingMode), String> {
+        let setup = self
+            .memory
+            .setup
+            .clone()
+            .ok_or("Choose what to bring in first.")?;
+        let own_machine = self
+            .memory
+            .adapters
+            .as_ref()
+            .is_some_and(|adapters| adapters.local_processor_available);
+        let mode = processing_mode_for(
+            self.runs_on_this_computer(&setup.environment),
+            own_machine,
+            setup.allow_remote_model,
+        )?;
+        Ok((setup, mode))
+    }
+
+    fn preview_setup(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (setup, mode) = self.setup_mode()?;
+        if setup.chosen.is_empty() {
+            return Err("Choose at least one tool.".into());
+        }
+        let client = self.memory_client(&setup.environment)?;
+        let requests: Vec<SourcePreviewRequest> = setup
+            .chosen
+            .iter()
+            .map(|(adapter, chosen)| SourcePreviewRequest {
+                adapter: adapter.clone(),
+                preset: setup.preset.wire_name().to_string(),
+                account_ref: None,
+                device_ref: (mode == ProcessingMode::PairedDevice)
+                    .then(|| setup.environment.as_str().to_string()),
+                partitions: None,
+                since: None,
+                until: None,
+                processing_mode: mode.wire_name().to_string(),
+                allow_remote_model: Some(setup.allow_remote_model),
+                roots: chosen
+                    .roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect(),
+            })
+            .collect();
+        self.memory_call(
+            MemoryAction::Preview,
+            async move {
+                let mut previews = Vec::new();
+                for request in requests {
+                    previews.push(client.preview_source(&request).await?);
+                }
+                Ok(previews)
+            },
+            |ctrl, answer, _| {
+                let (Ok(previews), Some(setup)) = (answer, &mut ctrl.memory.setup) else {
+                    return;
+                };
+                for preview in previews {
+                    if let Some(chosen) = setup.chosen.get_mut(&preview.adapter) {
+                        chosen.excluded = preview
+                            .mixed_content_warnings
+                            .iter()
+                            .filter(|warning| warning.suggested_exclusion)
+                            .map(|warning| warning.item_ref.clone())
+                            .collect();
+                        chosen.preview = Some(preview);
+                    }
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// Connect the first previewed tool; each success moves on to the next.
+    fn connect_setup(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (setup, mode) = self.setup_mode()?;
+        let permissions = platinum_core::onboarding::SourcePermissionGrants {
+            allow_remote_model: setup.allow_remote_model,
+            ..Default::default()
+        };
+        permissions
+            .validate_for_mode(mode)
+            .map_err(|err| err.to_string())?;
+        let Some((adapter, chosen, preview)) = setup
+            .chosen
+            .iter()
+            .find_map(|(adapter, chosen)| Some((adapter.clone(), chosen, chosen.preview.clone()?)))
+        else {
+            return Err("Preview before connecting.".into());
+        };
+        let purposes: &[&str] = match setup.preset {
+            IntakeStartingChoice::CodingHistory => &["coding_context", "engineering_practices"],
+            IntakeStartingChoice::FullHistory => {
+                &["personal_memory", "crm_proposals", "coding_context"]
+            }
+            IntakeStartingChoice::StartFresh => &["normal_use"],
+        };
+        let mut request = SourceConnectRequest {
+            preview_id: preview.preview_id,
+            operation_id: String::new(),
+            grants: SourceConnectGrants {
+                purposes: purposes.iter().map(ToString::to_string).collect(),
+                allow_remote_model: setup.allow_remote_model,
+                ..SourceConnectGrants::default()
+            },
+            keep_up_to_date: chosen.keep_up_to_date,
+            excluded_items: Some(chosen.excluded.iter().cloned().collect()),
+            retention: "standard".into(),
+        };
+        // What was asked for, apart from the preview that described it: a retry
+        // after a crash is the same connection even though it previews again.
+        let intent = json!([
+            adapter,
+            chosen.roots,
+            chosen.excluded,
+            chosen.keep_up_to_date,
+            setup.preset.wire_name(),
+            setup.allow_remote_model
+        ]);
+        let environment = setup.environment.clone();
+        let owner = environment.clone();
+        self.memory_operation(
+            MemoryAction::Connect,
+            &environment,
+            intent,
+            "/api/memory/v1/sources/connect".into(),
+            move |id| {
+                request.operation_id = id.to_string();
+                json!(request)
+            },
+            move |ctrl, connected: SourceConnectResponse, cx| {
+                let id = connected.connection.id.clone();
+                ctrl.memory.source_environment.insert(id.clone(), owner);
+                ctrl.memory
+                    .sources
+                    .upsert_source(source_summary(connected.connection));
+                let more = ctrl.memory.setup.as_mut().is_some_and(|setup| {
+                    setup.chosen.remove(&adapter);
+                    !setup.chosen.is_empty()
+                });
+                ctrl.watch_run(id, connected.initial_run_id, cx);
+                if more {
+                    ctrl.run_memory(MemoryAction::Connect, cx);
+                } else {
+                    ctrl.memory.setup = None;
+                    ctrl.memory.notice = Some("Connected. The import is running.".into());
+                }
+            },
+            cx,
+        )
+    }
+
+    fn watch_run(&mut self, source: String, run_id: String, cx: &mut Context<Self>) {
+        self.memory.runs.insert(
+            source.clone(),
+            RunView {
+                run_id: run_id.clone(),
+                completed: false,
+                events: Vec::new(),
+                cursor: 0,
+            },
+        );
+        self.run_memory(MemoryAction::ObserveRun { source, run_id }, cx);
+    }
+
+    fn observe_run(
+        &mut self,
+        action: MemoryAction,
+        source: String,
+        run_id: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let environment = self
+            .memory_environment_of(&source)
+            .ok_or("Theorem is not connected.")?;
+        let client = self.memory_client(&environment)?;
+        let cursor = self
+            .memory
+            .runs
+            .get(&source)
+            .filter(|run| run.run_id == run_id)
+            .map_or(0, |run| run.cursor);
+        let again = action.clone();
+        let generation = self.memory.generation;
+        self.memory_call(
+            action,
+            async move { client.observe_run_events(&run_id, cursor).await },
+            move |ctrl, answer, cx| {
+                let Ok(found) = answer else {
+                    return;
+                };
+                let run = ctrl.memory.runs.entry(source.clone()).or_insert(RunView {
+                    run_id: found.run_id.clone(),
+                    completed: false,
+                    events: Vec::new(),
+                    cursor: 0,
+                });
+                run.cursor = found.next_cursor;
+                run.completed = found.completed;
+                run.events.extend(found.events);
+                if found.completed {
+                    ctrl.run_memory(MemoryAction::LoadSources, cx);
+                    ctrl.run_memory(MemoryAction::LoadReviews, cx);
+                    return;
+                }
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(RUN_POLL).await;
+                    let _ = this.update(cx, |ctrl, cx| {
+                        if ctrl.memory.generation == generation {
+                            ctrl.run_memory(again, cx);
+                        }
+                    });
+                })
+                .detach();
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn sync_source(
+        &mut self,
+        action: MemoryAction,
+        source: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let environment = self
+            .memory_environment_of(&source)
+            .ok_or("Theorem is not connected.")?;
+        let revision = self
+            .memory
+            .sources
+            .source(&source)
+            .ok_or("The source is no longer listed.")?
+            .grant_revision;
+        let path = format!("/api/memory/v1/sources/{}/sync", segment(&source));
+        self.memory_operation(
+            action,
+            &environment,
+            json!(revision),
+            path,
+            move |id| {
+                json!(SourceSyncRequest {
+                    operation_id: id.to_string(),
+                    expected_grant_revision: revision,
+                    budget: None,
+                })
+            },
+            move |ctrl, synced: SourceSyncResponse, cx| {
+                ctrl.watch_run(source, synced.run_id, cx);
+            },
+            cx,
+        )
+    }
+
+    fn control_source(
+        &mut self,
+        action: MemoryAction,
+        source: String,
+        command: SourceCommand,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let environment = self
+            .memory_environment_of(&source)
+            .ok_or("Theorem is not connected.")?;
+        let revision = self
+            .memory
+            .sources
+            .source(&source)
+            .ok_or("The source is no longer listed.")?
+            .grant_revision;
+        let keep = match command {
+            SourceCommand::Disconnect { keep_history } => Some(keep_history),
+            _ => None,
+        };
+        let wire = command.wire();
+        let path = format!("/api/memory/v1/sources/{}/control", segment(&source));
+        self.memory_operation(
+            action,
+            &environment,
+            json!([wire, keep, revision]),
+            path,
+            move |id| {
+                json!(SourceControlRequest {
+                    operation_id: id.to_string(),
+                    command: wire.to_string(),
+                    retain_allowed_history: keep,
+                    narrowed_partitions: None,
+                    basis_revision: Some(revision),
+                })
+            },
+            move |ctrl, changed: SourceControlResponse, cx| {
+                let mut summary = source_summary(changed.connection);
+                let replica = changed.replica_status;
+                if changed.erasure_scheduled == Some(true) || replica.is_some() {
+                    summary.removal = Some(RemovalProgress {
+                        erasure_scheduled: changed.erasure_scheduled.unwrap_or_default(),
+                        local_cleared: replica.as_ref().map(|r| r.local_cleared),
+                        derivatives_cleared: replica.as_ref().map(|r| r.derivatives_cleared),
+                        pending_backups: replica.as_ref().and_then(|r| r.pending_backups),
+                        state: None,
+                        error: None,
+                        surviving_records: changed
+                            .surviving_independent_records
+                            .unwrap_or_default(),
+                    });
+                }
+                let removing = summary.removal.is_some();
+                ctrl.memory.sources.upsert_source(summary);
+                ctrl.memory.explanation = None;
+                ctrl.memory.discovery = None;
+                if removing {
+                    ctrl.run_memory(
+                        MemoryAction::CheckRemoval {
+                            source: source.clone(),
+                        },
+                        cx,
+                    );
+                }
+                ctrl.run_memory(MemoryAction::LoadReviews, cx);
+            },
+            cx,
+        )
+    }
+
+    fn check_removal(
+        &mut self,
+        action: MemoryAction,
+        source: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let environment = self
+            .memory_environment_of(&source)
+            .ok_or("Theorem is not connected.")?;
+        let client = self.memory_client(&environment)?;
+        let asked = source.clone();
+        let again = action.clone();
+        let generation = self.memory.generation;
+        self.memory_call(
+            action,
+            async move {
+                match client.source_detail(&asked).await {
+                    // An owner without this route has nothing more to report.
+                    Err(MemoryClientError::Problem { status: 404, .. }) => {
+                        Ok(SourceDetailResponse { erasure: None })
+                    }
+                    other => other,
+                }
+            },
+            move |ctrl, answer, cx| {
+                let Some(erasure) = answer.ok().and_then(|detail| detail.erasure) else {
+                    return;
+                };
+                let running = erasure.state == "running";
+                if let Some(summary) = ctrl.memory.sources.source_mut(&source) {
+                    let removal = summary.removal.get_or_insert_default();
+                    removal.state = Some(erasure.state);
+                    removal.error = erasure.error;
+                    removal.pending_backups = erasure.pending_backups;
+                    removal.derivatives_cleared =
+                        erasure.derivatives_cleared.or(removal.derivatives_cleared);
+                }
+                if running {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(RUN_POLL * 4).await;
+                        let _ = this.update(cx, |ctrl, cx| {
+                            if ctrl.memory.generation == generation {
+                                ctrl.run_memory(again, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    // ---- Questions, explanations and comparisons ----
+
+    fn decide(
+        &mut self,
+        action: MemoryAction,
+        decision: Decision,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (environment, _) = self.active_client()?;
+        let path = format!(
+            "/api/memory/v1/beliefs/{}/decide",
+            segment(&decision.issue_key)
+        );
+        let intent = json!([
+            decision.action,
+            decision.expected_revision,
+            decision.new_value,
+            decision.effective_from
+        ]);
+        self.memory_operation(
+            action,
+            &environment,
+            intent,
+            path,
+            move |id| {
+                json!(BeliefDecideRequest {
+                    operation_id: id.to_string(),
+                    expected_revision: Some(decision.expected_revision),
+                    effective_mode: match decision.action.as_str() {
+                        "edit" => Some("correction".into()),
+                        "changed_on" => Some("rescheduled".into()),
+                        _ => None,
+                    },
+                    action: decision.action,
+                    new_value: decision.new_value.map(Value::String),
+                    effective_from: decision.effective_from,
+                    scope_override: None,
+                    allow_personalization: None,
+                    rationale: None,
+                    reverts_receipt_id: None,
+                })
+            },
+            move |ctrl, decided: BeliefDecideResponse, _| {
+                let key = decided.receipt.issue_key.clone();
+                ctrl.memory.reviews.retain(|item| item.issue_key != key);
+                ctrl.memory.review_conflicts.remove(&key);
+                if ctrl
+                    .memory
+                    .explanation
+                    .as_ref()
+                    .is_some_and(|view| view.issue_key == key)
+                {
+                    ctrl.memory.explanation = decided.assessment;
+                }
+                let drafts = decided.stale_draft_ids.len();
+                ctrl.memory.notice = Some(if drafts == 0 {
+                    "Answer saved.".into()
+                } else {
+                    format!("Answer saved. {drafts} unsent draft(s) are now out of date.")
+                });
+            },
+            cx,
+        )
+    }
+
+    /// When an answer meets a change, show both what was answered and what it says now.
+    fn show_conflicting_value(
+        &mut self,
+        action: &MemoryAction,
+        err: &MemoryClientError,
+        cx: &mut Context<Self>,
+    ) {
+        let MemoryAction::Decide(decision) = action else {
+            return;
+        };
+        let conflicted = matches!(
+            err,
+            MemoryClientError::Problem { code, .. }
+                if code == "revision_conflict" || code == "belief_revision_conflict"
+        );
+        let Ok((_, client)) = self.active_client() else {
+            return;
+        };
+        if !conflicted {
+            return;
+        }
+        let issue = decision.issue_key.clone();
+        let asked = issue.clone();
+        let mine = decision.new_value.clone();
+        self.memory_call(
+            MemoryAction::Explain {
+                issue_key: issue.clone(),
+            },
+            async move { client.explain(&asked).await },
+            move |ctrl, answer, _| {
+                let Ok(now) = answer else {
+                    return;
+                };
+                let yours = mine
+                    .map(|value| format!("You answered: {value}. "))
+                    .unwrap_or_default();
+                ctrl.memory.review_conflicts.insert(
+                    issue.clone(),
+                    format!("{yours}It now says: {}", now.display_value),
+                );
+                if let Some(item) = ctrl
+                    .memory
+                    .reviews
+                    .iter_mut()
+                    .find(|item| item.issue_key == issue)
+                {
+                    item.current_assessment = now;
+                }
+            },
+            cx,
+        );
+    }
+
+    fn fork_body(issue_key: &str) -> Value {
+        json!({
+            "label": "Try without",
+            "excludeIssueKeys": [issue_key],
+            "mode": "exclude_connected_evidence",
+            "strict": true,
+        })
+    }
+
+    fn preview_fork(
+        &mut self,
+        action: MemoryAction,
+        issue_key: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (_, client) = self.active_client()?;
+        let body = Self::fork_body(&issue_key);
+        self.memory_call(
+            action,
+            async move { client.preview_fork(&body).await },
+            move |ctrl, answer, _| {
+                let Ok(preview) = answer else {
+                    return;
+                };
+                let limited = if preview.isolation_mode == "strict" {
+                    "The excluded material cannot be reached from the comparison.".to_string()
+                } else {
+                    format!(
+                        "The comparison is limited: {}",
+                        preview.untraceable_reasons.join("; ")
+                    )
+                };
+                ctrl.memory.confirmation = Some(Confirmation {
+                    title: "Compare what I'd think without this?".into(),
+                    detail: format!(
+                        "{} other conclusion(s) may change. {limited}",
+                        preview.scope_preview.indirect_dependents
+                    ),
+                    choices: vec![("Compare".into(), MemoryAction::CreateFork { issue_key })],
+                });
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn create_fork(
+        &mut self,
+        action: MemoryAction,
+        issue_key: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (environment, _) = self.active_client()?;
+        let mut body = Self::fork_body(&issue_key);
+        self.memory_operation(
+            action,
+            &environment,
+            json!(issue_key),
+            "/api/memory/v1/forks".into(),
+            move |id| {
+                body["operationId"] = json!(id);
+                body
+            },
+            move |ctrl, fork: CreateForkResponse, cx| {
+                let fork_id = fork.fork_id.clone();
+                ctrl.memory.fork = Some(ActiveFork {
+                    fork_id: fork.fork_id,
+                    label: "Trying without one conclusion".into(),
+                    base_graph_version: fork.base_graph_version,
+                    isolation_mode: fork.isolation_mode,
+                    comparison: None,
+                    conflicts: BTreeMap::new(),
+                });
+                ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
+            },
+            cx,
+        )
+    }
+
+    fn compare_fork(
+        &mut self,
+        action: MemoryAction,
+        fork_id: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (_, client) = self.active_client()?;
+        self.memory_call(
+            action,
+            async move { client.compare_fork(&fork_id).await },
+            |ctrl, answer, _| {
+                if let (Ok(comparison), Some(fork)) = (answer, &mut ctrl.memory.fork) {
+                    fork.comparison = Some(comparison);
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn discard_fork(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(fork_id) = self.memory.fork.as_ref().map(|fork| fork.fork_id.clone()) else {
+            return Ok(());
+        };
+        let (_, client) = self.active_client()?;
+        self.memory_call(
+            MemoryAction::DiscardFork,
+            async move {
+                match client.delete_fork(&fork_id).await {
+                    // Already gone on the owner: leave it here too.
+                    Err(MemoryClientError::Problem {
+                        status: 404 | 410, ..
+                    }) => Ok(()),
+                    other => other.map(|_| ()),
+                }
+            },
+            |ctrl, answer, _| {
+                if answer.is_ok() {
+                    ctrl.memory.fork = None;
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn apply_from_fork(
+        &mut self,
+        action: MemoryAction,
+        issue_key: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (environment, _) = self.active_client()?;
+        let fork = self
+            .memory
+            .fork
+            .as_ref()
+            .ok_or("The comparison is closed.")?;
+        let comparison = fork
+            .comparison
+            .as_ref()
+            .ok_or("The comparison is not ready.")?;
+        let value = comparison
+            .changed_scope_or_strength
+            .iter()
+            .chain(&comparison.newly_appeared)
+            .find(|view| view.issue_key == issue_key)
+            .map(|view| view.value.clone())
+            .ok_or("That change is no longer in the comparison.")?;
+        let version = fork.base_graph_version;
+        let path = format!("/api/memory/v1/forks/{}/apply", segment(&fork.fork_id));
+        self.memory_operation(
+            action,
+            &environment,
+            json!([issue_key, version]),
+            path,
+            move |id| {
+                json!(ForkApplyRequest {
+                    operation_id: id.to_string(),
+                    expected_parent_version: version,
+                    reviewed_edits: vec![ForkReviewedEdit {
+                        issue_key,
+                        value,
+                        rationale: None,
+                    }],
+                })
+            },
+            |ctrl, applied: ForkApplyResponse, _| {
+                ctrl.memory.notice = Some(if applied.conflicts.is_empty() {
+                    "Kept in your memory.".into()
+                } else {
+                    "Not kept: it changed since the comparison began.".into()
+                });
+                if let Some(fork) = &mut ctrl.memory.fork {
+                    for issue in applied.conflicts {
+                        let now = applied
+                            .current_values
+                            .get(&issue)
+                            .map(|value| {
+                                value.as_str().map_or_else(|| value.to_string(), Into::into)
+                            })
+                            .unwrap_or_else(|| "something else".into());
+                        fork.conflicts.insert(issue, now);
+                    }
+                }
+            },
+            cx,
+        )
+    }
+
+    // ---- Archive ----
+
+    fn export(
+        &mut self,
+        action: MemoryAction,
+        path: PathBuf,
+        passphrase: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (environment, client) = self.active_client()?;
+        let intent = json!([environment.as_str(), "export", path]).to_string();
+        let pending = self
+            .memory
+            .journal
+            .begin(&intent, uuid::Uuid::new_v4().to_string(), |_| Value::Null)
+            .map_err(|err| format!("It could not be recorded on this computer ({err})."))?;
+        self.memory.archive.summary = None;
+        // The passphrase is sent but never journalled.
+        let request = ArchiveExportRequest {
+            operation_id: pending.operation_id,
+            include_raw_payloads: false,
+            passphrase,
+        };
+        let target = path.clone();
+        self.memory_call(
+            action,
+            async move {
+                let exported = client.export_archive(&request).await?;
+                let bytes = BASE64.decode(&exported.archive_base64).map_err(|err| {
+                    MemoryClientError::Problem {
+                        status: 200,
+                        code: "invalid_archive".into(),
+                        detail: format!("The archive could not be read ({err})."),
+                    }
+                })?;
+                let written = tokio::fs::write(&target, bytes).await;
+                Ok((exported.manifest, written.map_err(|err| err.to_string())))
+            },
+            move |ctrl, answer, _| {
+                if answer.as_ref().map_or_else(is_answered, |_| true)
+                    && let Err(err) = ctrl.memory.journal.settle(&intent)
+                {
+                    ctrl.last_error = Some(format!(
+                        "Platinum could not update its operation record ({err})."
+                    ));
+                }
+                let Ok((manifest, written)) = answer else {
+                    return;
+                };
+                match written {
+                    Ok(()) => {
+                        ctrl.memory.archive.summary = Some(format!(
+                            "Saved {} ({}, {}).",
+                            path.display(),
+                            if manifest.encrypted {
+                                "encrypted"
+                            } else {
+                                "not encrypted"
+                            },
+                            if manifest.include_raw_payloads {
+                                "includes originals"
+                            } else {
+                                "references only"
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        ctrl.memory.failure = Some(MemoryFailure {
+                            message: format!("Couldn't save the file ({err})."),
+                            retry: Some(MemoryAction::Export {
+                                path,
+                                passphrase: None,
+                            }),
+                        });
+                    }
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// The chosen file or passphrase changed: what was previewed no longer applies.
+    pub fn forget_restore_preview(&mut self, cx: &mut Context<Self>) {
+        self.memory.archive.selection += 1;
+        self.memory.archive.staged = None;
+        self.memory.confirmation = None;
+        cx.notify();
+    }
+
+    fn preview_restore(
+        &mut self,
+        action: MemoryAction,
+        path: PathBuf,
+        passphrase: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (_, client) = self.active_client()?;
+        self.forget_restore_preview(cx);
+        self.memory.archive.summary = None;
+        let selection = self.memory.archive.selection;
+        let file_name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let read = path.clone();
+        self.memory_call(
+            action,
+            async move {
+                let bytes =
+                    tokio::fs::read(&read)
+                        .await
+                        .map_err(|err| MemoryClientError::Problem {
+                            status: 400,
+                            code: "unreadable_file".into(),
+                            detail: format!("The file could not be read ({err})."),
+                        })?;
+                client
+                    .preview_archive(&ArchivePreviewRequest {
+                        archive_base64: BASE64.encode(bytes),
+                        target_owner_id: String::new(),
+                        passphrase,
+                    })
+                    .await
+            },
+            move |ctrl, answer, _| {
+                if ctrl.memory.archive.selection != selection {
+                    return;
+                }
+                if let Ok(preview) = answer {
+                    ctrl.memory.archive.staged = Some(StagedRestore { file_name, preview });
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn restore(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (environment, _) = self.active_client()?;
+        let staging_id = self
+            .memory
+            .archive
+            .staged
+            .as_ref()
+            .filter(|staged| staged.preview.valid_integrity)
+            .ok_or("Choose an archive and check its preview first.")?
+            .preview
+            .staging_id
+            .clone();
+        let staged = staging_id.clone();
+        self.memory_operation(
+            MemoryAction::Restore,
+            &environment,
+            json!(staging_id),
+            "/api/memory/v1/archive/restore".into(),
+            move |id| {
+                json!(ArchiveRestoreRequest {
+                    operation_id: id.to_string(),
+                    staging_id: staged,
+                    confirm_principal_remap: true,
+                })
+            },
+            |ctrl, restored: ArchiveRestoreResponse, cx| {
+                ctrl.memory.archive.staged = None;
+                ctrl.memory.archive.summary = Some(format!(
+                    "Restored {} item(s). Kept {} newer edit(s) and {} deletion(s). \
+                     No permissions were restored.",
+                    restored.restored_revisions,
+                    restored.skipped_newer_local,
+                    restored.preserved_deletions
+                ));
+                ctrl.run_memory(MemoryAction::LoadReviews, cx);
+            },
+            cx,
+        )
+    }
+
+    // ---- Paired computers ----
+
+    /// Ask a connected Theorem that is not on this computer whether it is another of
+    /// the person's computers. Its answer, or its silence, is its status.
+    fn probe_node(
+        &mut self,
+        environment: EnvironmentId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.runs_on_this_computer(&environment) {
+            return Ok(());
+        }
+        let client = self.memory_client(&environment)?;
+        let label = self.environments[&environment].label.clone();
+        let action = MemoryAction::ProbeNode {
+            environment: environment.clone(),
+        };
+        self.memory_call(
+            action,
+            async move { client.list_adapters().await },
+            move |ctrl, answer, cx| {
+                let id = environment.as_str().to_string();
+                let known = ctrl.memory.sources.paired(&id).is_some();
+                let status = match answer {
+                    Ok(found) if found.local_processor_available => PairedNodeStatus::Connected,
+                    // A server that reads no one's machine is not a paired computer.
+                    Ok(_) => {
+                        ctrl.memory.sources.remove_paired(&id);
+                        return;
+                    }
+                    Err(_) if known => PairedNodeStatus::Unreachable {
+                        reason: "It is not answering.".into(),
+                    },
+                    Err(_) => return,
+                };
+                // An unreachable paired computer is shown where it is, not as a failure.
+                if matches!(
+                    ctrl.memory.failure.as_ref().and_then(|f| f.retry.as_ref()),
+                    Some(MemoryAction::ProbeNode { .. })
+                ) {
+                    ctrl.memory.failure = None;
+                }
+                ctrl.memory.sources.upsert_paired(PairedNode {
+                    environment_id: id,
+                    label,
+                    status,
+                });
+                ctrl.keep_checking_nodes(cx);
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// Stop treating a computer as paired and drop what was listed from it.
+    pub fn disconnect_paired(&mut self, environment: &EnvironmentId, cx: &mut Context<Self>) {
+        self.memory.sources.remove_paired(environment.as_str());
+        self.environments.remove(environment);
+        let saved = self.connections.remove_environment(environment);
+        if let Err(err) = saved {
+            self.last_error = Some(format!(
+                "Disconnected for now, but it could not be forgotten on this computer ({err})."
+            ));
+        }
+        if self.active_environment.as_ref() == Some(environment) {
+            self.active_environment = self.environments.keys().next().cloned();
+            self.memory.forget_derived();
+        }
+        self.run_memory(MemoryAction::LoadSources, cx);
+        cx.notify();
+    }
+
+    /// Show Sources in Settings, where the model setting also lives.
+    pub fn open_sources_settings(&mut self, cx: &mut Context<Self>) {
+        self.active_surface = ActiveSurface::Settings;
+        self.sources_settings_requested = true;
+        cx.notify();
+    }
+
+    /// Ask every connected Theorem elsewhere whether it is a paired computer.
+    pub fn probe_paired_nodes(&mut self, cx: &mut Context<Self>) {
+        if self.incognito.is_active() {
+            return;
+        }
+        let elsewhere: Vec<EnvironmentId> = self
+            .environments
+            .keys()
+            .filter(|environment| !self.runs_on_this_computer(environment))
+            .cloned()
+            .collect();
+        for environment in elsewhere {
+            self.run_memory(MemoryAction::ProbeNode { environment }, cx);
         }
     }
-}
 
-fn build_control_request(command: &SourceControlCommand) -> SourceControlRequest {
-    let op_id = fresh_op_id("ctrl");
-    let (cmd, retain, partitions) = match command {
-        SourceControlCommand::Pause => ("pause", None, None),
-        SourceControlCommand::Resume => ("resume", None, None),
-        SourceControlCommand::Retry => ("retry", None, None),
-        SourceControlCommand::NarrowScope { narrowed_partitions } => {
-            ("narrow_scope", None, Some(narrowed_partitions.clone()))
+    fn keep_checking_nodes(&mut self, cx: &mut Context<Self>) {
+        if self.memory.heartbeat {
+            return;
         }
-        SourceControlCommand::Disconnect {
-            retain_allowed_history,
-        } => ("disconnect", Some(*retain_allowed_history), None),
-        SourceControlCommand::StopUsing => ("stop_using", None, None),
-        SourceControlCommand::RemoveImportedData => ("remove_imported_data", None, None),
-    };
-    SourceControlRequest {
-        operation_id: op_id,
-        command: cmd.to_string(),
-        retain_allowed_history: retain,
-        narrowed_partitions: partitions,
-        basis_revision: None,
+        self.memory.heartbeat = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(NODE_HEARTBEAT).await;
+                if this
+                    .update(cx, |ctrl, cx| ctrl.probe_paired_nodes(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ---- Models off (§10) ----
+
+    /// Put back the text of a message the owner refused because models are off.
+    pub(crate) fn keep_refused_text(&mut self, thread: &ScopedThreadKey, text: &str) {
+        if self
+            .drafts
+            .draft(thread)
+            .is_none_or(|draft| draft.text.trim().is_empty())
+        {
+            self.drafts.set_text(thread, text);
+        }
+        self.memory
+            .settings
+            .get_or_insert_default()
+            .generative_models_disabled = true;
     }
 }
 
-fn parse_source_status(raw: &str) -> SourceStatus {
-    match raw {
-        "paused" => SourceStatus::Paused,
-        "disconnected" => SourceStatus::Disconnected,
-        "stopped" => SourceStatus::Stopped,
-        "erasing" => SourceStatus::Erasing,
-        "error" => SourceStatus::Error,
-        _ => SourceStatus::Active,
-    }
-}
-
-fn source_summary_from_wire(w: SourceConnectionView) -> SourceConnectionSummary {
+fn source_summary(wire: SourceConnectionView) -> SourceConnectionSummary {
+    let counts = wire.counts;
     SourceConnectionSummary {
-        id: w.id,
-        adapter: w.adapter,
-        preset: w.preset,
-        account_ref: w.account_ref,
-        device_ref: w.device_ref,
-        status: parse_source_status(&w.status),
-        keep_up_to_date: w.keep_up_to_date,
-        grant_revision: w.grant_revision,
-        policy_epoch: w.policy_epoch,
-        last_success_at: w.last_success_at,
-        covered_intervals: w
+        status: match wire.status.as_str() {
+            "active" => SourceStatus::Active,
+            "paused" => SourceStatus::Paused,
+            "disconnected" => SourceStatus::Disconnected,
+            "stopped" => SourceStatus::Stopped,
+            "erasing" => SourceStatus::Erasing,
+            "error" => SourceStatus::Error,
+            _ => SourceStatus::Unknown,
+        },
+        id: wire.id,
+        adapter: wire.adapter,
+        preset: wire.preset,
+        account_ref: wire.account_ref,
+        device_ref: wire.device_ref,
+        keep_up_to_date: wire.keep_up_to_date,
+        grant_revision: wire.grant_revision,
+        policy_epoch: wire.policy_epoch,
+        last_success_at: wire.last_success_at,
+        covered_intervals: wire
             .covered_intervals
             .into_iter()
             .map(|c| CoverageInterval {
@@ -401,7 +1845,7 @@ fn source_summary_from_wire(w: SourceConnectionView) -> SourceConnectionSummary 
                 end: c.end,
             })
             .collect(),
-        gaps: w
+        gaps: wire
             .gaps
             .into_iter()
             .map(|g| CoverageGap {
@@ -410,20 +1854,21 @@ fn source_summary_from_wire(w: SourceConnectionView) -> SourceConnectionSummary 
                 reason: g.reason,
             })
             .collect(),
-        next_check_at: w.next_check_at,
-        processing_location: w.processing_location,
+        next_check_at: wire.next_check_at,
+        processing_location: wire.processing_location,
         counts: StageCounts {
-            read: w.counts.read,
-            filed: w.counts.filed,
-            searchable: w.counts.searchable,
-            hypotheses_pending: w.counts.hypotheses_pending,
-            applied: w.counts.applied,
-            duplicate: w.counts.duplicate,
-            excluded: w.counts.excluded,
-            quarantined: w.counts.quarantined,
-            failed: w.counts.failed,
+            read: counts.read,
+            filed: counts.filed,
+            searchable: counts.searchable,
+            hypotheses_pending: counts.hypotheses_pending,
+            applied: counts.applied,
+            duplicate: counts.duplicate,
+            excluded: counts.excluded,
+            held: counts.held,
+            quarantined: counts.quarantined,
+            failed: counts.failed,
         },
-        actionable_errors: w
+        actionable_errors: wire
             .actionable_errors
             .into_iter()
             .map(|e| ActionableSourceError {
@@ -432,8 +1877,26 @@ fn source_summary_from_wire(w: SourceConnectionView) -> SourceConnectionSummary 
                 retry_ref: e.retry_ref,
             })
             .collect(),
-        permissions: Default::default(),
-        offline_cached: false,
-        surviving_independent_records: Vec::new(),
+        last_run_id: wire.last_run_id,
+        removal: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_is_not_on_this_computer_is_never_local_only() {
+        assert_eq!(
+            processing_mode_for(true, true, false),
+            Ok(ProcessingMode::LocalOnly)
+        );
+        assert_eq!(
+            processing_mode_for(false, true, false),
+            Ok(ProcessingMode::PairedDevice)
+        );
+        assert!(processing_mode_for(false, false, false).is_err());
+        assert!(processing_mode_for(false, true, true).is_err());
     }
 }
