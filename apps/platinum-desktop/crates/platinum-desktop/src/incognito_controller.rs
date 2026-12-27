@@ -63,6 +63,8 @@ impl DesktopController {
             cx.notify();
             return;
         }
+        // Before the session opens: nothing asks memory anything once it has.
+        self.stop_reading(cx);
         self.incognito.open();
         self.drafts.enter_private();
         self.connections.set_ephemeral_mode(true);

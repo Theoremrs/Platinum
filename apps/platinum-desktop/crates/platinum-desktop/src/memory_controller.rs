@@ -56,7 +56,14 @@ pub enum MemoryAction {
     StopNode,
     StartNode,
     Preview,
+    /// Ask how far the owner's reading has got.
+    PollPreview,
+    CancelPreview {
+        preview_id: String,
+    },
     Connect,
+    /// Connect although not everything has been checked, as the person accepted.
+    ConnectUnchecked,
     Sync {
         source: String,
     },
@@ -123,7 +130,9 @@ impl MemoryAction {
             Self::StopNode => "Couldn't stop the node",
             Self::StartNode => "Couldn't start the node",
             Self::Preview => "Couldn't preview the import",
-            Self::Connect => "Couldn't connect the source",
+            Self::PollPreview => "Couldn't check how far the reading has got",
+            Self::CancelPreview { .. } => "Couldn't stop the reading",
+            Self::Connect | Self::ConnectUnchecked => "Couldn't connect the source",
             Self::Sync { .. } => "Couldn't sync the source",
             Self::ObserveRun { .. } => "Couldn't read the import's progress",
             Self::Control { .. } => "Couldn't change the source",
@@ -214,6 +223,8 @@ pub struct SourceSetup {
     pub chosen: BTreeMap<String, ChosenAdapter>,
     pub allow_remote_model: bool,
     pub uploads: Uploads,
+    /// The person agreed to connect before everything had been checked.
+    pub accept_unchecked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +441,59 @@ impl ActiveFork {
                 counted(refused, "change")
             ),
         }
+    }
+}
+
+impl ChosenAdapter {
+    /// Take a later view of the preview. What it newly flags is left out, and
+    /// what the person has ticked or unticked since stays as they left it.
+    fn read_further(&mut self, preview: Option<SourcePreviewResponse>) {
+        if let Some(preview) = &preview {
+            let known: BTreeSet<&str> = self
+                .preview
+                .iter()
+                .flat_map(|before| &before.mixed_content_warnings)
+                .map(|warning| warning.item_ref.as_str())
+                .collect();
+            let new: Vec<String> = preview
+                .mixed_content_warnings
+                .iter()
+                .filter(|warning| {
+                    warning.suggested_exclusion && !known.contains(warning.item_ref.as_str())
+                })
+                .map(|warning| warning.item_ref.clone())
+                .collect();
+            self.excluded.extend(new);
+        }
+        self.preview = preview;
+    }
+}
+
+impl SourceSetup {
+    /// The previews the owner is still reading, with their adapters.
+    pub fn unread(&self) -> Vec<(String, String)> {
+        self.chosen
+            .iter()
+            .filter_map(|(adapter, chosen)| {
+                let preview = chosen.preview.as_ref()?;
+                let reading = preview.reading.as_ref()?;
+                (!reading.done && !reading.stopped)
+                    .then(|| (adapter.clone(), preview.preview_id.clone()))
+            })
+            .collect()
+    }
+
+    /// How much is unchecked, if anything chosen has not been read to its end.
+    pub fn unchecked(&self) -> Option<String> {
+        let (read, total) = self
+            .chosen
+            .values()
+            .filter_map(|chosen| chosen.preview.as_ref()?.reading.as_ref())
+            .filter(|reading| !reading.done)
+            .fold((0, 0), |(read, total), reading| {
+                (read + reading.files_read, total + reading.files_total)
+            });
+        (total > 0).then(|| format!("{read} of {total} files have been checked."))
     }
 }
 
@@ -819,7 +883,16 @@ impl DesktopController {
             MemoryAction::StopNode => self.control_node(again, cx),
             MemoryAction::StartNode => self.control_node(again, cx),
             MemoryAction::Preview => self.preview_setup(cx),
+            MemoryAction::PollPreview => self.poll_preview(cx),
+            MemoryAction::CancelPreview { preview_id } => self.cancel_preview(preview_id, cx),
             MemoryAction::Connect => self.connect_setup(cx),
+            MemoryAction::ConnectUnchecked => {
+                if let Some(setup) = &mut self.memory.setup {
+                    setup.accept_unchecked = true;
+                }
+                self.run_memory(MemoryAction::Connect, cx);
+                Ok(())
+            }
             MemoryAction::Sync { source } => self.sync_source(again, source, cx),
             MemoryAction::ObserveRun { source, run_id } => {
                 self.observe_run(again, source, run_id, cx)
@@ -975,12 +1048,14 @@ impl DesktopController {
             chosen: BTreeMap::new(),
             allow_remote_model: false,
             uploads: Uploads::default(),
+            accept_unchecked: false,
         });
         self.memory.adapters = None;
         self.run_memory(MemoryAction::LoadAdapters, cx);
     }
 
     pub fn cancel_setup(&mut self, cx: &mut Context<Self>) {
+        self.stop_reading(cx);
         self.memory.setup = None;
         cx.notify();
     }
@@ -1004,6 +1079,92 @@ impl DesktopController {
             setup.allow_remote_model,
         )?;
         Ok((setup, mode))
+    }
+
+    /// Have the owner stop reading for a setup the person is leaving.
+    pub(crate) fn stop_reading(&mut self, cx: &mut Context<Self>) {
+        let reading = self
+            .memory
+            .setup
+            .as_ref()
+            .map(SourceSetup::unread)
+            .unwrap_or_default();
+        for (_, preview_id) in reading {
+            self.run_memory(MemoryAction::CancelPreview { preview_id }, cx);
+        }
+    }
+
+    fn poll_preview_later(&mut self, cx: &mut Context<Self>) {
+        let reading = self
+            .memory
+            .setup
+            .as_ref()
+            .is_some_and(|s| !s.unread().is_empty());
+        if !reading {
+            return;
+        }
+        let generation = self.memory.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RUN_POLL).await;
+            let _ = this.update(cx, |ctrl, cx| {
+                if ctrl.memory.generation == generation {
+                    ctrl.run_memory(MemoryAction::PollPreview, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn poll_preview(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(setup) = &self.memory.setup else {
+            return Ok(());
+        };
+        let reading = setup.unread();
+        let client = self.memory_client(&setup.environment)?;
+        self.memory_call(
+            MemoryAction::PollPreview,
+            async move {
+                let mut found = Vec::new();
+                for (adapter, preview_id) in reading {
+                    match client.preview_status(&preview_id).await {
+                        // The owner forgot it: the person makes it again.
+                        Err(MemoryClientError::Problem { status: 410, .. }) => {
+                            found.push((adapter, None));
+                        }
+                        status => found.push((adapter, Some(status?))),
+                    }
+                }
+                Ok(found)
+            },
+            |ctrl, answer, cx| {
+                let Ok(found) = answer else {
+                    return;
+                };
+                if let Some(setup) = &mut ctrl.memory.setup {
+                    for (adapter, preview) in found {
+                        if let Some(chosen) = setup.chosen.get_mut(&adapter) {
+                            chosen.read_further(preview);
+                        }
+                    }
+                }
+                ctrl.poll_preview_later(cx);
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn cancel_preview(&mut self, preview_id: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let (_, client) = self.active_client()?;
+        self.memory_call(
+            MemoryAction::CancelPreview {
+                preview_id: preview_id.clone(),
+            },
+            async move { client.cancel_preview(&preview_id).await },
+            |_, _, _| {},
+            cx,
+        );
+        Ok(())
     }
 
     /// The project an export is uploaded into, on the owner being set up.
@@ -1061,7 +1222,10 @@ impl DesktopController {
         self.memory_call(
             MemoryAction::Preview,
             run_previews(client, requests, project, files, setup.uploads),
-            |ctrl, answer, _| ctrl.show_previews(answer),
+            |ctrl, answer, cx| {
+                ctrl.show_previews(answer);
+                ctrl.poll_preview_later(cx);
+            },
             cx,
         );
         Ok(())
@@ -1102,6 +1266,7 @@ impl DesktopController {
             keep_up_to_date: chosen.keep_up_to_date,
             excluded_items: Some(chosen.excluded.iter().cloned().collect()),
             retention: "standard".into(),
+            accept_unchecked: setup.accept_unchecked.then_some(true),
         };
         // What was asked for, apart from the preview that described it: a retry
         // after a crash is the same connection even though it previews again.
@@ -1111,7 +1276,8 @@ impl DesktopController {
             chosen.excluded,
             chosen.keep_up_to_date,
             setup.preset.wire_name(),
-            setup.allow_remote_model
+            setup.allow_remote_model,
+            setup.accept_unchecked
         ]);
         let environment = setup.environment.clone();
         let owner = environment.clone();

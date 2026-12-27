@@ -1146,3 +1146,74 @@ fn a_comparison_left_open_is_reopened_and_an_expired_one_is_forgotten(cx: &mut T
     assert!(!visible(cx, b.win, "platinum-composer-fork-indicator"));
     assert!(!b.tmp.path().join("memory_fork.json").exists());
 }
+
+/// Open onboarding's coding choice and preview one tool.
+fn preview_coding(cx: &mut TestAppContext, b: &Bench) {
+    open_sources(cx, b);
+    click(cx, b.win, "platinum-sources-add");
+    shown(cx, b.win, "platinum-setup-adapter-claude-code");
+    click(cx, b.win, "platinum-setup-adapter-claude-code");
+    click(cx, b.win, "platinum-setup-preview");
+    shown(cx, b.win, "platinum-setup-preview-claude-code");
+}
+
+fn sent(b: &Bench, starts: &str) -> usize {
+    b.server.memory(|m| {
+        m.requests
+            .iter()
+            .filter(|(line, _)| line.starts_with(starts))
+            .count()
+    })
+}
+
+#[gpui_kit::test]
+fn a_preview_still_reading_says_so_until_it_has_read_everything(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.preview_reading_polls = 3);
+    preview_coding(cx, &b);
+    shown(cx, b.win, "platinum-setup-reading-claude-code");
+    pump_gpui_until(cx, Duration::from_secs(20), |cx| {
+        !visible(cx, b.win, "platinum-setup-reading-claude-code")
+    });
+    assert_eq!(sent(&b, "GET /api/memory/v1/sources/preview/"), 3);
+    assert!(!visible(cx, b.win, "platinum-setup-unjudged-claude-code"));
+}
+
+#[gpui_kit::test]
+fn connect_waits_for_the_reading_and_asks_if_it_stopped_short(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| {
+        m.preview_reading_polls = 10_000;
+        m.preview_not_judged = 2;
+    });
+    preview_coding(cx, &b);
+    // What could not be judged is counted, never reported as clean.
+    shown(cx, b.win, "platinum-setup-unjudged-claude-code");
+    let connect = "POST /api/memory/v1/sources/connect";
+    click(cx, b.win, "platinum-setup-connect");
+    assert!(!visible(cx, b.win, "platinum-memory-confirm-0"));
+    assert!(asked(&b.server, connect).is_empty(), "off while reading");
+
+    b.server.memory(|m| m.preview_reading_stops = true);
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        click(cx, b.win, "platinum-setup-connect");
+        visible(cx, b.win, "platinum-memory-confirm-0")
+    });
+    assert!(asked(&b.server, connect).is_empty(), "asks first");
+    click(cx, b.win, "platinum-memory-confirm-0");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !asked(&b.server, connect).is_empty()
+    });
+    assert_eq!(asked(&b.server, connect)[0]["acceptUnchecked"], true);
+}
+
+#[gpui_kit::test]
+fn cancelling_a_setup_stops_the_reading(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.preview_reading_polls = 10_000);
+    preview_coding(cx, &b);
+    click(cx, b.win, "platinum-setup-cancel");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        sent(&b, "DELETE /api/memory/v1/sources/preview/") == 1
+    });
+}

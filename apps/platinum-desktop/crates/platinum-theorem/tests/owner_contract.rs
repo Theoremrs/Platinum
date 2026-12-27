@@ -1082,6 +1082,7 @@ mod local_server_fidelity {
             keep_up_to_date: false,
             excluded_items: None,
             retention: "local_only".into(),
+            accept_unchecked: None,
         };
         let connected = mem.connect_source(&connect_req).await.expect("connect");
         let replayed = mem
@@ -1352,6 +1353,7 @@ mod local_server_fidelity {
                 keep_up_to_date: false,
                 excluded_items: None,
                 retention: "local_only".into(),
+                accept_unchecked: None,
             })
             .await
             .expect_err("unknown previewId must be refused");
@@ -1390,6 +1392,7 @@ mod local_server_fidelity {
                 keep_up_to_date: false,
                 excluded_items: None,
                 retention: "local_only".into(),
+                accept_unchecked: None,
             })
             .await
             .expect_err("local preview must refuse remote grant on connect");

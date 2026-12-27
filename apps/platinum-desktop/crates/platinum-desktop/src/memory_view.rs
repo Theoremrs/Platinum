@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
@@ -104,6 +105,73 @@ fn sentence(field: &str) -> String {
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()
     })
+}
+
+/// Connects what was previewed. Off while the owner is still reading; if the
+/// reading stopped short, it asks first.
+fn connect_button(setup: &SourceSetup, controller: &Entity<DesktopController>) -> Button {
+    let id = "platinum-setup-connect";
+    match setup.unchecked() {
+        Some(unchecked) if setup.unread().is_empty() => confirm_button(
+            id,
+            "Connect",
+            controller,
+            Confirmation {
+                about: None,
+                title: "Connect before everything is checked?".into(),
+                detail: format!(
+                    "{unchecked} What has not been checked may include things that are not coding work."
+                ),
+                choices: vec![("Connect anyway".into(), MemoryAction::ConnectUnchecked)],
+            },
+        ),
+        unchecked => action_button(id, "Connect", controller, MemoryAction::Connect)
+            .disabled(unchecked.is_some()),
+    }
+}
+
+/// How far the reading has got, and what was and was not judged.
+fn check_lines(id: &str, preview: &SourcePreviewResponse, cx: &App) -> Vec<AnyElement> {
+    let block = |name: &str| {
+        v_flex()
+            .id(SharedString::from(format!("platinum-setup-{name}-{id}")))
+            .test_support()
+            .gap_1()
+    };
+    let mut lines = Vec::new();
+    if let Some(reading) = preview.reading.as_ref().filter(|reading| !reading.done) {
+        let so_far = format!("{} of {} files", reading.files_read, reading.files_total);
+        let said = if reading.stopped {
+            format!("Reading stopped after {so_far}. Preview again to read the rest.")
+        } else {
+            format!("Still reading: {so_far}. The counts and list below are not complete yet.")
+        };
+        let share = reading.files_read as f32 / reading.files_total.max(1) as f32;
+        lines.push(
+            block("reading")
+                .child(
+                    Progress::new(SharedString::from(format!("platinum-setup-progress-{id}")))
+                        .value(share * 100.0),
+                )
+                .child(muted(said, cx))
+                .into_any_element(),
+        );
+    }
+    let unjudged = preview.mixed_content_check.as_ref().and_then(|check| {
+        if !check.looked {
+            return Some("Nothing was checked for personal content.".to_string());
+        }
+        let items = match check.not_judged {
+            0 => return None,
+            1 => "1 item is".to_string(),
+            n => format!("{n} items are"),
+        };
+        Some(format!("Could not judge whether {items} coding work."))
+    });
+    if let Some(text) = unjudged {
+        lines.push(block("unjudged").child(muted(text, cx)).into_any_element());
+    }
+    lines
 }
 
 /// Where the owner says the imported copy is kept.
@@ -502,16 +570,7 @@ impl MemorySourcesView {
                         .loading(working && !previewed),
                     )
                     .when(previewed, |row| {
-                        row.child(
-                            action_button(
-                                "platinum-setup-connect",
-                                "Connect",
-                                &self.controller,
-                                MemoryAction::Connect,
-                            )
-                            .primary()
-                            .loading(working),
-                        )
+                        row.child(connect_button(setup, &self.controller).primary().loading(working))
                     })
                     .child(
                         Button::new("platinum-setup-cancel")
@@ -658,6 +717,7 @@ impl MemorySourcesView {
         let left_out = chosen.excluded.len();
         card(format!("platinum-setup-preview-{id}"), cx)
             .child(div().text_xs().child(format!("{counts} · {dates}")))
+            .children(check_lines(&id, preview, cx))
             .child(muted(
                 format!(
                     "Kept {} · read on: {}{}",

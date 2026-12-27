@@ -11,12 +11,13 @@ use crate::memory::{
     CreateForkResponse, DateCoverage, DependentIssueOutcome, DiscoveryQueryRequest,
     DiscoveryQueryResponse, ErasureView, ForkApplyRequest, ForkApplyResponse, ForkCompareResponse,
     ForkDiscardResponse, ForkPreviewResponse, ForkScopePreview, IncognitoClosedResponse,
-    JustificationPremiseView, JustificationView, MemorySettings, ReplicaErasureStatus,
-    ReviewQueueItem, ReviewsResponse, RunEventItem, RunEventsResponse, SourceCapabilities,
-    SourceConnectRequest, SourceConnectResponse, SourceConnectionView, SourceControlRequest,
-    SourceControlResponse, SourceDetailResponse, SourceListResponse, SourcePreviewRequest,
-    SourcePreviewResponse, SourcePreviewSample, SourceSyncRequest, SourceSyncResponse,
-    WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
+    JustificationPremiseView, JustificationView, MemorySettings, MixedContentCheck,
+    PreviewCancelResponse, PreviewReading, ReplicaErasureStatus, ReviewQueueItem, ReviewsResponse,
+    RunEventItem, RunEventsResponse, SourceCapabilities, SourceConnectRequest,
+    SourceConnectResponse, SourceConnectionView, SourceControlRequest, SourceControlResponse,
+    SourceDetailResponse, SourceListResponse, SourcePreviewRequest, SourcePreviewResponse,
+    SourcePreviewSample, SourceSyncRequest, SourceSyncResponse, WireCoverageInterval,
+    WireMixedContentWarning, WireSourceCounts,
 };
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -59,6 +60,13 @@ pub struct LocalMemoryState {
     pub changed_in_fork: Vec<String>,
     /// Edits an apply refuses because the record was written since the fork.
     pub refused_on_apply: Vec<String>,
+    /// How many polls a new preview needs before it has read everything.
+    pub preview_reading_polls: u32,
+    /// The reading stops short instead of finishing.
+    pub preview_reading_stops: bool,
+    /// Items the preview says it could not judge.
+    pub preview_not_judged: u64,
+    preview_polls_left: BTreeMap<String, u32>,
     /// Threads holding a session nobody closed: a normal turn on one is refused.
     pub live_incognito: std::collections::BTreeSet<String>,
 }
@@ -86,6 +94,10 @@ impl Default for LocalMemoryState {
             fail_source_detail: false,
             changed_in_fork: Vec::new(),
             refused_on_apply: Vec::new(),
+            preview_reading_polls: 0,
+            preview_reading_stops: false,
+            preview_not_judged: 0,
+            preview_polls_left: BTreeMap::new(),
             live_incognito: Default::default(),
         }
     }
@@ -226,6 +238,10 @@ pub(crate) fn attach_memory_routes(
         .route(
             "/api/chat/v1/projects/{project_id}/uploads",
             post(handle_upload),
+        )
+        .route(
+            "/api/memory/v1/sources/preview/{preview_id}",
+            get(handle_preview_status).delete(handle_preview_cancel),
         )
         .route(
             "/api/memory/v1/sources/preview",
@@ -574,7 +590,20 @@ async fn handle_source_preview(
             redacted: true,
         }],
         destinations: vec!["commonplace".into(), "user-model".into()],
+        reading: Some(reading(guard.state.memory.preview_reading_polls)),
+        mixed_content_check: Some(MixedContentCheck {
+            looked: true,
+            judged: 2,
+            not_judged: guard.state.memory.preview_not_judged,
+            by_local_model: false,
+        }),
     };
+    let polls = guard.state.memory.preview_reading_polls;
+    guard
+        .state
+        .memory
+        .preview_polls_left
+        .insert(preview_id.clone(), polls);
     guard
         .state
         .memory
@@ -586,6 +615,67 @@ async fn handle_source_preview(
         .previews
         .insert(preview_id, preview.clone());
     (StatusCode::OK, Json(preview)).into_response()
+}
+
+fn reading(polls_left: u32) -> PreviewReading {
+    let done = polls_left == 0;
+    PreviewReading {
+        done,
+        stopped: false,
+        files_read: if done { 3 } else { 2 },
+        files_total: 3,
+        bytes_read: 0,
+        bytes_total: 0,
+    }
+}
+
+async fn handle_preview_status(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(preview_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let memory = &mut guard.state.memory;
+    let left = memory
+        .preview_polls_left
+        .entry(preview_id.clone())
+        .or_default();
+    *left = left.saturating_sub(1);
+    let left = *left;
+    let Some(preview) = memory.previews.get_mut(&preview_id) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "preview_not_found",
+            "No such preview.",
+        );
+    };
+    let mut so_far = reading(left);
+    if memory.preview_reading_stops {
+        so_far = reading(1);
+        so_far.stopped = true;
+    }
+    preview.reading = Some(so_far);
+    Json(preview.clone()).into_response()
+}
+
+async fn handle_preview_cancel(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    Path(preview_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    guard.state.memory.previews.remove(&preview_id);
+    Json(PreviewCancelResponse {
+        cancelled: true,
+        preview_id,
+    })
+    .into_response()
 }
 
 async fn handle_source_connect(
@@ -618,6 +708,19 @@ async fn handle_source_connect(
             "Unknown or expired previewId; run preview before connecting.",
         );
     };
+    let unread = guard
+        .state
+        .memory
+        .preview_polls_left
+        .get(&req.preview_id)
+        .is_some_and(|left| *left > 0);
+    if unread && req.accept_unchecked != Some(true) {
+        return problem(
+            StatusCode::CONFLICT,
+            "preview_unfinished",
+            "1 of 3 files has not been checked.",
+        );
+    }
     if preview.processing_location != "hosted"
         && (req.grants.allow_remote_model || req.grants.allow_server_storage)
     {

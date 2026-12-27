@@ -1473,6 +1473,7 @@ impl DesktopController {
             return;
         }
         if self.active_environment.as_ref() != Some(&key.environment_id) {
+            self.stop_reading(cx);
             self.memory.forget_derived();
             self.memory.sources.clear();
         }
@@ -3065,6 +3066,7 @@ impl DesktopController {
             );
             return;
         }
+        self.stop_reading(cx);
         self.memory.forget_derived();
         self.memory.sources.clear();
         self.memory.settings = None;

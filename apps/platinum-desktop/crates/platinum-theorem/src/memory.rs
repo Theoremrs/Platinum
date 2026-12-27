@@ -122,6 +122,43 @@ pub struct SourcePreviewResponse {
     pub samples: Vec<SourcePreviewSample>,
     #[serde(default)]
     pub destinations: Vec<String>,
+    /// How far the reading has got; absent from an owner that reads it all first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<PreviewReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_content_check: Option<MixedContentCheck>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewReading {
+    pub done: bool,
+    #[serde(default)]
+    pub stopped: bool,
+    pub files_read: u64,
+    pub files_total: u64,
+    #[serde(default)]
+    pub bytes_read: u64,
+    #[serde(default)]
+    pub bytes_total: u64,
+}
+
+/// What the owner could say about material that may not be coding work.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixedContentCheck {
+    pub looked: bool,
+    pub judged: u64,
+    pub not_judged: u64,
+    #[serde(default)]
+    pub by_local_model: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCancelResponse {
+    pub cancelled: bool,
+    pub preview_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +190,9 @@ pub struct SourceConnectRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_items: Option<Vec<String>>,
     pub retention: String,
+    /// The person accepted that not everything had been checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_unchecked: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1081,6 +1121,24 @@ impl TheoremMemoryClient {
     pub async fn fork(&self, fork_id: &str) -> Result<CreateForkResponse, MemoryClientError> {
         let path = format!("/api/memory/v1/forks/{}", segment(fork_id));
         self.get_json(&path, &[]).await
+    }
+
+    /// A preview as far as it has been read.
+    pub async fn preview_status(
+        &self,
+        preview_id: &str,
+    ) -> Result<SourcePreviewResponse, MemoryClientError> {
+        let path = format!("/api/memory/v1/sources/preview/{}", segment(preview_id));
+        self.get_json(&path, &[]).await
+    }
+
+    /// Stop the owner reading, and have it forget what was found.
+    pub async fn cancel_preview(
+        &self,
+        preview_id: &str,
+    ) -> Result<PreviewCancelResponse, MemoryClientError> {
+        let path = format!("/api/memory/v1/sources/preview/{}", segment(preview_id));
+        self.delete_json(&path).await
     }
 
     /// Destroy the owner's Incognito session for a thread. Repeating it is safe.
