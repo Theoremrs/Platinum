@@ -30,6 +30,7 @@ use crate::memory_controller::{
     ActiveFork, CHAT_EXPORT, ChosenAdapter, Confirmation, Decision, MemoryAction, MemoryFailure,
     SourceCommand, SourceSetup, value_like,
 };
+use crate::source_changes::source_changes;
 
 /// Where the view is mounted: onboarding offers only the way in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -817,7 +818,18 @@ impl MemorySourcesView {
                             command(SourceCommand::Resume),
                         ))
                     })
-                    .child(review)
+                    .child({
+                let controller = controller.clone();
+                let id = id.clone();
+                Button::new(SharedString::from(format!("src-open-{id}")))
+                    .xsmall()
+                    .outline()
+                    .label("What changed")
+                    .on_click(move |_, _, cx| {
+                        controller.update(cx, |ctrl, cx| ctrl.toggle_source(&id, cx));
+                    })
+            })
+            .child(review)
                     .when(source.adapter == CHAT_EXPORT, |row| {
                         let controller = controller.clone();
                         row.child(
@@ -927,6 +939,8 @@ impl MemorySourcesView {
             .unwrap_or_else(|| "nothing yet".to_string());
         let counts = &source.counts;
         let status = source.status;
+        let opened = ctrl.memory.opened_source.as_deref() == Some(id.as_str());
+        let changes = opened.then(|| source_changes(&self.controller, source, cx));
         let name = adapter_label(&source.adapter);
         let asking = ctrl
             .memory
@@ -989,6 +1003,7 @@ impl MemorySourcesView {
                 el.child(self.removal_card(&id, removal, cx))
             })
             .child(self.source_actions(source, &name))
+            .children(changes)
             .children(asking)
             .into_any_element()
     }

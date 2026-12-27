@@ -283,6 +283,9 @@ pub struct RunEventItem {
     pub stage: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_ref: Option<String>,
+    /// What `explain` takes to say what became of this item, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain_id: Option<String>,
     pub disposition: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

@@ -75,6 +75,10 @@ pub enum MemoryAction {
     Explain {
         issue_key: String,
     },
+    /// Why one item of a source's last run ended up where it did.
+    WhyItem {
+        explain_id: String,
+    },
     PreviewFork {
         issue_key: String,
     },
@@ -121,7 +125,7 @@ impl MemoryAction {
             Self::Control { .. } => "Couldn't change the source",
             Self::CheckRemoval { .. } => "Couldn't read the removal's progress",
             Self::Decide(_) => "Couldn't save your answer",
-            Self::Explain { .. } => "Couldn't read why",
+            Self::Explain { .. } | Self::WhyItem { .. } => "Couldn't read why",
             Self::PreviewFork { .. } | Self::CreateFork { .. } => "Couldn't start the comparison",
             Self::CompareFork { .. } => "Couldn't compare",
             Self::DiscardFork => "Couldn't discard the comparison",
@@ -264,6 +268,10 @@ pub struct MemoryState {
     pub review_conflicts: BTreeMap<String, String>,
     /// Failed checks in a row on each source's removal.
     removal_misses: BTreeMap<String, u32>,
+    /// The source whose row is open, showing what its last run did.
+    pub opened_source: Option<String>,
+    /// Why an item ended up where it did, for those asked about.
+    pub item_reasons: BTreeMap<String, BeliefAssessmentView>,
     pub explanation: Option<BeliefAssessmentView>,
     pub discovery: Option<(String, DiscoveryQueryResponse)>,
     pub fork: Option<ActiveFork>,
@@ -294,6 +302,8 @@ impl MemoryState {
         self.reviews.clear();
         self.review_conflicts.clear();
         self.removal_misses.clear();
+        self.opened_source = None;
+        self.item_reasons.clear();
         self.confirmation = None;
         self.failure = None;
         self.setup = None;
@@ -768,6 +778,21 @@ impl DesktopController {
             }
             MemoryAction::CheckRemoval { source } => self.check_removal(again, source, cx),
             MemoryAction::Decide(decision) => self.decide(again, decision, cx),
+            MemoryAction::WhyItem { explain_id } => {
+                let (_, client) = self.active_client()?;
+                let asked = explain_id.clone();
+                self.memory_call(
+                    again,
+                    async move { client.explain(&asked).await },
+                    move |ctrl, answer, _| {
+                        if let Ok(view) = answer {
+                            ctrl.memory.item_reasons.insert(explain_id, view);
+                        }
+                    },
+                    cx,
+                );
+                Ok(())
+            }
             MemoryAction::Explain { issue_key } => {
                 let (_, client) = self.active_client()?;
                 self.memory_call(
@@ -981,7 +1006,7 @@ impl DesktopController {
         let requests = preview_requests(&setup, mode);
         self.memory_call(
             MemoryAction::Preview,
-            run_previews(client, requests, project, files, setup.uploads.clone()),
+            run_previews(client, requests, project, files, setup.uploads),
             |ctrl, answer, _| ctrl.show_previews(answer),
             cx,
         );
@@ -1065,6 +1090,26 @@ impl DesktopController {
             },
             cx,
         )
+    }
+
+    /// Open a source's row, or close it. What its last run did is read if this
+    /// window has not been following it.
+    pub fn toggle_source(&mut self, source: &str, cx: &mut Context<Self>) {
+        if self.memory.opened_source.as_deref() == Some(source) {
+            self.memory.opened_source = None;
+            cx.notify();
+            return;
+        }
+        self.memory.opened_source = Some(source.to_string());
+        let last_run = self
+            .memory
+            .sources
+            .source(source)
+            .and_then(|summary| summary.last_run_id.clone());
+        if let Some(run_id) = last_run.filter(|_| !self.memory.runs.contains_key(source)) {
+            self.watch_run(source.to_string(), run_id, cx);
+        }
+        cx.notify();
     }
 
     fn watch_run(&mut self, source: String, run_id: String, cx: &mut Context<Self>) {

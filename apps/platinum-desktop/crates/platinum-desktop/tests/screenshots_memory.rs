@@ -270,6 +270,11 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
         s.visible("review-0-confirm")
     });
     s.shot("03-settings-sources");
+    s.click(&format!("src-open-{source}"));
+    s.click(&format!("src-why-{source}-0"));
+    s.shown(&format!("src-reason-{source}-0"));
+    s.shot("03b-source-opened");
+    s.click(&format!("src-open-{source}"));
     s.click(&format!("src-erase-{source}"));
     s.shown("platinum-memory-confirm-0");
     s.shot("04-forget-asks-first");

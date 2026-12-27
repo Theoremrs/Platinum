@@ -24,6 +24,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -657,6 +658,7 @@ async fn handle_source_connect(
     let event = |seq: u64, stage: &str, item: String, disposition: &str| RunEventItem {
         seq,
         stage: stage.into(),
+        explain_id: Some(item_explain_id(&item)),
         item_ref: Some(item),
         disposition: disposition.into(),
         detail: None,
@@ -761,6 +763,7 @@ async fn handle_source_sync(
             seq: 1,
             stage: "searchable".into(),
             item_ref: Some("delta-1".into()),
+            explain_id: Some(item_explain_id("delta-1")),
             disposition: "admitted".into(),
             detail: Some("Delta sync completed".into()),
             at: "2026-11-29T12:05:00Z".into(),
@@ -909,6 +912,27 @@ fn apply_source_control(
     }
 }
 
+fn item_explain_id(item: &str) -> String {
+    let named = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(item);
+    format!("item:{named}")
+}
+
+/// The real owner's answer for one item of a run: what happened, in words.
+fn explain_item(memory: &LocalMemoryState, target: &str) -> Option<BeliefAssessmentView> {
+    let event = memory
+        .run_events
+        .values()
+        .flatten()
+        .find(|event| event.explain_id.as_deref() == Some(target))?;
+    let mut view = default_seeded_belief();
+    view.predicate = "provenance".into();
+    view.display_value = match event.disposition.as_str() {
+        "excluded" => "Left out: you left it out".into(),
+        _ => "Filed: it was read and filed".into(),
+    };
+    Some(view)
+}
+
 async fn handle_explain(
     State(state): State<Arc<Mutex<ServerInner>>>,
     Path(target_id): Path<String>,
@@ -917,6 +941,9 @@ async fn handle_explain(
     let guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
+    }
+    if let Some(view) = explain_item(&guard.state.memory, &target_id) {
+        return Json(view).into_response();
     }
     let Some(belief) = guard.state.memory.beliefs.get(&target_id) else {
         return problem(

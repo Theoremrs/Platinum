@@ -983,3 +983,32 @@ fn quitting_from_the_system_ends_the_private_session_first(cx: &mut TestAppConte
             .any(|(line, _)| line == "DELETE /api/memory/v1/incognito/thr-a")
     }));
 }
+
+#[gpui_kit::test]
+fn opening_a_source_shows_what_became_of_its_items_and_why_on_request(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    let id = connect_source(cx, &b);
+    // As after a relaunch: nothing about the run is in memory any more.
+    cx.update(|cx| b.ctrl.update(cx, |c, _| c.memory.runs.clear()));
+    let explained = || {
+        b.server.memory(|m| {
+            m.requests
+                .iter()
+                .filter(|(line, _)| line.starts_with("GET /api/memory/v1/explain/"))
+                .count()
+        })
+    };
+    assert!(!visible(cx, b.win, &format!("src-changes-{id}")));
+
+    click(cx, b.win, &format!("src-open-{id}"));
+    shown(cx, b.win, &format!("src-change-{id}-0"));
+    assert!(visible(cx, b.win, &format!("src-review-{id}")));
+    assert_eq!(explained(), 0, "why is asked only when wanted");
+
+    click(cx, b.win, &format!("src-why-{id}-0"));
+    shown(cx, b.win, &format!("src-reason-{id}-0"));
+    assert_eq!(explained(), 1);
+
+    click(cx, b.win, &format!("src-open-{id}"));
+    assert!(!visible(cx, b.win, &format!("src-changes-{id}")));
+}
