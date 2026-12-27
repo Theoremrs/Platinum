@@ -249,8 +249,21 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
     s.cx.run_until_parked();
     s.click("platinum-setup-adapter-claude-code");
     s.shot("01-setup-choose");
+    server.memory(|m| {
+        m.preview_reading_polls = 10_000;
+        m.preview_not_judged = 1;
+    });
     s.click("platinum-setup-preview");
-    s.shown("platinum-setup-preview-claude-code");
+    s.shown("platinum-setup-reading-claude-code");
+    s.shot("02a-setup-reading");
+    server.memory(|m| {
+        m.preview_reading_polls = 0;
+        m.preview_not_judged = 0;
+    });
+    s.click("platinum-setup-preview");
+    s.until("the reading to end", |s| {
+        !s.visible("platinum-setup-reading-claude-code")
+    });
     s.shot("02-setup-preview");
     s.click("platinum-setup-connect");
     s.until("a source", |_| server.memory(|m| !m.sources.is_empty()));
