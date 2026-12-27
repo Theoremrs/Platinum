@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -17,12 +18,13 @@ use gpui_kit::{
 };
 use platinum_core::ids::EnvironmentId;
 use platinum_core::onboarding::IntakeStartingChoice;
-use platinum_core::sources::{SourceConnectionSummary, SourceStatus};
+use platinum_core::sources::{SourceConnectionSummary, SourceStatus, StageCounts};
 use platinum_theorem::memory::{
     AdapterInfo, BeliefAssessmentView, ReviewQueueItem, SourcePreviewResponse,
 };
 
 use crate::controller::DesktopController;
+use crate::counted;
 use crate::memory_controller::{
     CHAT_EXPORT, Confirmation, Decision, MemoryAction, MemoryFailure, SourceCommand, SourceSetup,
     value_like,
@@ -49,26 +51,67 @@ pub struct MemorySourcesView {
     _subscriptions: Vec<Subscription>,
 }
 
-const CHOICES: [(&str, IntakeStartingChoice, &str, &str); 3] = [
+const CHOICES: [(IntakeStartingChoice, &str, &str); 3] = [
     (
-        "platinum-onboard-choice-coding",
         IntakeStartingChoice::CodingHistory,
         "Coding tools, sessions, your instructions, edits and test results, to learn how you build.",
         "General chats and a profile of your life. Personal material mixed in is marked so you can leave it out.",
     ),
     (
-        "platinum-onboard-choice-full",
         IntakeStartingChoice::FullHistory,
         "Coding and chat archives, files and other sources you pick.",
         "Anything you do not pick, and anything collected without asking.",
     ),
     (
-        "platinum-onboard-choice-fresh",
         IntakeStartingChoice::StartFresh,
         "Normal chat with your memory settings. Add history later from Sources in Settings.",
         "Your past history.",
     ),
 ];
+
+/// What has happened to a source's items. Nothing is said about a stage that holds
+/// none, except that a failed source says how many failed.
+fn counts_line(counts: &StageCounts, status: SourceStatus) -> String {
+    let stages = [
+        (counts.read, "read"),
+        (counts.filed, "filed"),
+        (counts.searchable, "searchable"),
+        (counts.hypotheses_pending, "waiting for review"),
+        (counts.held + counts.quarantined, "held"),
+        (counts.excluded, "left out"),
+        (counts.failed, "failed"),
+    ];
+    let said: Vec<String> = stages
+        .into_iter()
+        .filter(|(count, stage)| {
+            *count > 0 || (*stage == "failed" && status == SourceStatus::Error)
+        })
+        .map(|(count, stage)| format!("{count} {stage}"))
+        .collect();
+    if said.is_empty() {
+        "Nothing read yet".to_string()
+    } else {
+        said.join(" · ")
+    }
+}
+
+/// A field name from the owner as words.
+fn sentence(field: &str) -> String {
+    let words = field.replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+/// Where the owner says the imported copy is kept.
+fn stored(storage_location: &str) -> &'static str {
+    match storage_location {
+        "local_embedded" => "on this computer",
+        "hosted_encrypted" => "encrypted on the server",
+        _ => "somewhere Theorem did not name",
+    }
+}
 
 /// A day, from an owner timestamp.
 fn day(at: &str) -> &str {
@@ -186,6 +229,54 @@ fn confirm_button(
         })
 }
 
+/// A pending yes-or-no with its choices.
+fn confirm_card(
+    confirmation: &Confirmation,
+    controller: &Entity<DesktopController>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let cancel = controller.clone();
+    card("platinum-memory-confirm", cx)
+        .border_color(theme.warning)
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .child(confirmation.title.clone()),
+        )
+        .child(muted(confirmation.detail.clone(), cx))
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .children(
+                    confirmation
+                        .choices
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, (label, action))| {
+                            action_button(
+                                format!("platinum-memory-confirm-{ix}"),
+                                label.clone(),
+                                controller,
+                                action.clone(),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new("platinum-memory-cancel")
+                        .xsmall()
+                        .outline()
+                        .label("Cancel")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |ctrl, cx| ctrl.dismiss_confirmation(cx));
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 /// The failure with its retry, the pending yes-or-no, and the last outcome.
 pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<AnyElement> {
     let memory = &controller.read(cx).memory;
@@ -199,7 +290,7 @@ pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<A
                 .child(div().text_xs().child(failure.message.clone()))
                 .child(
                     h_flex()
-                        .gap_1()
+                        .gap_2()
                         .when_some(failure.retry.clone(), |row, retry| {
                             row.child(action_button(
                                 "platinum-memory-retry",
@@ -211,7 +302,7 @@ pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<A
                         .child(
                             Button::new("platinum-memory-dismiss")
                                 .xsmall()
-                                .ghost()
+                                .outline()
                                 .label("Dismiss")
                                 .on_click(move |_, _, cx| {
                                     dismiss.update(cx, |ctrl, cx| {
@@ -224,44 +315,9 @@ pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<A
                 .into_any_element(),
         );
     }
-    if let Some(confirmation) = &memory.confirmation {
-        let cancel = controller.clone();
-        out.push(
-            card("platinum-memory-confirm", cx)
-                .border_color(theme.warning)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .child(confirmation.title.clone()),
-                )
-                .child(muted(confirmation.detail.clone(), cx))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .children(confirmation.choices.iter().enumerate().map(
-                            |(ix, (label, action))| {
-                                action_button(
-                                    format!("platinum-memory-confirm-{ix}"),
-                                    label.clone(),
-                                    controller,
-                                    action.clone(),
-                                )
-                            },
-                        ))
-                        .child(
-                            Button::new("platinum-memory-cancel")
-                                .xsmall()
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(move |_, _, cx| {
-                                    cancel.update(cx, |ctrl, cx| ctrl.dismiss_confirmation(cx));
-                                }),
-                        ),
-                )
-                .into_any_element(),
-        );
+    let general = memory.confirmation.as_ref().filter(|c| c.about.is_none());
+    if let Some(confirmation) = general {
+        out.push(confirm_card(confirmation, controller, cx));
     }
     if let Some(notice) = &memory.notice {
         out.push(muted(notice.clone(), cx).into_any_element());
@@ -325,36 +381,27 @@ impl MemorySourcesView {
     fn choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ctrl = self.controller.read(cx);
         let chosen = ctrl.onboarding.record().starting_choice;
-        h_flex()
+        let controller = self.controller.clone();
+        RadioGroup::vertical("platinum-onboard-choice")
             .w_full()
-            .gap_2()
-            .flex_wrap()
-            .children(CHOICES.iter().map(|(id, choice, permits, leaves_out)| {
-                let choice = *choice;
-                let controller = self.controller.clone();
-                v_flex()
-                    .gap_0p5()
-                    .items_start()
-                    .max_w_full()
-                    // The chosen one explains itself, on a line of its own.
-                    .when(chosen == Some(choice), |column| column.w_full())
-                    .child(
-                        Button::new(*id)
-                            .xsmall()
-                            .when(chosen == Some(choice), |b| b.primary())
-                            .when(chosen != Some(choice), |b| b.outline())
-                            .label(choice.title())
-                            .on_click(move |_, _, cx| {
-                                controller.update(cx, |ctrl, cx| {
-                                    ctrl.choose_starting_intake(choice, cx);
-                                });
-                            }),
-                    )
-                    .when(chosen == Some(choice), |column| {
-                        column
+            .selected_index(
+                CHOICES
+                    .iter()
+                    .position(|(choice, ..)| chosen == Some(*choice)),
+            )
+            .on_click(move |ix, _, cx| {
+                let choice = CHOICES[*ix].0;
+                controller.update(cx, |ctrl, cx| ctrl.choose_starting_intake(choice, cx));
+            })
+            .children(CHOICES.iter().map(|(choice, permits, leaves_out)| {
+                Radio::new(choice.title()).label(choice.title()).when(
+                    chosen == Some(*choice),
+                    |radio| {
+                        radio
                             .child(muted(format!("Includes: {permits}"), cx))
                             .child(muted(format!("Leaves out: {leaves_out}"), cx))
-                    })
+                    },
+                )
             }))
     }
 
@@ -429,7 +476,7 @@ impl MemorySourcesView {
             ))
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         action_button(
                             "platinum-setup-preview",
@@ -454,7 +501,7 @@ impl MemorySourcesView {
                     .child(
                         Button::new("platinum-setup-cancel")
                             .xsmall()
-                            .ghost()
+                            .outline()
                             .label("Cancel")
                             .on_click(move |_, _, cx| {
                                 cancel.update(cx, |ctrl, cx| ctrl.cancel_setup(cx));
@@ -522,7 +569,7 @@ impl MemorySourcesView {
                     h_flex().child(
                         Button::new(SharedString::from(format!("platinum-setup-root-{id}")))
                             .xsmall()
-                            .ghost()
+                            .outline()
                             .label(if id == CHAT_EXPORT {
                                 "Choose export file…"
                             } else {
@@ -572,8 +619,8 @@ impl MemorySourcesView {
                     .child(div().text_xs().child(format!("{counts} · {dates}")))
                     .child(muted(
                         format!(
-                            "Kept in {} · read on: {}{}",
-                            preview.storage_location,
+                            "Kept {} · read on: {}{}",
+                            stored(&preview.storage_location),
                             place(&preview.processing_location),
                             if preview.remote_processing_disclosed {
                                 " · a remote model may read it"
@@ -622,7 +669,10 @@ impl MemorySourcesView {
                         })
                     }))
                     .when(left_out > 0, |el| {
-                        el.child(muted(format!("{left_out} item(s) will be left out."), cx))
+                        el.child(muted(
+                            format!("{} will be left out.", counted(left_out, "item")),
+                            cx,
+                        ))
                     }),
             );
         }
@@ -640,9 +690,12 @@ impl MemorySourcesView {
                 .map(|event| event.disposition.replace('_', " "))
                 .unwrap_or_else(|| "starting".to_string());
             if run.completed {
-                format!("Last import finished ({} step(s))", run.events.len())
+                format!(
+                    "Last import finished ({})",
+                    counted(run.events.len(), "step")
+                )
             } else {
-                format!("Importing: {last} ({} step(s))", run.events.len())
+                format!("Importing: {last} ({})", counted(run.events.len(), "step"))
             }
         });
         let covered = source
@@ -672,7 +725,7 @@ impl MemorySourcesView {
             let id = id.clone();
             Button::new(SharedString::from(format!("src-review-{id}")))
                 .xsmall()
-                .ghost()
+                .outline()
                 .label("Review assumptions")
                 .on_click(move |_, _, cx| {
                     let id = id.clone();
@@ -682,6 +735,14 @@ impl MemorySourcesView {
                     });
                 })
         };
+
+        let name = adapter_label(&source.adapter);
+        let asking = ctrl
+            .memory
+            .confirmation
+            .as_ref()
+            .filter(|confirmation| confirmation.about.as_deref() == Some(id.as_str()))
+            .map(|confirmation| confirm_card(confirmation, controller, cx));
 
         card(format!("src-row-{id}"), cx)
             .child(
@@ -711,19 +772,7 @@ impl MemorySourcesView {
                 ),
                 cx,
             ))
-            .child(muted(
-                format!(
-                    "{} read · {} filed · {} searchable · {} waiting for review · {} held · {} left out · {} failed",
-                    counts.read,
-                    counts.filed,
-                    counts.searchable,
-                    counts.hypotheses_pending,
-                    counts.held + counts.quarantined,
-                    counts.excluded,
-                    counts.failed
-                ),
-                cx,
-            ))
+            .child(muted(counts_line(counts, status), cx))
             .when(offline, |el| {
                 el.child(muted("Offline: this is the last known coverage.", cx))
             })
@@ -760,8 +809,8 @@ impl MemorySourcesView {
                     "Nothing from it has other support.".to_string()
                 } else {
                     format!(
-                        "Kept because something else supports it: {} record(s).",
-                        removal.surviving_records.len()
+                        "Kept because something else supports it: {}.",
+                        counted(removal.surviving_records.len(), "record")
                     )
                 };
                 el.child(
@@ -791,7 +840,7 @@ impl MemorySourcesView {
             })
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .flex_wrap()
                     .when(status == SourceStatus::Active, |row| {
                         row.child(action_button(
@@ -821,7 +870,7 @@ impl MemorySourcesView {
                         row.child(
                             Button::new(SharedString::from(format!("src-newer-{id}")))
                                 .xsmall()
-                                .ghost()
+                                .outline()
                                 .label("Import a newer export…")
                                 .on_click(move |_, _, cx| {
                                     controller.update(cx, |ctrl, cx| {
@@ -846,7 +895,8 @@ impl MemorySourcesView {
                             "Disconnect…",
                             controller,
                             Confirmation {
-                                title: "Disconnect this source?".into(),
+                                about: Some(id.clone()),
+                                title: format!("Disconnect {name}?"),
                                 detail: "Theorem stops reading it and forgets how to reach it. Choose whether the history already imported stays.".into(),
                                 choices: vec![
                                     (
@@ -867,7 +917,8 @@ impl MemorySourcesView {
                             "Stop using…",
                             controller,
                             Confirmation {
-                                title: "Stop using this material?".into(),
+                                about: Some(id.clone()),
+                                title: format!("Stop using the history from {name}?"),
                                 detail: "Theorem stops using it at once, in answers and drafts. The imported copy stays until you remove it.".into(),
                                 choices: vec![("Stop using".into(), command(SourceCommand::StopUsing))],
                             },
@@ -879,13 +930,15 @@ impl MemorySourcesView {
                             "Remove imported data…",
                             controller,
                             Confirmation {
-                                title: "Remove the imported data?".into(),
+                                about: Some(id.clone()),
+                                title: format!("Remove the data imported from {name}?"),
                                 detail: "Theorem stops using it and schedules it for erasure. Records another source also supports are kept, and listed.".into(),
                                 choices: vec![("Remove".into(), command(SourceCommand::Remove))],
                             },
                         ))
                     }),
             )
+            .children(asking)
             .into_any_element()
     }
 
@@ -911,18 +964,18 @@ impl MemorySourcesView {
             .child(div().text_xs().font_semibold().child(item.prompt.clone()))
             .child(muted(
                 format!(
-                    "Now: {} · {} · {} · affects {} decision(s)",
+                    "Now: {} · {} · {} · affects {}",
                     item.current_assessment.display_value,
                     item.evidence_summary,
                     item.why_now,
-                    item.affected_decisions_count
+                    counted(item.affected_decisions_count, "decision")
                 ),
                 cx,
             ))
             .when_some(conflict, |el, text| el.child(div().text_xs().child(text)))
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .flex_wrap()
                     .children(item.options.iter().map(|option| {
                         let id = format!("review-{ix}-{option}");
@@ -940,7 +993,7 @@ impl MemorySourcesView {
                             let option = option.clone();
                             return Button::new(SharedString::from(id))
                                 .xsmall()
-                                .ghost()
+                                .outline()
                                 .label(label)
                                 .on_click(move |_, window, cx| {
                                     let pending = (issue.clone(), option.clone());
@@ -958,6 +1011,7 @@ impl MemorySourcesView {
                                 format!("{label}…"),
                                 &self.controller,
                                 Confirmation {
+                                    about: None,
                                     title: format!("{label}: {}", item.prompt),
                                     detail: warning.to_string(),
                                     choices: vec![(
@@ -1102,7 +1156,7 @@ impl MemorySourcesView {
             .child(Input::new(&self.passphrase).small())
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         Button::new("platinum-archive-export")
                             .xsmall()
@@ -1121,7 +1175,7 @@ impl MemorySourcesView {
                         row.child(
                             Button::new("platinum-archive-recheck")
                                 .xsmall()
-                                .ghost()
+                                .outline()
                                 .label("Check the file again")
                                 .on_click(recheck),
                         )
@@ -1166,7 +1220,10 @@ impl MemorySourcesView {
                         }))
                         .child(muted(
                             format!(
-                                "Kept as they are: {newer} newer edit(s), {deleted} deletion(s). {history} item(s) go into history only. No permissions are restored."
+                                "Kept as they are: {}, {}. History only: {}. No permissions are restored.",
+                                counted(newer, "newer edit"),
+                                counted(deleted, "deletion"),
+                                counted(history, "item")
                             ),
                             cx,
                         ))
@@ -1176,6 +1233,7 @@ impl MemorySourcesView {
                                 "Restore…",
                                 &self.controller,
                                 Confirmation {
+                                    about: None,
                                     title: "Restore this archive into your memory?".into(),
                                     detail: "Its contents become yours as listed above.".into(),
                                     choices: vec![("Restore".into(), MemoryAction::Restore)],
@@ -1319,10 +1377,7 @@ impl Render for MemorySourcesView {
                 .when_some(setup, |el, setup| el.child(self.setup(&setup, cx)))
                 .when(!sources.is_empty(), |el| {
                     el.child(muted(
-                        format!(
-                            "{} source(s) connected. See Sources in Settings.",
-                            sources.len()
-                        ),
+                        format!("{} connected. See Sources in Settings.", sources.len()),
                         cx,
                     ))
                 });
@@ -1378,7 +1433,7 @@ impl Render for MemorySourcesView {
                         h_flex().child(
                             Button::new("platinum-review-all")
                                 .xsmall()
-                                .ghost()
+                                .outline()
                                 .label("Show questions from every source")
                                 .on_click(move |_, _, cx| {
                                     all.update(cx, |ctrl, cx| {
@@ -1410,13 +1465,20 @@ fn explanation_lines(view: &BeliefAssessmentView, cx: &App) -> Vec<AnyElement> {
     let mut out = vec![
         div()
             .text_xs()
-            .child(format!("{}: {}", view.predicate, view.display_value))
+            .child(format!(
+                "{}: {}",
+                sentence(&view.predicate),
+                view.display_value
+            ))
             .into_any_element(),
         muted(
             format!(
-                "{} · {} independent source(s) · last changed {}",
-                view.strength.summary,
-                view.strength.independent_sources,
+                "{}{} · last changed {}",
+                counted(view.strength.independent_sources, "independent source"),
+                match view.strength.counterexamples {
+                    0 => String::new(),
+                    against => format!(" · {}", counted(against, "counterexample")),
+                },
                 day(&view.dates.last_changed_at)
             ),
             cx,
@@ -1454,7 +1516,10 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
         && memory.discovery.is_none()
         && memory.fork.is_none()
         && memory.failure.is_none()
-        && memory.confirmation.is_none()
+        && memory
+            .confirmation
+            .as_ref()
+            .is_none_or(|c| c.about.is_some())
     {
         return None;
     }
@@ -1462,7 +1527,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
     let mut panel = v_flex()
         .id("platinum-belief-inspector")
         .test_support()
-        .mx_4()
+        .w_full()
         .my_2()
         .p_2()
         .gap_1()
@@ -1482,7 +1547,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
             .children(explanation_lines(view, cx))
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .children(["always_wrong", "stop_using", "forget"].map(|action| {
                         let label = answer_label(action, false);
                         confirm_button(
@@ -1490,6 +1555,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
                             format!("{label}…"),
                             controller,
                             Confirmation {
+                                about: None,
                                 title: format!("{label}: {}", view.display_value),
                                 detail: answer_warning(action).unwrap_or_default().to_string(),
                                 choices: vec![(
@@ -1559,7 +1625,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
                                 .gap_0p5()
                                 .child(div().text_xs().child(format!(
                                     "{}: {}",
-                                    view.predicate, view.display_value
+                                    sentence(&view.predicate), view.display_value
                                 )))
                                 .when_some(conflict, |el, now| {
                                     el.child(muted(
@@ -1575,8 +1641,9 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
                                     "Keep this change…",
                                     controller,
                                     Confirmation {
+                                        about: None,
                                         title: "Keep this in your memory?".into(),
-                                        detail: format!("{}: {}", view.predicate, view.display_value),
+                                        detail: format!("{}: {}", sentence(&view.predicate), view.display_value),
                                         choices: vec![(
                                             "Keep".into(),
                                             MemoryAction::ApplyFromFork {
@@ -1595,7 +1662,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
                 h_flex().child(
                     Button::new("platinum-belief-inspector-close")
                         .xsmall()
-                        .ghost()
+                        .outline()
                         .label("Close")
                         .on_click(move |_, _, cx| {
                             close.update(cx, |ctrl, cx| {

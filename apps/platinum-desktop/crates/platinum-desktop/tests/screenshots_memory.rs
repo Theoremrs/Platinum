@@ -238,7 +238,13 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
 
     // Setup during onboarding: the choice, the folders, then what was found.
     s.drive(|c, _| c.active_surface = ActiveSurface::Onboarding);
-    s.click("platinum-onboard-choice-coding");
+    s.cx.update_window(s.win, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("platinum-onboard-choice").click(0usize, cx);
+        window.render_frame(cx);
+    })
+    .expect("window");
+    s.cx.run_until_parked();
     s.click("platinum-setup-adapter-claude-code");
     s.shot("01-setup-choose");
     s.click("platinum-setup-preview");

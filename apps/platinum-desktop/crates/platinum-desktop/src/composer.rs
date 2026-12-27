@@ -1394,6 +1394,7 @@ fn render_fork_indicator(
                     controller.update(cx, |ctrl, cx| {
                         ctrl.ask_memory(
                             Confirmation {
+                                about: None,
                                 title: "Discard this comparison?".into(),
                                 detail: "Its private changes are removed. Anything you kept stays."
                                     .into(),

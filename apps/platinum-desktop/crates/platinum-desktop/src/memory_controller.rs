@@ -179,6 +179,8 @@ pub struct Confirmation {
     pub detail: String,
     /// The button label and what it does; a removal offers two.
     pub choices: Vec<(String, MemoryAction)>,
+    /// The source it concerns, whose row shows it.
+    pub about: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1429,6 +1431,7 @@ impl DesktopController {
                     )
                 };
                 ctrl.memory.confirmation = Some(Confirmation {
+                    about: None,
                     title: "Compare what I'd think without this?".into(),
                     detail: format!(
                         "{} other conclusion(s) may change. {limited}",

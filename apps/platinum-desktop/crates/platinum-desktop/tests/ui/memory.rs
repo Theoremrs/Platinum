@@ -134,7 +134,14 @@ fn onboarding_choice_previews_the_chosen_folder_and_connects_without_the_left_ou
             cx.notify();
         });
     });
-    click(cx, b.win, "platinum-onboard-choice-coding");
+    // The first choice of the group is coding history.
+    cx.update_window(b.win, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("platinum-onboard-choice").click(0usize, cx);
+        window.render_frame(cx);
+    })
+    .expect("window");
+    cx.run_until_parked();
     shown(cx, b.win, "platinum-setup-adapter-claude-code");
     assert!(
         !visible(cx, b.win, "platinum-setup-adapter-chat-export"),
