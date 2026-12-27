@@ -53,6 +53,8 @@ pub struct LocalMemoryState {
     /// Answer this many mutations with 503 after doing them, as a lost response.
     pub lose_responses: u32,
     pub fail_incognito_delete: bool,
+    /// Threads holding a session nobody closed: a normal turn on one is refused.
+    pub live_incognito: std::collections::BTreeSet<String>,
 }
 
 impl Default for LocalMemoryState {
@@ -75,6 +77,7 @@ impl Default for LocalMemoryState {
             incognito_closed: Vec::new(),
             lose_responses: 0,
             fail_incognito_delete: false,
+            live_incognito: Default::default(),
         }
     }
 }
@@ -348,7 +351,7 @@ async fn handle_adapters(
     Json(AdaptersResponse {
         local_processor_available: true,
         adapters: vec![
-            adapter("claude_code", "Claude Code", "coding"),
+            adapter("claude-code", "Claude Code", "coding"),
             AdapterInfo {
                 transport: "file_only".into(),
                 ..adapter("chat-export", "Chat export", "general")
@@ -425,6 +428,7 @@ async fn handle_delete_incognito(
             "The session could not be destroyed.",
         );
     }
+    guard.state.memory.live_incognito.remove(&thread_id);
     guard.state.memory.incognito_closed.push(thread_id);
     Json(IncognitoClosedResponse {
         purged: true,

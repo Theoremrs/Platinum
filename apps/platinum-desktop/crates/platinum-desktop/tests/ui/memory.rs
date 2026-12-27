@@ -108,8 +108,8 @@ fn open_sources(cx: &mut TestAppContext, b: &Bench) {
 fn connect_source(cx: &mut TestAppContext, b: &Bench) -> String {
     open_sources(cx, b);
     click(cx, b.win, "platinum-sources-add");
-    shown(cx, b.win, "platinum-setup-adapter-claude_code");
-    click(cx, b.win, "platinum-setup-adapter-claude_code");
+    shown(cx, b.win, "platinum-setup-adapter-claude-code");
+    click(cx, b.win, "platinum-setup-adapter-claude-code");
     click(cx, b.win, "platinum-setup-preview");
     shown(cx, b.win, "platinum-setup-connect");
     click(cx, b.win, "platinum-setup-connect");
@@ -135,21 +135,21 @@ fn onboarding_choice_previews_the_chosen_folder_and_connects_without_the_left_ou
         });
     });
     click(cx, b.win, "platinum-onboard-choice-coding");
-    shown(cx, b.win, "platinum-setup-adapter-claude_code");
+    shown(cx, b.win, "platinum-setup-adapter-claude-code");
     assert!(
         !visible(cx, b.win, "platinum-setup-adapter-chat-export"),
         "coding-only setup offers no chat archive"
     );
     assert!(asked(&b.server, "POST /api/memory/v1/sources/preview").is_empty());
 
-    click(cx, b.win, "platinum-setup-adapter-claude_code");
-    click(cx, b.win, "platinum-setup-root-claude_code");
+    click(cx, b.win, "platinum-setup-adapter-claude-code");
+    click(cx, b.win, "platinum-setup-root-claude-code");
     let folder = b.tmp.path().join("sessions");
     let chosen = folder.clone();
     cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
     cx.run_until_parked();
     click(cx, b.win, "platinum-setup-preview");
-    shown(cx, b.win, "platinum-setup-preview-claude_code");
+    shown(cx, b.win, "platinum-setup-preview-claude-code");
     let preview = asked(&b.server, "POST /api/memory/v1/sources/preview");
     assert_eq!(preview[0]["roots"][0], folder.display().to_string());
     assert_eq!(preview[0]["processingMode"], "local_only");
@@ -687,4 +687,26 @@ fn a_new_thread_and_quitting_end_incognito_first(cx: &mut TestAppContext) {
         assert!(ctrl.incognito.is_active());
         assert_eq!(ctrl.active_thread, Some(key("thr-a")));
     });
+}
+
+#[gpui_kit::test]
+fn a_session_left_open_by_a_crash_is_ended_from_the_composer(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server
+        .memory(|m| m.live_incognito.insert("thr-a".to_string()));
+    open_thread(cx, &b, "thr-a");
+    type_draft(cx, &b, "thr-a", "an ordinary message");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.send_prompt_async(key("thr-a"), None, cx).expect("sent");
+        });
+    });
+    shown(cx, b.win, "platinum-composer-end-stale");
+    assert_eq!(draft(cx, &b, "thr-a"), "an ordinary message");
+
+    click(cx, b.win, "platinum-composer-end-stale");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        !visible(cx, b.win, "platinum-composer-end-stale")
+    });
+    assert_eq!(b.server.memory(|m| m.incognito_closed.clone()), ["thr-a"]);
 }

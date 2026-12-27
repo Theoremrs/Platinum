@@ -400,6 +400,8 @@ impl Render for ComposerView {
             .as_ref()
             .is_some_and(|settings| settings.generative_models_disabled);
         let ctrl_models = self.controller.clone();
+        let stale_private = active_thread.is_some() && ctrl.stale_private == active_thread;
+        let ctrl_stale = self.controller.clone();
         let ctrl_incognito = self.controller.clone();
         let ctrl_incognito_close = self.controller.clone();
         let ctrl_incognito_retry = self.controller.clone();
@@ -571,6 +573,28 @@ impl Render for ComposerView {
                     })
                     .when_some(fork_label, |el, label| {
                         el.child(render_fork_indicator(label, ctrl_fork_clear.clone(), cx))
+                    })
+                    .when(stale_private, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_xs().text_color(theme.danger).child(
+                                    "A private session from earlier is still open here.",
+                                ))
+                                .child(
+                                    Button::new("platinum-composer-end-stale")
+                                        .xsmall()
+                                        .outline()
+                                        .label("End it")
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_stale.update(cx, |ctrl, cx| {
+                                                ctrl.end_stale_private(cx);
+                                            });
+                                        }),
+                                ),
+                        )
                     })
                     .when(models_off, |el| {
                         el.child(

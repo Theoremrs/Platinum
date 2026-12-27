@@ -192,6 +192,8 @@ pub struct DesktopController {
     pub(crate) incognito_closing: bool,
     /// Why the session is still open, and what was to happen once it ended.
     pub incognito_error: Option<(String, AfterIncognito)>,
+    /// A thread whose owner still holds a private session nobody closed.
+    pub stale_private: Option<ScopedThreadKey>,
     pub drafts: DraftStore,
     pub panels: PanelLayoutStore,
     pub keybindings: KeybindingStore,
@@ -385,6 +387,7 @@ impl DesktopController {
             private_before: BTreeMap::new(),
             incognito_closing: false,
             incognito_error: None,
+            stale_private: None,
             drafts,
             panels,
             keybindings,
@@ -2230,7 +2233,15 @@ impl DesktopController {
                         thread.active_run_id = None;
                     }
                 }
-                self.last_error = Some(if refused_text.is_some() {
+                if matches!(
+                    &err,
+                    TheoremChatError::Problem { code, .. } if code == "incognito_session_active"
+                ) {
+                    self.stale_private = Some(target.clone());
+                }
+                self.last_error = Some(if self.stale_private.as_ref() == Some(&target) {
+                    "Not sent: a private session is still open on this thread.".into()
+                } else if refused_text.is_some() {
                     "Your message was not sent: generative models are switched off. It is back \
                      in the box."
                         .into()

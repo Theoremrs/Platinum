@@ -188,6 +188,51 @@ impl DesktopController {
         }
     }
 
+    /// Destroy a private session left open by an earlier run of the app.
+    pub fn end_stale_private(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.stale_private.clone() else {
+            return;
+        };
+        let client = match self.memory_client(&key.environment_id) {
+            Ok(client) => client,
+            Err(reason) => {
+                self.last_error = Some(format!("The private session could not be ended. {reason}"));
+                cx.notify();
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let thread = key.thread_id.as_str().to_string();
+        self.runtime_handle().spawn(async move {
+            let _ = tx.send(client.delete_incognito(&thread).await.map(|_| ()));
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = loop {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                    other => break other,
+                }
+            };
+            let _ = this.update(cx, |ctrl, cx| {
+                if matches!(outcome, Ok(Ok(()))) {
+                    ctrl.stale_private = None;
+                    ctrl.last_error = None;
+                } else {
+                    ctrl.last_error = Some(
+                        "The private session could not be ended. Check Theorem, then try again."
+                            .into(),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Whether leaving now must wait for the owner to destroy a session.
     pub fn quit_needs_incognito_end(&self) -> bool {
         self.incognito.is_active() && !self.incognito.threads().is_empty()

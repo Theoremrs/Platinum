@@ -1506,6 +1506,13 @@ async fn handle_post_message(
         );
     }
 
+    if !turn.incognito && guard.state.memory.live_incognito.contains(&thread_id) {
+        return problem(
+            StatusCode::CONFLICT,
+            "incognito_session_active",
+            "A private session is still open on this thread",
+        );
+    }
     if turn.incognito && turn.memory_fork_id.is_some() {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,
