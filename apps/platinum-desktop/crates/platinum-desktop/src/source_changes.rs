@@ -26,18 +26,23 @@ struct Example {
     disposition: String,
 }
 
+const BECAME: [(&str, &str); 7] = [
+    ("admitted", "Filed"),
+    ("excluded", "Left out"),
+    ("quarantined", "Held for another try"),
+    ("duplicate_route", "Already filed from another source"),
+    ("conflict_held", "Held because two versions disagree"),
+    ("historical_appended", "Kept as an earlier version"),
+    ("failed", "Failed"),
+];
+
 /// What became of an item, in words. A stage name is not a place.
 fn became(disposition: &str, searchable: bool) -> String {
-    let what = match disposition {
-        "admitted" => "Filed",
-        "excluded" => "Left out",
-        "quarantined" => "Held for another try",
-        "duplicate_route" => "Already filed from another source",
-        "conflict_held" => "Held because two versions disagree",
-        "historical_appended" => "Kept as an earlier version",
-        "failed" => "Failed",
-        _ => "Read",
-    };
+    let what = BECAME
+        .iter()
+        .find(|(key, _)| *key == disposition)
+        .map(|(_, said)| *said)
+        .unwrap_or("Read");
     if searchable {
         format!("{what}, now searchable")
     } else {

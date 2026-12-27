@@ -275,21 +275,25 @@ fn archive_counts(counts: &std::collections::BTreeMap<String, u64>) -> String {
     }
 }
 
+const RECORD_NOUNS: [(&str, &str); 10] = [
+    ("sources", "source"),
+    ("source_revisions", "imported item"),
+    ("spans", "quote"),
+    ("relationships", "link"),
+    ("claims", "statement"),
+    ("justifications", "reason"),
+    ("assessments", "judgement"),
+    ("beliefs", "belief"),
+    ("decisions", "answer"),
+    ("exclusions", "exclusion"),
+];
+
 /// The owner's name for a kind of record, as a person would say it.
 fn record_noun(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "sources" => "source",
-        "source_revisions" => "imported item",
-        "spans" => "quote",
-        "relationships" => "link",
-        "claims" => "statement",
-        "justifications" => "reason",
-        "assessments" => "judgement",
-        "beliefs" => "belief",
-        "decisions" => "answer",
-        "exclusions" => "exclusion",
-        _ => return None,
-    })
+    RECORD_NOUNS
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, said)| *said)
 }
 
 /// What a restore leaves as it is, without the kinds there are none of.
@@ -371,23 +375,27 @@ fn conclusion(view: &BeliefAssessmentView) -> String {
     format!("{name}: {}", view.display_value)
 }
 
+const ANSWERED: [(&str, &str); 12] = [
+    ("confirm", "confirmed"),
+    ("edit", "corrected"),
+    ("changed_on", "changed"),
+    ("had_to_use", "you had to use"),
+    ("dislike", "disliked"),
+    ("it_depends", "that depend"),
+    ("always_wrong", "always wrong"),
+    ("only_here", "only here"),
+    ("stop_using", "never to use"),
+    ("forget", "forgotten"),
+    ("skip", "skipped"),
+    ("undo", "undone"),
+];
+
 /// What a `decide` action left behind, as it reads after a count.
 fn answered(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "confirm" => "confirmed",
-        "edit" => "corrected",
-        "changed_on" => "changed",
-        "had_to_use" => "you had to use",
-        "dislike" => "disliked",
-        "it_depends" => "that depend",
-        "always_wrong" => "always wrong",
-        "only_here" => "only here",
-        "stop_using" => "never to use",
-        "forget" => "forgotten",
-        "skip" => "skipped",
-        "undo" => "undone",
-        _ => return None,
-    })
+    ANSWERED
+        .iter()
+        .find(|(key, _)| *key == kind)
+        .map(|(_, said)| *said)
 }
 
 /// What a restore would do with the answers given before the export.
