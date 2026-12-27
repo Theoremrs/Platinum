@@ -376,6 +376,18 @@ fn restore_takes_a_chosen_file_previews_it_and_asks(cx: &mut TestAppContext) {
         std::fs::read(&target).expect("saved"),
         b"theorem-archive-v1"
     );
+    // And says what was saved, once the app has heard the write finished.
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            b.ctrl
+                .read(cx)
+                .memory
+                .archive
+                .summary
+                .as_deref()
+                .is_some_and(|said| said.starts_with("Saved "))
+        })
+    });
 }
 
 fn open_thread(cx: &mut TestAppContext, b: &Bench, thread: &str) {

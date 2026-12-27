@@ -55,6 +55,8 @@ impl Stage {
     fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
+            // The app's polling runs on the test clock, which only moves when told.
+            self.cx.advance_clock(Duration::from_millis(20));
             self.cx.run_until_parked();
             if done(self) {
                 return;
@@ -262,7 +264,11 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
         c.run_memory(MemoryAction::LoadReviews, cx);
     });
     s.shown(&format!("src-row-{source}"));
-    s.shown("review-0-confirm");
+    // A reload asked while one is still in flight is dropped, so ask until seen.
+    s.until("the question", |s| {
+        s.drive(|c, cx| c.run_memory(MemoryAction::LoadReviews, cx));
+        s.visible("review-0-confirm")
+    });
     s.shot("03-settings-sources");
     s.click(&format!("src-erase-{source}"));
     s.shown("platinum-memory-confirm-0");
