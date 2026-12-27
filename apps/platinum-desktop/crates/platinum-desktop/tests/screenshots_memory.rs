@@ -27,7 +27,16 @@ use tempfile::TempDir;
 fn main() {
     let out = std::env::var("PLATINUM_SCREENSHOT_DIR").expect("PLATINUM_SCREENSHOT_DIR");
     std::fs::create_dir_all(&out).expect("output folder");
-    for (preset, mode) in [("Platinum Slate", "dark"), ("Platinum Paper", "light")] {
+    let themes = [("Platinum Slate", "dark"), ("Platinum Paper", "light")];
+    // With a real node named, only export and restore are run, against it.
+    if let Ok(url) = std::env::var("THEOREM_REAL_URL") {
+        let token = std::env::var("THEOREM_REAL_TOKEN").expect("THEOREM_REAL_TOKEN");
+        for (preset, mode) in themes {
+            capture_restore(Path::new(&out), preset, mode, &url, &token);
+        }
+        return;
+    }
+    for (preset, mode) in themes {
         capture(Path::new(&out), preset, mode);
     }
 }
@@ -96,6 +105,20 @@ impl Stage {
         self.cx.run_until_parked();
     }
 
+    fn connect(&mut self, url: &str, token: &str) {
+        let (url, token) = (url.to_string(), token.to_string());
+        self.drive(move |c, cx| {
+            c.connect_environment(
+                EnvironmentId::new("local"),
+                "This computer",
+                url,
+                Some(token),
+                cx,
+            )
+            .expect("connect");
+        });
+    }
+
     fn sources_page(&mut self) {
         self.click("platinum-nav-settings");
         let view = self.view.clone();
@@ -152,8 +175,98 @@ fn pretend_node_job(dir: &Path, port: u16) -> platinum_desktop::local_node::Node
     }
 }
 
-fn capture(out: &Path, preset: &'static str, mode: &'static str) {
+/// Export with a passphrase from a real node, then restore the file into it.
+fn capture_restore(out: &Path, preset: &'static str, mode: &'static str, url: &str, token: &str) {
     let tmp = TempDir::new().expect("temp dir");
+    let mut s = window(out, preset, mode, tmp.path());
+    s.connect(url, token);
+    s.sources_page();
+    s.shown("platinum-archive-export");
+    let file = tmp.path().join("memory.theorem-archive");
+    let passphrase = "synthetic passphrase";
+    let target = file.clone();
+    s.drive(move |c, cx| {
+        c.run_memory(
+            MemoryAction::Export {
+                path: target,
+                passphrase: Some(passphrase.into()),
+            },
+            cx,
+        );
+    });
+    let ctrl = s.ctrl.clone();
+    let said = move |s: &mut Stage, start: &'static str| {
+        s.cx.update(|cx| {
+            let memory = &ctrl.read(cx).memory;
+            assert_eq!(memory.failure, None);
+            memory
+                .archive
+                .summary
+                .as_deref()
+                .filter(|said| said.starts_with(start))
+                .map(str::to_string)
+        })
+    };
+    s.until("the export", |s| said(s, "Saved ").is_some());
+    println!("{}", said(&mut s, "Saved ").expect("saved"));
+
+    // The wrong passphrase reads nothing.
+    let chosen = file.clone();
+    s.drive(move |c, cx| {
+        c.run_memory(
+            MemoryAction::PreviewRestore {
+                path: chosen,
+                passphrase: Some("not it".into()),
+            },
+            cx,
+        );
+    });
+    let ctrl = s.ctrl.clone();
+    s.until("the refusal", |s| {
+        s.cx.update(|cx| ctrl.read(cx).memory.failure.is_some())
+    });
+    s.cx.update(|cx| {
+        let failure = ctrl.read(cx).memory.failure.clone().expect("refused");
+        println!("wrong passphrase: {}", failure.message);
+        assert!(ctrl.read(cx).memory.archive.staged.is_none());
+    });
+    s.shot("09a-restore-wrong-passphrase");
+
+    let chosen = file.clone();
+    s.drive(move |c, cx| {
+        c.memory.failure = None;
+        c.run_memory(
+            MemoryAction::PreviewRestore {
+                path: chosen,
+                passphrase: Some(passphrase.into()),
+            },
+            cx,
+        );
+    });
+    s.shown("platinum-archive-preview");
+    s.shot("09b-restore-preview");
+    s.click("platinum-archive-restore");
+    s.click("platinum-memory-confirm-0");
+    let ctrl = s.ctrl.clone();
+    s.until("the restore", |s| {
+        s.cx.update(|cx| {
+            let memory = &ctrl.read(cx).memory;
+            assert_eq!(memory.failure, None);
+            memory
+                .archive
+                .summary
+                .as_deref()
+                .is_some_and(|said| said.starts_with("Restored "))
+        })
+    });
+    s.cx.update(|cx| {
+        println!("{:?}", ctrl.read(cx).memory.archive.summary);
+    });
+    s.shot("09c-restored");
+}
+
+/// The app's window on a profile under `dir`, in one of the two presets.
+fn window(out: &Path, preset: &'static str, mode: &'static str, dir: &Path) -> Stage {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(gpui_kit::assets::AllAssets),
@@ -164,7 +277,7 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
         bind_keys_and_menus(cx);
     });
     let launch = DesktopLaunchConfig {
-        profile_dir: tmp.path().join("profile"),
+        profile_dir: dir.join("profile"),
         legacy_profile_dir: None,
         workspace_roots: Vec::new(),
     };
@@ -174,18 +287,6 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
                 .expect("load controller")
         })
     });
-    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
-    let mut server = rt
-        .block_on(LocalTheoremServer::start(
-            "tenant-shots",
-            "shots@example.invalid",
-            "shots-token",
-            None,
-            LocalProviderMode::FixedReply("This reply stays in the private session.".into()),
-        ))
-        .expect("test owner");
-    server.seed_thread("thr-a", "Plan the list", Some("avery"));
-
     let for_window = ctrl.clone();
     let (win, view) = cx.update(|cx| {
         gpui_kit::open_window(
@@ -203,13 +304,6 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
         )
         .expect("window")
     });
-    let port = server
-        .base_url()
-        .rsplit(':')
-        .next()
-        .and_then(|port| port.parse().ok())
-        .expect("port");
-    let jobs = pretend_node_job(tmp.path(), port);
     cx.update_window(win.into(), |_, window, cx| {
         ctrl.update(cx, |c, cx| {
             let theme = builtin_theme_presets()
@@ -217,26 +311,43 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
                 .find(|p| p.id == preset)
                 .expect("preset");
             let _ = c.apply_theme_preset(&theme, false, Some(window), cx);
-            c.node_jobs = jobs;
-            c.connect_environment(
-                EnvironmentId::new("local"),
-                "This computer",
-                server.base_url(),
-                Some("shots-token".into()),
-                cx,
-            )
-            .expect("connect");
         });
     })
     .expect("window");
-    let mut s = Stage {
+    Stage {
         cx,
         win: win.into(),
         view,
         ctrl,
         out: out.to_path_buf(),
         mode,
-    };
+    }
+}
+
+fn capture(out: &Path, preset: &'static str, mode: &'static str) {
+    let tmp = TempDir::new().expect("temp dir");
+    let mut s = window(out, preset, mode, tmp.path());
+    let rt = s.cx.update(|cx| s.ctrl.read(cx).runtime_handle());
+    let mut server = rt
+        .block_on(LocalTheoremServer::start(
+            "tenant-shots",
+            "shots@example.invalid",
+            "shots-token",
+            None,
+            LocalProviderMode::FixedReply("This reply stays in the private session.".into()),
+        ))
+        .expect("test owner");
+    server.seed_thread("thr-a", "Plan the list", Some("avery"));
+
+    let port = server
+        .base_url()
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("port");
+    let jobs = pretend_node_job(tmp.path(), port);
+    s.drive(|c, _| c.node_jobs = jobs);
+    s.connect(&server.base_url(), "shots-token");
 
     // Setup during onboarding: the choice, the folders, then what was found.
     s.drive(|c, _| c.active_surface = ActiveSurface::Onboarding);

@@ -254,6 +254,34 @@ fn removal_progress(removal: &RemovalProgress) -> &'static str {
     }
 }
 
+/// The tool and, when the owner knows whose it is, the account.
+fn source_title(adapter: &str, account: &str) -> String {
+    let tool = adapter_label(adapter);
+    // "default:…" stands for no account having been named.
+    if account.starts_with("default:") {
+        tool
+    } else {
+        format!("{tool} · {account}")
+    }
+}
+
+/// What an account brings in a restore, leaving out what it has none of.
+fn archive_counts(counts: &std::collections::BTreeMap<String, u64>) -> String {
+    let held: Vec<String> = counts
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(what, count)| {
+            let noun = what.replace('_', " ");
+            counted(*count, noun.strip_suffix('s').unwrap_or(&noun))
+        })
+        .collect();
+    if held.is_empty() {
+        "nothing".to_string()
+    } else {
+        held.join(", ")
+    }
+}
+
 fn muted(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
     div()
         .text_xs()
@@ -1013,11 +1041,12 @@ impl MemorySourcesView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_xs().font_semibold().child(format!(
-                        "{} · {}",
-                        adapter_label(&source.adapter),
-                        source.account_ref
-                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(source_title(&source.adapter, &source.account_ref)),
+                    )
                     .child(div().text_xs().child(format!(
                         "{}{}",
                         status.label(),
@@ -1336,12 +1365,7 @@ impl MemorySourcesView {
                             cx,
                         ))
                         .children(preview.accounts.iter().map(|account| {
-                            let counts = account
-                                .counts
-                                .iter()
-                                .map(|(what, count)| format!("{count} {what}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
+                            let counts = archive_counts(&account.counts);
                             muted(format!("{} becomes yours: {counts}", account.label), cx)
                         }))
                         .child(muted(
@@ -1902,7 +1926,28 @@ fn close_button(controller: &Entity<DesktopController>) -> Button {
 
 #[cfg(test)]
 mod tests {
-    use super::answer_warning;
+    use super::{answer_warning, archive_counts, source_title};
+
+    #[test]
+    fn an_archive_lists_only_what_it_holds_in_words() {
+        let counts = [("claims", 0), ("source_revisions", 4), ("spans", 1)]
+            .map(|(what, n)| (what.to_string(), n))
+            .into();
+        assert_eq!(archive_counts(&counts), "4 source revisions, 1 span");
+        assert_eq!(archive_counts(&Default::default()), "nothing");
+    }
+
+    #[test]
+    fn a_placeholder_account_is_not_part_of_a_source_s_name() {
+        assert_eq!(
+            source_title("claude-code", "default:claude-code"),
+            "Claude Code"
+        );
+        assert_eq!(
+            source_title("codex", "me@example.com"),
+            "Codex · me@example.com"
+        );
+    }
 
     #[test]
     fn every_answer_that_removes_something_says_what_it_does() {
