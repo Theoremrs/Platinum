@@ -24,6 +24,7 @@ use platinum_theorem::chat_client::DecisionChoice;
 
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::counted;
 use crate::icons::{AppIcon, app_icon_name};
 use crate::memory_controller::MemoryAction;
 use crate::memory_view::{MemoryPlacement, MemorySourcesView, memory_panel};
@@ -839,7 +840,13 @@ impl ThreadWorkspaceView {
             (files.len(), adds, dels)
         };
 
-        let memory_side = memory_panel(&self.controller, cx);
+        // Beside chat it keeps the composer's column, edge for edge.
+        let memory_side = memory_panel(&self.controller, cx).map(|panel| {
+            div()
+                .w_full()
+                .px(px(d.page_inset_x_px))
+                .child(div().w_full().max_w(rems(48.0)).mx_auto().child(panel))
+        });
         let ctrl_rows = self.controller.clone();
         let ctrl_find_prev = self.controller.clone();
         let ctrl_find_next = self.controller.clone();
@@ -2110,11 +2117,14 @@ fn render_context_manifest_part(
 ) -> impl IntoElement {
     let theme = cx.theme();
     let mode_tag = if manifest.incognito {
-        "Incognito (empty personal context)".to_string()
-    } else if let Some(ref fork_id) = manifest.memory_fork_id {
-        format!("Fork: {fork_id}")
+        "Incognito: nothing personal was used".to_string()
+    } else if manifest.memory_fork_id.is_some() {
+        "From a comparison".to_string()
     } else {
-        format!("{} record(s) admitted", manifest.admitted_record_refs.len())
+        format!(
+            "{} used",
+            counted(manifest.admitted_record_refs.len(), "record")
+        )
     };
     h_flex()
         .id(SharedString::from(format!(
@@ -2129,7 +2139,7 @@ fn render_context_manifest_part(
         .bg(theme.secondary)
         .text_xs()
         .text_color(theme.muted_foreground)
-        .child(Tag::secondary().xsmall().child("Context Manifest"))
+        .child(Tag::secondary().xsmall().child("Context"))
         .child(div().text_color(theme.foreground).child(mode_tag))
         .when(!manifest.pending_analyses.is_empty(), |el| {
             el.child(div().child(format!("Pending: {}", manifest.pending_analyses.join(", "))))

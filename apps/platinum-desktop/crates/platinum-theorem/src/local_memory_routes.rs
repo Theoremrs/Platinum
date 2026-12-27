@@ -152,7 +152,7 @@ fn default_seeded_belief() -> BeliefAssessmentView {
             level: "strong".into(),
             independent_sources: 1,
             counterexamples: 0,
-            summary: "Direct owner correction E2 supersedes E1.".into(),
+            summary: "1 independent source(s), 0 counterexample(s)".into(),
         },
         crm_field_ref: None,
         justifications: vec![JustificationView {
@@ -529,7 +529,7 @@ async fn handle_source_preview(
     let warnings = if req.preset == "coding_history" {
         vec![WireMixedContentWarning {
             item_ref: "session/personal-note.md".into(),
-            reason: "Possible personal material in coding root".into(),
+            reason: "Looks personal, not coding work".into(),
             suggested_exclusion: true,
         }]
     } else {
@@ -555,7 +555,7 @@ async fn handle_source_preview(
         overlaps: Vec::new(),
         mixed_content_warnings: warnings,
         sensitive_warnings: Vec::new(),
-        storage_location: "Local owner store".into(),
+        storage_location: "local_embedded".into(),
         processing_location: processing_location.into(),
         remote_processing_disclosed: hosted,
         samples: vec![SourcePreviewSample {

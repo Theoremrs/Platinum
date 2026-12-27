@@ -27,3 +27,12 @@ pub use controller::{
 };
 pub use devices_view::DevicesView;
 pub use workbench::WorkbenchView;
+
+/// "1 step", "2 steps": a count with its noun, for text on screen.
+pub(crate) fn counted<N>(count: N, noun: &str) -> String
+where
+    N: std::fmt::Display + PartialEq + From<u8>,
+{
+    let s = if count == N::from(1) { "" } else { "s" };
+    format!("{count} {noun}{s}")
+}

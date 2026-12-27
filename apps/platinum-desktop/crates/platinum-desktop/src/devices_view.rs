@@ -16,6 +16,7 @@ use platinum_core::topology::{
 };
 
 use crate::controller::DesktopController;
+use crate::counted;
 use crate::icons::{AppIcon, app_icon_name};
 use crate::local_node::NodeState;
 use crate::memory_controller::{Confirmation, MemoryAction};
@@ -931,7 +932,10 @@ fn render_kind_section(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{os} · {active_sessions} active session(s)")),
+                    .child(format!(
+                        "{os} · {}",
+                        counted(*active_sessions, "active session")
+                    )),
             )
             .child(
                 h_flex().gap_1().flex_wrap().children(
@@ -1135,7 +1139,7 @@ fn render_kind_section(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{image} · {sessions} session(s)")),
+                    .child(format!("{image} · {}", counted(*sessions, "session"))),
             )
             .when_some(checkpoint_label.clone(), |col, cp| {
                 col.child(Tag::secondary().xsmall().child(format!("Checkpoint: {cp}")))
@@ -1236,7 +1240,7 @@ fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Opt
                 div()
                     .text_xs()
                     .font_semibold()
-                    .child(format!("This computer · {state}")),
+                    .child(format!("Theorem on this Mac · {state}")),
             )
             .child(
                 div()
@@ -1246,8 +1250,9 @@ fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Opt
             )
             .when(node.state != NodeState::Running, |el| {
                 el.child(div().text_xs().child(format!(
-                    "Waiting until it runs again: {kept_current} source(s) kept up to date. \
-                     Nothing is sent anywhere else in the meantime."
+                    "Waiting until it runs again: {} kept up to date. \
+                     Nothing is sent anywhere else in the meantime.",
+                    counted(kept_current, "source")
                 )))
             })
             .when(node.job.is_none(), |el| {
@@ -1261,13 +1266,14 @@ fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Opt
             .children(memory_notices(controller, cx))
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .when(node.job.is_some() && node.state == NodeState::Running, |row| {
                         row.child(button("platinum-node-stop", "Stop…").on_click(
                             move |_, _, cx| {
                                 stop.update(cx, |ctrl, cx| {
                                     ctrl.ask_memory(
                                         Confirmation {
+                                            about: None,
                                             title: "Stop this computer's node?".into(),
                                             detail: "Imports and syncing wait until you start it. Other apps on this computer that use it lose it too.".into(),
                                             choices: vec![("Stop".into(), MemoryAction::StopNode)],
