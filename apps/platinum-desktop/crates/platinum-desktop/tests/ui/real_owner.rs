@@ -195,6 +195,36 @@ fn node_jobs_for(stack: &Path, dir: &Path, port: u16) -> platinum_desktop::local
     }
 }
 
+/// Looks in each file's bytes and in every zstd frame inside them, which is how
+/// the node's journal keeps its records. The full-text index is not decoded.
+const SEARCH: &str = r#"
+import pathlib, subprocess, sys
+mark = sys.argv[2].encode()
+def texts(data):
+    yield data
+    at = data.find(b"\x28\xb5\x2f\xfd")
+    while at >= 0:
+        yield subprocess.run(["zstd", "-dc"], input=data[at:], capture_output=True).stdout
+        at = data.find(b"\x28\xb5\x2f\xfd", at + 4)
+print(sum(any(mark in text for text in texts(path.read_bytes()))
+          for path in pathlib.Path(sys.argv[1]).rglob("*") if path.is_file()))
+"#;
+
+/// How many files under `dir` hold `mark`. Needs `python3` and `zstd`.
+fn files_holding(dir: &Path, mark: &str) -> usize {
+    let found = std::process::Command::new("python3")
+        .args(["-I", "-c", SEARCH])
+        .arg(dir)
+        .arg(mark)
+        .output()
+        .expect("python3");
+    assert!(found.status.success(), "{found:?}");
+    String::from_utf8_lossy(&found.stdout)
+        .trim()
+        .parse()
+        .expect("a count")
+}
+
 /// M14. `THEOREM_REAL_STACK` is the node's own directory: its `data`, `server.pid`,
 /// `start.sh` and a made-up `home` holding one coding and one personal session.
 ///
@@ -208,12 +238,17 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     let stack =
         std::path::PathBuf::from(std::env::var("THEOREM_REAL_STACK").expect("THEOREM_REAL_STACK"));
     let model_log = stack.join("logs/model-requests.jsonl");
-    let model_requests = || {
+    // A model on this computer may file what was imported. It must never be
+    // handed the session the person left out.
+    let sent_the_left_out_session = || {
         std::fs::read_to_string(&model_log)
-            .map(|log| log.lines().count())
-            .unwrap_or(0)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("SYNTHETIC-PERSONAL-MARK") || line.contains("therapy"))
+            .count()
     };
-    let asked_before = model_requests();
+    let data =
+        std::env::var("NODE_DATA").map_or_else(|_| stack.join("data"), std::path::PathBuf::from);
     let tmp = TempDir::new().expect("profile");
     let (win, view, ctrl) = launch(cx, tmp.path(), &node);
     let port: u16 = node.url.rsplit(':').next().unwrap().parse().expect("port");
@@ -237,6 +272,13 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     click(cx, win, "platinum-setup-adapter-claude-code");
     click(cx, win, "platinum-setup-preview");
     shown(cx, win, "platinum-setup-preview-claude-code");
+    // The node answers before it has read everything.
+    pump_gpui_until(cx, Duration::from_secs(90), |cx| {
+        cx.update(|cx| {
+            let setup = ctrl.read(cx).memory.setup.as_ref().expect("setup");
+            setup.unchecked().is_none()
+        })
+    });
     let preview = cx.update(|cx| {
         let setup = ctrl.read(cx).memory.setup.clone().expect("setup");
         setup.chosen["claude-code"].clone()
@@ -247,6 +289,10 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     println!(
         "counts {:?}; flagged {:?}; notes {:?}",
         seen.approx_counts, seen.mixed_content_warnings, seen.sensitive_warnings
+    );
+    println!(
+        "reading {:?}; check {:?}",
+        seen.reading, seen.mixed_content_check
     );
     let personal = "22222222-2222-2222-2222-222222222222";
     if std::env::var_os("THEOREM_REAL_PRESELECTS").is_some() {
@@ -299,6 +345,27 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
         println!("excluded by the node: {excluded:?}");
         assert_eq!(excluded.len(), 1);
     });
+    assert_eq!(
+        sent_the_left_out_session(),
+        0,
+        "the import handed it to no model"
+    );
+    // Open the source and ask why, with the node's own explain ids.
+    let id = cx.update(|cx| {
+        let sources = &ctrl.read(cx).memory.sources;
+        sources.all_sources().next().expect("listed").id.clone()
+    });
+    click(cx, win, &format!("src-open-{id}"));
+    shown(cx, win, &format!("src-change-{id}-0"));
+    for ix in 0..2 {
+        click(cx, win, &format!("src-why-{id}-{ix}"));
+        shown(cx, win, &format!("src-reason-{id}-{ix}"));
+    }
+    cx.update(|cx| {
+        for reason in ctrl.read(cx).memory.item_reasons.values() {
+            println!("why: {}", reason.display_value);
+        }
+    });
     // Nothing about the person was concluded from a coding-only import.
     let beliefs = std::process::Command::new("/usr/bin/curl")
         .args(["-fsS", "-m", "20", "-H"])
@@ -310,11 +377,6 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     let beliefs: serde_json::Value = serde_json::from_slice(&beliefs.stdout).expect("json");
     println!("beliefs after import: {beliefs}");
     assert_eq!(beliefs["beliefs"].as_array().map(Vec::len), Some(0));
-    assert_eq!(
-        model_requests(),
-        asked_before,
-        "nothing went to a model during import"
-    );
     let pid = std::fs::read_to_string(stack.join("server.pid")).expect("pid");
     let sockets = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", "-p", pid.trim(), "-i"])
@@ -353,6 +415,77 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
         visible(cx, win, "platinum-node-stop")
     });
     println!("started again");
-    assert_eq!(model_requests(), asked_before, "nothing went to a model");
     assert!(remote.is_empty(), "{remote:?}");
+
+    // What is on the node's disk. The coding session was filed, so its words are
+    // there and the search shows it can find such words; the left-out one's are not.
+    assert!(files_holding(&data, "SYNTHETIC-CODING-MARK") > 0);
+    assert_eq!(files_holding(&data, "SYNTHETIC-PERSONAL-MARK"), 0);
+    assert_eq!(sent_the_left_out_session(), 0);
+}
+
+/// M12's reopening, against the node's own fork routes.
+#[gpui_kit::test]
+#[ignore = "needs a real Theorem node: see the module comment"]
+fn m12_a_fork_is_reopened_from_the_profile_on_a_real_node(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let node = real();
+    let curl = |method: &str, path: &str, body: Option<String>| {
+        let mut command = std::process::Command::new("/usr/bin/curl");
+        command
+            .args(["-fsS", "-m", "20", "-X", method, "-H"])
+            .arg(format!("Authorization: Bearer {}", node.token))
+            .args(["-H", "Content-Type: application/json"]);
+        if let Some(body) = body {
+            command.args(["-d", &body]);
+        }
+        let out = command
+            .arg(format!("{}{path}", node.url))
+            .output()
+            .expect("curl");
+        assert!(out.status.success(), "{method} {path}: {out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("json")
+    };
+    let made = curl(
+        "POST",
+        "/api/memory/v1/forks",
+        Some(
+            json!({
+                "operationId": uuid::Uuid::new_v4().to_string(),
+                "mode": "exclude_connected_evidence",
+                "strict": false,
+            })
+            .to_string(),
+        ),
+    );
+    let fork_id = made["forkId"].as_str().expect("fork").to_string();
+    let tmp = TempDir::new().expect("profile");
+    std::fs::write(
+        tmp.path().join("memory_fork.json"),
+        json!({ "environment": "local", "forkId": fork_id }).to_string(),
+    )
+    .expect("note");
+
+    let (_win, _view, ctrl) = launch(cx, tmp.path(), &node);
+    pump_gpui_until(cx, Duration::from_secs(30), |cx| {
+        cx.update(|cx| {
+            let memory = &ctrl.read(cx).memory;
+            memory.failure.is_some()
+                || memory
+                    .fork
+                    .as_ref()
+                    .is_some_and(|fork| fork.comparison.is_some())
+        })
+    });
+    cx.update(|cx| {
+        let memory = &ctrl.read(cx).memory;
+        assert_eq!(memory.failure, None);
+        let fork = memory.fork.as_ref().expect("reopened");
+        assert_eq!(fork.fork_id, fork_id);
+        println!(
+            "reopened {} comparison stable {:?}",
+            fork.isolation_mode,
+            fork.comparison.as_ref().map(|c| c.stable_count)
+        );
+    });
 }
