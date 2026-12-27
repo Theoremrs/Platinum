@@ -175,6 +175,16 @@ fn answer_warning(action: &str) -> Option<&'static str> {
     }
 }
 
+fn removal_progress(removal: &RemovalProgress) -> &'static str {
+    match removal.state.as_deref() {
+        Some("done") => "Removal finished.",
+        Some("failed") => "Removal failed.",
+        Some(_) => "Removal is running.",
+        None if removal.erasure_scheduled => "Removal is scheduled.",
+        None => "Access has stopped.",
+    }
+}
+
 fn muted(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
     div()
         .text_xs()
@@ -711,13 +721,7 @@ impl MemorySourcesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = id.to_string();
-        let progress = match removal.state.as_deref() {
-            Some("done") => "Removal finished.",
-            Some("failed") => "Removal failed.",
-            Some(_) => "Removal is running.",
-            None if removal.erasure_scheduled => "Removal is scheduled.",
-            None => "Access has stopped.",
-        };
+        let progress = removal_progress(&removal);
         let derived = match removal.derivatives_cleared {
             Some(true) => "cleared",
             Some(false) => "not yet cleared",
@@ -1742,4 +1746,17 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::answer_warning;
+
+    #[test]
+    fn every_answer_that_removes_something_says_what_it_does() {
+        for action in ["forget", "always_wrong", "stop_using"] {
+            assert!(answer_warning(action).is_some(), "{action}");
+        }
+        assert_eq!(answer_warning("confirm"), None);
+    }
 }

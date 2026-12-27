@@ -21,6 +21,7 @@ use platinum_core::sources::{
     SourceStatus, SourcesState, StageCounts,
 };
 use platinum_theorem::memory::*;
+use platinum_theorem::memory::{ArchiveManifest, ErasureView};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -1249,25 +1250,27 @@ impl DesktopController {
                 if let Some(removal) = summary.and_then(|s| s.removal.as_mut()) {
                     removal.unchecked = false;
                 }
-                let Some(erasure) = erasure else {
-                    return;
-                };
-                let running = erasure.state == "running";
-                if let Some(summary) = ctrl.memory.sources.source_mut(&source) {
-                    let removal = summary.removal.get_or_insert_default();
-                    removal.state = Some(erasure.state);
-                    removal.error = erasure.error;
-                    removal.pending_backups = erasure.pending_backups;
-                    removal.derivatives_cleared =
-                        erasure.derivatives_cleared.or(removal.derivatives_cleared);
-                }
-                if running {
+                if erasure.is_some_and(|erasure| ctrl.take_erasure(&source, erasure)) {
                     Self::check_removal_later(again, generation, cx);
                 }
             },
             cx,
         );
         Ok(())
+    }
+
+    /// Put the owner's report on the source's row. True while it is still going.
+    fn take_erasure(&mut self, source: &str, erasure: ErasureView) -> bool {
+        let running = erasure.state == "running";
+        if let Some(summary) = self.memory.sources.source_mut(source) {
+            let removal = summary.removal.get_or_insert_default();
+            removal.state = Some(erasure.state);
+            removal.error = erasure.error;
+            removal.pending_backups = erasure.pending_backups;
+            removal.derivatives_cleared =
+                erasure.derivatives_cleared.or(removal.derivatives_cleared);
+        }
+        running
     }
 
     fn check_removal_later(action: MemoryAction, generation: u64, cx: &mut Context<Self>) {
@@ -1617,6 +1620,36 @@ impl DesktopController {
 
     // ---- Archive ----
 
+    fn report_export(
+        &mut self,
+        path: PathBuf,
+        manifest: &ArchiveManifest,
+        written: Result<(), String>,
+    ) {
+        if let Err(err) = written {
+            self.memory.failure = Some(MemoryFailure {
+                message: format!("Couldn't save the file ({err})."),
+                retry: Some(MemoryAction::Export {
+                    path,
+                    passphrase: None,
+                }),
+            });
+            return;
+        }
+        let kept = if manifest.encrypted {
+            "encrypted"
+        } else {
+            "not encrypted"
+        };
+        let originals = if manifest.include_raw_payloads {
+            "includes originals"
+        } else {
+            "references only"
+        };
+        self.memory.archive.summary =
+            Some(format!("Saved {} ({kept}, {originals}).", path.display()));
+    }
+
     fn export(
         &mut self,
         action: MemoryAction,
@@ -1661,35 +1694,8 @@ impl DesktopController {
                         "Platinum could not update its operation record ({err})."
                     ));
                 }
-                let Ok((manifest, written)) = answer else {
-                    return;
-                };
-                match written {
-                    Ok(()) => {
-                        ctrl.memory.archive.summary = Some(format!(
-                            "Saved {} ({}, {}).",
-                            path.display(),
-                            if manifest.encrypted {
-                                "encrypted"
-                            } else {
-                                "not encrypted"
-                            },
-                            if manifest.include_raw_payloads {
-                                "includes originals"
-                            } else {
-                                "references only"
-                            },
-                        ));
-                    }
-                    Err(err) => {
-                        ctrl.memory.failure = Some(MemoryFailure {
-                            message: format!("Couldn't save the file ({err})."),
-                            retry: Some(MemoryAction::Export {
-                                path,
-                                passphrase: None,
-                            }),
-                        });
-                    }
+                if let Ok((manifest, written)) = answer {
+                    ctrl.report_export(path, &manifest, written);
                 }
             },
             cx,

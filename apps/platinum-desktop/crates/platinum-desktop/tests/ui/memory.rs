@@ -908,3 +908,27 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
             })
     });
 }
+
+#[gpui_kit::test]
+fn a_question_about_history_is_answered_beside_the_chat(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.seed_samples());
+    open_thread(cx, &b, "thr-a");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::Discover {
+                    question: "What did I promise Noor?".into(),
+                },
+                cx,
+            );
+        });
+    });
+    shown(cx, b.win, "platinum-belief-inspector");
+    assert_eq!(
+        asked(&b.server, "POST /api/memory/v1/discovery/query")[0]["question"],
+        "What did I promise Noor?"
+    );
+    click(cx, b.win, "platinum-belief-inspector-close");
+    assert!(!visible(cx, b.win, "platinum-belief-inspector"));
+}

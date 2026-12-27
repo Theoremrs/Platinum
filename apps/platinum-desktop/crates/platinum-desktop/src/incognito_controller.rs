@@ -85,6 +85,16 @@ impl DesktopController {
             Ok(requests) => requests,
             Err(reason) => return self.incognito_not_ended(&reason, then, cx),
         };
+        self.destroy_sessions(requests, then, cx);
+    }
+
+    /// Destroy each thread's session with its owner, stopping at the first refusal.
+    fn destroy_sessions(
+        &mut self,
+        requests: Vec<(ScopedThreadKey, TheoremMemoryClient, TheoremChatClient)>,
+        then: AfterIncognito,
+        cx: &mut Context<Self>,
+    ) {
         self.incognito_closing = true;
         self.incognito_error = None;
         let (tx, rx) = channel();
