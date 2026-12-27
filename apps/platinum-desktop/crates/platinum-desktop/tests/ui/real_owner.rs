@@ -238,13 +238,15 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     let stack =
         std::path::PathBuf::from(std::env::var("THEOREM_REAL_STACK").expect("THEOREM_REAL_STACK"));
     let model_log = stack.join("logs/model-requests.jsonl");
-    // A model on this computer may file what was imported. It must never be
-    // handed the session the person left out.
-    let sent_the_left_out_session = || {
+    // A model on this computer may file what was imported, and the preview asks
+    // it whether each session is coding work: that question has to carry the
+    // session it is about. Nothing else may carry the one that is left out.
+    let sent_the_left_out_session = |preview_check: bool| {
         std::fs::read_to_string(&model_log)
             .unwrap_or_default()
             .lines()
             .filter(|line| line.contains("SYNTHETIC-PERSONAL-MARK") || line.contains("therapy"))
+            .filter(|line| line.contains("codingWork") == preview_check)
             .count()
     };
     let data =
@@ -311,6 +313,8 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
                 .expect("listed");
         click(cx, win, &format!("platinum-setup-exclude-claude-code-{ix}"));
     }
+    let checked = sent_the_left_out_session(true);
+    assert!(checked <= 1, "one question to flag it: {checked}");
     click(cx, win, "platinum-setup-connect");
     pump_gpui_until(cx, Duration::from_secs(90), |cx| {
         cx.update(|cx| {
@@ -346,10 +350,11 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
         assert_eq!(excluded.len(), 1);
     });
     assert_eq!(
-        sent_the_left_out_session(),
+        sent_the_left_out_session(false),
         0,
         "the import handed it to no model"
     );
+    assert_eq!(sent_the_left_out_session(true), checked, "nor asked again");
     // Open the source and ask why, with the node's own explain ids.
     let id = cx.update(|cx| {
         let sources = &ctrl.read(cx).memory.sources;
@@ -421,7 +426,8 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     // there and the search shows it can find such words; the left-out one's are not.
     assert!(files_holding(&data, "SYNTHETIC-CODING-MARK") > 0);
     assert_eq!(files_holding(&data, "SYNTHETIC-PERSONAL-MARK"), 0);
-    assert_eq!(sent_the_left_out_session(), 0);
+    assert_eq!(sent_the_left_out_session(false), 0);
+    assert_eq!(sent_the_left_out_session(true), checked);
 }
 
 /// M12's reopening, against the node's own fork routes.
