@@ -405,14 +405,17 @@ impl MemorySourcesView {
                 controller.update(cx, |ctrl, cx| ctrl.choose_starting_intake(choice, cx));
             })
             .children(CHOICES.iter().map(|(choice, permits, leaves_out)| {
-                Radio::new(choice.title()).label(choice.title()).when(
-                    chosen == Some(*choice),
-                    |radio| {
+                // The kit's label column is as wide as the whole radio, beside the
+                // indicator, so the text would pass the edge by the indicator's width.
+                Radio::new(choice.title())
+                    .label(choice.title())
+                    .w_full()
+                    .pr_6()
+                    .when(chosen == Some(*choice), |radio| {
                         radio
                             .child(muted(format!("Includes: {permits}"), cx))
                             .child(muted(format!("Leaves out: {leaves_out}"), cx))
-                    },
-                )
+                    })
             }))
     }
 
@@ -1681,7 +1684,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
     {
         return None;
     }
-    let close = controller.clone();
+    let mut close = Some(close_button(controller));
     let mut panel = v_flex()
         .id("platinum-belief-inspector")
         .test_support()
@@ -1701,29 +1704,28 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
             new_value: None,
             effective_from: None,
         };
-        panel = panel
-            .children(explanation_lines(view, cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .children(["always_wrong", "stop_using", "forget"].map(|action| {
-                        let label = answer_label(action, false);
-                        confirm_button(
-                            format!("platinum-belief-{action}"),
-                            format!("{label}…"),
-                            controller,
-                            Confirmation {
-                                about: None,
-                                title: format!("{label}: {}", view.display_value),
-                                detail: answer_warning(action).unwrap_or_default().to_string(),
-                                choices: vec![(
-                                    label.to_string(),
-                                    MemoryAction::Decide(decision(action)),
-                                )],
-                            },
-                        )
-                    })),
-            );
+        panel = panel.children(explanation_lines(view, cx)).child(
+            h_flex()
+                .gap_2()
+                .children(["always_wrong", "stop_using", "forget"].map(|action| {
+                    let label = answer_label(action, false);
+                    confirm_button(
+                        format!("platinum-belief-{action}"),
+                        format!("{label}…"),
+                        controller,
+                        Confirmation {
+                            about: None,
+                            title: format!("{label}: {}", view.display_value),
+                            detail: answer_warning(action).unwrap_or_default().to_string(),
+                            choices: vec![(
+                                label.to_string(),
+                                MemoryAction::Decide(decision(action)),
+                            )],
+                        },
+                    )
+                }))
+                .children(close.take()),
+        );
     }
     if let Some((question, found)) = &memory.discovery {
         panel = panel.children(discovery_lines(question, found, cx));
@@ -1733,25 +1735,27 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
     }
     Some(
         panel
-            .child(
-                h_flex().child(
-                    Button::new("platinum-belief-inspector-close")
-                        .xsmall()
-                        .outline()
-                        .label("Close")
-                        .on_click(move |_, _, cx| {
-                            close.update(cx, |ctrl, cx| {
-                                ctrl.memory.explanation = None;
-                                ctrl.memory.discovery = None;
-                                ctrl.memory.failure = None;
-                                ctrl.memory.confirmation = None;
-                                cx.notify();
-                            });
-                        }),
-                ),
-            )
+            .children(close.map(|close| h_flex().child(close)))
             .into_any_element(),
     )
+}
+
+/// Puts away what was asked about beside the chat.
+fn close_button(controller: &Entity<DesktopController>) -> Button {
+    let controller = controller.clone();
+    Button::new("platinum-belief-inspector-close")
+        .xsmall()
+        .outline()
+        .label("Close")
+        .on_click(move |_, _, cx| {
+            controller.update(cx, |ctrl, cx| {
+                ctrl.memory.explanation = None;
+                ctrl.memory.discovery = None;
+                ctrl.memory.failure = None;
+                ctrl.memory.confirmation = None;
+                cx.notify();
+            });
+        })
 }
 
 #[cfg(test)]
