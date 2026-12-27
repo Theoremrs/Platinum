@@ -1394,11 +1394,7 @@ impl SettingsView {
             SettingPage::new("Sources")
                 .icon(IconName::FolderOpen)
                 .groups(vec![SettingGroup::new().items(vec![
-                    SettingItem::new(
-                        "Sources",
-                        SettingField::render(move |_, _, _| memory_view.clone()),
-                    )
-                    .layout(Axis::Vertical),
+                    SettingItem::render(move |_, _, _| memory_view.clone()),
                 ])]),
         ]
     }
