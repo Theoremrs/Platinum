@@ -3991,7 +3991,9 @@ impl DesktopController {
                     None
                 }
             });
-            let edge_label = if paired_host_id.is_some() && !env.label.contains("Edge") {
+            let edge_label = if self.runs_on_this_computer(&env.environment_id) {
+                "Theorem on this Mac".to_string()
+            } else if paired_host_id.is_some() && !env.label.contains("Edge") {
                 format!("{} Edge", env.label)
             } else {
                 env.label.clone()
