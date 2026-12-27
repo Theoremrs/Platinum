@@ -54,6 +54,8 @@ pub struct LocalMemoryState {
     pub lose_responses: u32,
     pub fail_incognito_delete: bool,
     pub fail_source_detail: bool,
+    /// Beliefs a comparison reports as changed.
+    pub changed_in_fork: Vec<String>,
     /// Threads holding a session nobody closed: a normal turn on one is refused.
     pub live_incognito: std::collections::BTreeSet<String>,
 }
@@ -79,6 +81,7 @@ impl Default for LocalMemoryState {
             lose_responses: 0,
             fail_incognito_delete: false,
             fail_source_detail: false,
+            changed_in_fork: Vec::new(),
             live_incognito: Default::default(),
         }
     }
@@ -1200,13 +1203,25 @@ async fn handle_compare_fork(
             "Memory fork not found.",
         );
     };
-    let beliefs: Vec<BeliefAssessmentView> = guard.state.memory.beliefs.values().cloned().collect();
+    let (changed, beliefs): (Vec<BeliefAssessmentView>, Vec<BeliefAssessmentView>) = guard
+        .state
+        .memory
+        .beliefs
+        .values()
+        .cloned()
+        .partition(|belief| {
+            guard
+                .state
+                .memory
+                .changed_in_fork
+                .contains(&belief.issue_key)
+        });
     Json(ForkCompareResponse {
         fork_id,
         isolation_mode: fork.isolation_mode.clone(),
         lost_all_support: Vec::new(),
         retained_independent_support: beliefs,
-        changed_scope_or_strength: Vec::new(),
+        changed_scope_or_strength: changed,
         newly_appeared: Vec::new(),
         unresolved: Vec::new(),
         stable_count: 1,

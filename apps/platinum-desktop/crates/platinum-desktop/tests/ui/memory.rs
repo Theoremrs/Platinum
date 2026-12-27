@@ -836,3 +836,73 @@ fn an_edited_number_is_sent_as_a_number(cx: &mut TestAppContext) {
         serde_json::json!(5)
     );
 }
+
+#[gpui_kit::test]
+fn a_sync_names_the_grant_it_was_asked_under(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    let id = connect_source(cx, &b);
+    let revision = b.server.memory(|m| m.sources[&id].grant_revision);
+    click(cx, b.win, &format!("src-sync-{id}"));
+    let sync = format!("POST /api/memory/v1/sources/{id}/sync");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !asked(&b.server, &sync).is_empty()
+    });
+    assert_eq!(
+        asked(&b.server, &sync)[0]["expectedGrantRevision"],
+        revision
+    );
+}
+
+#[gpui_kit::test]
+fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
+    cx: &mut TestAppContext,
+) {
+    let b = bench(cx);
+    let changed = "avery:language_pref:cpp";
+    b.server.memory(|m| {
+        m.seed_samples();
+        m.changed_in_fork = vec![changed.into()];
+    });
+    open_thread(cx, &b, "thr-a");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::PreviewFork {
+                    issue_key: "avery:commitment:C:due".into(),
+                },
+                cx,
+            );
+        });
+    });
+    // Compare, after the preview said what it would touch.
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    assert!(asked(&b.server, "POST /api/memory/v1/forks").is_empty());
+    click(cx, b.win, "platinum-memory-confirm-0");
+    shown(cx, b.win, "platinum-composer-fork-indicator");
+
+    click(cx, b.win, "platinum-fork-apply-0");
+    click(cx, b.win, "platinum-memory-confirm-0");
+    let applied = || {
+        b.server.memory(|m| {
+            m.requests
+                .iter()
+                .find(|(line, _)| line.ends_with("/apply"))
+                .map(|(_, body)| body.clone())
+        })
+    };
+    pump_gpui_until(cx, Duration::from_secs(10), |_| applied().is_some());
+    let edits = applied().expect("applied")["reviewedEdits"].clone();
+    assert_eq!(edits.as_array().map(Vec::len), Some(1));
+    assert_eq!(edits[0]["issueKey"], changed);
+
+    click(cx, b.win, "platinum-composer-fork-clear");
+    click(cx, b.win, "platinum-memory-confirm-0");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        !visible(cx, b.win, "platinum-composer-fork-indicator")
+            && b.server.memory(|m| {
+                m.requests
+                    .iter()
+                    .any(|(line, _)| line.starts_with("DELETE /api/memory/v1/forks/"))
+            })
+    });
+}
