@@ -957,8 +957,8 @@ fn render_kind_section(
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(format!(
-                        "Agent Edge {version} · {} thread(s)",
-                        active_threads.len()
+                        "Agent Edge {version} · {}",
+                        counted(active_threads.len(), "thread")
                     )),
             )
             .child(

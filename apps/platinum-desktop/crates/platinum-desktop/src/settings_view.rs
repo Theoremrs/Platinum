@@ -27,6 +27,7 @@ use serde_json::json;
 use crate::controller::{
     DesktopController, ThemePresetSpec, builtin_theme_presets, setting_display_name,
 };
+use crate::counted;
 use crate::icons::{AppIcon, app_icon_name};
 use crate::memory_view::{MemoryPlacement, MemorySourcesView};
 
@@ -140,8 +141,11 @@ impl SettingsView {
             .as_ref()
             .map(|r| {
                 format!(
-                    "Migrated ({} untouched legacy file(s) preserved)",
-                    r.receipt.preserved_legacy_hashes.len()
+                    "Migrated ({} preserved)",
+                    counted(
+                        r.receipt.preserved_legacy_hashes.len(),
+                        "untouched legacy file"
+                    )
                 )
             })
             .unwrap_or_else(|| "Fresh Platinum profile (no legacy migration needed)".to_string());
@@ -306,8 +310,8 @@ impl SettingsView {
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child(format!(
-                                                        "Updated {} environment(s), {} failed",
-                                                        r.succeeded.len(),
+                                                        "Updated {}, {} failed",
+                                                        counted(r.succeeded.len(), "environment"),
                                                         r.failed.len()
                                                     )),
                                             )

@@ -2184,9 +2184,8 @@ fn render_record_change_proposal_part(
         )
         .when(!proposal.stale_draft_ids.is_empty(), |el| {
             el.child(div().text_xs().text_color(theme.warning).child(format!(
-                "Stale draft notice: {} draft(s) need review ({})",
-                proposal.stale_draft_ids.len(),
-                proposal.stale_draft_ids.join(", ")
+                "Out of date: review {} before using them",
+                counted(proposal.stale_draft_ids.len(), "unsent draft")
             )))
         })
 }
@@ -2268,9 +2267,8 @@ fn render_belief_change_part(
         )
         .when(!belief.stale_draft_ids.is_empty(), |el| {
             el.child(div().text_xs().text_color(theme.warning).child(format!(
-                "{} unsent draft(s) marked stale ({})",
-                belief.stale_draft_ids.len(),
-                belief.stale_draft_ids.join(", ")
+                "Out of date: {}",
+                counted(belief.stale_draft_ids.len(), "unsent draft")
             )))
         })
 }

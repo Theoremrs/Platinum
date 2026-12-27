@@ -26,6 +26,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::counted;
 use crate::local_node::{LocalNodeView, NodeState};
 
 /// The adapter that reads export files the person uploads.
@@ -1368,7 +1369,10 @@ impl DesktopController {
                 ctrl.memory.notice = Some(if drafts == 0 {
                     "Answer saved.".into()
                 } else {
-                    format!("Answer saved. {drafts} unsent draft(s) are now out of date.")
+                    format!(
+                        "Answer saved. Now out of date: {}.",
+                        counted(drafts, "unsent draft")
+                    )
                 });
             },
             cx,
@@ -1464,8 +1468,11 @@ impl DesktopController {
                     about: None,
                     title: "Compare what I'd think without this?".into(),
                     detail: format!(
-                        "{} other conclusion(s) may change. {limited}",
-                        preview.scope_preview.indirect_dependents
+                        "May also change: {}. {limited}",
+                        counted(
+                            preview.scope_preview.indirect_dependents,
+                            "other conclusion"
+                        )
                     ),
                     choices: vec![("Compare".into(), MemoryAction::CreateFork { issue_key })],
                 });
@@ -1779,11 +1786,10 @@ impl DesktopController {
             |ctrl, restored: ArchiveRestoreResponse, cx| {
                 ctrl.memory.archive.staged = None;
                 ctrl.memory.archive.summary = Some(format!(
-                    "Restored {} item(s). Kept {} newer edit(s) and {} deletion(s). \
-                     No permissions were restored.",
-                    restored.restored_revisions,
-                    restored.skipped_newer_local,
-                    restored.preserved_deletions
+                    "Restored {}. Kept {} and {}. No permissions were restored.",
+                    counted(restored.restored_revisions, "item"),
+                    counted(restored.skipped_newer_local, "newer edit"),
+                    counted(restored.preserved_deletions, "deletion")
                 ));
                 ctrl.run_memory(MemoryAction::LoadReviews, cx);
             },
