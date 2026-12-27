@@ -356,7 +356,9 @@ fn restore_takes_a_chosen_file_previews_it_and_asks(cx: &mut TestAppContext) {
     let target = b.tmp.path().join("out.theorem-archive");
     let chosen = target.clone();
     cx.simulate_new_path_selection(move |_| Some(chosen));
-    pump_gpui_until(cx, Duration::from_secs(10), |_| target.exists());
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        std::fs::read(&target).is_ok_and(|bytes| !bytes.is_empty())
+    });
     assert_eq!(
         std::fs::read(&target).expect("saved"),
         b"theorem-archive-v1"
@@ -530,40 +532,6 @@ fn a_turn_refused_because_models_are_off_keeps_the_text_and_links_to_the_setting
 }
 
 #[gpui_kit::test]
-fn a_paired_computer_is_shown_from_its_own_answer_and_cannot_be_faked_back(
-    cx: &mut TestAppContext,
-) {
-    let b = bench(cx);
-    let mut other = start_local_server(
-        b.owner.handle(),
-        TOKEN,
-        LocalProviderMode::FixedReply("ok".into()),
-    );
-    // Not a loopback name, so this Theorem counts as running somewhere else.
-    let url = other.base_url().replace("127.0.0.1", "0.0.0.0");
-    connect(cx, &b.ctrl, "studio", url);
-    click(cx, b.win, "platinum-nav-devices");
-    shown(cx, b.win, "platinum-paired-disconnect-studio");
-    assert!(!visible(cx, b.win, "platinum-paired-reconnect-studio"));
-
-    other.shutdown();
-    cx.background_executor
-        .advance_clock(Duration::from_secs(21));
-    shown(cx, b.win, "platinum-paired-reconnect-studio");
-    click(cx, b.win, "platinum-paired-reconnect-studio");
-    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
-        cx.update(|cx| {
-            !b.ctrl.read(cx).memory.is_busy(
-                &platinum_desktop::memory_controller::MemoryAction::ProbeNode {
-                    environment: EnvironmentId::new("studio"),
-                },
-            )
-        })
-    });
-    assert!(visible(cx, b.win, "platinum-paired-reconnect-studio"));
-}
-
-#[gpui_kit::test]
 fn an_export_file_is_uploaded_and_previewed_by_its_upload_id(cx: &mut TestAppContext) {
     let b = bench(cx);
     open_sources(cx, &b);
@@ -709,4 +677,61 @@ fn a_session_left_open_by_a_crash_is_ended_from_the_composer(cx: &mut TestAppCon
         !visible(cx, b.win, "platinum-composer-end-stale")
     });
     assert_eq!(b.server.memory(|m| m.incognito_closed.clone()), ["thr-a"]);
+}
+
+/// A LaunchAgents folder holding one node job for `port`, and a `launchctl` that
+/// only records what it was asked. The person's own jobs are never touched.
+fn fake_node_job(dir: &std::path::Path, port: u16) -> platinum_desktop::local_node::NodeJobs {
+    use std::os::unix::fs::PermissionsExt as _;
+    let agents = dir.join("agents");
+    std::fs::create_dir_all(&agents).expect("agents");
+    let job = json!({
+        "Label": "test.theorem.node",
+        "ProgramArguments": ["/x/theorem", "node", "run", "--port", port.to_string(), "--tenant", "t"],
+    });
+    std::fs::write(agents.join("node.plist"), job.to_string()).expect("plist");
+    let launchctl = dir.join("launchctl");
+    let script = format!(
+        "#!/bin/sh\necho \"$1\" >> '{}'\n",
+        dir.join("asked").display()
+    );
+    std::fs::write(&launchctl, script).expect("script");
+    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    platinum_desktop::local_node::NodeJobs {
+        agents_dir: agents,
+        launchctl,
+    }
+}
+
+#[gpui_kit::test]
+fn this_computer_shows_its_real_state_and_stops_only_after_asking(cx: &mut TestAppContext) {
+    let mut b = bench(cx);
+    let port: u16 = b
+        .server
+        .base_url()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let jobs = fake_node_job(b.tmp.path(), port);
+    let asked_log = b.tmp.path().join("asked");
+    let ran = move || std::fs::read_to_string(&asked_log).unwrap_or_default();
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, _| c.node_jobs = jobs);
+    });
+    click(cx, b.win, "platinum-nav-devices");
+    shown(cx, b.win, "platinum-node-stop");
+    assert!(!visible(cx, b.win, "platinum-node-start"));
+
+    click(cx, b.win, "platinum-node-stop");
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    assert!(!ran().contains("bootout"), "asks before it stops");
+    b.server.shutdown();
+    click(cx, b.win, "platinum-memory-confirm-0");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| ran().contains("bootout"));
+    shown(cx, b.win, "platinum-node-start");
+
+    click(cx, b.win, "platinum-node-start");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| ran().contains("bootstrap"));
 }

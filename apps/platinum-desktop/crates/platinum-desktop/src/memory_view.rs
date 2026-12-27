@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use platinum_core::ids::EnvironmentId;
 use platinum_core::onboarding::IntakeStartingChoice;
-use platinum_core::sources::{PairedNodeStatus, SourceConnectionSummary, SourceStatus};
+use platinum_core::sources::{SourceConnectionSummary, SourceStatus};
 use platinum_theorem::memory::{AdapterInfo, BeliefAssessmentView, ReviewQueueItem};
 
 use crate::controller::DesktopController;
@@ -304,7 +304,7 @@ impl MemorySourcesView {
             let controller = self.controller.clone();
             cx.defer(move |cx| {
                 controller.update(cx, |ctrl, cx| {
-                    ctrl.probe_paired_nodes(cx);
+                    ctrl.run_memory(MemoryAction::CheckNode, cx);
                     ctrl.run_memory(MemoryAction::LoadSources, cx);
                     ctrl.run_memory(MemoryAction::LoadReviews, cx);
                     ctrl.run_memory(MemoryAction::LoadSettings, cx);
@@ -352,19 +352,6 @@ impl MemorySourcesView {
         let loading = ctrl.memory.is_busy(&MemoryAction::LoadAdapters);
         let working = ctrl.memory.is_busy(&MemoryAction::Preview)
             || ctrl.memory.is_busy(&MemoryAction::Connect);
-        let computers: Vec<(EnvironmentId, String)> = ctrl
-            .memory
-            .sources
-            .paired_nodes()
-            .filter(|node| node.status == PairedNodeStatus::Connected)
-            .map(|node| {
-                (
-                    EnvironmentId::new(node.environment_id.clone()),
-                    node.label.clone(),
-                )
-            })
-            .collect();
-        let active = ctrl.active_environment.clone();
         let coding_only = setup.preset == IntakeStartingChoice::CodingHistory;
         let offered: Vec<AdapterInfo> = adapters
             .iter()
@@ -373,10 +360,8 @@ impl MemorySourcesView {
             .cloned()
             .collect();
         let previewed = setup.chosen.values().any(|chosen| chosen.preview.is_some());
-        let controller = self.controller.clone();
         let cancel = self.controller.clone();
         let remote = self.controller.clone();
-        let preset = setup.preset;
 
         card("platinum-setup", cx)
             .child(
@@ -385,31 +370,6 @@ impl MemorySourcesView {
                     .font_semibold()
                     .child("What may Theorem read?"),
             )
-            .when(!computers.is_empty(), |el| {
-                let targets = active
-                    .into_iter()
-                    .map(|environment| (environment, "The connected Theorem".to_string()))
-                    .chain(computers);
-                el.child(h_flex().gap_1().flex_wrap().children(targets.map(
-                    |(environment, label)| {
-                        let controller = controller.clone();
-                        let selected = environment == setup.environment;
-                        Button::new(SharedString::from(format!(
-                            "platinum-setup-env-{environment}"
-                        )))
-                        .xsmall()
-                        .when(selected, |b| b.primary())
-                        .when(!selected, |b| b.ghost())
-                        .label(label)
-                        .on_click(move |_, _, cx| {
-                            let environment = environment.clone();
-                            controller.update(cx, |ctrl, cx| {
-                                ctrl.begin_setup(preset, Some(environment), cx);
-                            });
-                        })
-                    },
-                )))
-            })
             .when(loading, |el| el.child(muted("Asking what can be read…", cx)))
             .when(!loading && adapters.is_some() && offered.is_empty(), |el| {
                 el.child(muted("This server offers nothing to import for this choice.", cx))
@@ -450,7 +410,7 @@ impl MemorySourcesView {
                 if setup.allow_remote_model {
                     "Theorem keeps the material here. What it uses in an answer is sent to the model's provider."
                 } else {
-                    "Without that permission this is used only with a model running on the computer that keeps it."
+                    "Without that permission this is used only with a model running on this computer."
                 },
                 cx,
             ))

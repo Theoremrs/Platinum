@@ -1,4 +1,4 @@
-//! Connected sources, their controls and coverage, and paired computers
+//! Connected sources, their controls and coverage
 //! (`SPEC-THEOREM-MEMORY-AND-DISCOVERY-1.0` §1, §10, `M14`).
 //!
 //! Platinum never reads the person's files itself: the Theorem node on the
@@ -153,26 +153,10 @@ pub struct RemovalProgress {
     pub surviving_records: Vec<String>,
 }
 
-/// A connected Theorem node on another of the person's computers, as its last
-/// answer showed it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PairedNodeStatus {
-    Connected,
-    Unreachable { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairedNode {
-    pub environment_id: String,
-    pub label: String,
-    pub status: PairedNodeStatus,
-}
-
-/// Sources and paired computers as their owners last described them.
+/// Sources as their owner last described them.
 #[derive(Debug, Clone, Default)]
 pub struct SourcesState {
     sources: BTreeMap<String, SourceConnectionSummary>,
-    paired: BTreeMap<String, PairedNode>,
     /// The list could not be refreshed; what is shown is the last known.
     pub offline: bool,
 }
@@ -222,22 +206,6 @@ impl SourcesState {
             .map(|s| s.policy_epoch)
             .max()
             .unwrap_or(0)
-    }
-
-    pub fn upsert_paired(&mut self, node: PairedNode) {
-        self.paired.insert(node.environment_id.clone(), node);
-    }
-
-    pub fn remove_paired(&mut self, environment_id: &str) {
-        self.paired.remove(environment_id);
-    }
-
-    pub fn paired(&self, environment_id: &str) -> Option<&PairedNode> {
-        self.paired.get(environment_id)
-    }
-
-    pub fn paired_nodes(&self) -> impl Iterator<Item = &PairedNode> {
-        self.paired.values()
     }
 }
 

@@ -73,7 +73,8 @@ use serde_json::Value;
 use crate::actions::bind_keys_from_store;
 use crate::icons::IconRegistry;
 use crate::incognito_controller::AfterIncognito;
-use crate::memory_controller::MemoryState;
+use crate::local_node::NodeJobs;
+use crate::memory_controller::{MemoryAction, MemoryState};
 use crate::theme_bridge::apply_appearance_to_theme;
 
 /// Which top-level center surface is active in the workbench.
@@ -184,6 +185,8 @@ pub struct DesktopController {
     pub appearance: AppearanceStore,
     pub onboarding: OnboardingStore,
     pub memory: MemoryState,
+    /// How this computer's node is found and controlled.
+    pub node_jobs: NodeJobs,
     /// Settings is to open on its Sources page.
     pub sources_settings_requested: bool,
     pub incognito: IncognitoSessionState,
@@ -382,6 +385,7 @@ impl DesktopController {
             appearance,
             onboarding,
             memory: MemoryState::open(journal),
+            node_jobs: NodeJobs::default(),
             sources_settings_requested: false,
             incognito: IncognitoSessionState::default(),
             private_before: BTreeMap::new(),
@@ -4159,7 +4163,7 @@ impl DesktopController {
         }
         self.topology_scope = TopologyScope::SupportingCurrentWork;
         self.active_surface = ActiveSurface::Devices;
-        self.probe_paired_nodes(cx);
+        self.run_memory(MemoryAction::CheckNode, cx);
         cx.notify();
     }
 

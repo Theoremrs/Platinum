@@ -4,12 +4,11 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::EnvironmentId;
-use platinum_core::sources::{PairedNode, PairedNodeStatus};
 use platinum_core::topology::{
     DurableObjectState, FlyVmState, ResourceNodeId, ResourceOperationState, RouteVerification,
     RuntimeNode, RuntimeNodeKind, ServiceHealth, TopologyEdge, TopologyEdgeKind, TopologyScope,
@@ -18,7 +17,9 @@ use platinum_core::topology::{
 
 use crate::controller::DesktopController;
 use crate::icons::{AppIcon, app_icon_name};
-use crate::memory_controller::MemoryAction;
+use crate::local_node::NodeState;
+use crate::memory_controller::{Confirmation, MemoryAction};
+use crate::memory_view::memory_notices;
 use crate::topology_canvas::TopologyCanvasView;
 
 /// First-class **Devices & Runtimes** interactive spatial map, accessible list view,
@@ -121,8 +122,6 @@ impl Render for DevicesView {
         let add_open = self.add_env_open;
         let add_error = self.add_env_error.clone();
         let connecting_count = ctrl.connecting_environments.len();
-        let paired_devices: Vec<PairedNode> = ctrl.memory.sources.paired_nodes().cloned().collect();
-        let ctrl_paired = self.controller.clone();
 
         v_flex()
             .id("platinum-devices-view")
@@ -275,13 +274,7 @@ impl Render for DevicesView {
                             ),
                     ),
             )
-            .when(!paired_devices.is_empty(), |el| {
-                el.child(render_paired_processors_strip(
-                    &paired_devices,
-                    ctrl_paired.clone(),
-                    cx,
-                ))
-            })
+            .children(render_this_computer(&self.controller, cx))
             .when(add_open, |el| {
                 el.child(
                     v_flex()
@@ -1203,92 +1196,105 @@ fn render_operation_status(
     }
 }
 
-fn render_paired_processors_strip(
-    nodes: &[PairedNode],
-    controller: Entity<DesktopController>,
-    cx: &App,
-) -> impl IntoElement {
+/// This computer's node: its real state, what waits while it is stopped, and the
+/// controls for the job that runs it.
+fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Option<AnyElement> {
+    let ctrl = controller.read(cx);
+    let node = ctrl.memory.node.as_ref()?;
     let theme = cx.theme();
-    v_flex()
-        .id("platinum-devices-paired-strip")
-        .test_support()
-        .px_4()
-        .py_2()
-        .gap_1p5()
-        .border_b_1()
-        .border_color(theme.border)
-        .bg(theme.secondary)
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(theme.foreground)
-                .child("Paired computers"),
-        )
-        .children(nodes.iter().map(|node| {
-            let status = match &node.status {
-                PairedNodeStatus::Connected => "Connected".to_string(),
-                PairedNodeStatus::Unreachable { reason } => format!(
-                    "Offline. {reason} Its sources keep their last known coverage; nothing is uploaded elsewhere."
-                ),
-            };
-            let id = node.environment_id.clone();
-            let offline = node.status != PairedNodeStatus::Connected;
-            let reconnect = controller.clone();
-            let reconnect_id = id.clone();
-            let disconnect = controller.clone();
-            let disconnect_id = id.clone();
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(div().text_xs().font_medium().child(node.label.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(status),
-                        ),
+    let sources = &ctrl.memory.sources;
+    let last_sync = sources
+        .all_sources()
+        .filter_map(|source| source.last_success_at.as_deref())
+        .max()
+        .map_or("never".to_string(), |at| at.chars().take(10).collect());
+    let kept_current = sources
+        .all_sources()
+        .filter(|source| source.keep_up_to_date)
+        .count();
+    let state = match node.state {
+        NodeState::Running => "Running",
+        NodeState::Stopped => "Stopped",
+        NodeState::Unreachable => "Cannot be reached",
+    };
+    let button =
+        |id: &'static str, label: &'static str| Button::new(id).xsmall().outline().label(label);
+    let stop = controller.clone();
+    let start = controller.clone();
+    let check = controller.clone();
+    Some(
+        v_flex()
+            .id("platinum-devices-this-computer")
+            .test_support()
+            .px_4()
+            .py_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .child(format!("This computer · {state}")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Last source sync: {last_sync}")),
+            )
+            .when(node.state != NodeState::Running, |el| {
+                el.child(div().text_xs().child(format!(
+                    "Waiting until it runs again: {kept_current} source(s) kept up to date. \
+                     Nothing is sent anywhere else in the meantime."
+                )))
+            })
+            .when(node.job.is_none(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Platinum did not start it, so it cannot stop or start it here."),
                 )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .when(offline, |row| {
-                            row.child(
-                                Button::new(SharedString::from(format!(
-                                    "platinum-paired-reconnect-{id}"
-                                )))
-                                .xsmall()
-                                .primary()
-                                .label("Reconnect")
-                                .on_click(move |_, _, cx| {
-                                    let environment = EnvironmentId::new(reconnect_id.clone());
-                                    reconnect.update(cx, |ctrl, cx| {
-                                        ctrl.run_memory(
-                                            MemoryAction::ProbeNode { environment },
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            )
-                        })
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "platinum-paired-disconnect-{id}"
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .label("Disconnect")
-                            .on_click(move |_, _, cx| {
-                                let environment = EnvironmentId::new(disconnect_id.clone());
-                                disconnect.update(cx, |ctrl, cx| {
-                                    ctrl.disconnect_paired(&environment, cx);
+            })
+            .children(memory_notices(controller, cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .when(node.job.is_some() && node.state == NodeState::Running, |row| {
+                        row.child(button("platinum-node-stop", "Stop…").on_click(
+                            move |_, _, cx| {
+                                stop.update(cx, |ctrl, cx| {
+                                    ctrl.ask_memory(
+                                        Confirmation {
+                                            title: "Stop this computer's node?".into(),
+                                            detail: "Imports and syncing wait until you start it. Other apps on this computer that use it lose it too.".into(),
+                                            choices: vec![("Stop".into(), MemoryAction::StopNode)],
+                                        },
+                                        cx,
+                                    );
                                 });
-                            }),
-                        ),
-                )
-        }))
+                            },
+                        ))
+                    })
+                    .when(node.job.is_some() && node.state != NodeState::Running, |row| {
+                        row.child(button("platinum-node-start", "Start").on_click(
+                            move |_, _, cx| {
+                                start.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(MemoryAction::StartNode, cx);
+                                });
+                            },
+                        ))
+                    })
+                    .child(button("platinum-node-check", "Check again").on_click(
+                        move |_, _, cx| {
+                            check.update(cx, |ctrl, cx| {
+                                ctrl.run_memory(MemoryAction::CheckNode, cx);
+                            });
+                        },
+                    )),
+            )
+            .into_any_element(),
+    )
 }

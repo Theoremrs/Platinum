@@ -17,14 +17,15 @@ use platinum_core::ids::{EnvironmentId, ScopedThreadKey};
 use platinum_core::onboarding::{IntakeStartingChoice, ProcessingMode};
 use platinum_core::operations::OperationJournal;
 use platinum_core::sources::{
-    ActionableSourceError, CoverageGap, CoverageInterval, PairedNode, PairedNodeStatus,
-    RemovalProgress, SourceConnectionSummary, SourceStatus, SourcesState, StageCounts,
+    ActionableSourceError, CoverageGap, CoverageInterval, RemovalProgress, SourceConnectionSummary,
+    SourceStatus, SourcesState, StageCounts,
 };
 use platinum_theorem::memory::*;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::local_node::{LocalNodeView, NodeState};
 
 /// The adapter that reads export files the person uploads.
 pub const CHAT_EXPORT: &str = "chat-export";
@@ -44,9 +45,9 @@ pub enum MemoryAction {
     SaveModels {
         disabled: bool,
     },
-    ProbeNode {
-        environment: EnvironmentId,
-    },
+    CheckNode,
+    StopNode,
+    StartNode,
     Preview,
     Connect,
     Sync {
@@ -103,7 +104,9 @@ impl MemoryAction {
             Self::LoadReviews => "Couldn't read the questions waiting for you",
             Self::LoadSettings => "Couldn't read your memory settings",
             Self::SaveModels { .. } => "Couldn't change the model setting",
-            Self::ProbeNode { .. } => "Couldn't reach the paired computer",
+            Self::CheckNode => "Couldn't check this computer's node",
+            Self::StopNode => "Couldn't stop the node",
+            Self::StartNode => "Couldn't start the node",
             Self::Preview => "Couldn't preview the import",
             Self::Connect => "Couldn't connect the source",
             Self::Sync { .. } => "Couldn't sync the source",
@@ -240,6 +243,8 @@ pub struct MemoryState {
     pub setup: Option<SourceSetup>,
     pub runs: BTreeMap<String, RunView>,
     pub reviews: Vec<ReviewQueueItem>,
+    /// This computer's node, once it has been asked.
+    pub node: Option<LocalNodeView>,
     /// "Review assumptions" narrows the questions to one source.
     pub review_source: Option<String>,
     /// The person's value and the record's, for an answer that met a change.
@@ -283,19 +288,12 @@ impl MemoryState {
 /// Where a source is read and kept, given which computer the node runs on.
 pub fn processing_mode_for(
     this_computer: bool,
-    own_machine: bool,
     remote_model: bool,
 ) -> Result<ProcessingMode, &'static str> {
-    match (this_computer, own_machine, remote_model) {
-        (true, _, false) => Ok(ProcessingMode::LocalOnly),
-        (true, _, true) => Ok(ProcessingMode::HostedOptIn),
-        (false, true, false) => Ok(ProcessingMode::PairedDevice),
-        (false, true, true) => {
-            Err("A paired computer's source can't also be given to a remote model.")
-        }
-        (false, false, _) => {
-            Err("That server is not on your computer, so it can't read files from it.")
-        }
+    match (this_computer, remote_model) {
+        (true, false) => Ok(ProcessingMode::LocalOnly),
+        (true, true) => Ok(ProcessingMode::HostedOptIn),
+        (false, _) => Err("That server is not on your computer, so it can't read files from it."),
     }
 }
 
@@ -647,7 +645,9 @@ impl DesktopController {
                 );
                 Ok(())
             }
-            MemoryAction::ProbeNode { environment } => self.probe_node(environment, cx),
+            MemoryAction::CheckNode => self.check_node(cx),
+            MemoryAction::StopNode => self.control_node(again, cx),
+            MemoryAction::StartNode => self.control_node(again, cx),
             MemoryAction::Preview => self.preview_setup(cx),
             MemoryAction::Connect => self.connect_setup(cx),
             MemoryAction::Sync { source } => self.sync_source(again, source, cx),
@@ -713,30 +713,15 @@ impl DesktopController {
     // ---- Sources ----
 
     fn load_sources(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let (active, client) = self.active_client()?;
-        let mut owners = vec![(active, client)];
-        for node in self.memory.sources.paired_nodes() {
-            let environment = EnvironmentId::new(node.environment_id.clone());
-            if node.status == PairedNodeStatus::Connected
-                && environment != owners[0].0
-                && let Ok(client) = self.memory_client(&environment)
-            {
-                owners.push((environment, client));
-            }
-        }
+        let (environment, client) = self.active_client()?;
         self.memory_call(
             MemoryAction::LoadSources,
             async move {
-                let mut listed = Vec::new();
-                for (environment, client) in owners {
-                    for source in client.list_sources(None, None, None).await?.sources {
-                        listed.push((environment.clone(), source));
-                    }
-                }
-                Ok(listed)
+                let listed = client.list_sources(None, None, None).await?;
+                Ok((environment, listed.sources))
             },
             |ctrl, answer, cx| match answer {
-                Ok(listed) => ctrl.show_sources(listed, cx),
+                Ok((environment, listed)) => ctrl.show_sources(environment, listed, cx),
                 Err(_) => ctrl.memory.sources.offline = true,
             },
             cx,
@@ -746,21 +731,19 @@ impl DesktopController {
 
     fn show_sources(
         &mut self,
-        listed: Vec<(EnvironmentId, SourceConnectionView)>,
+        environment: EnvironmentId,
+        listed: Vec<SourceConnectionView>,
         cx: &mut Context<Self>,
     ) {
         let epoch = self.memory.sources.policy_epoch();
         let before = self.memory.sources.all_sources().count();
         self.memory.source_environment = listed
             .iter()
-            .map(|(environment, source)| (source.id.clone(), environment.clone()))
+            .map(|source| (source.id.clone(), environment.clone()))
             .collect();
-        self.memory.sources.replace_sources(
-            listed
-                .into_iter()
-                .map(|(_, source)| source_summary(source))
-                .collect(),
-        );
+        self.memory
+            .sources
+            .replace_sources(listed.into_iter().map(source_summary).collect());
         let after = self.memory.sources.all_sources().count();
         // Access stopped somewhere: nothing derived before it may stay on screen (§10).
         if self.memory.sources.policy_epoch() > epoch && before > 0 || after < before {
@@ -827,14 +810,8 @@ impl DesktopController {
             .setup
             .clone()
             .ok_or("Choose what to bring in first.")?;
-        let own_machine = self
-            .memory
-            .adapters
-            .as_ref()
-            .is_some_and(|adapters| adapters.local_processor_available);
         let mode = processing_mode_for(
             self.runs_on_this_computer(&setup.environment),
-            own_machine,
             setup.allow_remote_model,
         )?;
         Ok((setup, mode))
@@ -876,8 +853,7 @@ impl DesktopController {
                 adapter: adapter.clone(),
                 preset: setup.preset.wire_name().to_string(),
                 account_ref: None,
-                device_ref: (mode == ProcessingMode::PairedDevice)
-                    .then(|| setup.environment.as_str().to_string()),
+                device_ref: None,
                 partitions: None,
                 since: None,
                 until: None,
@@ -1714,102 +1690,100 @@ impl DesktopController {
         )
     }
 
-    // ---- Paired computers ----
+    // ---- This computer's node ----
 
-    /// Ask a connected Theorem that is not on this computer whether it is another of
-    /// the person's computers. Its answer, or its silence, is its status.
-    fn probe_node(
-        &mut self,
-        environment: EnvironmentId,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        if self.runs_on_this_computer(&environment) {
-            return Ok(());
-        }
+    /// The connected Theorem that runs on this computer: the active one if it does.
+    pub fn local_environment(&self) -> Option<EnvironmentId> {
+        self.active_environment
+            .iter()
+            .chain(self.environments.keys())
+            .find(|environment| self.runs_on_this_computer(environment))
+            .cloned()
+    }
+
+    fn local_port(&self, environment: &EnvironmentId) -> u16 {
+        self.environments
+            .get(environment)
+            .and_then(|env| port_of(&env.base_url))
+            .unwrap_or_default()
+    }
+
+    /// Ask the node on this computer how it is; its answer, or launchd, says.
+    fn check_node(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let environment = self
+            .local_environment()
+            .ok_or("No Theorem on this computer is connected.")?;
         let client = self.memory_client(&environment)?;
-        let label = self.environments[&environment].label.clone();
-        let action = MemoryAction::ProbeNode {
-            environment: environment.clone(),
-        };
+        let jobs = self.node_jobs.clone();
+        let port = self.local_port(&environment);
         self.memory_call(
-            action,
-            async move { client.list_adapters().await },
-            move |ctrl, answer, cx| {
-                let id = environment.as_str().to_string();
-                let known = ctrl.memory.sources.paired(&id).is_some();
-                let status = match answer {
-                    Ok(found) if found.local_processor_available => PairedNodeStatus::Connected,
-                    // A server that reads no one's machine is not a paired computer.
-                    Ok(_) => {
-                        ctrl.memory.sources.remove_paired(&id);
-                        return;
-                    }
-                    Err(_) if known => PairedNodeStatus::Unreachable {
-                        reason: "It is not answering.".into(),
-                    },
-                    Err(_) => return,
-                };
-                // An unreachable paired computer is shown where it is, not as a failure.
-                if matches!(
-                    ctrl.memory.failure.as_ref().and_then(|f| f.retry.as_ref()),
-                    Some(MemoryAction::ProbeNode { .. })
-                ) {
-                    ctrl.memory.failure = None;
-                }
-                ctrl.memory.sources.upsert_paired(PairedNode {
-                    environment_id: id,
-                    label,
-                    status,
+            MemoryAction::CheckNode,
+            async move {
+                let answered = client.list_adapters().await.is_ok();
+                let view = tokio::task::spawn_blocking(move || {
+                    let job = jobs.find(port);
+                    let state = match &job {
+                        _ if answered => NodeState::Running,
+                        Some(job) if !jobs.is_loaded(job) => NodeState::Stopped,
+                        _ => NodeState::Unreachable,
+                    };
+                    LocalNodeView { state, job }
                 });
-                ctrl.keep_checking_nodes(cx);
+                Ok(view.await.ok())
+            },
+            |ctrl, answer, cx| {
+                if let Ok(Some(view)) = answer {
+                    ctrl.memory.node = Some(view);
+                    ctrl.keep_checking_node(cx);
+                }
             },
             cx,
         );
         Ok(())
     }
 
-    /// Stop treating a computer as paired and drop what was listed from it.
-    pub fn disconnect_paired(&mut self, environment: &EnvironmentId, cx: &mut Context<Self>) {
-        self.memory.sources.remove_paired(environment.as_str());
-        self.environments.remove(environment);
-        let saved = self.connections.remove_environment(environment);
-        if let Err(err) = saved {
-            self.last_error = Some(format!(
-                "Disconnected for now, but it could not be forgotten on this computer ({err})."
-            ));
-        }
-        if self.active_environment.as_ref() == Some(environment) {
-            self.active_environment = self.environments.keys().next().cloned();
-            self.memory.forget_derived();
-        }
-        self.run_memory(MemoryAction::LoadSources, cx);
-        cx.notify();
+    fn control_node(&mut self, action: MemoryAction, cx: &mut Context<Self>) -> Result<(), String> {
+        let job = self
+            .memory
+            .node
+            .as_ref()
+            .and_then(|node| node.job.clone())
+            .ok_or("Platinum did not find the job that runs it.")?;
+        let jobs = self.node_jobs.clone();
+        let stopping = action == MemoryAction::StopNode;
+        self.memory_call(
+            action,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if stopping {
+                        jobs.stop(&job)
+                    } else {
+                        jobs.start(&job)
+                    }
+                })
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()))
+                .map_err(|detail| MemoryClientError::Problem {
+                    status: 500,
+                    code: "launchctl".into(),
+                    detail,
+                })
+            },
+            move |ctrl, answer, cx| {
+                if answer.is_ok() {
+                    if stopping && let Some(node) = &mut ctrl.memory.node {
+                        node.state = NodeState::Stopped;
+                        ctrl.memory.sources.offline = true;
+                    }
+                    ctrl.run_memory(MemoryAction::CheckNode, cx);
+                }
+            },
+            cx,
+        );
+        Ok(())
     }
 
-    /// Show Sources in Settings, where the model setting also lives.
-    pub fn open_sources_settings(&mut self, cx: &mut Context<Self>) {
-        self.active_surface = ActiveSurface::Settings;
-        self.sources_settings_requested = true;
-        cx.notify();
-    }
-
-    /// Ask every connected Theorem elsewhere whether it is a paired computer.
-    pub fn probe_paired_nodes(&mut self, cx: &mut Context<Self>) {
-        if self.incognito.is_active() {
-            return;
-        }
-        let elsewhere: Vec<EnvironmentId> = self
-            .environments
-            .keys()
-            .filter(|environment| !self.runs_on_this_computer(environment))
-            .cloned()
-            .collect();
-        for environment in elsewhere {
-            self.run_memory(MemoryAction::ProbeNode { environment }, cx);
-        }
-    }
-
-    fn keep_checking_nodes(&mut self, cx: &mut Context<Self>) {
+    fn keep_checking_node(&mut self, cx: &mut Context<Self>) {
         if self.memory.heartbeat {
             return;
         }
@@ -1817,15 +1791,24 @@ impl DesktopController {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(NODE_HEARTBEAT).await;
-                if this
-                    .update(cx, |ctrl, cx| ctrl.probe_paired_nodes(cx))
-                    .is_err()
-                {
+                let asked = this.update(cx, |ctrl, cx| {
+                    if !ctrl.incognito.is_active() {
+                        ctrl.run_memory(MemoryAction::CheckNode, cx);
+                    }
+                });
+                if asked.is_err() {
                     return;
                 }
             }
         })
         .detach();
+    }
+
+    /// Show Sources in Settings, where the model setting also lives.
+    pub fn open_sources_settings(&mut self, cx: &mut Context<Self>) {
+        self.active_surface = ActiveSurface::Settings;
+        self.sources_settings_requested = true;
+        cx.notify();
     }
 
     // ---- Models off (§10) ----
@@ -1934,14 +1917,13 @@ mod tests {
     #[test]
     fn a_server_that_is_not_on_this_computer_is_never_local_only() {
         assert_eq!(
-            processing_mode_for(true, true, false),
+            processing_mode_for(true, false),
             Ok(ProcessingMode::LocalOnly)
         );
         assert_eq!(
-            processing_mode_for(false, true, false),
-            Ok(ProcessingMode::PairedDevice)
+            processing_mode_for(true, true),
+            Ok(ProcessingMode::HostedOptIn)
         );
-        assert!(processing_mode_for(false, false, false).is_err());
-        assert!(processing_mode_for(false, true, true).is_err());
+        assert!(processing_mode_for(false, false).is_err());
     }
 }

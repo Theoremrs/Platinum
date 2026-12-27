@@ -9,6 +9,7 @@ pub mod files_view;
 pub mod git_review_view;
 pub mod icons;
 pub mod incognito_controller;
+pub mod local_node;
 pub mod memory_controller;
 pub mod memory_view;
 pub mod settings_view;

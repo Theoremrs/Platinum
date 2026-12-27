@@ -1164,6 +1164,11 @@ impl TheoremMemoryClient {
     }
 }
 
+/// The port `base_url` names.
+pub fn port_of(base_url: &str) -> Option<u16> {
+    reqwest::Url::parse(base_url).ok()?.port_or_known_default()
+}
+
 /// Whether `base_url` names this computer, so nothing sent to it leaves it.
 pub fn is_this_computer(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url) else {
