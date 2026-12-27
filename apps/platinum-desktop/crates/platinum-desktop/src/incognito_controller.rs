@@ -11,7 +11,7 @@ use platinum_core::ids::{AccountId, EnvironmentId, ScopedThreadKey};
 use platinum_core::stream::RunPhase;
 
 use platinum_theorem::chat_client::{TheoremChatClient, WireThreadView};
-use platinum_theorem::memory::TheoremMemoryClient;
+use platinum_theorem::memory::{MemoryClientError, TheoremMemoryClient};
 
 use crate::controller::DesktopController;
 
@@ -29,6 +29,9 @@ pub enum AfterIncognito {
     },
     Quit,
 }
+
+/// How long quitting waits for an owner to end a private session.
+const EXIT_LIMIT: Duration = Duration::from_secs(2);
 
 impl DesktopController {
     pub fn toggle_incognito(&mut self, cx: &mut Context<Self>) {
@@ -175,6 +178,31 @@ impl DesktopController {
                 self.incognito_not_ended(&reason, then.clone(), cx);
                 true
             }
+        }
+    }
+
+    /// The system is terminating the app and will not wait to be asked again, so
+    /// the owners are told now, on the thread that is quitting, for a short while.
+    /// A session this misses is ended at the next launch.
+    pub fn end_incognito_before_exit(&mut self) {
+        if !self.incognito.is_active() || self.incognito.threads().is_empty() {
+            return;
+        }
+        let Ok(requests) = self.ending_requests() else {
+            tracing::warn!("an Incognito session was left to end: its owner is not connected");
+            return;
+        };
+        let ended = self.runtime_handle().block_on(async {
+            tokio::time::timeout(EXIT_LIMIT, async {
+                for (key, client, _) in requests {
+                    client.delete_incognito(key.thread_id.as_str()).await?;
+                }
+                Ok::<_, MemoryClientError>(())
+            })
+            .await
+        });
+        if !matches!(ended, Ok(Ok(()))) {
+            tracing::warn!("an Incognito session was not confirmed ended before quitting");
         }
     }
 

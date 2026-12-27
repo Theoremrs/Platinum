@@ -944,3 +944,21 @@ fn a_question_about_history_is_answered_beside_the_chat(cx: &mut TestAppContext)
     click(cx, b.win, "platinum-belief-inspector-close");
     assert!(!visible(cx, b.win, "platinum-belief-inspector"));
 }
+
+#[gpui_kit::test]
+fn quitting_from_the_system_ends_the_private_session_first(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_thread(cx, &b, "thr-a");
+    click(cx, b.win, "platinum-composer-incognito");
+    send_private(cx, &b, "private-words-opal");
+
+    // What the Dock, the menu bar and a logout reach: the app is terminating and
+    // nothing can ask it to wait afterwards.
+    cx.update(|cx| cx.shutdown());
+
+    assert!(b.server.memory(|m| {
+        m.requests
+            .iter()
+            .any(|(line, _)| line == "DELETE /api/memory/v1/incognito/thr-a")
+    }));
+}
