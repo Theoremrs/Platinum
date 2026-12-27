@@ -296,6 +296,24 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
     s.shot("05-why-beside-chat");
     s.drive(|c, _| c.memory.explanation = None);
 
+    // A comparison with one change ticked.
+    server.memory(|m| m.changed_in_fork = vec!["avery:language_pref:cpp".into()]);
+    s.drive(|c, cx| {
+        c.run_memory(
+            MemoryAction::PreviewFork {
+                issue_key: "avery:commitment:C:due".into(),
+            },
+            cx,
+        );
+    });
+    s.click("platinum-memory-confirm-0");
+    s.click("platinum-fork-keep-0");
+    s.shot("05b-comparison");
+    s.drive(|c, cx| c.run_memory(MemoryAction::DiscardFork, cx));
+    s.until("the comparison to close", |s| {
+        !s.visible("platinum-composer-fork-indicator")
+    });
+
     s.click("platinum-composer-incognito");
     s.shown("platinum-composer-incognito-banner");
     let private = thread.clone();

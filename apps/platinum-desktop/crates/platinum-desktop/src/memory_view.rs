@@ -1614,6 +1614,7 @@ fn discovery_lines(question: &str, found: &DiscoveryQueryResponse, cx: &App) -> 
 fn fork_lines(
     fork: &ActiveFork,
     controller: &Entity<DesktopController>,
+    close: &mut Option<Button>,
     cx: &App,
 ) -> Option<AnyElement> {
     let mut panel = v_flex()
@@ -1651,7 +1652,12 @@ fn fork_lines(
                 fork.changes()
                     .next()
                     .is_some()
-                    .then(|| h_flex().child(keep_button(fork, controller))),
+                    .then(|| {
+                        h_flex()
+                            .gap_2()
+                            .child(keep_button(fork, controller))
+                            .children(close.take())
+                    }),
             );
     }
     Some(panel.into_any_element())
@@ -1807,7 +1813,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
         panel = panel.children(discovery_lines(question, found, cx));
     }
     if let Some(fork) = &memory.fork {
-        panel = panel.children(fork_lines(fork, controller, cx));
+        panel = panel.children(fork_lines(fork, controller, &mut close, cx));
     }
     Some(
         panel
