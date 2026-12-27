@@ -40,3 +40,9 @@ name = "screenshots"
 # Run explicitly with: cargo test --locked -p platinum-desktop --test screenshots
 test = false
 harness = false
+
+[[test]]
+name = "screenshots_memory"
+# The memory surfaces, dark and light. Run like `screenshots`.
+test = false
+harness = false
