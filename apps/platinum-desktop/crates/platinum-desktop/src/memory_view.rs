@@ -257,19 +257,60 @@ fn source_title(adapter: &str, account: &str) -> String {
 
 /// What an account brings in a restore, leaving out what it has none of.
 fn archive_counts(counts: &std::collections::BTreeMap<String, u64>) -> String {
-    let held: Vec<String> = counts
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(what, count)| {
-            let noun = what.replace('_', " ");
-            counted(*count, noun.strip_suffix('s').unwrap_or(&noun))
-        })
-        .collect();
+    let mut other = 0;
+    let mut held = Vec::new();
+    for (what, count) in counts.iter().filter(|(_, count)| **count > 0) {
+        match record_noun(what) {
+            Some(noun) => held.push(counted(*count, noun)),
+            None => other += *count,
+        }
+    }
+    if other > 0 {
+        held.push(counted(other, "other record"));
+    }
     if held.is_empty() {
         "nothing".to_string()
     } else {
         held.join(", ")
     }
+}
+
+/// The owner's name for a kind of record, as a person would say it.
+fn record_noun(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "sources" => "source",
+        "source_revisions" => "imported item",
+        "spans" => "quote",
+        "relationships" => "link",
+        "claims" => "statement",
+        "justifications" => "reason",
+        "assessments" => "judgement",
+        "beliefs" => "belief",
+        "decisions" => "answer",
+        "exclusions" => "exclusion",
+        _ => return None,
+    })
+}
+
+/// What a restore leaves as it is, without the kinds there are none of.
+fn kept_line(newer: usize, deleted: usize, history: usize) -> String {
+    let kept: Vec<String> = [(newer, "newer edit"), (deleted, "deletion")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, noun)| counted(count as u64, noun))
+        .collect();
+    let mut said = Vec::new();
+    if !kept.is_empty() {
+        said.push(format!("Kept as they are: {}.", kept.join(", ")));
+    }
+    if history > 0 {
+        said.push(format!(
+            "History only: {}.",
+            counted(history as u64, "item")
+        ));
+    }
+    said.push("No permissions are restored.".to_string());
+    said.join(" ")
 }
 
 /// How a comparison came out, leaving out what there is none of.
@@ -1523,15 +1564,7 @@ impl MemorySourcesView {
                                 .test_support()
                                 .child(muted("Theorem cannot check who made this file.", cx))
                         }))
-                        .child(muted(
-                            format!(
-                                "Kept as they are: {}, {}. History only: {}. No permissions are restored.",
-                                counted(newer, "newer edit"),
-                                counted(deleted, "deletion"),
-                                counted(history, "item")
-                            ),
-                            cx,
-                        ))
+                        .child(muted(kept_line(newer, deleted, history), cx))
                         .when(preview.valid_integrity, |el| {
                             el.child(h_flex().child(confirm_button(
                                 "platinum-archive-restore",
@@ -2066,7 +2099,7 @@ fn close_button(controller: &Entity<DesktopController>) -> Button {
 mod tests {
     use super::{
         answer_warning, archive_counts, comparison_summary, conclusion, earlier_answer_lines,
-        source_title, unjudged_line,
+        kept_line, source_title, unjudged_line,
     };
     use platinum_theorem::memory::{ArchiveAccount, BeliefAssessmentView, MixedContentCheck};
 
@@ -2075,8 +2108,24 @@ mod tests {
         let counts = [("claims", 0), ("source_revisions", 4), ("spans", 1)]
             .map(|(what, n)| (what.to_string(), n))
             .into();
-        assert_eq!(archive_counts(&counts), "4 source revisions, 1 span");
+        assert_eq!(archive_counts(&counts), "4 imported items, 1 quote");
         assert_eq!(archive_counts(&Default::default()), "nothing");
+        let newer = [("new_kind".to_string(), 2)].into();
+        assert_eq!(archive_counts(&newer), "2 other records");
+    }
+
+    #[test]
+    fn a_restore_names_only_what_it_would_leave_as_it_is() {
+        assert_eq!(
+            kept_line(1, 0, 0),
+            "Kept as they are: 1 newer edit. No permissions are restored."
+        );
+        assert_eq!(kept_line(0, 0, 0), "No permissions are restored.");
+        assert_eq!(
+            kept_line(1, 2, 3),
+            "Kept as they are: 1 newer edit, 2 deletions. History only: 3 items. \
+             No permissions are restored."
+        );
     }
 
     #[test]

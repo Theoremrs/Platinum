@@ -422,11 +422,22 @@ fn restored_words(restored: &ArchiveRestoreResponse) -> String {
             counted(applied, "earlier answer")
         ),
     };
+    let kept: Vec<String> = [
+        (restored.skipped_newer_local, "newer edit"),
+        (restored.preserved_deletions, "deletion"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, noun)| counted(count, noun))
+    .collect();
+    let kept = if kept.is_empty() {
+        String::new()
+    } else {
+        format!(" Kept {}.", kept.join(" and "))
+    };
     format!(
-        "Restored {}. Kept {} and {}.{answers} No permissions were restored.",
-        counted(restored.restored_revisions, "item"),
-        counted(restored.skipped_newer_local, "newer edit"),
-        counted(restored.preserved_deletions, "deletion")
+        "Restored {}.{kept}{answers} No permissions were restored.",
+        counted(restored.restored_revisions, "item")
     )
 }
 
@@ -2524,7 +2535,7 @@ mod tests {
                 .expect("restored"),
             )
         };
-        assert!(!said(0, 0).contains("answer"), "{}", said(0, 0));
+        assert_eq!(said(0, 0), "Restored 1 item. No permissions were restored.");
         assert!(said(2, 0).contains("Applied 2 earlier answers."));
         assert!(said(0, 3).contains("Kept 3 earlier answers as history."));
     }

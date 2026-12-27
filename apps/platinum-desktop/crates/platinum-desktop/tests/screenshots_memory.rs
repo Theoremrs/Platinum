@@ -360,6 +360,13 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
     s.cx.run_until_parked();
     s.click("platinum-setup-adapter-claude-code");
     s.shot("01-setup-choose");
+    // The owner is still opening its store, then gets there.
+    server.memory(|m| m.preview_not_ready = 10_000);
+    s.click("platinum-setup-preview");
+    s.shown("platinum-setup-waiting-long");
+    s.shot("01b-setup-waiting");
+    server.memory(|m| m.preview_not_ready = 0);
+    s.shown("platinum-setup-preview-claude-code");
     server.memory(|m| {
         m.preview_reading_polls = 10_000;
         m.preview_not_judged = 1;
@@ -464,6 +471,22 @@ fn capture(out: &Path, preset: &'static str, mode: &'static str) {
     s.shot("07-this-computer");
 
     s.sources_page();
+    // A restore preview that says what becomes of earlier answers.
+    server.memory(|m| m.archive_answers = true);
+    let file = tmp.path().join("memory.theorem-archive");
+    std::fs::write(&file, b"archive bytes").expect("archive");
+    s.drive(move |c, cx| {
+        c.run_memory(
+            MemoryAction::PreviewRestore {
+                path: file,
+                passphrase: None,
+            },
+            cx,
+        );
+    });
+    s.shown("platinum-archive-answers");
+    s.shot("08-restore-answers");
+    s.drive(|c, cx| c.forget_restore_preview(cx));
     s.click("platinum-models-switch");
     s.until("models off", |_| {
         server.memory(|m| m.settings.generative_models_disabled)
