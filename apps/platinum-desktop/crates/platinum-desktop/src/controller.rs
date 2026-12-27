@@ -2108,6 +2108,11 @@ impl DesktopController {
                     let mut updated = (*detail).into_domain_thread(target.environment_id.clone());
                     if let Some(prev) = self.catalog.thread(&target) {
                         updated.pinned = prev.pinned;
+                        // The owner keeps nothing said in Incognito, so its copy
+                        // of the thread would take the turn off the screen.
+                        if session.is_some() {
+                            updated.messages = prev.messages.clone();
+                        }
                     }
                     updated.applied_cursor = projector.applied_cursor();
                     if is_terminal {
@@ -2126,7 +2131,9 @@ impl DesktopController {
                         thread.active_run_id = None;
                     }
                 }
-                if !is_terminal && let Some(thread) = self.catalog.thread_mut(&target) {
+                if (!is_terminal || session.is_some())
+                    && let Some(thread) = self.catalog.thread_mut(&target)
+                {
                     thread.show_in_flight(
                         &run_id,
                         projector.assistant_text(),
