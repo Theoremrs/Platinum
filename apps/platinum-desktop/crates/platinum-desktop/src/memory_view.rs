@@ -21,8 +21,8 @@ use platinum_core::ids::EnvironmentId;
 use platinum_core::onboarding::IntakeStartingChoice;
 use platinum_core::sources::{RemovalProgress, SourceConnectionSummary, SourceStatus, StageCounts};
 use platinum_theorem::memory::{
-    AdapterInfo, BeliefAssessmentView, DiscoveryQueryResponse, ReviewQueueItem,
-    SourcePreviewResponse,
+    AdapterInfo, ArchiveAccount, BeliefAssessmentView, DiscoveryQueryResponse, MixedContentCheck,
+    ReviewQueueItem, SourcePreviewResponse,
 };
 
 use crate::controller::DesktopController;
@@ -157,17 +157,7 @@ fn check_lines(id: &str, preview: &SourcePreviewResponse, cx: &App) -> Vec<AnyEl
                 .into_any_element(),
         );
     }
-    let unjudged = preview.mixed_content_check.as_ref().and_then(|check| {
-        if !check.looked {
-            return Some("Nothing was checked for personal content.".to_string());
-        }
-        let items = match check.not_judged {
-            0 => return None,
-            1 => "1 item is".to_string(),
-            n => format!("{n} items are"),
-        };
-        Some(format!("Could not judge whether {items} coding work."))
-    });
+    let unjudged = preview.mixed_content_check.as_ref().and_then(unjudged_line);
     if let Some(text) = unjudged {
         lines.push(block("unjudged").child(muted(text, cx)).into_any_element());
     }
@@ -279,6 +269,135 @@ fn archive_counts(counts: &std::collections::BTreeMap<String, u64>) -> String {
         "nothing".to_string()
     } else {
         held.join(", ")
+    }
+}
+
+/// How a comparison came out, leaving out what there is none of.
+fn comparison_summary(kept: usize, lost: usize, unresolved: usize, unchanged: u64) -> String {
+    let parts = [
+        (
+            kept as u64,
+            "still stands on other evidence",
+            "still stand on other evidence",
+        ),
+        (
+            lost as u64,
+            "no longer has any support",
+            "no longer have any support",
+        ),
+        (unresolved as u64, "is unresolved", "are unresolved"),
+        (unchanged, "is unchanged", "are unchanged"),
+    ];
+    let mut said = Vec::new();
+    for (count, one, many) in parts.into_iter().filter(|(count, ..)| *count > 0) {
+        // The first sentence says what is being counted.
+        let who = if said.is_empty() {
+            counted(count, "conclusion")
+        } else {
+            count.to_string()
+        };
+        said.push(format!("{who} {}.", if count == 1 { one } else { many }));
+    }
+    if said.is_empty() {
+        "Nothing to compare.".to_string()
+    } else {
+        said.join(" ")
+    }
+}
+
+/// What to say about items that were not judged, if anything.
+fn unjudged_line(check: &MixedContentCheck) -> Option<String> {
+    if let Some(why) = &check.could_not_check {
+        return Some(why.clone());
+    }
+    if !check.looked {
+        return Some("Nothing was checked for personal content.".to_string());
+    }
+    let items = match check.not_judged {
+        0 => return None,
+        1 => "1 item is".to_string(),
+        n => format!("{n} items are"),
+    };
+    Some(format!("Could not judge whether {items} coding work."))
+}
+
+/// A conclusion as a person reads it.
+fn conclusion(view: &BeliefAssessmentView) -> String {
+    let name = view
+        .predicate_label
+        .clone()
+        .unwrap_or_else(|| sentence(&view.predicate));
+    format!("{name}: {}", view.display_value)
+}
+
+/// What a `decide` action left behind, as it reads after a count.
+fn answered(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "confirm" => "confirmed",
+        "edit" => "corrected",
+        "changed_on" => "changed",
+        "had_to_use" => "you had to use",
+        "dislike" => "disliked",
+        "it_depends" => "that depend",
+        "always_wrong" => "always wrong",
+        "only_here" => "only here",
+        "stop_using" => "never to use",
+        "forget" => "forgotten",
+        "skip" => "skipped",
+        "undo" => "undone",
+        _ => return None,
+    })
+}
+
+/// What a restore would do with the answers given before the export.
+fn earlier_answer_lines(account: &ArchiveAccount) -> Vec<String> {
+    let Some(answers) = &account.earlier_answers else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut said: Vec<String> = Vec::new();
+    let mut other = 0;
+    for held in answers.will_apply.iter().filter(|held| held.count > 0) {
+        match answered(&held.kind) {
+            Some(word) => said.push(format!("{} {word}", held.count)),
+            None => other += held.count,
+        }
+    }
+    if other > 0 {
+        said.push(counted(other, "other answer"));
+    }
+    if !said.is_empty() {
+        let lead = if account.own == Some(false) {
+            "These apply only if this account is yours, and restoring says that it is"
+        } else {
+            "Earlier answers that will apply"
+        };
+        lines.push(format!("{lead}: {}.", said.join(", ")));
+    }
+    if answers.history_only > 0 {
+        lines.push(format!(
+            "{} kept as history, because you have already answered here.",
+            counted(answers.history_only, "answer")
+        ));
+    }
+    lines
+}
+
+/// What saying yes to a restore says, naming accounts that are not the person's.
+fn restore_detail(accounts: &[ArchiveAccount]) -> String {
+    let others: Vec<&str> = accounts
+        .iter()
+        .filter(|account| account.own == Some(false))
+        .map(|account| account.label.as_str())
+        .collect();
+    if others.is_empty() {
+        "Its contents become yours as listed above.".to_string()
+    } else {
+        format!(
+            "Restoring says these accounts are yours: {}. Their contents and earlier answers \
+             become yours as listed above.",
+            others.join(", ")
+        )
     }
 }
 
@@ -521,7 +640,9 @@ impl MemorySourcesView {
         let adapters = ctrl.memory.adapters.clone();
         let here = ctrl.runs_on_this_computer(&setup.environment);
         let loading = ctrl.memory.is_busy(&MemoryAction::LoadAdapters);
-        let working = ctrl.memory.is_busy(&MemoryAction::Preview)
+        let waiting = setup.store_waits > 0 && ctrl.memory.failure.is_none();
+        let working = waiting
+            || ctrl.memory.is_busy(&MemoryAction::Preview)
             || ctrl.memory.is_busy(&MemoryAction::Connect);
         let coding_only = setup.preset == IntakeStartingChoice::CodingHistory;
         let offered: Vec<AdapterInfo> = adapters
@@ -542,6 +663,15 @@ impl MemorySourcesView {
                     .child("What may Theorem read?"),
             )
             .when(loading, |el| el.child(muted("Asking what can be read…", cx)))
+            .children(waiting.then(|| {
+                v_flex()
+                    .id("platinum-setup-waiting")
+                    .test_support()
+                    .child(muted(
+                        "Theorem is still starting. Trying the preview again shortly…",
+                        cx,
+                    ))
+            }))
             .when(!loading && adapters.is_some() && offered.is_empty(), |el| {
                 el.child(muted("This server offers nothing to import for this choice.", cx))
             })
@@ -1353,6 +1483,11 @@ impl MemorySourcesView {
                     collisions("keep_deletion"),
                     collisions("import_history_only"),
                 );
+                let answers: Vec<String> = preview
+                    .accounts
+                    .iter()
+                    .flat_map(earlier_answer_lines)
+                    .collect();
                 el.child(
                     card("platinum-archive-preview", cx)
                         .child(div().text_xs().font_semibold().child(staged.file_name))
@@ -1367,6 +1502,19 @@ impl MemorySourcesView {
                         .children(preview.accounts.iter().map(|account| {
                             let counts = archive_counts(&account.counts);
                             muted(format!("{} becomes yours: {counts}", account.label), cx)
+                        }))
+                        .children((!answers.is_empty()).then(|| {
+                            v_flex()
+                                .id("platinum-archive-answers")
+                                .test_support()
+                                .gap_1()
+                                .children(answers.into_iter().map(|line| muted(line, cx)))
+                        }))
+                        .children((preview.origin_verified == Some(false)).then(|| {
+                            v_flex()
+                                .id("platinum-archive-origin")
+                                .test_support()
+                                .child(muted("Theorem cannot check who made this file.", cx))
                         }))
                         .child(muted(
                             format!(
@@ -1385,7 +1533,7 @@ impl MemorySourcesView {
                                 Confirmation {
                                     about: None,
                                     title: "Restore this archive into your memory?".into(),
-                                    detail: "Its contents become yours as listed above.".into(),
+                                    detail: restore_detail(&preview.accounts),
                                     choices: vec![("Restore".into(), MemoryAction::Restore)],
                                 },
                             )))
@@ -1619,14 +1767,7 @@ impl Render for MemorySourcesView {
 fn explanation_lines(view: &BeliefAssessmentView, cx: &App) -> Vec<AnyElement> {
     let premises = view.justifications.iter().flat_map(|j| j.premises.iter());
     let mut out = vec![
-        div()
-            .text_xs()
-            .child(format!(
-                "{}: {}",
-                sentence(&view.predicate),
-                view.display_value
-            ))
-            .into_any_element(),
+        div().text_xs().child(conclusion(view)).into_any_element(),
         muted(
             format!(
                 "{}{} · last changed {}",
@@ -1715,12 +1856,11 @@ fn fork_lines(
     if let Some(comparison) = &fork.comparison {
         panel = panel
             .child(muted(
-                format!(
-                    "{} lost all support · {} kept independent support · {} unresolved · {} unchanged",
-                    comparison.lost_all_support.len(),
+                comparison_summary(
                     comparison.retained_independent_support.len(),
+                    comparison.lost_all_support.len(),
                     comparison.unresolved.len(),
-                    comparison.stable_count
+                    comparison.stable_count,
                 ),
                 cx,
             ))
@@ -1732,17 +1872,12 @@ fn fork_lines(
                     .enumerate()
                     .map(|(ix, view)| change_row(ix, fork, view, controller, cx)),
             )
-            .children(
-                fork.changes()
-                    .next()
-                    .is_some()
-                    .then(|| {
-                        h_flex()
-                            .gap_2()
-                            .child(keep_button(fork, controller))
-                            .children(close.take())
-                    }),
-            );
+            .children(fork.changes().next().is_some().then(|| {
+                h_flex()
+                    .gap_2()
+                    .child(keep_button(fork, controller))
+                    .children(close.take())
+            }));
     }
     Some(panel.into_any_element())
 }
@@ -1751,10 +1886,6 @@ fn fork_lines(
 fn named(part: &str, views: &[BeliefAssessmentView], cx: &App) -> Option<gpui_kit::Div> {
     let said: Vec<String> = views.iter().map(conclusion).collect();
     (!said.is_empty()).then(|| muted(format!("{part}: {}", said.join("; ")), cx))
-}
-
-fn conclusion(view: &BeliefAssessmentView) -> String {
-    format!("{}: {}", sentence(&view.predicate), view.display_value)
 }
 
 /// One change that can be kept: what it would write, what is there now, and
@@ -1926,7 +2057,11 @@ fn close_button(controller: &Entity<DesktopController>) -> Button {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer_warning, archive_counts, source_title};
+    use super::{
+        answer_warning, archive_counts, comparison_summary, conclusion, earlier_answer_lines,
+        source_title, unjudged_line,
+    };
+    use platinum_theorem::memory::{ArchiveAccount, BeliefAssessmentView, MixedContentCheck};
 
     #[test]
     fn an_archive_lists_only_what_it_holds_in_words() {
@@ -1955,5 +2090,93 @@ mod tests {
             assert!(answer_warning(action).is_some(), "{action}");
         }
         assert_eq!(answer_warning("confirm"), None);
+    }
+
+    #[test]
+    fn a_comparison_is_told_in_sentences_without_its_zeros() {
+        assert_eq!(
+            comparison_summary(1, 0, 0, 1),
+            "1 conclusion still stands on other evidence. 1 is unchanged."
+        );
+        assert_eq!(
+            comparison_summary(0, 2, 1, 3),
+            "2 conclusions no longer have any support. 1 is unresolved. 3 are unchanged."
+        );
+        assert_eq!(
+            comparison_summary(0, 0, 0, 4),
+            "4 conclusions are unchanged."
+        );
+        assert_eq!(comparison_summary(0, 0, 0, 0), "Nothing to compare.");
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_is_told_in_the_owners_words() {
+        let check: MixedContentCheck = serde_json::from_value(serde_json::json!({
+            "looked": true, "judged": 0, "notJudged": 3,
+            "couldNotCheck": "The model on this computer did not answer."
+        }))
+        .expect("check");
+        assert_eq!(
+            unjudged_line(&check).as_deref(),
+            Some("The model on this computer did not answer.")
+        );
+    }
+
+    #[test]
+    fn a_conclusion_uses_the_owners_label_when_there_is_one() {
+        let mut view: BeliefAssessmentView = serde_json::from_value(belief_json()).expect("view");
+        assert_eq!(conclusion(&view), "Language pref: C++");
+        view.predicate_label = Some("Preferred language".into());
+        assert_eq!(conclusion(&view), "Preferred language: C++");
+    }
+
+    #[test]
+    fn earlier_answers_are_counted_in_words_and_absent_fields_say_nothing() {
+        let account = |extra: serde_json::Value| -> ArchiveAccount {
+            let mut account = serde_json::json!({"id": "a", "label": "Avery", "counts": {}});
+            account
+                .as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("extra").clone());
+            serde_json::from_value(account).expect("account")
+        };
+        assert!(earlier_answer_lines(&account(serde_json::json!({}))).is_empty());
+        let answers = serde_json::json!({
+            "willApply": [
+                {"kind": "confirm", "count": 12}, {"kind": "edit", "count": 3},
+                {"kind": "stop_using", "count": 2}, {"kind": "new_kind", "count": 1},
+                {"kind": "newer_kind", "count": 1}
+            ],
+            "historyOnly": 4, "grantsIgnored": 1
+        });
+        assert_eq!(
+            earlier_answer_lines(&account(
+                serde_json::json!({"own": true, "earlierAnswers": answers})
+            )),
+            [
+                "Earlier answers that will apply: 12 confirmed, 3 corrected, 2 never to use, \
+                 2 other answers.",
+                "4 answers kept as history, because you have already answered here.",
+            ]
+        );
+        assert_eq!(
+            earlier_answer_lines(&account(
+                serde_json::json!({"own": false, "earlierAnswers": answers})
+            ))[0],
+            "These apply only if this account is yours, and restoring says that it is: \
+             12 confirmed, 3 corrected, 2 never to use, 2 other answers."
+        );
+    }
+
+    fn belief_json() -> serde_json::Value {
+        serde_json::json!({
+            "issueKey": "k", "assessmentId": "a1", "claimId": "c1", "revision": 1,
+            "holder": "me", "subjectId": "me",
+            "predicate": "language_pref", "value": "C++", "displayValue": "C++",
+            "scope": "any", "branch": "main", "epistemicBadge": "observed",
+            "dates": {"firstSeenAt": "2026-11-01", "lastChangedAt": "2026-11-01"},
+            "strength": {"independentSources": 1, "counterexamples": 0, "level": "some",
+                "summary": "seen once"}
+        })
     }
 }

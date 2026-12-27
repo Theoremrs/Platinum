@@ -39,6 +39,8 @@ const IMPORT_RUNNING: &str = "Connected. The import is running.";
 
 /// How often a running import, a removal and a paired computer are asked again.
 const RUN_POLL: Duration = Duration::from_millis(500);
+/// How often a preview is sent again to an owner that is still starting.
+const STORE_TRIES: u8 = 5;
 const NODE_HEARTBEAT: Duration = Duration::from_secs(20);
 
 /// Something the person (or the screen on their behalf) asked of an owner. It is
@@ -225,6 +227,8 @@ pub struct SourceSetup {
     pub uploads: Uploads,
     /// The person agreed to connect before everything had been checked.
     pub accept_unchecked: bool,
+    /// Times a preview has been put off while the owner was still starting.
+    pub store_waits: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +401,33 @@ async fn run_previews(
     Ok(previews)
 }
 
+fn not_started<T>(answer: &Result<T, MemoryClientError>) -> bool {
+    matches!(
+        answer,
+        Err(MemoryClientError::Problem { code, .. }) if code == "memory_store_unavailable"
+    )
+}
+
+fn restored_words(restored: &ArchiveRestoreResponse) -> String {
+    let answers = match (restored.answers_applied, restored.answers_history_only) {
+        (Some(applied), history) => format!(
+            " Applied {}{}.",
+            counted(applied, "earlier answer"),
+            history
+                .filter(|kept| *kept > 0)
+                .map(|kept| format!("; kept {kept} as history"))
+                .unwrap_or_default()
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "Restored {}. Kept {} and {}.{answers} No permissions were restored.",
+        counted(restored.restored_revisions, "item"),
+        counted(restored.skipped_newer_local, "newer edit"),
+        counted(restored.preserved_deletions, "deletion")
+    )
+}
+
 fn stopped(action: &MemoryAction) -> MemoryFailure {
     MemoryFailure {
         message: format!("{}. The request stopped unexpectedly.", action.what()),
@@ -561,6 +592,9 @@ fn plain_failure(action: &MemoryAction, err: &MemoryClientError) -> MemoryFailur
             "grant_revision_mismatch" => {
                 retry = None;
                 "The source changed since you saw it. Refresh, then try again.".to_string()
+            }
+            "memory_store_unavailable" => {
+                "Theorem is not ready yet. Wait a moment, then retry.".to_string()
             }
             "preview_not_found_or_expired" => {
                 retry = Some(MemoryAction::Preview);
@@ -1049,6 +1083,7 @@ impl DesktopController {
             allow_remote_model: false,
             uploads: Uploads::default(),
             accept_unchecked: false,
+            store_waits: 0,
         });
         self.memory.adapters = None;
         self.run_memory(MemoryAction::LoadAdapters, cx);
@@ -1223,12 +1258,48 @@ impl DesktopController {
             MemoryAction::Preview,
             run_previews(client, requests, project, files, setup.uploads),
             |ctrl, answer, cx| {
+                if not_started(&answer) {
+                    ctrl.preview_again_shortly(cx);
+                    return;
+                }
+                if let Some(setup) = &mut ctrl.memory.setup {
+                    setup.store_waits = 0;
+                }
                 ctrl.show_previews(answer);
                 ctrl.poll_preview_later(cx);
             },
             cx,
         );
         Ok(())
+    }
+
+    /// The owner is still opening its store: wait, then preview again, a few times.
+    fn preview_again_shortly(&mut self, cx: &mut Context<Self>) {
+        let Some(setup) = &mut self.memory.setup else {
+            return;
+        };
+        if setup.store_waits == STORE_TRIES {
+            // The failure already on screen offers a retry, which starts over.
+            setup.store_waits = 0;
+            return;
+        }
+        setup.store_waits += 1;
+        self.memory.failure = None;
+        let generation = self.memory.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RUN_POLL * 4).await;
+            let _ = this.update(cx, |ctrl, cx| {
+                let waiting = ctrl
+                    .memory
+                    .setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.store_waits > 0);
+                if ctrl.memory.generation == generation && waiting && !ctrl.incognito.is_active() {
+                    ctrl.run_memory(MemoryAction::Preview, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Connect the first previewed tool; each success moves on to the next.
@@ -2170,12 +2241,7 @@ impl DesktopController {
             },
             |ctrl, restored: ArchiveRestoreResponse, cx| {
                 ctrl.memory.archive.staged = None;
-                ctrl.memory.archive.summary = Some(format!(
-                    "Restored {}. Kept {} and {}. No permissions were restored.",
-                    counted(restored.restored_revisions, "item"),
-                    counted(restored.skipped_newer_local, "newer edit"),
-                    counted(restored.preserved_deletions, "deletion")
-                ));
+                ctrl.memory.archive.summary = Some(restored_words(&restored));
                 ctrl.run_memory(MemoryAction::LoadReviews, cx);
             },
             cx,

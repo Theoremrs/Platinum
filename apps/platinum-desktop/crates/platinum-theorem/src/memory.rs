@@ -152,6 +152,9 @@ pub struct MixedContentCheck {
     pub not_judged: u64,
     #[serde(default)]
     pub by_local_model: bool,
+    /// Why no item could be judged, as a sentence to show as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub could_not_check: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +330,9 @@ pub struct RunEventItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explain_id: Option<String>,
     pub disposition: String,
+    /// What a person knows the item by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub at: String,
@@ -515,6 +521,9 @@ pub struct BeliefAssessmentView {
     pub holder: String,
     pub subject_id: String,
     pub predicate: String,
+    /// The predicate in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate_label: Option<String>,
     pub value: Value,
     pub display_value: String,
     pub scope: String,
@@ -868,6 +877,9 @@ pub struct ArchivePreviewResponse {
     pub counts: BTreeMap<String, u64>,
     #[serde(default)]
     pub accounts: Vec<ArchiveAccount>,
+    /// False while the owner cannot check who made the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -877,6 +889,29 @@ pub struct ArchiveAccount {
     pub label: String,
     #[serde(default)]
     pub counts: BTreeMap<String, u64>,
+    /// The restorer's own account; another's answers apply only once claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_answers: Option<EarlierAnswers>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarlierAnswers {
+    #[serde(default)]
+    pub will_apply: Vec<AnswerCount>,
+    #[serde(default)]
+    pub history_only: u64,
+    #[serde(default)]
+    pub grants_ignored: u64,
+}
+
+/// How many earlier answers of one `decide` action there are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerCount {
+    pub kind: String,
+    pub count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -894,6 +929,10 @@ pub struct ArchiveRestoreResponse {
     pub skipped_newer_local: u64,
     pub preserved_deletions: u64,
     pub grants_restored: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers_applied: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers_history_only: Option<u64>,
 }
 
 // ---- §6 Adapters, settings, Incognito and removal progress ----

@@ -3,21 +3,21 @@
 
 use crate::local_server::{ServerInner, check_auth, problem};
 use crate::memory::{
-    AdapterInfo, AdaptersResponse, ArchiveAccount, ArchiveCollision, ArchiveExportRequest,
-    ArchiveExportResponse, ArchiveManifest, ArchivePreviewRequest, ArchivePreviewResponse,
-    ArchiveRestoreRequest, ArchiveRestoreResponse, BeliefActivityEntry, BeliefAssessmentView,
-    BeliefDatesView, BeliefDecideRequest, BeliefDecideResponse, BeliefHistoryResponse,
-    BeliefStrengthView, BeliefsQuery, BeliefsQueryMeta, BeliefsResponse, CreateForkRequest,
-    CreateForkResponse, DateCoverage, DependentIssueOutcome, DiscoveryQueryRequest,
-    DiscoveryQueryResponse, ErasureView, ForkApplyRequest, ForkApplyResponse, ForkCompareResponse,
-    ForkDiscardResponse, ForkPreviewResponse, ForkScopePreview, IncognitoClosedResponse,
-    JustificationPremiseView, JustificationView, MemorySettings, MixedContentCheck,
-    PreviewCancelResponse, PreviewReading, ReplicaErasureStatus, ReviewQueueItem, ReviewsResponse,
-    RunEventItem, RunEventsResponse, SourceCapabilities, SourceConnectRequest,
-    SourceConnectResponse, SourceConnectionView, SourceControlRequest, SourceControlResponse,
-    SourceDetailResponse, SourceListResponse, SourcePreviewRequest, SourcePreviewResponse,
-    SourcePreviewSample, SourceSyncRequest, SourceSyncResponse, WireCoverageInterval,
-    WireMixedContentWarning, WireSourceCounts,
+    AdapterInfo, AdaptersResponse, AnswerCount, ArchiveAccount, ArchiveCollision,
+    ArchiveExportRequest, ArchiveExportResponse, ArchiveManifest, ArchivePreviewRequest,
+    ArchivePreviewResponse, ArchiveRestoreRequest, ArchiveRestoreResponse, BeliefActivityEntry,
+    BeliefAssessmentView, BeliefDatesView, BeliefDecideRequest, BeliefDecideResponse,
+    BeliefHistoryResponse, BeliefStrengthView, BeliefsQuery, BeliefsQueryMeta, BeliefsResponse,
+    CreateForkRequest, CreateForkResponse, DateCoverage, DependentIssueOutcome,
+    DiscoveryQueryRequest, DiscoveryQueryResponse, EarlierAnswers, ErasureView, ForkApplyRequest,
+    ForkApplyResponse, ForkCompareResponse, ForkDiscardResponse, ForkPreviewResponse,
+    ForkScopePreview, IncognitoClosedResponse, JustificationPremiseView, JustificationView,
+    MemorySettings, MixedContentCheck, PreviewCancelResponse, PreviewReading, ReplicaErasureStatus,
+    ReviewQueueItem, ReviewsResponse, RunEventItem, RunEventsResponse, SourceCapabilities,
+    SourceConnectRequest, SourceConnectResponse, SourceConnectionView, SourceControlRequest,
+    SourceControlResponse, SourceDetailResponse, SourceListResponse, SourcePreviewRequest,
+    SourcePreviewResponse, SourcePreviewSample, SourceSyncRequest, SourceSyncResponse,
+    WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
 };
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -66,6 +66,10 @@ pub struct LocalMemoryState {
     pub preview_reading_stops: bool,
     /// Items the preview says it could not judge.
     pub preview_not_judged: u64,
+    /// Answer this many previews as a server still opening its store.
+    pub preview_not_ready: u32,
+    /// Say what earlier answers a restore would apply.
+    pub archive_answers: bool,
     preview_polls_left: BTreeMap<String, u32>,
     /// Threads holding a session nobody closed: a normal turn on one is refused.
     pub live_incognito: std::collections::BTreeSet<String>,
@@ -97,6 +101,8 @@ impl Default for LocalMemoryState {
             preview_reading_polls: 0,
             preview_reading_stops: false,
             preview_not_judged: 0,
+            preview_not_ready: 0,
+            archive_answers: false,
             preview_polls_left: BTreeMap::new(),
             live_incognito: Default::default(),
         }
@@ -149,6 +155,7 @@ fn default_seeded_belief() -> BeliefAssessmentView {
         holder: "theorem".into(),
         subject_id: "commitment:C".into(),
         predicate: "due".into(),
+        predicate_label: None,
         value: json!("Friday, Dec 4"),
         display_value: "Friday, Dec 4".into(),
         scope: "project:workshop".into(),
@@ -538,6 +545,14 @@ async fn handle_source_preview(
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
+    if guard.state.memory.preview_not_ready > 0 {
+        guard.state.memory.preview_not_ready -= 1;
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_store_unavailable",
+            "the memory store is not ready",
+        );
+    }
     let preview_id = format!("prev-{}", uuid::Uuid::new_v4().simple());
     let hosted = req.processing_mode == "hosted_opt_in";
     if !hosted && req.allow_remote_model.unwrap_or(false) {
@@ -596,6 +611,7 @@ async fn handle_source_preview(
             judged: 2,
             not_judged: guard.state.memory.preview_not_judged,
             by_local_model: false,
+            could_not_check: None,
         }),
     };
     let polls = guard.state.memory.preview_reading_polls;
@@ -770,6 +786,7 @@ async fn handle_source_connect(
         explain_id: Some(item_explain_id(&item)),
         item_ref: Some(item),
         disposition: disposition.into(),
+        title: None,
         detail: None,
         at: "2026-11-29T12:00:00Z".into(),
     };
@@ -874,6 +891,7 @@ async fn handle_source_sync(
             item_ref: Some("delta-1".into()),
             explain_id: Some(item_explain_id("delta-1")),
             disposition: "admitted".into(),
+            title: None,
             detail: Some("Delta sync completed".into()),
             at: "2026-11-29T12:05:00Z".into(),
         }],
@@ -1541,8 +1559,18 @@ async fn handle_archive_preview(
             id: guard.principal_id.clone(),
             label: "This account".into(),
             counts: counts.clone(),
+            own: guard.state.memory.archive_answers.then_some(false),
+            earlier_answers: guard.state.memory.archive_answers.then(|| EarlierAnswers {
+                will_apply: vec![AnswerCount {
+                    kind: "confirm".into(),
+                    count: 2,
+                }],
+                history_only: 1,
+                grants_ignored: 0,
+            }),
         }],
         counts,
+        origin_verified: guard.state.memory.archive_answers.then_some(false),
     };
     guard
         .state
@@ -1587,6 +1615,8 @@ async fn handle_archive_restore(
         skipped_newer_local: 0,
         preserved_deletions: 0,
         grants_restored: 0,
+        answers_applied: None,
+        answers_history_only: None,
     };
     let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
     record_idempotency(

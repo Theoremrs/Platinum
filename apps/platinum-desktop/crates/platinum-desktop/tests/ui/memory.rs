@@ -1149,12 +1149,16 @@ fn a_comparison_left_open_is_reopened_and_an_expired_one_is_forgotten(cx: &mut T
 
 /// Open onboarding's coding choice and preview one tool.
 fn preview_coding(cx: &mut TestAppContext, b: &Bench) {
+    ask_preview(cx, b);
+    shown(cx, b.win, "platinum-setup-preview-claude-code");
+}
+
+fn ask_preview(cx: &mut TestAppContext, b: &Bench) {
     open_sources(cx, b);
     click(cx, b.win, "platinum-sources-add");
     shown(cx, b.win, "platinum-setup-adapter-claude-code");
     click(cx, b.win, "platinum-setup-adapter-claude-code");
     click(cx, b.win, "platinum-setup-preview");
-    shown(cx, b.win, "platinum-setup-preview-claude-code");
 }
 
 fn sent(b: &Bench, starts: &str) -> usize {
@@ -1216,4 +1220,46 @@ fn cancelling_a_setup_stops_the_reading(cx: &mut TestAppContext) {
     pump_gpui_until(cx, Duration::from_secs(10), |_| {
         sent(&b, "DELETE /api/memory/v1/sources/preview/") == 1
     });
+}
+
+#[gpui_kit::test]
+fn a_preview_on_a_server_still_starting_is_tried_again(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.preview_not_ready = 2);
+    ask_preview(cx, &b);
+    shown(cx, b.win, "platinum-setup-waiting");
+    assert!(!visible(cx, b.win, "platinum-memory-failure"));
+    shown(cx, b.win, "platinum-setup-connect");
+    assert_eq!(sent(&b, "POST /api/memory/v1/sources/preview"), 3);
+    assert!(!visible(cx, b.win, "platinum-setup-waiting"));
+}
+
+#[gpui_kit::test]
+fn a_server_that_stays_unready_is_reported_and_can_be_retried(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.preview_not_ready = 100);
+    ask_preview(cx, &b);
+    pump_gpui_until(cx, Duration::from_secs(60), |cx| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        visible(cx, b.win, "platinum-memory-retry")
+    });
+    assert_eq!(sent(&b, "POST /api/memory/v1/sources/preview"), 6);
+
+    b.server.memory(|m| m.preview_not_ready = 0);
+    click(cx, b.win, "platinum-memory-retry");
+    shown(cx, b.win, "platinum-setup-connect");
+}
+
+#[gpui_kit::test]
+fn a_restore_preview_shows_the_earlier_answers_it_would_apply(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.archive_answers = true);
+    open_sources(cx, &b);
+    let file = b.tmp.path().join("mine.theorem-archive");
+    std::fs::write(&file, b"archive bytes").expect("archive");
+    click(cx, b.win, "platinum-archive-choose");
+    cx.simulate_path_prompt_response(move |_| Some(vec![file]));
+    shown(cx, b.win, "platinum-archive-preview");
+    shown(cx, b.win, "platinum-archive-answers");
+    shown(cx, b.win, "platinum-archive-origin");
 }

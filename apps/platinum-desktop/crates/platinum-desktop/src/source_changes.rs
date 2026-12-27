@@ -19,6 +19,7 @@ const EXAMPLES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Example {
+    title: Option<String>,
     what: String,
     at: String,
     explain_id: Option<String>,
@@ -53,6 +54,7 @@ fn examples(events: &[RunEventItem]) -> Vec<Example> {
         };
         let (example, searchable) = items.entry(item).or_insert_with(|| {
             let example = Example {
+                title: None,
                 what: String::new(),
                 at: event.at.clone(),
                 explain_id: None,
@@ -67,6 +69,7 @@ fn examples(events: &[RunEventItem]) -> Vec<Example> {
             example.disposition = event.disposition.clone();
         }
         example.at = event.at.clone();
+        example.title = event.title.clone().or(example.title.take());
         example.explain_id = event.explain_id.clone().or(example.explain_id.take());
     }
     let mut all: Vec<Example> = items
@@ -162,6 +165,12 @@ pub(crate) fn source_changes(
                 .id(SharedString::from(format!("src-change-{id}-{ix}")))
                 .test_support()
                 .gap_1()
+                .children(
+                    example
+                        .title
+                        .as_ref()
+                        .map(|title| div().text_xs().child(title.clone())),
+                )
                 .child(
                     h_flex()
                         .gap_2()
@@ -191,9 +200,18 @@ mod tests {
             item_ref: Some(item.into()),
             explain_id: Some(format!("item:{item}")),
             disposition: disposition.into(),
+            title: None,
             detail: None,
             at: "2026-11-29T12:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn an_item_is_named_when_the_owner_names_it() {
+        let mut named = event("a", "admitted");
+        named.title = Some("Fixing the build".into());
+        let found = examples(&[named, event("a", "searchable")]);
+        assert_eq!(found[0].title.as_deref(), Some("Fixing the build"));
     }
 
     #[test]
