@@ -31,6 +31,7 @@ use crate::local_node::{LocalNodeView, NodeState};
 pub const CHAT_EXPORT: &str = "chat-export";
 
 /// Said after connecting, until the first import ends.
+const REMOVAL_CHECKS: u32 = 3;
 const IMPORT_RUNNING: &str = "Connected. The import is running.";
 
 /// How often a running import, a removal and a paired computer are asked again.
@@ -160,7 +161,7 @@ pub struct Decision {
     pub issue_key: String,
     pub action: String,
     pub expected_revision: u64,
-    pub new_value: Option<String>,
+    pub new_value: Option<Value>,
     pub effective_from: Option<String>,
 }
 
@@ -252,6 +253,8 @@ pub struct MemoryState {
     pub review_source: Option<String>,
     /// The person's value and the record's, for an answer that met a change.
     pub review_conflicts: BTreeMap<String, String>,
+    /// Failed checks in a row on each source's removal.
+    removal_misses: BTreeMap<String, u32>,
     pub explanation: Option<BeliefAssessmentView>,
     pub discovery: Option<(String, DiscoveryQueryResponse)>,
     pub fork: Option<ActiveFork>,
@@ -281,10 +284,31 @@ impl MemoryState {
         self.fork = None;
         self.reviews.clear();
         self.review_conflicts.clear();
+        self.removal_misses.clear();
         self.confirmation = None;
         self.failure = None;
         self.setup = None;
         self.archive.staged = None;
+    }
+}
+
+/// A typed answer as the same kind of value the belief already holds, so an edit
+/// never turns a number or a yes-or-no into text.
+pub fn value_like(current: &Value, text: &str) -> Result<Value, &'static str> {
+    match current {
+        Value::Number(_) => serde_json::from_str::<serde_json::Number>(text)
+            .map(Value::Number)
+            .map_err(|_| "This answer needs to be a number."),
+        Value::Bool(_) => match text.to_ascii_lowercase().as_str() {
+            "yes" | "true" => Ok(Value::Bool(true)),
+            "no" | "false" => Ok(Value::Bool(false)),
+            _ => Err("Answer yes or no."),
+        },
+        Value::Array(_) | Value::Object(_) => serde_json::from_str(text)
+            .ok()
+            .filter(|new: &Value| std::mem::discriminant(new) == std::mem::discriminant(current))
+            .ok_or("Write the answer in the same form as the current one."),
+        Value::String(_) | Value::Null => Ok(Value::String(text.to_string())),
     }
 }
 
@@ -1143,6 +1167,7 @@ impl DesktopController {
                         pending_backups: replica.as_ref().and_then(|r| r.pending_backups),
                         state: None,
                         error: None,
+                        unchecked: false,
                         surviving_records: changed
                             .surviving_independent_records
                             .unwrap_or_default(),
@@ -1186,7 +1211,16 @@ impl DesktopController {
                 }
             },
             move |ctrl, answer, cx| {
-                let Some(erasure) = answer.ok().and_then(|detail| detail.erasure) else {
+                let erasure = match answer {
+                    Ok(detail) => detail.erasure,
+                    Err(_) => return ctrl.removal_check_failed(source, again, generation, cx),
+                };
+                ctrl.memory.removal_misses.remove(&source);
+                let summary = ctrl.memory.sources.source_mut(&source);
+                if let Some(removal) = summary.and_then(|s| s.removal.as_mut()) {
+                    removal.unchecked = false;
+                }
+                let Some(erasure) = erasure else {
                     return;
                 };
                 let running = erasure.state == "running";
@@ -1199,20 +1233,49 @@ impl DesktopController {
                         erasure.derivatives_cleared.or(removal.derivatives_cleared);
                 }
                 if running {
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(RUN_POLL * 4).await;
-                        let _ = this.update(cx, |ctrl, cx| {
-                            if ctrl.memory.generation == generation {
-                                ctrl.run_memory(again, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                    Self::check_removal_later(again, generation, cx);
                 }
             },
             cx,
         );
         Ok(())
+    }
+
+    fn check_removal_later(action: MemoryAction, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RUN_POLL * 4).await;
+            let _ = this.update(cx, |ctrl, cx| {
+                if ctrl.memory.generation == generation {
+                    ctrl.run_memory(action, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask again a few times; then say on the row that it could not be checked.
+    fn removal_check_failed(
+        &mut self,
+        source: String,
+        again: MemoryAction,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // The row says it, so the general failure notice would say it twice.
+        self.memory.failure = None;
+        let misses = self
+            .memory
+            .removal_misses
+            .entry(source.clone())
+            .or_default();
+        *misses += 1;
+        if *misses < REMOVAL_CHECKS {
+            return Self::check_removal_later(again, generation, cx);
+        }
+        self.memory.removal_misses.remove(&source);
+        if let Some(summary) = self.memory.sources.source_mut(&source) {
+            summary.removal.get_or_insert_default().unchecked = true;
+        }
     }
 
     // ---- Questions, explanations and comparisons ----
@@ -1249,7 +1312,7 @@ impl DesktopController {
                         _ => None,
                     },
                     action: decision.action,
-                    new_value: decision.new_value.map(Value::String),
+                    new_value: decision.new_value,
                     effective_from: decision.effective_from,
                     scope_override: None,
                     allow_personalization: None,
@@ -1921,6 +1984,19 @@ fn source_summary(wire: SourceConnectionView) -> SourceConnectionSummary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_edit_keeps_the_kind_of_value() {
+        use super::value_like;
+        use serde_json::json;
+        assert_eq!(value_like(&json!(true), "No"), Ok(json!(false)));
+        assert_eq!(value_like(&json!(1.5), "2"), Ok(json!(2)));
+        assert_eq!(value_like(&json!("Friday"), "5"), Ok(json!("5")));
+        assert_eq!(value_like(&json!(["a"]), r#"["b"]"#), Ok(json!(["b"])));
+        assert!(value_like(&json!(3), "soon").is_err());
+        assert!(value_like(&json!(true), "maybe").is_err());
+        assert!(value_like(&json!([1]), "1").is_err());
+    }
+
     use super::*;
 
     #[test]

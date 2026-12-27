@@ -24,7 +24,8 @@ use platinum_theorem::memory::{
 
 use crate::controller::DesktopController;
 use crate::memory_controller::{
-    CHAT_EXPORT, Confirmation, Decision, MemoryAction, SourceCommand, SourceSetup,
+    CHAT_EXPORT, Confirmation, Decision, MemoryAction, MemoryFailure, SourceCommand, SourceSetup,
+    value_like,
 };
 
 /// Where the view is mounted: onboarding offers only the way in.
@@ -771,7 +772,21 @@ impl MemorySourcesView {
                             cx,
                         ))
                         .child(muted(survivors, cx))
-                        .when_some(removal.error, |el, error| el.child(muted(error, cx))),
+                        .when_some(removal.error, |el, error| el.child(muted(error, cx)))
+                        .when(removal.unchecked, |el| {
+                            el.child(muted(
+                                "The removal could not be checked. What is shown may be out of date.",
+                                cx,
+                            ))
+                            .child(h_flex().child(action_button(
+                                format!("src-removal-check-{id}"),
+                                "Check again",
+                                &self.controller,
+                                MemoryAction::CheckRemoval {
+                                    source: id.clone(),
+                                },
+                            )))
+                        }),
                 )
             })
             .child(
@@ -878,6 +893,7 @@ impl MemorySourcesView {
         let habit = item.answer_kind == "habit";
         let issue = item.issue_key.clone();
         let revision = item.current_assessment.revision;
+        let current = item.current_assessment.value.clone();
         let conflict = self
             .controller
             .read(cx)
@@ -926,10 +942,12 @@ impl MemorySourcesView {
                                 .xsmall()
                                 .ghost()
                                 .label(label)
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let pending = (issue.clone(), option.clone());
                                     view.update(cx, |this, cx| {
                                         this.answering = Some(pending);
+                                        this.answer_value
+                                            .update(cx, |input, cx| input.focus(window, cx));
                                         cx.notify();
                                     });
                                 });
@@ -976,11 +994,23 @@ impl MemorySourcesView {
                                     if text.is_empty() || (dated && from.is_empty()) {
                                         return;
                                     }
+                                    let new_value = match value_like(&current, &text) {
+                                        Ok(value) => value,
+                                        Err(reason) => {
+                                            return controller.update(cx, |ctrl, cx| {
+                                                ctrl.memory.failure = Some(MemoryFailure {
+                                                    message: reason.to_string(),
+                                                    retry: None,
+                                                });
+                                                cx.notify();
+                                            });
+                                        }
+                                    };
                                     let decision = Decision {
                                         issue_key: issue.clone(),
                                         action: action.clone(),
                                         expected_revision: revision,
-                                        new_value: Some(text),
+                                        new_value: Some(new_value),
                                         effective_from: dated.then_some(from),
                                     };
                                     controller.update(cx, |ctrl, cx| {

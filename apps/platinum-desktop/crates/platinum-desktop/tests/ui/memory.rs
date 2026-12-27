@@ -788,3 +788,44 @@ fn a_job_that_is_not_what_answers_is_left_alone(cx: &mut TestAppContext) {
     shown(cx, b.win, "platinum-devices-this-computer");
     assert!(!visible(cx, b.win, "platinum-node-stop"));
 }
+
+#[gpui_kit::test]
+fn a_removal_that_cannot_be_checked_says_so_and_offers_to_check_again(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    let id = connect_source(cx, &b);
+    b.server.memory(|m| m.fail_source_detail = true);
+    let detail = format!("GET /api/memory/v1/sources/connections/{id}");
+    click(cx, b.win, &format!("src-erase-{id}"));
+    click(cx, b.win, "platinum-memory-confirm-0");
+    let again = format!("src-removal-check-{id}");
+    pump_gpui_until(cx, Duration::from_secs(20), |cx| visible(cx, b.win, &again));
+    assert_eq!(asked(&b.server, &detail).len(), 3, "tried, then gave up");
+
+    b.server.memory(|m| m.fail_source_detail = false);
+    click(cx, b.win, &again);
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        !visible(cx, b.win, &again)
+    });
+}
+
+#[gpui_kit::test]
+fn an_edited_number_is_sent_as_a_number(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| {
+        m.seed_samples();
+        m.reviews[0].current_assessment.value = serde_json::json!(3);
+    });
+    open_sources(cx, &b);
+    shown(cx, b.win, "review-0-edit");
+    click(cx, b.win, "review-0-edit");
+    cx.simulate_input(b.win, "5");
+    click(cx, b.win, "platinum-review-save");
+    let decide = "POST /api/memory/v1/beliefs/avery:language_pref:cpp/decide";
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !asked(&b.server, decide).is_empty()
+    });
+    assert_eq!(
+        asked(&b.server, decide)[0]["newValue"],
+        serde_json::json!(5)
+    );
+}

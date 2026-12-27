@@ -151,6 +151,9 @@ pub struct RemovalProgress {
     pub state: Option<String>,
     pub error: Option<String>,
     pub surviving_records: Vec<String>,
+    /// The last attempts to ask the owner how far it has got all failed.
+    #[serde(default)]
+    pub unchecked: bool,
 }
 
 /// Sources as their owner last described them.

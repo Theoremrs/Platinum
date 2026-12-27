@@ -53,6 +53,7 @@ pub struct LocalMemoryState {
     /// Answer this many mutations with 503 after doing them, as a lost response.
     pub lose_responses: u32,
     pub fail_incognito_delete: bool,
+    pub fail_source_detail: bool,
     /// Threads holding a session nobody closed: a normal turn on one is refused.
     pub live_incognito: std::collections::BTreeSet<String>,
 }
@@ -77,6 +78,7 @@ impl Default for LocalMemoryState {
             incognito_closed: Vec::new(),
             lose_responses: 0,
             fail_incognito_delete: false,
+            fail_source_detail: false,
             live_incognito: Default::default(),
         }
     }
@@ -369,6 +371,9 @@ async fn handle_source_detail(
     let guard = state.lock().expect("server lock poisoned");
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
+    }
+    if guard.state.memory.fail_source_detail {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let erasing = guard
         .state
