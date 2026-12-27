@@ -39,8 +39,8 @@ const IMPORT_RUNNING: &str = "Connected. The import is running.";
 
 /// How often a running import, a removal and a paired computer are asked again.
 const RUN_POLL: Duration = Duration::from_millis(500);
-/// How often a preview is sent again to an owner that is still starting.
-const STORE_TRIES: u8 = 5;
+/// The longest wait between two previews sent to an owner that is still starting.
+const STORE_WAIT_MAX: u64 = 10;
 const NODE_HEARTBEAT: Duration = Duration::from_secs(20);
 
 /// Something the person (or the screen on their behalf) asked of an owner. It is
@@ -228,7 +228,7 @@ pub struct SourceSetup {
     /// The person agreed to connect before everything had been checked.
     pub accept_unchecked: bool,
     /// Times a preview has been put off while the owner was still starting.
-    pub store_waits: u8,
+    pub store_waits: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +277,8 @@ pub struct MemoryState {
     source_environment: BTreeMap<String, EnvironmentId>,
     journal: OperationJournal,
     busy: BTreeSet<String>,
+    /// Which wait for a starting owner is current; an older one does nothing.
+    store_wait: u64,
     /// Advances when what is shown stops belonging to the person looking at it.
     generation: u64,
     pub failure: Option<MemoryFailure>,
@@ -409,16 +411,16 @@ fn not_started<T>(answer: &Result<T, MemoryClientError>) -> bool {
 }
 
 fn restored_words(restored: &ArchiveRestoreResponse) -> String {
-    let answers = match (restored.answers_applied, restored.answers_history_only) {
-        (Some(applied), history) => format!(
-            " Applied {}{}.",
-            counted(applied, "earlier answer"),
-            history
-                .filter(|kept| *kept > 0)
-                .map(|kept| format!("; kept {kept} as history"))
-                .unwrap_or_default()
+    let applied = restored.answers_applied.unwrap_or_default();
+    let history = restored.answers_history_only.unwrap_or_default();
+    let answers = match (applied, history) {
+        (0, 0) => String::new(),
+        (0, kept) => format!(" Kept {} as history.", counted(kept, "earlier answer")),
+        (applied, 0) => format!(" Applied {}.", counted(applied, "earlier answer")),
+        (applied, kept) => format!(
+            " Applied {}; kept {kept} as history.",
+            counted(applied, "earlier answer")
         ),
-        _ => String::new(),
     };
     format!(
         "Restored {}. Kept {} and {}.{answers} No permissions were restored.",
@@ -676,6 +678,11 @@ impl DesktopController {
             return;
         }
         if let Err(reason) = self.start_memory(action.clone(), cx) {
+            if action == MemoryAction::Preview
+                && let Some(setup) = &mut self.memory.setup
+            {
+                setup.store_waits = 0;
+            }
             self.memory.failure = Some(MemoryFailure {
                 message: format!("{}. {reason}", action.what()),
                 retry: Some(action),
@@ -1118,6 +1125,11 @@ impl DesktopController {
 
     /// Have the owner stop reading for a setup the person is leaving.
     pub(crate) fn stop_reading(&mut self, cx: &mut Context<Self>) {
+        // Nothing waiting for the owner to start is tried again.
+        self.memory.store_wait += 1;
+        if let Some(setup) = &mut self.memory.setup {
+            setup.store_waits = 0;
+        }
         let reading = self
             .memory
             .setup
@@ -1278,23 +1290,18 @@ impl DesktopController {
         let Some(setup) = &mut self.memory.setup else {
             return;
         };
-        if setup.store_waits == STORE_TRIES {
-            // The failure already on screen offers a retry, which starts over.
-            setup.store_waits = 0;
-            return;
-        }
-        setup.store_waits += 1;
+        // A large memory takes minutes to open: keep asking while the setup is open.
+        setup.store_waits = setup.store_waits.saturating_add(1);
+        let wait = Duration::from_secs(u64::from(setup.store_waits).saturating_mul(2))
+            .min(Duration::from_secs(STORE_WAIT_MAX));
         self.memory.failure = None;
+        self.memory.store_wait += 1;
+        let this_wait = self.memory.store_wait;
         let generation = self.memory.generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(RUN_POLL * 4).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |ctrl, cx| {
-                let waiting = ctrl
-                    .memory
-                    .setup
-                    .as_ref()
-                    .is_some_and(|setup| setup.store_waits > 0);
-                if ctrl.memory.generation == generation && waiting && !ctrl.incognito.is_active() {
+                if ctrl.memory.generation == generation && ctrl.memory.store_wait == this_wait {
                     ctrl.run_memory(MemoryAction::Preview, cx);
                 }
             });
@@ -2503,5 +2510,22 @@ mod tests {
             Ok(ProcessingMode::HostedOptIn)
         );
         assert!(processing_mode_for(false, false).is_err());
+    }
+
+    #[test]
+    fn a_restore_says_nothing_about_answers_it_had_none_of() {
+        let said = |applied: u64, history: u64| {
+            super::restored_words(
+                &serde_json::from_value(serde_json::json!({
+                    "restoredRevisions": 1, "skippedNewerLocal": 0, "preservedDeletions": 0,
+                    "grantsRestored": 0,
+                    "answersApplied": applied, "answersHistoryOnly": history
+                }))
+                .expect("restored"),
+            )
+        };
+        assert!(!said(0, 0).contains("answer"), "{}", said(0, 0));
+        assert!(said(2, 0).contains("Applied 2 earlier answers."));
+        assert!(said(0, 3).contains("Kept 3 earlier answers as history."));
     }
 }

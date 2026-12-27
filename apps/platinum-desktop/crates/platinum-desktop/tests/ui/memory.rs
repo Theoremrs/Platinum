@@ -1234,20 +1234,44 @@ fn a_preview_on_a_server_still_starting_is_tried_again(cx: &mut TestAppContext) 
     assert!(!visible(cx, b.win, "platinum-setup-waiting"));
 }
 
-#[gpui_kit::test]
-fn a_server_that_stays_unready_is_reported_and_can_be_retried(cx: &mut TestAppContext) {
-    let b = bench(cx);
-    b.server.memory(|m| m.preview_not_ready = 100);
-    ask_preview(cx, &b);
+/// Let the waits between tries pass while the requests stay real.
+fn minutes_pass(cx: &mut TestAppContext, until: impl Fn(&mut TestAppContext) -> bool) {
     pump_gpui_until(cx, Duration::from_secs(60), |cx| {
         cx.executor().advance_clock(Duration::from_secs(1));
-        visible(cx, b.win, "platinum-memory-retry")
+        until(cx)
     });
-    assert_eq!(sent(&b, "POST /api/memory/v1/sources/preview"), 6);
+}
 
-    b.server.memory(|m| m.preview_not_ready = 0);
-    click(cx, b.win, "platinum-memory-retry");
-    shown(cx, b.win, "platinum-setup-connect");
+#[gpui_kit::test]
+fn a_server_that_takes_minutes_to_open_is_waited_for(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    // Forty tries at up to ten seconds apart is more than six minutes.
+    b.server.memory(|m| m.preview_not_ready = 40);
+    ask_preview(cx, &b);
+    minutes_pass(cx, |cx| visible(cx, b.win, "platinum-setup-waiting-long"));
+    assert!(visible(cx, b.win, "platinum-setup-cancel"));
+    minutes_pass(cx, |cx| visible(cx, b.win, "platinum-setup-connect"));
+    assert_eq!(sent(&b, "POST /api/memory/v1/sources/preview"), 41);
+    assert!(!visible(cx, b.win, "platinum-memory-failure"));
+    assert!(!visible(cx, b.win, "platinum-setup-waiting-long"));
+}
+
+#[gpui_kit::test]
+fn cancelling_stops_the_waiting_for_a_server(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.preview_not_ready = 10_000);
+    ask_preview(cx, &b);
+    minutes_pass(cx, |_| sent(&b, "POST /api/memory/v1/sources/preview") >= 3);
+    click(cx, b.win, "platinum-setup-cancel");
+    cx.run_until_parked();
+    let asked = sent(&b, "POST /api/memory/v1/sources/preview");
+    for _ in 0..60 {
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // One try may already have been on its way.
+    assert!(sent(&b, "POST /api/memory/v1/sources/preview") <= asked + 1);
 }
 
 #[gpui_kit::test]

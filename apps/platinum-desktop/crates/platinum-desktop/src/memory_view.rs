@@ -640,7 +640,7 @@ impl MemorySourcesView {
         let adapters = ctrl.memory.adapters.clone();
         let here = ctrl.runs_on_this_computer(&setup.environment);
         let loading = ctrl.memory.is_busy(&MemoryAction::LoadAdapters);
-        let waiting = setup.store_waits > 0 && ctrl.memory.failure.is_none();
+        let waiting = setup.store_waits > 0;
         let working = waiting
             || ctrl.memory.is_busy(&MemoryAction::Preview)
             || ctrl.memory.is_busy(&MemoryAction::Connect);
@@ -664,13 +664,20 @@ impl MemorySourcesView {
             )
             .when(loading, |el| el.child(muted("Asking what can be read…", cx)))
             .children(waiting.then(|| {
-                v_flex()
-                    .id("platinum-setup-waiting")
-                    .test_support()
-                    .child(muted(
+                // The third wait ends twelve seconds in.
+                let (id, said) = if setup.store_waits < 3 {
+                    (
+                        "platinum-setup-waiting",
                         "Theorem is still starting. Trying the preview again shortly…",
-                        cx,
-                    ))
+                    )
+                } else {
+                    (
+                        "platinum-setup-waiting-long",
+                        "Theorem is still opening your memory. A large memory can take several \
+                         minutes. Still trying…",
+                    )
+                };
+                v_flex().id(id).test_support().child(muted(said, cx))
             }))
             .when(!loading && adapters.is_some() && offered.is_empty(), |el| {
                 el.child(muted("This server offers nothing to import for this choice.", cx))
