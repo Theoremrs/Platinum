@@ -930,7 +930,9 @@ fn run_git_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // A status refresh must not take the index lock from the person's own git.
+        .env("GIT_OPTIONAL_LOCKS", "0");
     for (k, v) in envs {
         cmd.env(k, v);
     }
