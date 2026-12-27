@@ -1721,7 +1721,10 @@ impl DesktopController {
             async move {
                 let answered = client.list_adapters().await.is_ok();
                 let view = tokio::task::spawn_blocking(move || {
-                    let job = jobs.find(port);
+                    // While it answers, only the job whose process answers is it.
+                    let job = jobs
+                        .find(port)
+                        .filter(|job| !answered || jobs.is_serving(job, port));
                     let state = match &job {
                         _ if answered => NodeState::Running,
                         Some(job) if !jobs.is_loaded(job) => NodeState::Stopped,
@@ -1750,15 +1753,19 @@ impl DesktopController {
             .and_then(|node| node.job.clone())
             .ok_or("Platinum did not find the job that runs it.")?;
         let jobs = self.node_jobs.clone();
+        let environment = self
+            .local_environment()
+            .ok_or("No Theorem on this computer is connected.")?;
+        let port = self.local_port(&environment);
         let stopping = action == MemoryAction::StopNode;
         self.memory_call(
             action,
             async move {
                 tokio::task::spawn_blocking(move || {
                     if stopping {
-                        jobs.stop(&job)
+                        jobs.stop(&job, port)
                     } else {
-                        jobs.start(&job)
+                        jobs.start(&job, port)
                     }
                 })
                 .await

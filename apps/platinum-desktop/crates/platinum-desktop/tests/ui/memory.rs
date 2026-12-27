@@ -60,7 +60,7 @@ fn key(thread: &str) -> ScopedThreadKey {
     ScopedThreadKey::new(EnvironmentId::new("local"), ThreadId::new(thread))
 }
 
-fn click(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
+pub(super) fn click(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
     let id = id.to_string();
     cx.update_window(win, |_, window, cx| {
         window.render_frame(cx);
@@ -71,7 +71,7 @@ fn click(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
     cx.run_until_parked();
 }
 
-fn visible(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) -> bool {
+pub(super) fn visible(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) -> bool {
     let id = id.to_string();
     cx.update_window(win, |_, window, cx| {
         window.render_frame(cx);
@@ -81,7 +81,7 @@ fn visible(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) -> bool {
 }
 
 /// Wait until `id` is on screen.
-fn shown(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
+pub(super) fn shown(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) {
     pump_gpui_until(cx, Duration::from_secs(10), |cx| visible(cx, win, id));
 }
 
@@ -679,9 +679,14 @@ fn a_session_left_open_by_a_crash_is_ended_from_the_composer(cx: &mut TestAppCon
     assert_eq!(b.server.memory(|m| m.incognito_closed.clone()), ["thr-a"]);
 }
 
-/// A LaunchAgents folder holding one node job for `port`, and a `launchctl` that
-/// only records what it was asked. The person's own jobs are never touched.
-fn fake_node_job(dir: &std::path::Path, port: u16) -> platinum_desktop::local_node::NodeJobs {
+/// A LaunchAgents folder holding one node job for `port`, with a `launchctl` and
+/// an `lsof` that only record and answer. The person's own jobs are never touched.
+/// `listening` is the process id `lsof` reports; the job's own is 4242.
+fn fake_node_job(
+    dir: &std::path::Path,
+    port: u16,
+    listening: u32,
+) -> platinum_desktop::local_node::NodeJobs {
     use std::os::unix::fs::PermissionsExt as _;
     let agents = dir.join("agents");
     std::fs::create_dir_all(&agents).expect("agents");
@@ -690,16 +695,28 @@ fn fake_node_job(dir: &std::path::Path, port: u16) -> platinum_desktop::local_no
         "ProgramArguments": ["/x/theorem", "node", "run", "--port", port.to_string(), "--tenant", "t"],
     });
     std::fs::write(agents.join("node.plist"), job.to_string()).expect("plist");
-    let launchctl = dir.join("launchctl");
-    let script = format!(
-        "#!/bin/sh\necho \"$1\" >> '{}'\n",
-        dir.join("asked").display()
-    );
-    std::fs::write(&launchctl, script).expect("script");
-    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let script = |name: &str, body: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        path
+    };
+    let asked = dir.join("asked").display().to_string();
+    let stopped = dir.join("stopped").display().to_string();
     platinum_desktop::local_node::NodeJobs {
+        launchctl: script(
+            "launchctl",
+            format!(
+                "echo \"$1\" >> '{asked}'\n\
+                 case \"$1\" in\n\
+                 bootout) touch '{stopped}';;\n\
+                 bootstrap) rm -f '{stopped}';;\n\
+                 print) [ -e '{stopped}' ] && exit 1; echo ' pid = 4242';;\n\
+                 esac"
+            ),
+        ),
+        lsof: script("lsof", format!("[ -e '{stopped}' ] || echo {listening}")),
         agents_dir: agents,
-        launchctl,
     }
 }
 
@@ -714,7 +731,7 @@ fn this_computer_shows_its_real_state_and_stops_only_after_asking(cx: &mut TestA
         .unwrap()
         .parse()
         .unwrap();
-    let jobs = fake_node_job(b.tmp.path(), port);
+    let jobs = fake_node_job(b.tmp.path(), port, 4242);
     let asked_log = b.tmp.path().join("asked");
     let ran = move || std::fs::read_to_string(&asked_log).unwrap_or_default();
     cx.update(|cx| {
@@ -734,4 +751,25 @@ fn this_computer_shows_its_real_state_and_stops_only_after_asking(cx: &mut TestA
 
     click(cx, b.win, "platinum-node-start");
     pump_gpui_until(cx, Duration::from_secs(10), |_| ran().contains("bootstrap"));
+}
+
+#[gpui_kit::test]
+fn a_job_that_is_not_what_answers_is_left_alone(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    let port: u16 = b
+        .server
+        .base_url()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Same port in its plist, but another process is the one listening.
+    let jobs = fake_node_job(b.tmp.path(), port, 9999);
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, _| c.node_jobs = jobs);
+    });
+    click(cx, b.win, "platinum-nav-devices");
+    shown(cx, b.win, "platinum-devices-this-computer");
+    assert!(!visible(cx, b.win, "platinum-node-stop"));
 }

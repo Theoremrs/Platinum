@@ -96,10 +96,17 @@ fn mount_workbench_with_credentials(
         workspace_roots,
     };
 
+    let nowhere = platinum_desktop::local_node::NodeJobs {
+        agents_dir: profile_dir.join("no-agents"),
+        launchctl: "/usr/bin/false".into(),
+        lsof: "/usr/bin/false".into(),
+    };
     let controller = cx.update(|cx| {
         cx.new(|_| {
-            DesktopController::load_with_credentials(launch, credentials)
-                .expect("load platinum controller")
+            let mut controller = DesktopController::load_with_credentials(launch, credentials)
+                .expect("load platinum controller");
+            controller.node_jobs = nowhere;
+            controller
         })
     });
     let ctrl_clone = controller.clone();
@@ -5980,3 +5987,5 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
 
 #[path = "ui/memory.rs"]
 mod memory;
+#[path = "ui/real_owner.rs"]
+mod real_owner;

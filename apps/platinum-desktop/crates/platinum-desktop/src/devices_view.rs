@@ -1255,7 +1255,7 @@ fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Opt
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Platinum did not start it, so it cannot stop or start it here."),
+                        .child("Platinum can't find the job that runs this node, so it can't stop or start it here."),
                 )
             })
             .children(memory_notices(controller, cx))

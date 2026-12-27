@@ -3,6 +3,9 @@
 //! `theorem setup` installs it as a launchd job running `theorem node run --port N`.
 //! Platinum finds that job by the port it is connected to, and stops or starts it
 //! with `launchctl`. A node started any other way is shown, not controlled.
+//!
+//! A job is stopped only when its process is the one answering the connected port:
+//! that proves it is this node, with this data directory, and not a neighbour.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +15,7 @@ use std::process::Command;
 pub struct NodeJobs {
     pub agents_dir: PathBuf,
     pub launchctl: PathBuf,
+    pub lsof: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,7 @@ impl Default for NodeJobs {
                 .unwrap_or_default()
                 .join("Library/LaunchAgents"),
             launchctl: PathBuf::from("/bin/launchctl"),
+            lsof: PathBuf::from("/usr/sbin/lsof"),
         }
     }
 }
@@ -91,34 +96,72 @@ impl NodeJobs {
             })
     }
 
-    fn launchctl(&self, args: &[&str]) -> Result<(), String> {
+    fn launchctl(&self, args: &[&str]) -> Result<String, String> {
         let output = Command::new(&self.launchctl)
             .args(args)
             .output()
             .map_err(|err| format!("launchctl could not run ({err})."))?;
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
 
-    pub fn is_loaded(&self, job: &NodeJob) -> bool {
-        domain().is_some_and(|domain| {
-            self.launchctl(&["print", &format!("{domain}/{}", job.label)])
-                .is_ok()
-        })
+    /// The process ids listening on `port`.
+    fn listeners(&self, port: u16) -> Vec<u32> {
+        Command::new(&self.lsof)
+            .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+            .output()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    pub fn stop(&self, job: &NodeJob) -> Result<(), String> {
+    /// What launchd says of the job; none when it is not loaded.
+    fn printed(&self, job: &NodeJob) -> Option<String> {
+        let domain = domain()?;
+        self.launchctl(&["print", &format!("{domain}/{}", job.label)])
+            .ok()
+    }
+
+    pub fn is_loaded(&self, job: &NodeJob) -> bool {
+        self.printed(job).is_some()
+    }
+
+    /// Whether the job's own process is what answers on `port`.
+    pub fn is_serving(&self, job: &NodeJob, port: u16) -> bool {
+        let pid = self.printed(job).and_then(|printed| job_pid(&printed));
+        pid.is_some_and(|pid| self.listeners(port).contains(&pid))
+    }
+
+    pub fn stop(&self, job: &NodeJob, port: u16) -> Result<(), String> {
+        if !self.is_serving(job, port) {
+            return Err("The job found is not what is answering, so it was left alone.".into());
+        }
         let domain = domain().ok_or("Your user id could not be read.")?;
         self.launchctl(&["bootout", &format!("{domain}/{}", job.label)])
+            .map(|_| ())
     }
 
-    pub fn start(&self, job: &NodeJob) -> Result<(), String> {
+    pub fn start(&self, job: &NodeJob, port: u16) -> Result<(), String> {
+        if !self.listeners(port).is_empty() {
+            return Err("Something else is already using its port.".into());
+        }
         let domain = domain().ok_or("Your user id could not be read.")?;
         let plist = job.plist.display().to_string();
-        self.launchctl(&["bootstrap", &domain, &plist])
+        self.launchctl(&["bootstrap", &domain, &plist]).map(|_| ())
     }
+}
+
+/// The `pid = N` line of `launchctl print`.
+fn job_pid(printed: &str) -> Option<u32> {
+    printed
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok())
 }
 
 #[cfg(test)]
@@ -132,5 +175,7 @@ mod tests {
         assert!(serves(&job, 8390));
         assert!(!serves(&job, 8391));
         assert!(!serves(&words("other --port 8390"), 8390));
+        assert_eq!(job_pid("\tstate = running\n\tpid = 42\n"), Some(42));
+        assert_eq!(job_pid("\tstate = spawn scheduled\n"), None);
     }
 }
