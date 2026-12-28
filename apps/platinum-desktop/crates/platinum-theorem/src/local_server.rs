@@ -568,6 +568,7 @@ impl LocalTheoremServer {
             events_changed: watch::Sender::new(0),
         }));
 
+        let person_only = Arc::clone(&inner);
         let router = Router::new()
             .route("/oauth/device/code", post(handle_oauth_device_code))
             .route("/oauth/device/token", post(handle_oauth_device_token))
@@ -602,8 +603,39 @@ impl LocalTheoremServer {
                 post(handle_run_command),
             )
             .route("/api/resources/v1/resolve", post(handle_resolve_resource));
-        let router =
-            attach_memory_routes(router, Arc::clone(&inner)).with_state(Arc::clone(&inner));
+        let router = attach_memory_routes(router, Arc::clone(&inner))
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let inner = Arc::clone(&person_only);
+                    async move {
+                        let memory_change = request.method() != axum::http::Method::GET
+                            && only_the_person(request.uri().path());
+                        let (refuse, staging_gone) = {
+                            let guard = inner.lock().expect("server lock poisoned");
+                            (
+                                guard.state.memory.needs_person,
+                                guard.state.memory.staging_gone,
+                            )
+                        };
+                        if staging_gone && request.uri().path().ends_with("/archive/restore") {
+                            return problem(
+                                StatusCode::NOT_FOUND,
+                                "archive_staging_not_found",
+                                "That preview is gone.",
+                            );
+                        }
+                        if refuse && memory_change {
+                            return problem(
+                                StatusCode::FORBIDDEN,
+                                "needs_person",
+                                "Only you can do this, from your own app.",
+                            );
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
+            .with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -2498,6 +2530,20 @@ async fn handle_resolve_resource(
         preview: Some(Value::Object(preview)),
     })
     .into_response()
+}
+
+/// The routes an owner keeps for the person's own client.
+fn only_the_person(path: &str) -> bool {
+    [
+        "/api/memory/v1/sources",
+        "/api/memory/v1/settings",
+        "/api/memory/v1/forks/",
+        "/api/memory/v1/archive",
+        "/api/memory/v1/incognito/",
+    ]
+    .iter()
+    .any(|kept| path.starts_with(kept))
+        && !path.ends_with("/preview")
 }
 
 async fn handle_oauth_device_code(

@@ -21,6 +21,7 @@ use platinum_core::sources::{
     ActionableSourceError, CoverageGap, CoverageInterval, RemovalProgress, SourceConnectionSummary,
     SourceStatus, SourcesState, StageCounts,
 };
+use platinum_theorem::memory::NEEDS_PERSON;
 use platinum_theorem::memory::*;
 use platinum_theorem::memory::{ArchiveManifest, ErasureView};
 use serde::de::DeserializeOwned;
@@ -29,6 +30,7 @@ use serde_json::{Value, json};
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::counted;
 use crate::local_node::{LocalNodeView, NodeState, StoppedNode};
+use crate::recognition::Standing;
 
 /// The adapter that reads export files the person uploads.
 pub const CHAT_EXPORT: &str = "chat-export";
@@ -186,6 +188,8 @@ pub struct Decision {
     pub expected_revision: u64,
     pub new_value: Option<Value>,
     pub effective_from: Option<String>,
+    /// The other fields a waiting request asks to be sent when agreed to.
+    pub asked: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -614,6 +618,18 @@ fn plain_failure(action: &MemoryAction, err: &MemoryClientError) -> MemoryFailur
                 "The preview expired. Preview again.".to_string()
             }
             "export_expired" => "That export is no longer available. Make it again.".to_string(),
+            "already_declined" => {
+                retry = None;
+                "You already said no to this.".to_string()
+            }
+            NEEDS_PERSON => {
+                retry = None;
+                detail.clone()
+            }
+            "archive_staging_not_found" => {
+                retry = None;
+                "Choose the file again.".to_string()
+            }
             "archive_too_large" => {
                 retry = None;
                 "The archive is larger than this server accepts.".to_string()
@@ -807,6 +823,15 @@ impl DesktopController {
         .detach();
     }
 
+    /// What would let this app be taken for the person, when anything would.
+    pub(crate) fn how_to_be_recognised(&self) -> Option<&'static str> {
+        self.active_environment
+            .as_ref()
+            .and_then(|environment| self.recognition.standing(environment))
+            .filter(|standing| standing.dismissable())
+            .and_then(Standing::words)
+    }
+
     fn note_failure<T>(
         &mut self,
         action: &MemoryAction,
@@ -820,7 +845,18 @@ impl DesktopController {
                 self.recognition.refused(&environment);
                 self.renew_sign_in(&environment, cx);
             }
-            self.memory.failure = Some(plain_failure(action, err));
+            let mut failure = plain_failure(action, err);
+            if let MemoryClientError::Problem { code, .. } = err {
+                if code == NEEDS_PERSON
+                    && let Some(how) = self.how_to_be_recognised()
+                {
+                    failure.message = format!("{} {how}", failure.message);
+                }
+                if code == "archive_staging_not_found" {
+                    self.forget_restore_preview(cx);
+                }
+            }
+            self.memory.failure = Some(failure);
             self.show_conflicting_value(action, err, cx);
         }
     }
@@ -1710,7 +1746,8 @@ impl DesktopController {
             decision.action,
             decision.expected_revision,
             decision.new_value,
-            decision.effective_from
+            decision.effective_from,
+            decision.asked
         ]);
         self.memory_operation(
             action,
@@ -1718,7 +1755,7 @@ impl DesktopController {
             intent,
             path,
             move |id| {
-                json!(BeliefDecideRequest {
+                let mut body = json!(BeliefDecideRequest {
                     operation_id: id.to_string(),
                     expected_revision: Some(decision.expected_revision),
                     effective_mode: match decision.action.as_str() {
@@ -1733,10 +1770,32 @@ impl DesktopController {
                     allow_personalization: None,
                     rationale: None,
                     reverts_receipt_id: None,
-                })
+                });
+                if let Some(fields) = body.as_object_mut() {
+                    for (name, value) in decision.asked {
+                        // The operation and the revision are this app's to name.
+                        if !matches!(name.as_str(), "operationId" | "expectedRevision") {
+                            fields.insert(name, value);
+                        }
+                    }
+                }
+                body
             },
-            move |ctrl, decided: BeliefDecideResponse, _| {
-                let key = decided.receipt.issue_key.clone();
+            move |ctrl, decided: BeliefDecideResponse, cx| {
+                let (receipt, assessment, stale_draft_ids) = match decided {
+                    BeliefDecideResponse::Done {
+                        receipt,
+                        assessment,
+                        stale_draft_ids,
+                    } => (receipt, assessment, stale_draft_ids),
+                    // Nothing happened; the list now holds what waits.
+                    BeliefDecideResponse::Waiting { message, .. } => {
+                        ctrl.memory.notice = Some(message);
+                        ctrl.run_memory(MemoryAction::LoadReviews, cx);
+                        return;
+                    }
+                };
+                let key = receipt.issue_key;
                 ctrl.memory.reviews.retain(|item| item.issue_key != key);
                 ctrl.memory.review_conflicts.remove(&key);
                 if ctrl
@@ -1745,9 +1804,9 @@ impl DesktopController {
                     .as_ref()
                     .is_some_and(|view| view.issue_key == key)
                 {
-                    ctrl.memory.explanation = decided.assessment;
+                    ctrl.memory.explanation = assessment.map(|view| *view);
                 }
-                let drafts = decided.stale_draft_ids.len();
+                let drafts = stale_draft_ids.len();
                 ctrl.memory.notice = Some(if drafts == 0 {
                     "Answer saved.".into()
                 } else {

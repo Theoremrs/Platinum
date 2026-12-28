@@ -11,7 +11,7 @@ use platinum_core::ids::{AccountId, EnvironmentId, ScopedThreadKey};
 use platinum_core::stream::RunPhase;
 
 use platinum_theorem::chat_client::{TheoremChatClient, WireThreadView};
-use platinum_theorem::memory::{MemoryClientError, TheoremMemoryClient};
+use platinum_theorem::memory::{MemoryClientError, NEEDS_PERSON, TheoremMemoryClient};
 
 use crate::controller::DesktopController;
 
@@ -108,7 +108,7 @@ impl DesktopController {
                 let outcome = match client.delete_incognito(key.thread_id.as_str()).await {
                     // The owner's own record says where the thread stands now.
                     Ok(_) => Ok(chat.get_thread(&key.thread_id).await.ok().map(Box::new)),
-                    Err(err) => Err(err.to_string()),
+                    Err(err) => Err(Box::new(err)),
                 };
                 let failed = outcome.is_err();
                 let _ = tx.send((key, outcome));
@@ -163,7 +163,10 @@ impl DesktopController {
     /// Take one owner's answer to ending a thread. True stops the wait.
     fn incognito_thread_ended(
         &mut self,
-        ended: (ScopedThreadKey, Result<Option<Box<WireThreadView>>, String>),
+        ended: (
+            ScopedThreadKey,
+            Result<Option<Box<WireThreadView>>, Box<MemoryClientError>>,
+        ),
         then: &AfterIncognito,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -176,8 +179,19 @@ impl DesktopController {
                 }
                 false
             }
-            (_, Err(reason)) => {
-                self.incognito_not_ended(&reason, then.clone(), cx);
+            (_, Err(err)) => {
+                self.incognito_not_ended(&err.to_string(), then.clone(), cx);
+                // Refused because it is not the person asking: say how to be one.
+                if let MemoryClientError::Problem { code, detail, .. } = *err
+                    && code == NEEDS_PERSON
+                {
+                    let how = self.how_to_be_recognised().unwrap_or_default();
+                    if let Some((words, _)) = &mut self.incognito_error {
+                        *words = format!("Incognito is still on. {detail} {how}")
+                            .trim_end()
+                            .to_string();
+                    }
+                }
                 true
             }
         }

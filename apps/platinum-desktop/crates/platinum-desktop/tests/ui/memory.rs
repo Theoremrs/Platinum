@@ -1287,3 +1287,193 @@ fn a_restore_preview_shows_the_earlier_answers_it_would_apply(cx: &mut TestAppCo
     shown(cx, b.win, "platinum-archive-answers");
     shown(cx, b.win, "platinum-archive-origin");
 }
+
+// ---- What waits, and what only the person may do. ----
+
+fn failure(cx: &mut TestAppContext, b: &Bench) -> (String, bool) {
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| b.ctrl.read(cx).memory.failure.is_some())
+    });
+    cx.update(|cx| {
+        let failure = b.ctrl.read(cx).memory.failure.clone().expect("failure");
+        (failure.message, failure.retry.is_some())
+    })
+}
+
+/// Press an answer, and its yes where it asks first.
+fn answer(cx: &mut TestAppContext, b: &Bench, id: &str) {
+    shown(cx, b.win, id);
+    click(cx, b.win, id);
+    if visible(cx, b.win, "platinum-memory-confirm-0") {
+        click(cx, b.win, "platinum-memory-confirm-0");
+    }
+}
+
+/// Put one thing an agent asked for in front of the person.
+fn something_waits(cx: &mut TestAppContext, b: &Bench, action: &str) {
+    b.server.memory(|m| {
+        m.seed_samples();
+        let item = &mut m.reviews[0];
+        item.prompt = "An agent asked to stop using this.".into();
+        item.why_now = "Nothing changes until you answer.".into();
+        item.options = vec![action.into(), "skip".into()];
+        item.request = serde_json::from_value(json!({
+            "answer": { "action": action, "scopeOverride": "project-atlas" },
+            "askedBy": "Scout",
+            "askedAt": "2026-12-28T12:00:00Z",
+        }))
+        .expect("request");
+    });
+    open_sources(cx, b);
+    shown(cx, b.win, "review-0-agree");
+}
+
+fn sent_answers(
+    cx: &mut TestAppContext,
+    b: &Bench,
+) -> Vec<platinum_theorem::memory::BeliefDecideRequest> {
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        !b.server.memory(|m| m.decisions.is_empty())
+    });
+    b.server.memory(|m| m.decisions.clone())
+}
+
+#[gpui_kit::test]
+fn an_answer_that_only_waits_is_never_called_done(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| {
+        m.seed_samples();
+        m.agent_client = true;
+    });
+    open_sources(cx, &b);
+
+    answer(cx, &b, "review-0-had_to_use");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| b.ctrl.read(cx).memory.notice.is_some())
+    });
+
+    let notice = cx.update(|cx| b.ctrl.read(cx).memory.notice.clone().unwrap());
+    assert_eq!(
+        notice,
+        "Nothing has changed yet. It waits in Review for you."
+    );
+    shown(cx, b.win, "review-0-had_to_use");
+}
+
+#[gpui_kit::test]
+fn something_waiting_names_who_asked_and_agreeing_sends_what_was_asked(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    something_waits(cx, &b, "stop_using");
+    shown(cx, b.win, "review-0-asked-by");
+    assert!(
+        !visible(cx, b.win, "review-0-confirm"),
+        "only the two answers"
+    );
+
+    click(cx, b.win, "review-0-agree");
+    assert!(b.server.memory(|m| m.decisions.is_empty()), "asks first");
+    click(cx, b.win, "platinum-memory-confirm-0");
+
+    let sent = sent_answers(cx, &b).remove(0);
+    assert_eq!(sent.action, "stop_using");
+    assert_eq!(sent.scope_override.as_deref(), Some("project-atlas"));
+    assert_eq!(sent.expected_revision, Some(2));
+}
+
+#[gpui_kit::test]
+fn saying_no_to_something_waiting_skips_it(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    something_waits(cx, &b, "stop_using");
+
+    click(cx, b.win, "review-0-no");
+
+    assert_eq!(sent_answers(cx, &b)[0].action, "skip");
+}
+
+#[gpui_kit::test]
+fn an_answer_already_declined_says_so_and_offers_no_retry(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| {
+        m.seed_samples();
+        m.already_declined = true;
+    });
+    open_sources(cx, &b);
+
+    answer(cx, &b, "review-0-had_to_use");
+
+    let (message, retry) = failure(cx, &b);
+    assert!(
+        message.ends_with("You already said no to this."),
+        "{message}"
+    );
+    assert!(!retry);
+    cx.update(|cx| assert!(b.ctrl.read(cx).memory.review_conflicts.is_empty()));
+}
+
+#[gpui_kit::test]
+fn what_only_the_person_may_do_says_how_to_be_recognised(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|m| m.needs_person = true);
+    let environment = EnvironmentId::new("local");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.recognition.set(
+                &environment,
+                Some(platinum_desktop::recognition::Standing::NoOwnKey),
+            );
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::SaveModels { disabled: false },
+                cx,
+            );
+        })
+    });
+
+    let (message, retry) = failure(cx, &b);
+    assert!(
+        message.contains("Only you can do this, from your own app."),
+        "{message}"
+    );
+    assert!(message.contains("Run theorem setup again"), "{message}");
+    assert!(!message.contains("signed in or allowed"), "{message}");
+    assert!(!retry);
+}
+
+#[gpui_kit::test]
+fn an_incognito_session_the_owner_will_not_end_stays_on(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_thread(cx, &b, "thr-a");
+    click(cx, b.win, "platinum-composer-incognito");
+    shown(cx, b.win, "platinum-composer-incognito-banner");
+    send_private(cx, &b, "private-words");
+    b.server.memory(|m| m.needs_person = true);
+
+    click(cx, b.win, "platinum-composer-incognito-close");
+    shown(cx, b.win, "platinum-incognito-error");
+
+    cx.update(|cx| {
+        let c = b.ctrl.read(cx);
+        assert!(c.incognito.is_active());
+        let (words, _) = c.incognito_error.clone().expect("error");
+        assert!(words.contains("still on"), "{words}");
+        assert!(words.contains("Only you can do this"), "{words}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_restore_whose_file_was_dropped_asks_for_it_again(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    open_sources(cx, &b);
+    let file = b.tmp.path().join("mine.theorem-archive");
+    std::fs::write(&file, b"archive bytes").expect("archive");
+    click(cx, b.win, "platinum-archive-choose");
+    cx.simulate_path_prompt_response(move |_| Some(vec![file]));
+    shown(cx, b.win, "platinum-archive-restore");
+    b.server.memory(|m| m.staging_gone = true);
+
+    answer(cx, &b, "platinum-archive-restore");
+
+    let (message, retry) = failure(cx, &b);
+    assert!(message.ends_with("Choose the file again."), "{message}");
+    assert!(!retry);
+    assert!(!visible(cx, b.win, "platinum-archive-restore"));
+}

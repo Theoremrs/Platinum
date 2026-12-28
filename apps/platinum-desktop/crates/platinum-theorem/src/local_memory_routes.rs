@@ -17,7 +17,7 @@ use crate::memory::{
     SourceConnectRequest, SourceConnectResponse, SourceConnectionView, SourceControlRequest,
     SourceControlResponse, SourceDetailResponse, SourceListResponse, SourcePreviewRequest,
     SourcePreviewResponse, SourcePreviewSample, SourceSyncRequest, SourceSyncResponse,
-    WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
+    WaitingAnswer, WireCoverageInterval, WireMixedContentWarning, WireSourceCounts,
 };
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -35,6 +35,20 @@ use std::sync::{Arc, Mutex};
 /// Stateful memory/discovery store inside `LocalTheoremServer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalMemoryState {
+    /// Take this app for an agent: what would take something away waits.
+    #[serde(default)]
+    pub agent_client: bool,
+    #[serde(default)]
+    pub already_declined: bool,
+    /// Refuse, as `needs_person`, everything only the person may do.
+    #[serde(default)]
+    pub needs_person: bool,
+    /// The staged file of a restore preview has been dropped.
+    #[serde(default)]
+    pub staging_gone: bool,
+    /// Every answer sent, as received.
+    #[serde(default)]
+    pub decisions: Vec<BeliefDecideRequest>,
     pub previews: BTreeMap<String, SourcePreviewResponse>,
     pub sources: BTreeMap<String, SourceConnectionView>,
     pub run_events: BTreeMap<String, Vec<RunEventItem>>,
@@ -103,6 +117,11 @@ impl Default for LocalMemoryState {
             preview_not_judged: 0,
             preview_not_ready: 0,
             archive_answers: false,
+            agent_client: false,
+            already_declined: false,
+            needs_person: false,
+            staging_gone: false,
+            decisions: Vec::new(),
             preview_polls_left: BTreeMap::new(),
             live_incognito: Default::default(),
         }
@@ -139,6 +158,7 @@ impl LocalMemoryState {
             .map(String::from)
             .to_vec(),
             current_assessment: habit.clone(),
+            request: None,
         });
         self.beliefs.insert(belief.issue_key.clone(), belief);
         self.beliefs.insert(habit.issue_key.clone(), habit);
@@ -1158,6 +1178,38 @@ async fn handle_belief_decide(
         return resp;
     }
     let principal = guard.principal_id.clone();
+    guard.state.memory.decisions.push(req.clone());
+    if guard.state.memory.already_declined {
+        return problem(
+            StatusCode::CONFLICT,
+            "already_declined",
+            "You declined this before.",
+        );
+    }
+    let takes_away = matches!(
+        req.action.as_str(),
+        "forget"
+            | "stop_using"
+            | "always_wrong"
+            | "dislike"
+            | "it_depends"
+            | "only_here"
+            | "had_to_use"
+            | "revert"
+    );
+    if guard.state.memory.agent_client && takes_away {
+        let waiting = BeliefDecideResponse::Waiting {
+            waiting: WaitingAnswer {
+                action: req.action,
+                asked_at: "2026-12-28T12:00:00Z".into(),
+            },
+            reason: "not_the_persons_client".into(),
+            message: "Nothing has changed yet. It waits in Review for you.".into(),
+            assessment: None,
+            stale_draft_ids: Vec::new(),
+        };
+        return (StatusCode::ACCEPTED, Json(waiting)).into_response();
+    }
     let digest = request_digest("beliefs.decide", &(&issue_key, &req));
     match check_idempotency(
         &guard.state.memory,
@@ -1227,9 +1279,9 @@ async fn handle_belief_decide(
         affected_count: 1,
     };
     guard.state.memory.activity.push(receipt.clone());
-    let response = BeliefDecideResponse {
-        assessment: updated,
-        receipt,
+    let response = BeliefDecideResponse::Done {
+        assessment: updated.map(Box::new),
+        receipt: Box::new(receipt),
         stale_draft_ids: Vec::new(),
     };
     let val = serde_json::to_value(&response).unwrap_or(Value::Null);

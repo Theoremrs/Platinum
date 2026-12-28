@@ -20,6 +20,7 @@ use gpui_kit::{
 use platinum_core::ids::EnvironmentId;
 use platinum_core::onboarding::IntakeStartingChoice;
 use platinum_core::sources::{RemovalProgress, SourceConnectionSummary, SourceStatus, StageCounts};
+use platinum_theorem::memory::ReviewRequest;
 use platinum_theorem::memory::{
     AdapterInfo, ArchiveAccount, BeliefAssessmentView, DiscoveryQueryResponse, MixedContentCheck,
     ReviewQueueItem, SourcePreviewResponse,
@@ -1316,6 +1317,9 @@ impl MemorySourcesView {
     }
 
     fn review_row(&self, ix: usize, item: &ReviewQueueItem, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(request) = &item.request {
+            return self.request_row(ix, item, request, cx);
+        }
         let habit = item.answer_kind == "habit";
         let issue = item.issue_key.clone();
         let revision = item.current_assessment.revision;
@@ -1359,6 +1363,7 @@ impl MemorySourcesView {
                             expected_revision: revision,
                             new_value: None,
                             effective_from: None,
+                            asked: Default::default(),
                         };
                         if matches!(option.as_str(), "edit" | "changed_on") {
                             let view = view.clone();
@@ -1439,6 +1444,7 @@ impl MemorySourcesView {
                                         expected_revision: revision,
                                         new_value: Some(new_value),
                                         effective_from: dated.then_some(from),
+                                        asked: Default::default(),
                                     };
                                     controller.update(cx, |ctrl, cx| {
                                         ctrl.run_memory(MemoryAction::Decide(decision), cx);
@@ -1447,6 +1453,72 @@ impl MemorySourcesView {
                         ),
                     )
             })
+            .into_any_element()
+    }
+
+    /// Something asked for that only the person can agree to: what was asked,
+    /// who says they asked, and the two answers.
+    fn request_row(
+        &self,
+        ix: usize,
+        item: &ReviewQueueItem,
+        request: &ReviewRequest,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let answer = |action: &str, asked| Decision {
+            issue_key: item.issue_key.clone(),
+            action: action.to_string(),
+            expected_revision: item.current_assessment.revision,
+            new_value: None,
+            effective_from: None,
+            asked,
+        };
+        let action = request.answer["action"].as_str().unwrap_or_default();
+        let agree = MemoryAction::Decide(answer(action, request.answer.clone()));
+        let agree_id = format!("review-{ix}-agree");
+        let agree = match answer_warning(action) {
+            Some(warning) => confirm_button(
+                agree_id,
+                "Agree…",
+                &self.controller,
+                Confirmation {
+                    about: None,
+                    title: item.prompt.clone(),
+                    detail: warning.to_string(),
+                    choices: vec![(answer_label(action, false).to_string(), agree)],
+                },
+            ),
+            None => action_button(agree_id, "Agree", &self.controller, agree),
+        };
+        card(format!("platinum-review-{ix}"), cx)
+            .child(div().text_xs().font_semibold().child(item.prompt.clone()))
+            .child(muted(
+                format!(
+                    "Now: {} · {}",
+                    item.current_assessment.display_value, item.why_now
+                ),
+                cx,
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("review-{ix}-asked-by")))
+                    .test_support()
+                    .child(muted(
+                        format!(
+                            "\u{201c}{}\u{201d} is what the agent calls itself, not proof of who it is.",
+                            request.asked_by
+                        ),
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex().gap_2().child(agree).child(action_button(
+                    format!("review-{ix}-no"),
+                    "No",
+                    &self.controller,
+                    MemoryAction::Decide(answer("skip", Default::default())),
+                )),
+            )
             .into_any_element()
     }
 
@@ -2080,6 +2152,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
             expected_revision: view.revision,
             new_value: None,
             effective_from: None,
+            asked: Default::default(),
         };
         panel = panel.children(explanation_lines(view, cx)).child(
             h_flex()

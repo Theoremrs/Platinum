@@ -572,15 +572,16 @@ fn a_job_that_took_the_port_meanwhile_is_not_taken_for_the_stopped_one(cx: &mut 
         "ProgramArguments": ["/bin/bash", "/x/other.sh"],
     });
     std::fs::write(jobs.agents_dir.join("node.plist"), other.to_string()).expect("plist");
-    cx.update(|cx| {
-        node.ctrl.update(cx, |c, cx| {
-            c.run_memory(
-                platinum_desktop::memory_controller::MemoryAction::CheckNode,
-                cx,
-            )
-        })
-    });
+    // One asked while another is still looking is dropped, so ask until seen.
     pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            node.ctrl.update(cx, |c, cx| {
+                c.run_memory(
+                    platinum_desktop::memory_controller::MemoryAction::CheckNode,
+                    cx,
+                )
+            })
+        });
         !visible(cx, node.win, "platinum-node-start")
     });
 }

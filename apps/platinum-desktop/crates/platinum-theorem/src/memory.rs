@@ -627,14 +627,46 @@ pub struct BeliefDecideRequest {
     pub reverts_receipt_id: Option<String>,
 }
 
+/// What `decide` answers. An app that is not taken for the person's gets
+/// `Waiting` for anything that would take something away: nothing happened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum BeliefDecideResponse {
+    Waiting {
+        waiting: WaitingAnswer,
+        reason: String,
+        /// Plain words, shown as sent.
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assessment: Option<Box<BeliefAssessmentView>>,
+        #[serde(default)]
+        stale_draft_ids: Vec<String>,
+    },
+    Done {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assessment: Option<Box<BeliefAssessmentView>>,
+        receipt: Box<BeliefActivityEntry>,
+        #[serde(default)]
+        stale_draft_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingAnswer {
+    pub action: String,
+    pub asked_at: String,
+}
+
+/// Something asked of a belief that only the person can agree to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BeliefDecideResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assessment: Option<BeliefAssessmentView>,
-    pub receipt: BeliefActivityEntry,
-    #[serde(default)]
-    pub stale_draft_ids: Vec<String>,
+pub struct ReviewRequest {
+    /// The fields of `decide` that agreeing sends.
+    pub answer: serde_json::Map<String, Value>,
+    /// The name the asker gave itself; no proof of who it was.
+    pub asked_by: String,
+    pub asked_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -651,6 +683,9 @@ pub struct ReviewQueueItem {
     pub answer_kind: String,
     pub options: Vec<String>,
     pub current_assessment: BeliefAssessmentView,
+    /// Set when the item is something waiting to be agreed to, not a question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ReviewRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1411,10 +1446,14 @@ fn build_beliefs_query(q: &BeliefsQuery) -> Vec<(&'static str, String)> {
     query
 }
 
+/// The owner's code for something only the person may do.
+pub const NEEDS_PERSON: &str = "needs_person";
+
 fn map_error_status(status: u16, bytes: &[u8]) -> MemoryClientError {
     if let Ok(problem) = serde_json::from_slice::<TheoremProblem>(bytes) {
         let detail = problem.detail.unwrap_or(problem.title);
-        if status == 401 || status == 403 {
+        // Not a lost sign-in: it is something only the person may do.
+        if status == 401 || (status == 403 && problem.code != NEEDS_PERSON) {
             return MemoryClientError::Unauthorized {
                 status,
                 code: problem.code,

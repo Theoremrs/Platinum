@@ -1032,6 +1032,7 @@ mod local_server_fidelity {
     #[tokio::test]
     async fn memory_v1_client_round_trips_sources_beliefs_forks_archive_idempotency_and_revocation()
     {
+        use platinum_theorem::memory::BeliefDecideResponse;
         use platinum_theorem::memory::{
             ArchiveExportRequest, ArchivePreviewRequest, ArchiveRestoreRequest,
             BeliefDecideRequest, BeliefsQuery, CreateForkRequest, DiscoveryQueryRequest,
@@ -1163,7 +1164,10 @@ mod local_server_fidelity {
             )
             .await
             .expect("decide");
-        assert_eq!(decided.receipt.issue_key, issue_key);
+        let BeliefDecideResponse::Done { receipt, .. } = &decided else {
+            panic!("the person's answer is done, not left waiting: {decided:?}");
+        };
+        assert_eq!(receipt.issue_key, issue_key);
 
         let reviews = mem
             .list_reviews(None, None, Some(5), None)
