@@ -18,7 +18,12 @@ use std::time::Duration;
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryClientError {
     #[error("unauthorized or revoked credentials ({code}): {detail}")]
-    Unauthorized { code: String, detail: String },
+    Unauthorized {
+        /// 401 when the credential was not accepted, 403 when it may not.
+        status: u16,
+        code: String,
+        detail: String,
+    },
     #[error("operation_id conflict: {detail}")]
     OperationIdConflict { detail: String },
     #[error("memory API problem HTTP {status} ({code}): {detail}")]
@@ -1289,6 +1294,13 @@ pub fn is_this_computer(base_url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// The port `base_url` names on this computer; none when it is somewhere else.
+pub fn port_on_this_computer(base_url: &str) -> Option<u16> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    url.port_or_known_default()
+        .filter(|_| is_this_computer(base_url))
+}
+
 /// One URL path segment: an id may hold `/`, `?`, `#` or `|`.
 pub fn segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -1404,6 +1416,7 @@ fn map_error_status(status: u16, bytes: &[u8]) -> MemoryClientError {
         let detail = problem.detail.unwrap_or(problem.title);
         if status == 401 || status == 403 {
             return MemoryClientError::Unauthorized {
+                status,
                 code: problem.code,
                 detail,
             };
@@ -1420,6 +1433,7 @@ fn map_error_status(status: u16, bytes: &[u8]) -> MemoryClientError {
     let detail = String::from_utf8_lossy(bytes).into_owned();
     if status == 401 || status == 403 {
         return MemoryClientError::Unauthorized {
+            status,
             code: "unauthorized".into(),
             detail,
         };

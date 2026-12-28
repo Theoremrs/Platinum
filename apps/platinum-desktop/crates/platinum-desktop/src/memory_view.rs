@@ -558,6 +558,38 @@ pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<A
     let memory = &controller.read(cx).memory;
     let theme = cx.theme();
     let mut out = Vec::new();
+    let ctrl = controller.read(cx);
+    if let Some((standing, words)) = ctrl
+        .active_environment
+        .as_ref()
+        .and_then(|environment| ctrl.recognition.notice(environment))
+    {
+        let dismiss = controller.clone();
+        out.push(
+            card("platinum-recognition", cx)
+                .child(div().text_xs().child(words))
+                .when(standing.dismissable(), |card| {
+                    card.child(
+                        h_flex().child(
+                            Button::new("platinum-recognition-dismiss")
+                                .xsmall()
+                                .outline()
+                                .label("Got it")
+                                .on_click(move |_, _, cx| {
+                                    dismiss.update(cx, |ctrl, cx| {
+                                        if let Err(err) = ctrl.recognition.dismiss(standing) {
+                                            ctrl.last_error =
+                                                Some(format!("That could not be saved ({err})."));
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                    )
+                })
+                .into_any_element(),
+        );
+    }
     if let Some(failure) = &memory.failure {
         let dismiss = controller.clone();
         out.push(

@@ -12,6 +12,7 @@ pub mod incognito_controller;
 pub mod local_node;
 pub mod memory_controller;
 pub mod memory_view;
+pub mod recognition;
 pub mod settings_view;
 pub mod sidebar;
 pub mod source_changes;

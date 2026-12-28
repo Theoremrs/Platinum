@@ -737,7 +737,7 @@ fn a_session_left_open_by_a_crash_is_ended_from_the_composer(cx: &mut TestAppCon
 /// A LaunchAgents folder holding one node job for `port`, with a `launchctl` and
 /// an `lsof` that only record and answer. The person's own jobs are never touched.
 /// `listening` is the process id `lsof` reports; the job's own is 4242.
-fn fake_node_job(
+pub(super) fn fake_node_job(
     dir: &std::path::Path,
     port: u16,
     listening: u32,

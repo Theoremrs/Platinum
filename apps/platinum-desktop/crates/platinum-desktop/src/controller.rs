@@ -75,6 +75,7 @@ use crate::icons::IconRegistry;
 use crate::incognito_controller::AfterIncognito;
 use crate::local_node::NodeJobs;
 use crate::memory_controller::{MemoryAction, MemoryState};
+use crate::recognition::{self, NodeKeys, Recognition, Standing};
 use crate::theme_bridge::apply_appearance_to_theme;
 
 /// Which top-level center surface is active in the workbench.
@@ -175,6 +176,19 @@ pub struct WorkbenchObservation {
     pub transport_audits: Vec<TransportAuditSnapshot>,
 }
 
+/// The two HTTP clients of one connection, holding the same key.
+fn clients(
+    environment_id: &EnvironmentId,
+    base_url: &str,
+    token: &str,
+) -> Result<(TheoremChatClient, TheoremResourcesClient), TheoremChatError> {
+    let config = TheoremChatConfig::new(environment_id.clone(), base_url, token);
+    Ok((
+        TheoremChatClient::new(config)?,
+        TheoremResourcesClient::new(base_url, token),
+    ))
+}
+
 /// Single-owner GPUI entity coordinating Platinum Desktop state, Theorem HTTP+SSE
 /// streams, persistent OS PTY sessions, and multi-repository Git/review operations.
 pub struct DesktopController {
@@ -187,6 +201,9 @@ pub struct DesktopController {
     pub memory: MemoryState,
     /// How this computer's node is found and controlled.
     pub node_jobs: NodeJobs,
+    /// Where this computer's node keys are read; unset, they are never read.
+    pub node_keys: Option<NodeKeys>,
+    pub recognition: Recognition,
     /// Settings is to open on its Sources page.
     pub sources_settings_requested: bool,
     pub incognito: IncognitoSessionState,
@@ -301,7 +318,10 @@ impl DesktopController {
     /// Load durable stores from `config.profile_dir` (running idempotent legacy
     /// migration if a legacy browser profile directory is provided).
     pub fn load(config: DesktopLaunchConfig) -> Result<Self> {
-        Self::load_with_auth_client(config, TheoremAuthClient::with_macos_keychain())
+        let mut controller =
+            Self::load_with_auth_client(config, TheoremAuthClient::with_macos_keychain())?;
+        controller.node_keys = NodeKeys::of_this_person();
+        Ok(controller)
     }
 
     /// Load durable stores with an explicit [`CredentialStore`] (used by tests to avoid
@@ -350,6 +370,7 @@ impl DesktopController {
         let journal = OperationJournal::open(config.profile_dir.join("memory_ops.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
+        let recognition = Recognition::open(config.profile_dir.join("recognition.json"));
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
@@ -362,6 +383,7 @@ impl DesktopController {
             connections.quarantined(),
             journal.quarantined(),
             scm.quarantined(),
+            recognition.quarantined(),
         ]
         .into_iter()
         .flatten()
@@ -386,6 +408,8 @@ impl DesktopController {
             onboarding,
             memory: MemoryState::open(journal),
             node_jobs: NodeJobs::default(),
+            node_keys: None,
+            recognition,
             sources_settings_requested: false,
             incognito: IncognitoSessionState::default(),
             private_before: BTreeMap::new(),
@@ -648,6 +672,13 @@ impl DesktopController {
         }
     }
 
+    /// The account a connection acts as.
+    pub fn account_of(&self, environment: &EnvironmentId) -> Option<AccountId> {
+        self.environments
+            .get(environment)
+            .map(|entry| entry.selected_account.clone())
+    }
+
     /// Apply a bootstrapped owner response & fetched threads cleanly to controller state (`F09`, `F10`, `P4-AT-18`, `P4-AT-20`).
     #[allow(clippy::too_many_arguments)]
     fn apply_bootstrap_result(
@@ -860,18 +891,9 @@ impl DesktopController {
     ) {
         let base_url = base_url.into();
         let label = label.into();
-        let token_str = bearer_token.unwrap_or_default();
-        let cfg =
-            TheoremChatConfig::new(environment_id.clone(), base_url.clone(), token_str.clone());
-        let Ok(client) = TheoremChatClient::new(cfg) else {
-            self.last_error = Some(format!(
-                "Failed to build HTTP client for `{}`.",
-                environment_id.as_str()
-            ));
-            cx.notify();
-            return;
-        };
-        let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
+        let supplied = bearer_token.unwrap_or_default();
+        let jobs = self.node_jobs.clone();
+        let keys = self.node_keys.clone();
 
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
@@ -884,9 +906,25 @@ impl DesktopController {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let env_bg = environment_id.clone();
-        let client_bg = client.clone();
+        let url_bg = base_url.clone();
         self.runtime.spawn(async move {
-            let _ = tx.send(client_bg.environment_snapshot(&env_bg).await);
+            let url = url_bg.clone();
+            // Finding the node and reading its key start processes.
+            let Ok(access) = tokio::task::spawn_blocking(move || {
+                recognition::access(&url, supplied, &jobs, keys.as_ref())
+            })
+            .await
+            else {
+                return;
+            };
+            let outcome = match clients(&env_bg, &url_bg, &access.token) {
+                Ok((client, resources)) => {
+                    let snapshot = client.environment_snapshot(&env_bg).await;
+                    Ok((access, client, resources, snapshot))
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(outcome);
         });
 
         let task = cx.spawn(async move |weak, cx| {
@@ -907,13 +945,26 @@ impl DesktopController {
                     // Superseded by a newer connect attempt: drop stale result cleanly!
                     return;
                 }
-                match outcome {
-                    Some(Ok(snapshot)) => {
+                let (access, client, resources, snapshot) = match outcome {
+                    Some(Ok(reached)) => reached,
+                    Some(Err(err)) => {
+                        ctrl.last_error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    None => {
+                        cx.notify();
+                        return;
+                    }
+                };
+                ctrl.recognition.set(&environment_id, access.standing);
+                match snapshot {
+                    Ok(snapshot) => {
                         ctrl.apply_bootstrap_result(
                             environment_id,
                             label,
                             base_url,
-                            token_str,
+                            access.kept(),
                             client,
                             resources,
                             snapshot,
@@ -921,7 +972,7 @@ impl DesktopController {
                             cx,
                         );
                     }
-                    Some(Err(err)) => {
+                    Err(err) => {
                         ctrl.handle_chat_error(&environment_id, &err);
                         let saved_desc = ctrl
                             .connections
@@ -951,11 +1002,8 @@ impl DesktopController {
                             reasoning_effort: ReasoningEffort::Medium,
                         };
                         ctrl.environments.insert(environment_id.clone(), entry);
-                        ctrl.last_error = Some(err.to_string());
+                        ctrl.last_error = Some(ctrl.refusal_words(&environment_id, &err));
                         ctrl.rebuild_live_topology();
-                        cx.notify();
-                    }
-                    None => {
                         cx.notify();
                     }
                 }
@@ -1049,12 +1097,14 @@ impl DesktopController {
     ) -> Result<WireBootstrapResponse> {
         let base_url = base_url.into();
         let label = label.into();
-        let token_str = bearer_token.unwrap_or_default();
-        let cfg =
-            TheoremChatConfig::new(environment_id.clone(), base_url.clone(), token_str.clone());
-
-        let client = TheoremChatClient::new(cfg)?;
-        let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
+        let access = recognition::access(
+            &base_url,
+            bearer_token.unwrap_or_default(),
+            &self.node_jobs,
+            self.node_keys.as_ref(),
+        );
+        let (client, resources) = clients(&environment_id, &base_url, &access.token)?;
+        self.recognition.set(&environment_id, access.standing);
 
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
@@ -1072,7 +1122,7 @@ impl DesktopController {
                     environment_id,
                     label,
                     base_url,
-                    token_str,
+                    access.kept(),
                     client,
                     resources,
                     snapshot,
@@ -1100,12 +1150,14 @@ impl DesktopController {
                     reasoning_effort: ReasoningEffort::Medium,
                 };
                 self.environments.insert(environment_id.clone(), entry);
+                let environment_id_refused = environment_id.clone();
                 if self.active_environment.is_none() {
                     self.active_environment = Some(environment_id);
                 }
-                self.last_error = Some(err.to_string());
+                let words = self.refusal_words(&environment_id_refused, &err);
+                self.last_error = Some(words.clone());
                 cx.notify();
-                Err(err.into())
+                Err(anyhow!(words))
             }
         }
     }
@@ -1116,6 +1168,19 @@ impl DesktopController {
         } else if let Some(conn) = self.supervisor.get_mut(env_id) {
             conn.transport = TransportHealth::Reconnecting;
         }
+    }
+
+    /// What to say when a connection is refused. A refused own key asks for a
+    /// restart, and no other key is tried in its place.
+    fn refusal_words(&mut self, env_id: &EnvironmentId, err: &TheoremChatError) -> String {
+        if matches!(err, TheoremChatError::Unauthorized { status: 401, .. }) {
+            self.recognition.refused(env_id);
+        }
+        self.recognition
+            .standing(env_id)
+            .filter(|standing| !matches!(standing, Standing::OwnKey | Standing::NoOwnKey))
+            .and_then(Standing::words)
+            .map_or_else(|| err.to_string(), str::to_string)
     }
 
     fn fresh_idempotency_key(env_id: &EnvironmentId) -> IdempotencyKey {

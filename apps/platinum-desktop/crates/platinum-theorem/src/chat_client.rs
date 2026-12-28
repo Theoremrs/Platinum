@@ -119,7 +119,12 @@ pub struct TheoremProblem {
 #[derive(Debug, thiserror::Error)]
 pub enum TheoremChatError {
     #[error("unauthorized or revoked environment credentials ({code}): {detail}")]
-    Unauthorized { code: String, detail: String },
+    Unauthorized {
+        /// 401 when the credential was not accepted, 403 when it may not.
+        status: u16,
+        code: String,
+        detail: String,
+    },
     #[error("revision conflict (current revision {current_revision:?}): {detail}")]
     RevisionConflict {
         current_revision: Option<u64>,
@@ -1220,6 +1225,7 @@ impl TheoremChatClient {
             let detail = problem.detail.unwrap_or(problem.title);
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 return Err(TheoremChatError::Unauthorized {
+                    status: status.as_u16(),
                     code: problem.code,
                     detail,
                 });
@@ -1249,6 +1255,7 @@ impl TheoremChatClient {
         let fallback = String::from_utf8_lossy(&bytes).into_owned();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(TheoremChatError::Unauthorized {
+                status: status.as_u16(),
                 code: "unauthorized".into(),
                 detail: fallback,
             });

@@ -814,6 +814,11 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = answer {
+            if matches!(err, MemoryClientError::Unauthorized { status: 401, .. })
+                && let Some(environment) = &self.active_environment
+            {
+                self.recognition.refused(environment);
+            }
             self.memory.failure = Some(plain_failure(action, err));
             self.show_conflicting_value(action, err, cx);
         }

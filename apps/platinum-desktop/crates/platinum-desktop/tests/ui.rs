@@ -5989,3 +5989,5 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
 mod memory;
 #[path = "ui/real_owner.rs"]
 mod real_owner;
+#[path = "ui/recognition.rs"]
+mod recognition;
