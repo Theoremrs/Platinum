@@ -9,11 +9,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use platinum_core::ids::EnvironmentId;
 use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
-use platinum_theorem::auth::{CredentialStore, MacOsKeychainStore};
+use platinum_theorem::auth::{
+    AuthError, CredentialStore, MacOsKeychainStore, RENEW_AHEAD, Renewal, TheoremAuthClient,
+    unix_now,
+};
+use platinum_theorem::chat_client::{
+    EnvironmentSnapshot, TheoremChatClient, TheoremChatConfig, TheoremChatError,
+};
 use platinum_theorem::memory::port_on_this_computer;
+use platinum_theorem::resources::TheoremResourcesClient;
 
 use crate::local_node::NodeJobs;
 
@@ -52,6 +60,12 @@ pub enum Standing {
     KeyRefused,
     /// The person's key is there and could not be read.
     KeyUnreadable,
+    /// Signed in as the CLI's client: the service does not know this app's yet.
+    ServiceNotUpdated,
+    /// Signed in before this app had a client of its own.
+    SignInAsSelf,
+    /// The sign-in has ended and the service will not renew it.
+    SignInAgain,
 }
 
 impl Standing {
@@ -59,6 +73,16 @@ impl Standing {
     pub fn words(self) -> Option<&'static str> {
         match self {
             Standing::OwnKey => None,
+            Standing::ServiceNotUpdated => Some(
+                "Theorem's online service has not been updated for this app yet, so forgetting \
+                 something, or asking Theorem to stop using it, waits in Review until it is.",
+            ),
+            Standing::SignInAsSelf => Some(
+                "Sign in again so Theorem knows this app as yours. Until then, forgetting \
+                 something, or asking Theorem to stop using it, waits in Review. You stay signed \
+                 in either way.",
+            ),
+            Standing::SignInAgain => Some("Your sign-in has ended. Sign in again to carry on."),
             Standing::NoOwnKey => Some(
                 "This app does not have its own key yet, so forgetting something, or asking \
                  Theorem to stop using it, waits in Review. Run theorem setup again in Terminal \
@@ -77,7 +101,18 @@ impl Standing {
 
     /// Whether the person may put the notice away for good.
     pub fn dismissable(self) -> bool {
-        matches!(self, Standing::NoOwnKey)
+        matches!(
+            self,
+            Standing::NoOwnKey | Standing::ServiceNotUpdated | Standing::SignInAsSelf
+        )
+    }
+
+    /// Whether this is why a connection was refused, rather than a remark on it.
+    pub fn explains_refusal(self) -> bool {
+        matches!(
+            self,
+            Standing::KeyRefused | Standing::KeyUnreadable | Standing::SignInAgain
+        )
     }
 }
 
@@ -151,6 +186,128 @@ fn this_computers(supplied: String, keys: &NodeKeys) -> Access {
             _ => Access::supplied(supplied),
         },
     }
+}
+
+/// A connection tried: the key it went out with and what the owner answered.
+pub struct Reached {
+    pub access: Access,
+    pub client: TheoremChatClient,
+    pub resources: TheoremResourcesClient,
+    pub snapshot: Result<EnvironmentSnapshot, TheoremChatError>,
+    /// What the renewal could not do, in plain words.
+    pub trouble: Option<String>,
+}
+
+/// The two HTTP clients of one connection, holding the same key.
+pub fn clients(
+    environment_id: &EnvironmentId,
+    base_url: &str,
+    token: &str,
+) -> Result<(TheoremChatClient, TheoremResourcesClient), TheoremChatError> {
+    let config = TheoremChatConfig::new(environment_id.clone(), base_url, token);
+    Ok((
+        TheoremChatClient::new(config)?,
+        TheoremResourcesClient::new(base_url, token),
+    ))
+}
+
+/// Reach the owner, renewing a hosted sign-in first when it is about to end and
+/// once more if the owner will not take it. `saved` says the key came from the
+/// profile rather than from the person just now.
+pub async fn reach(
+    auth: &TheoremAuthClient,
+    environment_id: &EnvironmentId,
+    base_url: &str,
+    mut access: Access,
+    saved: bool,
+) -> Result<Reached, TheoremChatError> {
+    let mut sign_in = match access.standing {
+        Some(_) => None,
+        None => auth.renewal(environment_id).ok().flatten(),
+    };
+    // A key typed in just now replaces whatever sign-in was there.
+    if !saved
+        && sign_in
+            .as_ref()
+            .is_some_and(|held| held.access_token != access.token)
+    {
+        let _ = auth.forget_renewal(environment_id);
+        sign_in = None;
+    }
+    let mut trouble = None;
+    let mut renewed = false;
+    if let Some(held) = &sign_in {
+        access.token.clone_from(&held.access_token);
+        if held.due(unix_now()) {
+            renewed = true;
+            match auth
+                .renew(base_url, environment_id, &held.access_token)
+                .await
+            {
+                Ok(token) => access.token = token,
+                Err(err) => trouble = renewal_trouble(&err),
+            }
+        }
+    }
+    let (mut client, mut resources) = clients(environment_id, base_url, &access.token)?;
+    let mut snapshot = client.environment_snapshot(environment_id).await;
+    let refused = matches!(
+        snapshot,
+        Err(TheoremChatError::Unauthorized { status: 401, .. })
+    );
+    if refused && sign_in.is_some() {
+        let answer = auth.renew(base_url, environment_id, &access.token).await;
+        match answer {
+            Ok(token) if !renewed || token != access.token => {
+                access.token = token;
+                (client, resources) = clients(environment_id, base_url, &access.token)?;
+                snapshot = client.environment_snapshot(environment_id).await;
+            }
+            Ok(_) => {}
+            Err(AuthError::RenewalRefused) => access.standing = Some(Standing::SignInAgain),
+            Err(err) => trouble = renewal_trouble(&err),
+        }
+    }
+    Ok(Reached {
+        access,
+        client,
+        resources,
+        snapshot,
+        trouble,
+    })
+}
+
+/// A refusal waits until the sign-in runs out; the rest is said now.
+fn renewal_trouble(err: &AuthError) -> Option<String> {
+    match err {
+        AuthError::RenewalRefused => None,
+        AuthError::Keyring(_) => Some(
+            "Your renewed sign-in could not be saved to the Keychain, so you may be asked to \
+             sign in again."
+                .to_string(),
+        ),
+        _ => Some(
+            "Your sign-in could not be renewed just now. You are still signed in, and it will \
+             be tried again."
+                .to_string(),
+        ),
+    }
+}
+
+/// How long to wait before looking at a sign-in again; nothing left to do when
+/// it has no end, or has ended and cannot be renewed.
+pub fn next_look(sign_in: &Renewal, now: u64) -> Option<Duration> {
+    let end = sign_in.expires_at?;
+    let at = if sign_in.refused {
+        if now >= end {
+            return None;
+        }
+        end
+    } else {
+        end.saturating_sub(RENEW_AHEAD.as_secs())
+    };
+    // Never sooner than a minute, so a service in trouble is not hammered.
+    Some(Duration::from_secs(at.saturating_sub(now).max(60)))
 }
 
 /// The notices the person has put away, and how each connection stands.

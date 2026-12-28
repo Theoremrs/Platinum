@@ -184,3 +184,231 @@ fn the_persons_key_goes_only_to_the_node_setup_installed(cx: &mut TestAppContext
     assert_eq!(standing(cx, &node), None);
     assert_eq!(saved_keys(cx, &node), vec!["typed-key".to_string()]);
 }
+
+// ---- A hosted sign-in. The local owner stands in for the service. ----
+
+struct Hosted {
+    tmp: TempDir,
+    server: LocalTheoremServer,
+    saved: Arc<MemoryCredentialStore>,
+    owner: tokio::runtime::Runtime,
+}
+
+fn hosted(faults: impl FnOnce(&mut platinum_theorem::local_server::LocalServerFaults)) -> Hosted {
+    let owner = owner_runtime();
+    let server = start_local_server(
+        owner.handle(),
+        "first-access",
+        LocalProviderMode::FixedReply("ok".into()),
+    );
+    server.update_faults(faults);
+    Hosted {
+        tmp: TempDir::new().expect("temp dir"),
+        server,
+        saved: Arc::new(MemoryCredentialStore::new()),
+        owner,
+    }
+}
+
+type Window = (
+    AnyWindowHandle,
+    Entity<WorkbenchView>,
+    Entity<DesktopController>,
+);
+
+fn launch(cx: &mut TestAppContext, hosted: &Hosted) -> Window {
+    let window =
+        mount_workbench_with_credentials(cx, hosted.tmp.path(), Vec::new(), hosted.saved.clone());
+    cx.simulate_window_resize(window.0, size(px(1280.0), px(3200.0)));
+    window
+}
+
+fn settled(cx: &mut TestAppContext, ctrl: &Entity<DesktopController>) {
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| ctrl.read(cx).connecting_environments.is_empty())
+    });
+}
+
+fn sign_in(cx: &mut TestAppContext, hosted: &Hosted, window: &Window) {
+    let url = hosted.server.base_url();
+    let ctrl = &window.2;
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.start_device_auth_flow(EnvironmentId::new("local"), "Theorem", url, cx)
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| {
+            let c = ctrl.read(cx);
+            matches!(
+                c.auth_state,
+                platinum_theorem::auth::AuthFlowState::Completed { .. }
+            ) && c.connecting_environments.is_empty()
+        })
+    });
+}
+
+/// Quit and open again on the same profile and stand-in Keychain.
+fn relaunch(cx: &mut TestAppContext, hosted: &Hosted, window: Window) -> Window {
+    close_workbench(cx, window.0, window.1, window.2);
+    let again = launch(cx, hosted);
+    cx.update(|cx| {
+        again.2.update(cx, |c, cx| {
+            c.connect_at_launch(platinum_desktop::LaunchConnection::Saved, cx)
+        })
+    });
+    settled(cx, &again.2);
+    again
+}
+
+fn how(cx: &mut TestAppContext, window: &Window) -> Option<Standing> {
+    cx.update(|cx| {
+        window
+            .2
+            .read(cx)
+            .recognition
+            .standing(&EnvironmentId::new("local"))
+    })
+}
+
+/// Whether the owner took the sign-in on this launch.
+fn connected(cx: &mut TestAppContext, window: &Window) -> bool {
+    cx.update(|cx| {
+        window
+            .2
+            .read(cx)
+            .supervisor
+            .get(&EnvironmentId::new("local"))
+            .is_some_and(|env| {
+                matches!(
+                    env.auth,
+                    platinum_theorem::connection::AuthState::Authenticated { .. }
+                )
+            })
+    })
+}
+
+fn asked_to_sign_in(hosted: &Hosted) -> Vec<(String, String, String)> {
+    hosted.server.oauth_requests()
+}
+
+fn renewals(hosted: &Hosted) -> Vec<String> {
+    asked_to_sign_in(hosted)
+        .into_iter()
+        .filter(|(path, ..)| path == "token")
+        .map(|(_, client, _)| client)
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_hosted_sign_in_is_this_apps_own_and_may_call_models(cx: &mut TestAppContext) {
+    let hosted = hosted(|_| {});
+    let window = launch(cx, &hosted);
+    sign_in(cx, &hosted, &window);
+
+    let (_, client, scope) = asked_to_sign_in(&hosted).remove(0);
+    assert_eq!(client, "theorem-desktop");
+    assert!(scope.split(' ').any(|s| s == "models:invoke"), "{scope}");
+    assert_eq!(how(cx, &window), None);
+    assert!(connected(cx, &window));
+}
+
+#[gpui_kit::test]
+fn a_service_that_does_not_know_this_app_still_signs_the_person_in(cx: &mut TestAppContext) {
+    let hosted = hosted(|f| f.desktop_client_unknown = true);
+    let window = launch(cx, &hosted);
+    sign_in(cx, &hosted, &window);
+
+    let clients: Vec<String> = asked_to_sign_in(&hosted)
+        .into_iter()
+        .map(|(_, client, _)| client)
+        .collect();
+    assert_eq!(clients, ["theorem-desktop", "theorem-cli"]);
+    assert!(connected(cx, &window));
+    assert_eq!(how(cx, &window), Some(Standing::ServiceNotUpdated));
+}
+
+#[gpui_kit::test]
+fn a_sign_in_about_to_end_is_renewed_as_the_client_that_made_it(cx: &mut TestAppContext) {
+    let hosted = hosted(|f| f.access_lifetime_secs = Some(10));
+    let window = launch(cx, &hosted);
+    sign_in(cx, &hosted, &window);
+    let window = relaunch(cx, &hosted, window);
+
+    assert!(connected(cx, &window));
+    assert!(!renewals(&hosted).is_empty());
+    assert!(renewals(&hosted).iter().all(|c| c == "theorem-desktop"));
+}
+
+#[gpui_kit::test]
+fn a_refused_renewal_is_used_until_it_ends_and_then_asks_once(cx: &mut TestAppContext) {
+    let hosted = hosted(|f| {
+        f.access_lifetime_secs = Some(10);
+        f.renewal_fault = Some((401, "invalid_client".into()));
+    });
+    let window = launch(cx, &hosted);
+    sign_in(cx, &hosted, &window);
+
+    // Still good: it keeps working and says nothing about signing in.
+    let window = relaunch(cx, &hosted, window);
+    assert!(connected(cx, &window));
+    assert_ne!(how(cx, &window), Some(Standing::SignInAgain));
+
+    hosted.server.expire_access_token();
+    let window = relaunch(cx, &hosted, window);
+    assert!(!connected(cx, &window));
+    assert_eq!(how(cx, &window), Some(Standing::SignInAgain));
+    let window = relaunch(cx, &hosted, window);
+    assert_eq!(how(cx, &window), Some(Standing::SignInAgain));
+    assert_eq!(renewals(&hosted).len(), 1, "asked once, never in a loop");
+    let auth = platinum_theorem::auth::TheoremAuthClient::new(hosted.saved.clone());
+    let kept = auth.renewal(&EnvironmentId::new("local")).expect("read");
+    assert!(kept.is_some(), "nobody is signed out");
+}
+
+#[gpui_kit::test]
+fn a_service_in_trouble_does_not_ask_for_a_new_sign_in(cx: &mut TestAppContext) {
+    let hosted = hosted(|f| {
+        f.access_lifetime_secs = Some(10);
+        f.renewal_fault = Some((503, "server_error".into()));
+    });
+    let window = launch(cx, &hosted);
+    sign_in(cx, &hosted, &window);
+    let window = relaunch(cx, &hosted, window);
+
+    assert!(connected(cx, &window));
+    assert_eq!(how(cx, &window), None);
+    let auth = platinum_theorem::auth::TheoremAuthClient::new(hosted.saved.clone());
+    let kept = auth
+        .renewal(&EnvironmentId::new("local"))
+        .expect("read")
+        .expect("kept");
+    assert!(!kept.refused);
+}
+
+#[gpui_kit::test]
+fn a_sign_in_from_before_this_apps_own_client_is_offered_a_new_one_once(cx: &mut TestAppContext) {
+    let hosted = hosted(|_| {});
+    let window = launch(cx, &hosted);
+    sign_in(cx, &hosted, &window);
+    // As the earlier app left it: a signed-in token and nothing to renew with.
+    platinum_theorem::auth::TheoremAuthClient::new(hosted.saved.clone())
+        .forget_renewal(&EnvironmentId::new("local"))
+        .expect("forget");
+
+    let window = relaunch(cx, &hosted, window);
+
+    assert!(connected(cx, &window), "still signed in");
+    assert_eq!(how(cx, &window), Some(Standing::SignInAsSelf));
+    cx.update(|cx| {
+        window.2.update(cx, |c, _| {
+            c.recognition.dismiss(Standing::SignInAsSelf).expect("save")
+        })
+    });
+    let window = relaunch(cx, &hosted, window);
+    cx.update(|cx| {
+        let c = window.2.read(cx);
+        assert!(c.recognition.notice(&EnvironmentId::new("local")).is_none());
+    });
+    drop(hosted.owner);
+}

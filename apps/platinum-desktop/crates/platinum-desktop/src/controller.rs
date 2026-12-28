@@ -47,11 +47,12 @@ use platinum_core::topology::{
     TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
 use platinum_theorem::auth::{
-    AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, TheoremAuthClient,
+    AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, DESKTOP_CLIENT_ID,
+    TheoremAuthClient, unix_now,
 };
 use platinum_theorem::chat_client::{
-    DecisionChoice, DecisionReceipt, EnvironmentSnapshot, TheoremChatClient, TheoremChatConfig,
-    TheoremChatError, TransportAuditSnapshot, WireBootstrapResponse,
+    DecisionChoice, DecisionReceipt, EnvironmentSnapshot, TheoremChatClient, TheoremChatError,
+    TransportAuditSnapshot, WireBootstrapResponse,
 };
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
@@ -75,7 +76,7 @@ use crate::icons::IconRegistry;
 use crate::incognito_controller::AfterIncognito;
 use crate::local_node::NodeJobs;
 use crate::memory_controller::{MemoryAction, MemoryState};
-use crate::recognition::{self, NodeKeys, Recognition, Standing};
+use crate::recognition::{self, NodeKeys, Reached, Recognition, Standing, clients};
 use crate::theme_bridge::apply_appearance_to_theme;
 
 /// Which top-level center surface is active in the workbench.
@@ -176,19 +177,6 @@ pub struct WorkbenchObservation {
     pub transport_audits: Vec<TransportAuditSnapshot>,
 }
 
-/// The two HTTP clients of one connection, holding the same key.
-fn clients(
-    environment_id: &EnvironmentId,
-    base_url: &str,
-    token: &str,
-) -> Result<(TheoremChatClient, TheoremResourcesClient), TheoremChatError> {
-    let config = TheoremChatConfig::new(environment_id.clone(), base_url, token);
-    Ok((
-        TheoremChatClient::new(config)?,
-        TheoremResourcesClient::new(base_url, token),
-    ))
-}
-
 /// Single-owner GPUI entity coordinating Platinum Desktop state, Theorem HTTP+SSE
 /// streams, persistent OS PTY sessions, and multi-repository Git/review operations.
 pub struct DesktopController {
@@ -204,6 +192,7 @@ pub struct DesktopController {
     /// Where this computer's node keys are read; unset, they are never read.
     pub node_keys: Option<NodeKeys>,
     pub recognition: Recognition,
+    renewed_on_refusal: BTreeMap<EnvironmentId, std::time::Instant>,
     /// Settings is to open on its Sources page.
     pub sources_settings_requested: bool,
     pub incognito: IncognitoSessionState,
@@ -409,6 +398,7 @@ impl DesktopController {
             memory: MemoryState::open(journal),
             node_jobs: NodeJobs::default(),
             node_keys: None,
+            renewed_on_refusal: BTreeMap::new(),
             recognition,
             sources_settings_requested: false,
             incognito: IncognitoSessionState::default(),
@@ -894,6 +884,7 @@ impl DesktopController {
         let supplied = bearer_token.unwrap_or_default();
         let jobs = self.node_jobs.clone();
         let keys = self.node_keys.clone();
+        let auth = self.auth_client.clone();
 
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
@@ -917,14 +908,9 @@ impl DesktopController {
             else {
                 return;
             };
-            let outcome = match clients(&env_bg, &url_bg, &access.token) {
-                Ok((client, resources)) => {
-                    let snapshot = client.environment_snapshot(&env_bg).await;
-                    Ok((access, client, resources, snapshot))
-                }
-                Err(err) => Err(err),
-            };
-            let _ = tx.send(outcome);
+            let reached =
+                recognition::reach(&auth, &env_bg, &url_bg, access, restore_saved_selection).await;
+            let _ = tx.send(reached);
         });
 
         let task = cx.spawn(async move |weak, cx| {
@@ -945,7 +931,13 @@ impl DesktopController {
                     // Superseded by a newer connect attempt: drop stale result cleanly!
                     return;
                 }
-                let (access, client, resources, snapshot) = match outcome {
+                let Reached {
+                    access,
+                    client,
+                    resources,
+                    snapshot,
+                    trouble,
+                } = match outcome {
                     Some(Ok(reached)) => reached,
                     Some(Err(err)) => {
                         ctrl.last_error = Some(err.to_string());
@@ -957,7 +949,11 @@ impl DesktopController {
                         return;
                     }
                 };
-                ctrl.recognition.set(&environment_id, access.standing);
+                ctrl.note_standing(&environment_id, access.standing, restore_saved_selection);
+                if trouble.is_some() {
+                    ctrl.last_error = trouble;
+                }
+                ctrl.look_at_sign_in_later(&environment_id, &label, &base_url, expected_gen, cx);
                 match snapshot {
                     Ok(snapshot) => {
                         ctrl.apply_bootstrap_result(
@@ -1010,6 +1006,124 @@ impl DesktopController {
             });
         });
         self._active_stream_tasks.push(task);
+    }
+
+    /// Record how the owner will take what this app says on this connection.
+    fn note_standing(
+        &mut self,
+        environment_id: &EnvironmentId,
+        found: Option<Standing>,
+        saved: bool,
+    ) {
+        let standing = found.or_else(|| {
+            match self.auth_client.renewal(environment_id).ok().flatten() {
+                Some(sign_in) => {
+                    (sign_in.client_id != DESKTOP_CLIENT_ID).then_some(Standing::ServiceNotUpdated)
+                }
+                // Signed in by the version of this app that had no client of its own.
+                None => (saved
+                    && self
+                        .onboarding
+                        .record()
+                        .registered_environments
+                        .iter()
+                        .any(|known| known == environment_id.as_str()))
+                .then_some(Standing::SignInAsSelf),
+            }
+        });
+        self.recognition.set(environment_id, standing);
+    }
+
+    /// Renew a hosted sign-in before it ends, while the app stays open.
+    fn look_at_sign_in_later(
+        &mut self,
+        environment_id: &EnvironmentId,
+        label: &str,
+        base_url: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wait) = self
+            .auth_client
+            .renewal(environment_id)
+            .ok()
+            .flatten()
+            .and_then(|sign_in| recognition::next_look(&sign_in, unix_now()))
+        else {
+            return;
+        };
+        let (environment_id, label, base_url) = (
+            environment_id.clone(),
+            label.to_string(),
+            base_url.to_string(),
+        );
+        let task = cx.spawn(async move |weak, cx| {
+            let mut wait = wait;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let done = weak.update(cx, |ctrl, cx| {
+                    // A later connect, or signing out, took over.
+                    if ctrl.connect_request_gens.get(&environment_id) != Some(&generation) {
+                        return true;
+                    }
+                    let busy = ctrl
+                        .environments
+                        .get(&environment_id)
+                        .is_some_and(|env| !env.active_streams.is_empty());
+                    if !busy {
+                        ctrl.reconnect(&environment_id, &label, &base_url, cx);
+                    }
+                    !busy
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+                wait = Duration::from_secs(30);
+            }
+        });
+        self._active_stream_tasks.push(task);
+    }
+
+    fn reconnect(
+        &mut self,
+        environment_id: &EnvironmentId,
+        label: &str,
+        base_url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let held = self.auth_client.renewal(environment_id).ok().flatten();
+        self.connect_environment_async(
+            environment_id.clone(),
+            label,
+            base_url,
+            held.map(|sign_in| sign_in.access_token),
+            true,
+            cx,
+        );
+    }
+
+    /// An owner stopped taking a sign-in in the middle of work: renew it, at most
+    /// once a minute. What was being sent stays to be retried as it was.
+    pub(crate) fn renew_sign_in(&mut self, environment_id: &EnvironmentId, cx: &mut Context<Self>) {
+        let renewable = self
+            .auth_client
+            .renewal(environment_id)
+            .ok()
+            .flatten()
+            .is_some_and(|sign_in| !sign_in.refused);
+        let lately = self
+            .renewed_on_refusal
+            .get(environment_id)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+        let Some(env) = self.environments.get(environment_id) else {
+            return;
+        };
+        if renewable && !lately {
+            let (label, base_url) = (env.label.clone(), env.base_url.clone());
+            self.renewed_on_refusal
+                .insert(environment_id.clone(), std::time::Instant::now());
+            self.reconnect(environment_id, &label, &base_url, cx);
+        }
     }
 
     /// Supersede any connect in flight for `environment_id`: when its bootstrap returns,
@@ -1178,7 +1292,7 @@ impl DesktopController {
         }
         self.recognition
             .standing(env_id)
-            .filter(|standing| !matches!(standing, Standing::OwnKey | Standing::NoOwnKey))
+            .filter(|standing| standing.explains_refusal())
             .and_then(Standing::words)
             .map_or_else(|| err.to_string(), str::to_string)
     }

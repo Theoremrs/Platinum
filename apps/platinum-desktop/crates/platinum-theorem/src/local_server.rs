@@ -125,6 +125,12 @@ pub struct LocalServerFaults {
     pub revoked: bool,
     /// Controlled OAuth device-code approval/expiry behavior (`P3-AT-07`, `P3-AT-08`).
     pub device_auth_mode: LocalDeviceAuthMode,
+    /// A service that has not been told of `theorem-desktop` yet.
+    pub desktop_client_unknown: bool,
+    /// How long a sign-in lasts, in seconds; a day when unset.
+    pub access_lifetime_secs: Option<u64>,
+    /// Answer renewals with this status and OAuth error.
+    pub renewal_fault: Option<(u16, String)>,
     /// Delay interactive approval/question command responses in ms (`P4-AT-02`, `P4-AT-03`).
     pub command_delay_ms: Option<u64>,
     /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`).
@@ -235,6 +241,11 @@ pub(crate) struct ServerInner {
     ephemeral_idempotency_receipts: BTreeMap<String, (String, Value)>,
     send_unhold: Arc<Notify>,
     device_code_polls: BTreeMap<String, usize>,
+    /// Renewal tokens not yet spent, with the client each belongs to.
+    renewals: BTreeMap<String, String>,
+    device_clients: BTreeMap<String, String>,
+    /// Every sign-in request: path, client and scope.
+    oauth_requests: Vec<(String, String, String)>,
     /// Bumped after every run event append; open SSE streams wait on it.
     events_changed: watch::Sender<u64>,
 }
@@ -497,6 +508,18 @@ pub struct LocalTheoremServer {
 }
 
 impl LocalTheoremServer {
+    /// Every sign-in request so far: path, client and scope or grant.
+    pub fn oauth_requests(&self) -> Vec<(String, String, String)> {
+        let inner = self.inner.lock().expect("server lock poisoned");
+        inner.oauth_requests.clone()
+    }
+
+    /// End the present access token, as time would.
+    pub fn expire_access_token(&self) {
+        let mut inner = self.inner.lock().expect("server lock poisoned");
+        inner.bearer_token = format!("expired-{}", uuid::Uuid::new_v4().simple());
+    }
+
     /// Start a real loopback HTTP/SSE Theorem server on an ephemeral local port.
     pub async fn start(
         tenant_id: impl Into<String>,
@@ -539,12 +562,20 @@ impl LocalTheoremServer {
             ephemeral_idempotency_receipts: BTreeMap::new(),
             send_unhold: Arc::new(Notify::new()),
             device_code_polls: BTreeMap::new(),
+            renewals: BTreeMap::new(),
+            device_clients: BTreeMap::new(),
+            oauth_requests: Vec::new(),
             events_changed: watch::Sender::new(0),
         }));
 
         let router = Router::new()
             .route("/oauth/device/code", post(handle_oauth_device_code))
             .route("/oauth/device/token", post(handle_oauth_device_token))
+            .route("/oauth/token", post(handle_oauth_token))
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(handle_protected_resource),
+            )
             .route("/api/chat/v1/bootstrap", get(handle_bootstrap))
             .route("/api/chat/v1/models", get(handle_models))
             .route(
@@ -2471,11 +2502,27 @@ async fn handle_resolve_resource(
 
 async fn handle_oauth_device_code(
     State(state): State<Arc<Mutex<ServerInner>>>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Response {
     let mut guard = state.lock().expect("server lock poisoned");
+    let word = |key: &str| body[key].as_str().unwrap_or_default().to_string();
+    let (client, scope) = (word("client_id"), word("scope"));
+    guard
+        .oauth_requests
+        .push(("device/code".into(), client.clone(), scope));
+    if guard.faults.desktop_client_unknown && client == "theorem-desktop" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "error_description": "requested scope is not supported",
+            })),
+        )
+            .into_response();
+    }
     let device_code = format!("dev-{}", uuid::Uuid::new_v4().simple());
     guard.device_code_polls.insert(device_code.clone(), 0);
+    guard.device_clients.insert(device_code.clone(), client);
     Json(DeviceCodeChallenge {
         device_code,
         user_code: "PLAT-2026".to_string(),
@@ -2485,6 +2532,7 @@ async fn handle_oauth_device_code(
         ),
         expires_in: 60,
         interval: 0,
+        client_id: String::new(),
     })
     .into_response()
 }
@@ -2525,13 +2573,76 @@ async fn handle_oauth_device_token(
             Json(json!({ "error": "authorization_pending" })),
         )
             .into_response(),
-        LocalDeviceAuthMode::ApproveAfterPolls(_) => Json(json!({
-            "access_token": guard.bearer_token,
-            "tenant": guard.tenant_id,
-            "principal_id": guard.principal_id,
-        }))
-        .into_response(),
+        LocalDeviceAuthMode::ApproveAfterPolls(_) => {
+            let client = guard.device_clients.get(&body.device_code).cloned();
+            let access = guard.bearer_token.clone();
+            Json(token_response(
+                &mut guard,
+                access,
+                client.unwrap_or_default(),
+            ))
+            .into_response()
+        }
     }
+}
+
+/// An access token with a renewal token that works once.
+fn token_response(inner: &mut ServerInner, access: String, client: String) -> Value {
+    let refresh = format!("refresh-{}", uuid::Uuid::new_v4().simple());
+    inner.renewals.insert(refresh.clone(), client);
+    json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": inner.faults.access_lifetime_secs.unwrap_or(86_400),
+        "tenant": inner.tenant_id,
+        "principal_id": inner.principal_id,
+    })
+}
+
+async fn handle_protected_resource(headers: HeaderMap) -> Response {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    Json(json!({ "resource": format!("http://{host}/mcp") })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RefreshForm {
+    grant_type: String,
+    client_id: String,
+    refresh_token: String,
+    resource: String,
+}
+
+async fn handle_oauth_token(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    axum::Form(form): axum::Form<RefreshForm>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    guard.oauth_requests.push((
+        "token".into(),
+        form.client_id.clone(),
+        form.grant_type.clone(),
+    ));
+    let refuse = |status: u16, error: &str| {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+        (status, Json(json!({ "error": error }))).into_response()
+    };
+    if let Some((status, error)) = guard.faults.renewal_fault.clone() {
+        return refuse(status, &error);
+    }
+    if !form.resource.ends_with("/mcp") {
+        return refuse(400, "invalid_target");
+    }
+    if guard.renewals.get(&form.refresh_token) != Some(&form.client_id) {
+        return refuse(400, "invalid_grant");
+    }
+    guard.renewals.remove(&form.refresh_token);
+    // The token it replaces stops working.
+    guard.bearer_token = format!("access-{}", uuid::Uuid::new_v4().simple());
+    let access = guard.bearer_token.clone();
+    Json(token_response(&mut guard, access, form.client_id)).into_response()
 }
 
 #[cfg(test)]
@@ -2729,5 +2840,89 @@ mod tests {
                 .expect("load"),
             Some("tok-live-secret".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use crate::auth::{AuthError, MemoryCredentialStore, Renewal, TheoremAuthClient};
+    use platinum_core::ids::EnvironmentId;
+
+    async fn signed_in() -> (LocalTheoremServer, TheoremAuthClient, EnvironmentId, String) {
+        let server = LocalTheoremServer::start(
+            "t",
+            "p",
+            "first-access",
+            None,
+            LocalProviderMode::FixedReply("ok".into()),
+        )
+        .await
+        .expect("server");
+        let auth = TheoremAuthClient::new(Arc::new(MemoryCredentialStore::new()));
+        let env = EnvironmentId::new("hosted");
+        let base = server.base_url();
+        let challenge = auth.start_device_flow(&base).await.expect("code");
+        let session = auth
+            .poll_device_token(
+                env.clone(),
+                &base,
+                "attempt".into(),
+                &challenge,
+                &Default::default(),
+            )
+            .await
+            .expect("signed in");
+        (server, auth, env, session.access_token)
+    }
+
+    fn renewals(server: &LocalTheoremServer) -> usize {
+        let asked = server.oauth_requests();
+        asked.iter().filter(|(path, ..)| path == "token").count()
+    }
+
+    #[tokio::test]
+    async fn two_callers_with_one_stale_token_spend_the_renewal_token_once() {
+        let (server, auth, env, stale) = signed_in().await;
+        let base = server.base_url();
+
+        let (first, second) = tokio::join!(
+            auth.renew(&base, &env, &stale),
+            auth.renew(&base, &env, &stale)
+        );
+
+        let first = first.expect("renewed");
+        assert_eq!(second.expect("renewed"), first);
+        assert_ne!(first, stale);
+        assert_eq!(renewals(&server), 1);
+        // The new pair is what was saved, so the next renewal works too.
+        auth.renew(&base, &env, &first)
+            .await
+            .expect("renewed again");
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_marks_the_sign_in_as_over() {
+        let (server, auth, env, stale) = signed_in().await;
+        let base = server.base_url();
+        let kept = |auth: &TheoremAuthClient| -> Renewal {
+            auth.renewal(&env).expect("read").expect("kept")
+        };
+
+        for fault in [(500, "server_error"), (503, "invalid_grant")] {
+            server.update_faults(|f| f.renewal_fault = Some((fault.0, fault.1.into())));
+            let err = auth.renew(&base, &env, &stale).await.expect_err("failed");
+            assert!(matches!(err, AuthError::Unreachable { .. }), "{err}");
+            assert!(!kept(&auth).refused);
+        }
+
+        server.update_faults(|f| f.renewal_fault = Some((401, "invalid_client".into())));
+        let err = auth.renew(&base, &env, &stale).await.expect_err("refused");
+        assert!(matches!(err, AuthError::RenewalRefused), "{err}");
+        assert!(kept(&auth).refused);
+        let asked = renewals(&server);
+        auth.renew(&base, &env, &stale).await.expect_err("refused");
+        assert_eq!(renewals(&server), asked, "not asked again");
+        assert!(!format!("{:?}", kept(&auth)).contains(&stale));
     }
 }

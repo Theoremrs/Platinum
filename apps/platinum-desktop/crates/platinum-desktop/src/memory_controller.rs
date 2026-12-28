@@ -815,9 +815,10 @@ impl DesktopController {
     ) {
         if let Err(err) = answer {
             if matches!(err, MemoryClientError::Unauthorized { status: 401, .. })
-                && let Some(environment) = &self.active_environment
+                && let Some(environment) = self.active_environment.clone()
             {
-                self.recognition.refused(environment);
+                self.recognition.refused(&environment);
+                self.renew_sign_in(&environment, cx);
             }
             self.memory.failure = Some(plain_failure(action, err));
             self.show_conflicting_value(action, err, cx);

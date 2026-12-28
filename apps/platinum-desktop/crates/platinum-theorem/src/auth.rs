@@ -21,6 +21,11 @@ pub const THEOREM_OAUTH_CLIENT_ID: &str = "theorem-cli";
 /// Default Theorem OAuth scopes requested during device/PKCE sign-in.
 pub const THEOREM_OAUTH_SCOPE: &str =
     "graph:read graph:write context:read context:write coordination:read run:read run:write";
+/// This app's own client. Only the person's own client answers in their name.
+pub const DESKTOP_CLIENT_ID: &str = "theorem-desktop";
+/// What this app asks for under its own client.
+pub const DESKTOP_SCOPE: &str = "graph:read graph:write context:read context:write \
+    coordination:read run:read run:write models:invoke";
 /// macOS Keychain service name dedicated to Platinum Desktop Theorem credentials.
 pub const PLATINUM_KEYCHAIN_SERVICE: &str = "platinum-desktop-theorem";
 
@@ -36,6 +41,69 @@ pub struct DeviceCodeChallenge {
     pub expires_in: u64,
     #[serde(default = "default_interval")]
     pub interval: u64,
+    /// The client the code was issued to; the server does not send it.
+    #[serde(default, skip_serializing)]
+    pub client_id: String,
+}
+
+/// What it takes to renew a hosted sign-in, kept in the Keychain and nowhere
+/// else. Its `Debug` shows no token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Renewal {
+    pub access_token: String,
+    /// Spent by the server the first time it is used.
+    pub refresh_token: String,
+    pub client_id: String,
+    /// Unix seconds at which the access token stops working, when the server said.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// The server refused to renew it: use it until it runs out, then sign in.
+    #[serde(default)]
+    pub refused: bool,
+}
+
+impl std::fmt::Debug for Renewal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renewal")
+            .field("client_id", &self.client_id)
+            .field("expires_at", &self.expires_at)
+            .field("refused", &self.refused)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long before its end a sign-in is renewed.
+pub const RENEW_AHEAD: Duration = Duration::from_secs(300);
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+impl Renewal {
+    /// Whether it should be renewed at `now` without waiting to be refused.
+    pub fn due(&self, now: u64) -> bool {
+        !self.refused
+            && self
+                .expires_at
+                .is_some_and(|end| end <= now + RENEW_AHEAD.as_secs())
+    }
+
+    /// The sign-in a token response carries, when it can be renewed at all.
+    fn from_response(body: &serde_json::Value, client_id: &str, now: u64) -> Option<Self> {
+        let word = |key: &str| body.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        Some(Self {
+            access_token: word("access_token")?,
+            refresh_token: word("refresh_token")?,
+            client_id: client_id.to_string(),
+            expires_at: body
+                .get("expires_in")
+                .and_then(|v| v.as_u64())
+                .map(|secs| now + secs),
+            refused: false,
+        })
+    }
 }
 
 fn default_expires_in() -> u64 {
@@ -55,6 +123,11 @@ pub struct AuthenticatedSession {
     pub tenant: String,
     pub access_token: String,
     pub attempt_id: String,
+    /// The client that signed in.
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(skip)]
+    pub renewal: Option<Renewal>,
 }
 
 /// Lifecycle status of an interactive sign-in flow (safe to surface in Settings/Onboarding).
@@ -106,6 +179,8 @@ pub enum AuthError {
     Unreachable { origin: String, detail: String },
     #[error("authentication refused by server: {0}")]
     Rejected(String),
+    #[error("the server will not renew this sign-in")]
+    RenewalRefused,
     #[error("keyring storage error: {0}")]
     Keyring(String),
 }
@@ -394,6 +469,8 @@ fn base64_url_no_pad(bytes: &[u8]) -> String {
 pub struct TheoremAuthClient {
     http: reqwest::Client,
     credentials: Arc<dyn CredentialStore>,
+    /// A renewal token works once: only one request spends one at a time.
+    renewing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TheoremAuthClient {
@@ -402,7 +479,11 @@ impl TheoremAuthClient {
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, credentials }
+        Self {
+            http,
+            credentials,
+            renewing: Arc::default(),
+        }
     }
 
     pub fn with_macos_keychain() -> Self {
@@ -420,7 +501,97 @@ impl TheoremAuthClient {
 
     pub fn store_session_token(&self, session: &AuthenticatedSession) -> Result<(), AuthError> {
         let key = Self::credential_key(&session.environment_id, &session.account_id);
+        match &session.renewal {
+            Some(renewal) => self.save_renewal(&session.environment_id, renewal)?,
+            None => self.forget_renewal(&session.environment_id)?,
+        }
         self.credentials.save_token(&key, &session.access_token)
+    }
+
+    fn renewal_key(env_id: &EnvironmentId) -> String {
+        format!("{}::renewal", env_id.as_str())
+    }
+
+    /// The renewable sign-in of `env_id`, if it has one.
+    pub fn renewal(&self, env_id: &EnvironmentId) -> Result<Option<Renewal>, AuthError> {
+        let held = self.credentials.load_token(&Self::renewal_key(env_id))?;
+        Ok(held.and_then(|held| serde_json::from_str(&held).ok()))
+    }
+
+    fn save_renewal(&self, env_id: &EnvironmentId, renewal: &Renewal) -> Result<(), AuthError> {
+        let held = serde_json::to_string(renewal).map_err(|e| AuthError::Keyring(e.to_string()))?;
+        self.credentials
+            .save_token(&Self::renewal_key(env_id), &held)
+    }
+
+    pub fn forget_renewal(&self, env_id: &EnvironmentId) -> Result<(), AuthError> {
+        self.credentials.delete_token(&Self::renewal_key(env_id))
+    }
+
+    /// Replace `stale` with a fresh access token. A second caller holding the
+    /// same stale token gets the first one's answer instead of spending the
+    /// renewal token again. The new pair is saved before it is handed out.
+    ///
+    /// Only the server's refusal is [`AuthError::RenewalRefused`]; it is
+    /// remembered, so it is never asked twice. Anything else keeps the sign-in.
+    pub async fn renew(
+        &self,
+        origin: &str,
+        env_id: &EnvironmentId,
+        stale: &str,
+    ) -> Result<String, AuthError> {
+        let _one_at_a_time = self.renewing.lock().await;
+        let Some(mut renewal) = self.renewal(env_id)? else {
+            return Err(AuthError::RenewalRefused);
+        };
+        if renewal.access_token != stale {
+            return Ok(renewal.access_token);
+        }
+        if renewal.refused {
+            return Err(AuthError::RenewalRefused);
+        }
+        let base = origin.trim_end_matches('/');
+        let unreachable = |detail: String| AuthError::Unreachable {
+            origin: base.to_string(),
+            detail,
+        };
+        let resource = self
+            .http
+            .get(format!("{base}/.well-known/oauth-protected-resource"))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| unreachable(e.to_string()))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| unreachable(e.to_string()))?["resource"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| unreachable("the server did not say what it protects".into()))?;
+        let response = self
+            .http
+            .post(format!("{base}/oauth/token"))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", renewal.client_id.as_str()),
+                ("refresh_token", renewal.refresh_token.as_str()),
+                ("resource", resource.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| unreachable(e.to_string()))?;
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if refuses_renewal(status, &body) {
+            renewal.refused = true;
+            self.save_renewal(env_id, &renewal)?;
+            return Err(AuthError::RenewalRefused);
+        }
+        let Some(next) = Renewal::from_response(&body, &renewal.client_id, unix_now()) else {
+            return Err(unreachable(format!("HTTP {status}")));
+        };
+        self.save_renewal(env_id, &next)?;
+        Ok(next.access_token)
     }
 
     /// Persist a raw bearer token scoped strictly to `(environment_id, account_id)` (`P4-04`, `F09`).
@@ -449,20 +620,39 @@ impl TheoremAuthClient {
         account_id: &AccountId,
     ) -> Result<(), AuthError> {
         let key = Self::credential_key(env_id, account_id);
+        self.forget_renewal(env_id)?;
         self.credentials.delete_token(&key)
     }
 
-    /// Step 1: Request a device authorization code from `POST {origin}/oauth/device/code`.
+    /// Step 1: Request a device authorization code from `POST {origin}/oauth/device/code`,
+    /// as this app's own client. A service that does not know it yet is asked
+    /// again as the CLI's, so nobody is locked out.
     pub async fn start_device_flow(&self, origin: &str) -> Result<DeviceCodeChallenge, AuthError> {
+        match self
+            .request_code(origin, DESKTOP_CLIENT_ID, DESKTOP_SCOPE)
+            .await?
+        {
+            Some(challenge) => Ok(challenge),
+            None => self
+                .request_code(origin, THEOREM_OAUTH_CLIENT_ID, THEOREM_OAUTH_SCOPE)
+                .await?
+                .ok_or_else(|| AuthError::Rejected("sign-in was refused".to_string())),
+        }
+    }
+
+    /// A code for `client_id`; none when the service does not take that client.
+    async fn request_code(
+        &self,
+        origin: &str,
+        client_id: &str,
+        scope: &str,
+    ) -> Result<Option<DeviceCodeChallenge>, AuthError> {
         let base = origin.trim_end_matches('/');
         let url = format!("{base}/oauth/device/code");
         let resp = self
             .http
             .post(&url)
-            .json(&serde_json::json!({
-                "client_id": THEOREM_OAUTH_CLIENT_ID,
-                "scope": THEOREM_OAUTH_SCOPE,
-            }))
+            .json(&serde_json::json!({ "client_id": client_id, "scope": scope }))
             .send()
             .await
             .map_err(|e| AuthError::Unreachable {
@@ -475,12 +665,18 @@ impl TheoremAuthClient {
             return Err(AuthError::DeviceFlowUnsupported { status });
         }
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            if refuses_client(status, &body) {
+                return Ok(None);
+            }
             return Err(AuthError::Rejected(format!("HTTP {status}: {body}")));
         }
-        resp.json::<DeviceCodeChallenge>()
+        let mut challenge = resp
+            .json::<DeviceCodeChallenge>()
             .await
-            .map_err(|e| AuthError::Rejected(e.to_string()))
+            .map_err(|e| AuthError::Rejected(e.to_string()))?;
+        challenge.client_id = client_id.to_string();
+        Ok(Some(challenge))
     }
 
     /// Step 2: Poll `POST {origin}/oauth/device/token` off the UI thread until approved,
@@ -516,7 +712,7 @@ impl TheoremAuthClient {
                 .json(&serde_json::json!({
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                     "device_code": challenge.device_code,
-                    "client_id": THEOREM_OAUTH_CLIENT_ID,
+                    "client_id": challenge.client_id,
                 }))
                 .send()
                 .await
@@ -561,6 +757,8 @@ impl TheoremAuthClient {
                     tenant,
                     access_token: token.to_string(),
                     attempt_id,
+                    client_id: challenge.client_id.clone(),
+                    renewal: Renewal::from_response(&body, &challenge.client_id, unix_now()),
                 };
                 self.store_session_token(&session)?;
                 return Ok(session);
@@ -589,6 +787,24 @@ impl TheoremAuthClient {
             }
         }
     }
+}
+
+/// The service does not take this client with this scope.
+fn refuses_client(status: u16, body: &serde_json::Value) -> bool {
+    matches!(status, 400 | 401)
+        && matches!(
+            body["error"].as_str(),
+            Some("invalid_request" | "invalid_scope" | "invalid_client")
+        )
+}
+
+/// A refusal asks the person to sign in; a server in trouble does not.
+fn refuses_renewal(status: u16, body: &serde_json::Value) -> bool {
+    matches!(status, 400 | 401)
+        && matches!(
+            body["error"].as_str(),
+            Some("invalid_grant" | "invalid_client")
+        )
 }
 
 #[cfg(test)]
@@ -622,6 +838,8 @@ mod tests {
             tenant: "tenant-a".to_string(),
             access_token: "tok-a".to_string(),
             attempt_id: "att-1".to_string(),
+            client_id: DESKTOP_CLIENT_ID.to_string(),
+            renewal: None,
         };
         client.store_session_token(&s_a).expect("store a");
         assert_eq!(
