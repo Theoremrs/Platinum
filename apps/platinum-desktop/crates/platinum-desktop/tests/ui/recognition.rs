@@ -412,3 +412,62 @@ fn a_sign_in_from_before_this_apps_own_client_is_offered_a_new_one_once(cx: &mut
     });
     drop(hosted.owner);
 }
+
+// ---- A node started by a script, whose plist names no port. ----
+
+/// The job `install-claude-desktop.sh` writes, listening on `port` as process
+/// 4242; whatever else holds any other port is some other process.
+fn script_job(
+    dir: &std::path::Path,
+    label: &str,
+    port: u16,
+) -> platinum_desktop::local_node::NodeJobs {
+    use std::os::unix::fs::PermissionsExt as _;
+    let jobs = fake_node_job(dir, port, 4242);
+    let job = json!({
+        "Label": label,
+        "ProgramArguments": ["/bin/bash", "/x/claude-mod-node/run-node.sh"],
+    });
+    std::fs::write(jobs.agents_dir.join("node.plist"), job.to_string()).expect("plist");
+    std::fs::write(
+        &jobs.lsof,
+        format!("#!/bin/sh\ncase \"$*\" in *TCP:{port}\\ *) echo 4242;; *) echo 9999;; esac\n"),
+    )
+    .expect("lsof");
+    std::fs::set_permissions(&jobs.lsof, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    jobs
+}
+
+/// Whether the person's key was what the connection used.
+fn spoken_to_as_the_person(cx: &mut TestAppContext, label: &str, other_port: bool) -> bool {
+    let node = node(cx, PERSONS, 4242, keys(Some(PERSONS), Some(AGENTS)));
+    let port = port_of(&node.server);
+    let listens_on = if other_port { port ^ 1 } else { port };
+    let jobs = script_job(node.tmp.path(), label, listens_on);
+    cx.update(|cx| node.ctrl.update(cx, |c, _| c.node_jobs = jobs));
+    let connected = connect(cx, &node, "");
+    standing(cx, &node) == Some(Standing::OwnKey) && connected
+}
+
+#[gpui_kit::test]
+fn a_node_a_script_starts_is_this_computers_when_its_process_answers(cx: &mut TestAppContext) {
+    assert!(spoken_to_as_the_person(
+        cx,
+        "com.theorem.claude-mod-node",
+        false
+    ));
+}
+
+#[gpui_kit::test]
+fn the_script_job_gets_no_key_for_a_port_another_process_holds(cx: &mut TestAppContext) {
+    assert!(!spoken_to_as_the_person(
+        cx,
+        "com.theorem.claude-mod-node",
+        true
+    ));
+}
+
+#[gpui_kit::test]
+fn a_script_under_another_name_never_gets_the_key(cx: &mut TestAppContext) {
+    assert!(!spoken_to_as_the_person(cx, "com.example.helper", false));
+}

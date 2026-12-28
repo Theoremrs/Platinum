@@ -2,7 +2,9 @@
 //!
 //! `theorem setup` installs it as a launchd job running `theorem node run --port N`.
 //! Platinum finds that job by the port it is connected to, and stops or starts it
-//! with `launchctl`. A node started any other way is shown, not controlled.
+//! with `launchctl`. The job the script installer writes names no port, so it is
+//! found only while its own process answers. A node started any other way is
+//! shown, not controlled.
 //!
 //! A job is stopped only when its process is the one answering the connected port:
 //! that proves it is this node, with this data directory, and not a neighbour.
@@ -76,6 +78,10 @@ fn serves(arguments: &[String], port: u16) -> bool {
         && arguments.windows(2).any(|w| w == ["--port", port.as_str()])
 }
 
+/// The label of the node a script starts (`install-claude-desktop.sh`): it execs
+/// the server, so the job's process is the listener.
+const SCRIPT_NODE_LABEL: &str = "com.theorem.claude-mod-node";
+
 /// launchd gives a job 20 seconds to exit before it kills it.
 const EXIT_WAIT: Duration = Duration::from_secs(30);
 
@@ -87,8 +93,18 @@ fn domain() -> Option<String> {
 }
 
 impl NodeJobs {
-    /// The job that serves `port`, if `theorem setup` installed one.
+    /// The job that serves `port`: the one `theorem setup` installs, which
+    /// names its port, or the one the script installer writes, which does not.
+    /// The second counts only while its own process is what listens there.
     pub fn find(&self, port: u16) -> Option<NodeJob> {
+        self.job_where(|_, arguments| serves(arguments, port))
+            .or_else(|| {
+                self.job_where(|label, _| label == SCRIPT_NODE_LABEL)
+                    .filter(|job| self.is_serving(job, port))
+            })
+    }
+
+    fn job_where(&self, is_it: impl Fn(&str, &[String]) -> bool) -> Option<NodeJob> {
         std::fs::read_dir(&self.agents_dir)
             .ok()?
             .flatten()
@@ -96,7 +112,7 @@ impl NodeJobs {
             .filter(|path| path.extension().is_some_and(|ext| ext == "plist"))
             .find_map(|plist| {
                 let (label, arguments) = read_job(&plist)?;
-                serves(&arguments, port).then_some(NodeJob { label, plist })
+                is_it(&label, &arguments).then_some(NodeJob { label, plist })
             })
     }
 
