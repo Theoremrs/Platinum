@@ -1451,6 +1451,17 @@ mod local_server_fidelity {
             .expect("incognito run readable in memory");
         assert!(snapshot.terminal);
 
+        // An owner takes no ordinary turn while the private session is open.
+        platinum_theorem::memory::TheoremMemoryClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-incog"),
+            server.base_url(),
+            TOKEN,
+        ))
+        .expect("memory client")
+        .delete_incognito(thread.as_str())
+        .await
+        .expect("end the private session");
+
         // Now send a normal turn that flushes PersistedOwnerState to disk.
         let mut normal = admission(&thread, &branch, rev, LOCAL_DEFAULT_MODEL_REF);
         normal.prompt_text = "ordinary-public-phrase".into();

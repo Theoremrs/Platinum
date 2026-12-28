@@ -1477,3 +1477,112 @@ fn a_restore_whose_file_was_dropped_asks_for_it_again(cx: &mut TestAppContext) {
     assert!(!retry);
     assert!(!visible(cx, b.win, "platinum-archive-restore"));
 }
+
+// ---- A refused end of Incognito must not stop the app being quit. ----
+
+fn press_quit(cx: &mut TestAppContext, b: &Bench) {
+    let composer = cx.update(|cx| b.view.read(cx).composer(cx));
+    cx.update_window(b.win, |_, window, cx| {
+        composer.update(cx, |composer, cx| composer.focus_composer(window, cx));
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(platinum_desktop::actions::Quit), cx);
+    })
+    .expect("window");
+    cx.run_until_parked();
+}
+
+fn private_session(cx: &mut TestAppContext) -> Bench {
+    let b = bench(cx);
+    open_thread(cx, &b, "thr-a");
+    click(cx, b.win, "platinum-composer-incognito");
+    send_private(cx, &b, "private-words-jade");
+    b
+}
+
+const ENDS: &str = "DELETE /api/memory/v1/incognito/thr-a";
+
+#[gpui_kit::test]
+fn a_refused_end_on_quitting_offers_to_stay_or_quit_anyway(cx: &mut TestAppContext) {
+    let b = private_session(cx);
+    b.server.memory(|m| m.needs_person = true);
+
+    press_quit(cx, &b);
+    shown(cx, b.win, "platinum-incognito-quit-anyway");
+
+    let words = cx.update(|cx| b.ctrl.read(cx).incognito_error.clone().expect("message").0);
+    assert!(words.contains("Incognito is still on."), "{words}");
+    assert!(words.contains("Only you can do this"), "{words}");
+    assert!(words.contains("30 minutes"), "{words}");
+    click(cx, b.win, "platinum-incognito-stay");
+    assert!(!visible(cx, b.win, "platinum-incognito-quit-anyway"));
+    cx.update(|cx| {
+        let c = b.ctrl.read(cx);
+        assert!(c.incognito.is_active() && c.quit_needs_incognito_end());
+    });
+}
+
+#[gpui_kit::test]
+fn quitting_again_while_told_leaves_without_asking_the_owner_again(cx: &mut TestAppContext) {
+    let b = private_session(cx);
+    b.server.memory(|m| m.fail_incognito_delete = true);
+    press_quit(cx, &b);
+    shown(cx, b.win, "platinum-incognito-quit-anyway");
+    let asked_once = asked(&b.server, ENDS).len();
+
+    // What the window's close button and the menu both look at.
+    cx.update(|cx| assert!(!b.ctrl.read(cx).quit_needs_incognito_end()));
+    press_quit(cx, &b);
+    cx.update(|cx| cx.shutdown());
+
+    assert_eq!(asked(&b.server, ENDS).len(), asked_once);
+}
+
+#[gpui_kit::test]
+fn an_owner_that_cannot_be_reached_does_not_keep_the_app_open(cx: &mut TestAppContext) {
+    let mut b = private_session(cx);
+    b.server.shutdown();
+
+    press_quit(cx, &b);
+
+    shown(cx, b.win, "platinum-incognito-quit-anyway");
+}
+
+#[gpui_kit::test]
+fn after_quitting_anyway_the_thread_is_not_taken_for_an_ordinary_one(cx: &mut TestAppContext) {
+    let b = private_session(cx);
+    b.server.memory(|m| m.needs_person = true);
+    press_quit(cx, &b);
+    click(cx, b.win, "platinum-incognito-quit-anyway");
+    let Bench {
+        tmp,
+        win,
+        view,
+        ctrl,
+        server,
+        owner,
+    } = b;
+    close_workbench(cx, win, view, ctrl);
+    assert!(!profile_text(tmp.path()).contains("private-words-jade"));
+
+    let (win, view, ctrl) = mount_workbench(cx, tmp.path(), Vec::new());
+    cx.simulate_window_resize(win, size(px(1280.0), px(3200.0)));
+    connect(cx, &ctrl, "local", server.base_url());
+    let b = Bench {
+        tmp,
+        win,
+        view,
+        ctrl,
+        server,
+        owner,
+    };
+    open_thread(cx, &b, "thr-a");
+    type_draft(cx, &b, "thr-a", "an ordinary message");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.send_prompt_async(key("thr-a"), None, cx).expect("sent");
+        });
+    });
+
+    shown(cx, b.win, "platinum-composer-end-stale");
+    assert_eq!(draft(cx, &b, "thr-a"), "an ordinary message");
+}

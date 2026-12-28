@@ -1569,6 +1569,9 @@ async fn handle_post_message(
         );
     }
 
+    if turn.incognito {
+        guard.state.memory.live_incognito.insert(thread_id.clone());
+    }
     if !turn.incognito && guard.state.memory.live_incognito.contains(&thread_id) {
         return problem(
             StatusCode::CONFLICT,

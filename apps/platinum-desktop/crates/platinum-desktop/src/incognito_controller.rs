@@ -10,6 +10,7 @@ use gpui_kit::Context;
 use platinum_core::ids::{AccountId, EnvironmentId, ScopedThreadKey};
 use platinum_core::stream::RunPhase;
 
+use crate::ActiveSurface;
 use platinum_theorem::chat_client::{TheoremChatClient, WireThreadView};
 use platinum_theorem::memory::{MemoryClientError, NEEDS_PERSON, TheoremMemoryClient};
 
@@ -88,7 +89,7 @@ impl DesktopController {
         }
         let requests = match self.ending_requests() {
             Ok(requests) => requests,
-            Err(reason) => return self.incognito_not_ended(&reason, then, cx),
+            Err(reason) => return self.incognito_not_ended(&reason, None, then, cx),
         };
         self.destroy_sessions(requests, then, cx);
     }
@@ -103,9 +104,26 @@ impl DesktopController {
         self.incognito_closing = true;
         self.incognito_error = None;
         let (tx, rx) = channel();
+        // A person who is leaving is not kept waiting on an owner that hangs.
+        let limit = (then == AfterIncognito::Quit).then_some(EXIT_LIMIT);
         self.runtime_handle().spawn(async move {
             for (key, client, chat) in requests {
-                let outcome = match client.delete_incognito(key.thread_id.as_str()).await {
+                let deleting = client.delete_incognito(key.thread_id.as_str());
+                let deleted = match limit {
+                    Some(limit) => {
+                        tokio::time::timeout(limit, deleting)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(MemoryClientError::Problem {
+                                    status: 504,
+                                    code: "timeout".into(),
+                                    detail: "no answer in time".into(),
+                                })
+                            })
+                    }
+                    None => deleting.await,
+                };
+                let outcome = match deleted {
                     // The owner's own record says where the thread stands now.
                     Ok(_) => Ok(chat.get_thread(&key.thread_id).await.ok().map(Box::new)),
                     Err(err) => Err(Box::new(err)),
@@ -180,18 +198,15 @@ impl DesktopController {
                 false
             }
             (_, Err(err)) => {
-                self.incognito_not_ended(&err.to_string(), then.clone(), cx);
                 // Refused because it is not the person asking: say how to be one.
-                if let MemoryClientError::Problem { code, detail, .. } = *err
-                    && code == NEEDS_PERSON
-                {
-                    let how = self.how_to_be_recognised().unwrap_or_default();
-                    if let Some((words, _)) = &mut self.incognito_error {
-                        *words = format!("Incognito is still on. {detail} {how}")
-                            .trim_end()
-                            .to_string();
+                let why = match &*err {
+                    MemoryClientError::Problem { code, detail, .. } if code == NEEDS_PERSON => {
+                        let how = self.how_to_be_recognised().unwrap_or_default();
+                        Some(format!("{detail} {how}").trim_end().to_string())
                     }
-                }
+                    _ => None,
+                };
+                self.incognito_not_ended(&err.to_string(), why, then.clone(), cx);
                 true
             }
         }
@@ -201,7 +216,8 @@ impl DesktopController {
     /// the owners are told now, on the thread that is quitting, for a short while.
     /// A session this misses is ended at the next launch.
     pub fn end_incognito_before_exit(&mut self) {
-        if !self.incognito.is_active() || self.incognito.threads().is_empty() {
+        // Quitting anyway closes at once.
+        if !self.quit_needs_incognito_end() {
             return;
         }
         let Ok(requests) = self.ending_requests() else {
@@ -222,15 +238,46 @@ impl DesktopController {
         }
     }
 
-    fn incognito_not_ended(&mut self, reason: &str, then: AfterIncognito, cx: &mut Context<Self>) {
+    /// `why` is what the person can be told of the reason, when there is one.
+    fn incognito_not_ended(
+        &mut self,
+        reason: &str,
+        why: Option<String>,
+        then: AfterIncognito,
+        cx: &mut Context<Self>,
+    ) {
         tracing::warn!("an Incognito session could not be ended: {reason}");
         self.incognito_closing = false;
-        self.incognito_error = Some((
-            "Incognito could not be ended because Theorem did not confirm it. It is still on."
-                .to_string(),
-            then,
-        ));
+        let words = if then == AfterIncognito::Quit {
+            // The message is beside the composer, so that is where to be.
+            self.active_surface = ActiveSurface::Thread;
+            let why = why.unwrap_or_else(|| "Theorem did not confirm that it ended.".into());
+            format!(
+                "Incognito is still on. {why} Nothing from it is recorded, and Theorem ends it \
+                 by itself after 30 minutes without activity."
+            )
+        } else {
+            match why {
+                Some(why) => format!("Incognito is still on. {why}"),
+                None => "Incognito could not be ended because Theorem did not confirm it. It is \
+                         still on."
+                    .to_string(),
+            }
+        };
+        self.incognito_error = Some((words, then));
         cx.notify();
+    }
+
+    /// Leave the session running and carry on with it.
+    pub fn stay_in_incognito(&mut self, cx: &mut Context<Self>) {
+        self.incognito_error = None;
+        cx.notify();
+    }
+
+    /// The person has been told the session is still on and has not chosen yet:
+    /// asking to quit again means quitting anyway.
+    fn told_it_is_still_on_while_quitting(&self) -> bool {
+        matches!(self.incognito_error, Some((_, AfterIncognito::Quit)))
     }
 
     fn forget_incognito(&mut self, then: AfterIncognito, cx: &mut Context<Self>) {
@@ -326,7 +373,9 @@ impl DesktopController {
 
     /// Whether leaving now must wait for the owner to destroy a session.
     pub fn quit_needs_incognito_end(&self) -> bool {
-        self.incognito.is_active() && !self.incognito.threads().is_empty()
+        self.incognito.is_active()
+            && !self.incognito.threads().is_empty()
+            && !self.told_it_is_still_on_while_quitting()
     }
 
     /// An action whose result outlives the session is explained once before it runs.

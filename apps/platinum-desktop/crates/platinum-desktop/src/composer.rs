@@ -549,27 +549,58 @@ impl Render for ComposerView {
                     })
                     .when_some(incognito_error, |el, (message, then)| {
                         let controller = ctrl_incognito_retry.clone();
-                        el.child(
-                            h_flex()
-                                .id("platinum-incognito-error")
-                                .test_support()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().text_color(theme.danger).child(message))
-                                .child(
-                                    Button::new("platinum-incognito-retry")
-                                        .xsmall()
-                                        .outline()
-                                        .label("Retry")
-                                        .on_click(move |_, _, cx| {
-                                            let then = then.clone();
-                                            controller.update(cx, |ctrl, cx| {
-                                                ctrl.end_incognito(then, cx);
-                                            });
-                                        }),
-                                ),
-                        )
+                        let row = h_flex()
+                            .id("platinum-incognito-error")
+                            .test_support()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(message),
+                            );
+                        el.child(if then == AfterIncognito::Quit {
+                            let stay = controller;
+                            row.child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("platinum-incognito-stay")
+                                            .small()
+                                            .outline()
+                                            .label("Stay")
+                                            .on_click(move |_, _, cx| {
+                                                stay.update(cx, |ctrl, cx| {
+                                                    ctrl.stay_in_incognito(cx)
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("platinum-incognito-quit-anyway")
+                                            .small()
+                                            .outline()
+                                            .label("Quit anyway")
+                                            .on_click(|_, _, cx| cx.quit()),
+                                    ),
+                            )
+                        } else {
+                            row.child(
+                                Button::new("platinum-incognito-retry")
+                                    .small()
+                                    .outline()
+                                    .label("Retry")
+                                    .on_click(move |_, _, cx| {
+                                        let then = then.clone();
+                                        controller.update(cx, |ctrl, cx| {
+                                            ctrl.end_incognito(then, cx);
+                                        });
+                                    }),
+                            )
+                        })
                     })
                     .when_some(fork_label, |el, label| {
                         el.child(render_fork_indicator(label, ctrl_fork_clear.clone(), cx))
