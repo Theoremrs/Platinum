@@ -431,7 +431,11 @@ fn script_job(
     std::fs::write(jobs.agents_dir.join("node.plist"), job.to_string()).expect("plist");
     std::fs::write(
         &jobs.lsof,
-        format!("#!/bin/sh\ncase \"$*\" in *TCP:{port}\\ *) echo 4242;; *) echo 9999;; esac\n"),
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] && exit 0\n\
+             case \"$*\" in *TCP:{port}\\ *) echo 4242;; *) echo 9999;; esac\n",
+            dir.join("stopped").display()
+        ),
     )
     .expect("lsof");
     std::fs::set_permissions(&jobs.lsof, std::fs::Permissions::from_mode(0o755)).expect("mode");
@@ -497,4 +501,86 @@ fn a_sign_in_is_never_sent_to_another_server(cx: &mut TestAppContext) {
     assert!(!connected(cx, &window), "its access token was not sent");
     assert_eq!(how(cx, &window), Some(Standing::SignInAgain));
     assert!(renewals(&other).is_empty(), "nor its renewal token");
+}
+
+/// Stop the script's node from the screen, as a person would.
+fn stop_from_the_screen(cx: &mut TestAppContext, node: &mut Node) {
+    click(cx, node.win, "platinum-nav-devices");
+    shown(cx, node.win, "platinum-node-stop");
+    click(cx, node.win, "platinum-node-stop");
+    shown(cx, node.win, "platinum-memory-confirm-0");
+    node.server.shutdown();
+    click(cx, node.win, "platinum-memory-confirm-0");
+    shown(cx, node.win, "platinum-node-start");
+}
+
+fn script_node(cx: &mut TestAppContext) -> Node {
+    let node = node(cx, PERSONS, 4242, keys(Some(PERSONS), None));
+    let jobs = script_job(
+        node.tmp.path(),
+        "com.theorem.claude-mod-node",
+        port_of(&node.server),
+    );
+    cx.update(|cx| node.ctrl.update(cx, |c, _| c.node_jobs = jobs));
+    assert!(connect(cx, &node, ""));
+    node
+}
+
+fn asked_of_launchd(node: &Node) -> String {
+    std::fs::read_to_string(node.tmp.path().join("asked")).unwrap_or_default()
+}
+
+#[gpui_kit::test]
+fn a_script_node_stopped_here_can_be_started_again_after_the_app_was_closed(
+    cx: &mut TestAppContext,
+) {
+    let mut node = script_node(cx);
+    let jobs = cx.update(|cx| node.ctrl.read(cx).node_jobs.clone());
+    stop_from_the_screen(cx, &mut node);
+
+    close_workbench(cx, node.win, node.view, node.ctrl);
+    let (win, _view, ctrl) =
+        mount_workbench_with_credentials(cx, node.tmp.path(), Vec::new(), node.saved.clone());
+    cx.simulate_window_resize(win, size(px(1280.0), px(3200.0)));
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.node_jobs = jobs;
+            c.connect_at_launch(platinum_desktop::LaunchConnection::Saved, cx)
+        })
+    });
+    settled(cx, &ctrl);
+    click(cx, win, "platinum-nav-devices");
+    shown(cx, win, "platinum-node-start");
+    click(cx, win, "platinum-node-start");
+    pump_gpui_until(cx, Duration::from_secs(10), |_| {
+        std::fs::read_to_string(node.tmp.path().join("asked"))
+            .unwrap_or_default()
+            .contains("bootstrap")
+    });
+}
+
+#[gpui_kit::test]
+fn a_job_that_took_the_port_meanwhile_is_not_taken_for_the_stopped_one(cx: &mut TestAppContext) {
+    let mut node = script_node(cx);
+    stop_from_the_screen(cx, &mut node);
+    assert!(asked_of_launchd(&node).contains("bootout"));
+
+    // The stopped job's file now holds another job.
+    let jobs = cx.update(|cx| node.ctrl.read(cx).node_jobs.clone());
+    let other = json!({
+        "Label": "com.example.helper",
+        "ProgramArguments": ["/bin/bash", "/x/other.sh"],
+    });
+    std::fs::write(jobs.agents_dir.join("node.plist"), other.to_string()).expect("plist");
+    cx.update(|cx| {
+        node.ctrl.update(cx, |c, cx| {
+            c.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::CheckNode,
+                cx,
+            )
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        !visible(cx, node.win, "platinum-node-start")
+    });
 }

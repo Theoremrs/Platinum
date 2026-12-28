@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use crate::controller::{ActiveSurface, DesktopController};
 use crate::counted;
-use crate::local_node::{LocalNodeView, NodeState};
+use crate::local_node::{LocalNodeView, NodeState, StoppedNode};
 
 /// The adapter that reads export files the person uploads.
 pub const CHAT_EXPORT: &str = "chat-export";
@@ -2298,6 +2298,7 @@ impl DesktopController {
         let client = self.memory_client(&environment)?;
         let jobs = self.node_jobs.clone();
         let port = self.local_port(&environment);
+        let remembered = self.stopped_node.clone();
         self.memory_call(
             MemoryAction::CheckNode,
             async move {
@@ -2306,7 +2307,8 @@ impl DesktopController {
                     // While it answers, only the job whose process answers is it.
                     let job = jobs
                         .find(port)
-                        .filter(|job| !answered || jobs.is_serving(job, port));
+                        .filter(|job| !answered || jobs.is_serving(job, port))
+                        .or_else(|| (!answered).then(|| jobs.stopped(&remembered, port))?);
                     let state = match &job {
                         _ if answered => NodeState::Running,
                         Some(job) if !jobs.is_loaded(job) => NodeState::Stopped,
@@ -2340,6 +2342,7 @@ impl DesktopController {
             .ok_or("No Theorem on this computer is connected.")?;
         let port = self.local_port(&environment);
         let stopping = action == MemoryAction::StopNode;
+        let remember = StoppedNode(stopping.then(|| (job.clone(), port)));
         self.memory_call(
             action,
             async move {
@@ -2360,6 +2363,11 @@ impl DesktopController {
             },
             move |ctrl, answer, cx| {
                 if answer.is_ok() {
+                    let path = ctrl.profile_dir().join("stopped_node.json");
+                    if let Err(err) = remember.save(&path) {
+                        ctrl.last_error = Some(format!("That could not be saved ({err})."));
+                    }
+                    ctrl.stopped_node = remember;
                     if stopping && let Some(node) = &mut ctrl.memory.node {
                         node.state = NodeState::Stopped;
                         ctrl.memory.sources.offline = true;

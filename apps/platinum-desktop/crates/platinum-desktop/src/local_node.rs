@@ -13,6 +13,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+/// A job this app stopped, with the port it proved then. A script's job names no
+/// port, so without this there would be no way to start it again from here.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StoppedNode(pub Option<(NodeJob, u16)>);
+
+impl StoppedNode {
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let next = path.with_extension("json.next");
+        std::fs::write(&next, serde_json::to_vec(self)?)?;
+        std::fs::rename(next, path)
+    }
+}
+
 /// Where launchd jobs are looked for and which `launchctl` controls them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeJobs {
@@ -21,7 +36,7 @@ pub struct NodeJobs {
     pub lsof: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeJob {
     pub label: String,
     pub plist: PathBuf,
@@ -102,6 +117,14 @@ impl NodeJobs {
                 self.job_where(|label, _| label == SCRIPT_NODE_LABEL)
                     .filter(|job| self.is_serving(job, port))
             })
+    }
+
+    /// The job this app stopped on `port`, while its file still holds that job
+    /// and it has not been loaded again.
+    pub fn stopped(&self, remembered: &StoppedNode, port: u16) -> Option<NodeJob> {
+        let (job, _) = remembered.0.as_ref().filter(|(_, was)| *was == port)?;
+        let (label, _) = read_job(&job.plist)?;
+        (label == job.label && !self.is_loaded(job)).then(|| job.clone())
     }
 
     fn job_where(&self, is_it: impl Fn(&str, &[String]) -> bool) -> Option<NodeJob> {

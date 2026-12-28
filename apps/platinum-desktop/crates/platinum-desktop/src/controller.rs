@@ -35,7 +35,7 @@ use platinum_core::notifications::{
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
 use platinum_core::operations::OperationJournal;
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
-use platinum_core::profile_file::QuarantinedFile;
+use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
     MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
@@ -75,7 +75,7 @@ use serde_json::Value;
 use crate::actions::bind_keys_from_store;
 use crate::icons::IconRegistry;
 use crate::incognito_controller::AfterIncognito;
-use crate::local_node::NodeJobs;
+use crate::local_node::{NodeJobs, StoppedNode};
 use crate::memory_controller::{MemoryAction, MemoryState};
 use crate::recognition::{self, NodeKeys, Reached, Recognition, Standing, clients};
 use crate::theme_bridge::apply_appearance_to_theme;
@@ -193,6 +193,7 @@ pub struct DesktopController {
     /// Where this computer's node keys are read; unset, they are never read.
     pub node_keys: Option<NodeKeys>,
     pub recognition: Recognition,
+    pub(crate) stopped_node: StoppedNode,
     renewed_on_refusal: BTreeMap<EnvironmentId, std::time::Instant>,
     /// Each hosted sign-in as the last connect found it.
     sign_ins: BTreeMap<EnvironmentId, Renewal>,
@@ -363,6 +364,8 @@ impl DesktopController {
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
         let recognition = Recognition::open(config.profile_dir.join("recognition.json"));
+        let (stopped_node, stopped_damaged) =
+            load_or_quarantine::<StoppedNode>(&config.profile_dir.join("stopped_node.json"));
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
@@ -380,6 +383,7 @@ impl DesktopController {
         .into_iter()
         .flatten()
         .chain(files.quarantined())
+        .chain(stopped_damaged.as_ref())
         .cloned()
         .collect();
 
@@ -404,6 +408,7 @@ impl DesktopController {
             renewed_on_refusal: BTreeMap::new(),
             sign_ins: BTreeMap::new(),
             recognition,
+            stopped_node,
             sources_settings_requested: false,
             incognito: IncognitoSessionState::default(),
             private_before: BTreeMap::new(),
