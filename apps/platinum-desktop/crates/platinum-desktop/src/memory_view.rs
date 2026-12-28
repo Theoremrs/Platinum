@@ -399,6 +399,41 @@ fn answered(kind: &str) -> Option<&'static str> {
         .map(|(_, said)| *said)
 }
 
+/// What a source's row says about where and when; the rest is in the opened source.
+fn source_line(place: &str, checked: Option<&str>) -> String {
+    format!("{place} · last checked {}", checked.map_or("never", day))
+}
+
+fn coverage_line(covered: &str, next: Option<&str>) -> String {
+    format!(
+        "Covers {covered} · next check {}",
+        next.map_or("not scheduled", day)
+    )
+}
+
+fn integrity_line(whole: bool) -> &'static str {
+    if whole {
+        "Nothing in this file has been damaged."
+    } else {
+        "This file is damaged and cannot be restored."
+    }
+}
+
+/// The answers of an account that is not yet the person's: restoring claims it.
+fn claimed_answers(said: &[(u64, Option<&str>)], listed: &str) -> String {
+    let lead = "If you restore this, you are saying the account is yours. Then";
+    match said {
+        [(count, Some(word))] => {
+            let applies = if *count == 1 { "applies" } else { "apply" };
+            format!(
+                "{lead} {} you {word} there {applies} here too.",
+                counted(*count, "answer")
+            )
+        }
+        _ => format!("{lead} these answers given there apply here too: {listed}."),
+    }
+}
+
 /// What a restore would do with the answers given before the export.
 fn earlier_answer_lines(account: &ArchiveAccount) -> Vec<String> {
     let Some(answers) = &account.earlier_answers else {
@@ -406,8 +441,10 @@ fn earlier_answer_lines(account: &ArchiveAccount) -> Vec<String> {
     };
     let mut lines = Vec::new();
     let mut said: Vec<String> = Vec::new();
+    let mut kinds = Vec::new();
     let mut other = 0;
     for held in answers.will_apply.iter().filter(|held| held.count > 0) {
+        kinds.push((held.count, answered(&held.kind)));
         match answered(&held.kind) {
             Some(word) => said.push(format!("{} {word}", held.count)),
             None => other += held.count,
@@ -417,12 +454,11 @@ fn earlier_answer_lines(account: &ArchiveAccount) -> Vec<String> {
         said.push(counted(other, "other answer"));
     }
     if !said.is_empty() {
-        let lead = if account.own == Some(false) {
-            "These apply only if this account is yours, and restoring says that it is"
+        lines.push(if account.own == Some(false) {
+            claimed_answers(&kinds, &said.join(", "))
         } else {
-            "Earlier answers that will apply"
-        };
-        lines.push(format!("{lead}: {}.", said.join(", ")));
+            format!("Earlier answers that will apply: {}.", said.join(", "))
+        });
     }
     if answers.history_only > 0 {
         lines.push(format!(
@@ -482,7 +518,7 @@ fn action_button(
 ) -> Button {
     let controller = controller.clone();
     Button::new(id.into())
-        .xsmall()
+        .small()
         .outline()
         .label(label.into())
         .on_click(move |_, _, cx| {
@@ -498,7 +534,7 @@ fn confirm_button(
 ) -> Button {
     let controller = controller.clone();
     Button::new(id.into())
-        .xsmall()
+        .small()
         .outline()
         .label(label.into())
         .on_click(move |_, _, cx| {
@@ -543,7 +579,7 @@ fn confirm_card(
                 )
                 .child(
                     Button::new("platinum-memory-cancel")
-                        .xsmall()
+                        .small()
                         .outline()
                         .label("Cancel")
                         .on_click(move |_, _, cx| {
@@ -573,7 +609,7 @@ pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<A
                     card.child(
                         h_flex().child(
                             Button::new("platinum-recognition-dismiss")
-                                .xsmall()
+                                .small()
                                 .outline()
                                 .label("Got it")
                                 .on_click(move |_, _, cx| {
@@ -610,7 +646,7 @@ pub fn memory_notices(controller: &Entity<DesktopController>, cx: &App) -> Vec<A
                         })
                         .child(
                             Button::new("platinum-memory-dismiss")
-                                .xsmall()
+                                .small()
                                 .outline()
                                 .label("Dismiss")
                                 .on_click(move |_, _, cx| {
@@ -821,7 +857,7 @@ impl MemorySourcesView {
                     })
                     .child(
                         Button::new("platinum-setup-cancel")
-                            .xsmall()
+                            .small()
                             .outline()
                             .label("Cancel")
                             .on_click(move |_, _, cx| {
@@ -907,7 +943,7 @@ impl MemorySourcesView {
             .child(
                 h_flex().child(
                     Button::new(SharedString::from(format!("platinum-setup-root-{id}")))
-                        .xsmall()
+                        .small()
                         .outline()
                         .label(if id == CHAT_EXPORT {
                             "Choose export file…"
@@ -1088,7 +1124,7 @@ impl MemorySourcesView {
             let controller = controller.clone();
             let id = id.clone();
             Button::new(SharedString::from(format!("src-review-{id}")))
-                .xsmall()
+                .small()
                 .outline()
                 .label("Review assumptions")
                 .on_click(move |_, _, cx| {
@@ -1129,7 +1165,7 @@ impl MemorySourcesView {
                 let controller = controller.clone();
                 let id = id.clone();
                 Button::new(SharedString::from(format!("src-open-{id}")))
-                    .xsmall()
+                    .small()
                     .outline()
                     .label("What changed")
                     .on_click(move |_, _, cx| {
@@ -1141,7 +1177,7 @@ impl MemorySourcesView {
                         let controller = controller.clone();
                         row.child(
                             Button::new(SharedString::from(format!("src-newer-{id}")))
-                                .xsmall()
+                                .small()
                                 .outline()
                                 .label("Import a newer export…")
                                 .on_click(move |_, _, cx| {
@@ -1277,14 +1313,21 @@ impl MemorySourcesView {
                     ))),
             )
             .child(muted(
-                format!(
-                    "{} · last checked {} · covers {covered} · next check {}",
+                source_line(
                     place(&source.processing_location),
-                    source.last_success_at.as_deref().map_or("never", day),
-                    source.next_check_at.as_deref().map_or("not scheduled", day),
+                    source.last_success_at.as_deref(),
                 ),
                 cx,
             ))
+            .children(opened.then(|| {
+                div()
+                    .id(SharedString::from(format!("src-coverage-{id}")))
+                    .test_support()
+                    .child(muted(
+                        coverage_line(&covered, source.next_check_at.as_deref()),
+                        cx,
+                    ))
+            }))
             .child(muted(counts_line(counts, status), cx))
             .when(offline, |el| {
                 el.child(muted("Offline: this is the last known coverage.", cx))
@@ -1370,7 +1413,7 @@ impl MemorySourcesView {
                             let issue = issue.clone();
                             let option = option.clone();
                             return Button::new(SharedString::from(id))
-                                .xsmall()
+                                .small()
                                 .outline()
                                 .label(label)
                                 .on_click(move |_, window, cx| {
@@ -1417,7 +1460,7 @@ impl MemorySourcesView {
                     .child(
                         h_flex().child(
                             Button::new("platinum-review-save")
-                                .xsmall()
+                                .small()
                                 .primary()
                                 .label("Save answer")
                                 .on_click(move |_, _, cx| {
@@ -1604,14 +1647,14 @@ impl MemorySourcesView {
                     .gap_2()
                     .child(
                         Button::new("platinum-archive-export")
-                            .xsmall()
+                            .small()
                             .outline()
                             .label("Export memory…")
                             .on_click(export),
                     )
                     .child(
                         Button::new("platinum-archive-choose")
-                            .xsmall()
+                            .small()
                             .outline()
                             .label("Restore from a file…")
                             .on_click(choose),
@@ -1619,7 +1662,7 @@ impl MemorySourcesView {
                     .when(self.archive.is_some() && archive.staged.is_none(), |row| {
                         row.child(
                             Button::new("platinum-archive-recheck")
-                                .xsmall()
+                                .small()
                                 .outline()
                                 .label("Check the file again")
                                 .on_click(recheck),
@@ -1651,17 +1694,11 @@ impl MemorySourcesView {
                 el.child(
                     card("platinum-archive-preview", cx)
                         .child(div().text_xs().font_semibold().child(staged.file_name))
-                        .child(muted(
-                            if preview.valid_integrity {
-                                "Integrity verified."
-                            } else {
-                                "This file failed its integrity check and cannot be restored."
-                            },
-                            cx,
-                        ))
                         .children(preview.accounts.iter().map(|account| {
                             let counts = archive_counts(&account.counts);
-                            muted(format!("{} becomes yours: {counts}", account.label), cx)
+                            div()
+                                .text_xs()
+                                .child(format!("{} becomes yours: {counts}", account.label))
                         }))
                         .children((!answers.is_empty()).then(|| {
                             v_flex()
@@ -1670,13 +1707,24 @@ impl MemorySourcesView {
                                 .gap_1()
                                 .children(answers.into_iter().map(|line| muted(line, cx)))
                         }))
+                        .child(muted(kept_line(newer, deleted, history), cx))
+                        .child(muted(integrity_line(preview.valid_integrity), cx))
                         .children((preview.origin_verified == Some(false)).then(|| {
+                            // Apart from the rest: it is the one thing to weigh.
                             v_flex()
                                 .id("platinum-archive-origin")
                                 .test_support()
-                                .child(muted("Theorem cannot check who made this file.", cx))
+                                .mt_2()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(cx.theme().warning)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .child("Theorem cannot check who made this file."),
+                                )
                         }))
-                        .child(muted(kept_line(newer, deleted, history), cx))
                         .when(preview.valid_integrity, |el| {
                             el.child(h_flex().child(confirm_button(
                                 "platinum-archive-restore",
@@ -1850,7 +1898,7 @@ impl Render for MemorySourcesView {
                     None => h_flex()
                         .child(
                             Button::new("platinum-sources-add")
-                                .xsmall()
+                                .small()
                                 .primary()
                                 .label("Add source")
                                 .on_click(move |_, _, cx| {
@@ -1888,7 +1936,7 @@ impl Render for MemorySourcesView {
                     el.child(
                         h_flex().child(
                             Button::new("platinum-review-all")
-                                .xsmall()
+                                .small()
                                 .outline()
                                 .label("Show questions from every source")
                                 .on_click(move |_, _, cx| {
@@ -2194,7 +2242,7 @@ pub fn memory_panel(controller: &Entity<DesktopController>, cx: &App) -> Option<
 fn close_button(controller: &Entity<DesktopController>) -> Button {
     let controller = controller.clone();
     Button::new("platinum-belief-inspector-close")
-        .xsmall()
+        .small()
         .outline()
         .label("Close")
         .on_click(move |_, _, cx| {
@@ -2211,8 +2259,8 @@ fn close_button(controller: &Entity<DesktopController>) -> Button {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_warning, archive_counts, comparison_summary, conclusion, earlier_answer_lines,
-        kept_line, source_title, unjudged_line,
+        answer_warning, archive_counts, comparison_summary, conclusion, coverage_line,
+        earlier_answer_lines, integrity_line, kept_line, source_line, source_title, unjudged_line,
     };
     use platinum_theorem::memory::{ArchiveAccount, BeliefAssessmentView, MixedContentCheck};
 
@@ -2332,9 +2380,51 @@ mod tests {
             earlier_answer_lines(&account(
                 serde_json::json!({"own": false, "earlierAnswers": answers})
             ))[0],
-            "These apply only if this account is yours, and restoring says that it is: \
-             12 confirmed, 3 corrected, 2 never to use, 2 other answers."
+            "If you restore this, you are saying the account is yours. Then these answers \
+             given there apply here too: 12 confirmed, 3 corrected, 2 never to use, \
+             2 other answers."
         );
+        let one_kind = |count: u64| {
+            earlier_answer_lines(&account(
+                serde_json::json!({"own": false, "earlierAnswers": {
+                "willApply": [{"kind": "confirm", "count": count}], "historyOnly": 0}}),
+            ))
+        };
+        assert_eq!(
+            one_kind(2),
+            [
+                "If you restore this, you are saying the account is yours. Then 2 answers you \
+              confirmed there apply here too."
+            ]
+        );
+        assert_eq!(
+            one_kind(1),
+            [
+                "If you restore this, you are saying the account is yours. Then 1 answer you \
+              confirmed there applies here too."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_source_line_keeps_where_it_runs_and_when_it_was_last_checked() {
+        assert_eq!(
+            source_line("This computer", Some("2026-12-27T10:00:00Z")),
+            ("This computer · last checked 2026-12-27".to_string())
+        );
+        assert_eq!(
+            coverage_line("2026-01-02 to 2026-03-04", None),
+            "Covers 2026-01-02 to 2026-03-04 · next check not scheduled"
+        );
+    }
+
+    #[test]
+    fn a_checked_file_says_nothing_in_it_has_been_damaged() {
+        assert_eq!(
+            integrity_line(true),
+            "Nothing in this file has been damaged."
+        );
+        assert!(integrity_line(false).contains("cannot be restored"));
     }
 
     fn belief_json() -> serde_json::Value {
