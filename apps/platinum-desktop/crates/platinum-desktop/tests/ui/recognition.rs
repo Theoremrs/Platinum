@@ -471,3 +471,30 @@ fn the_script_job_gets_no_key_for_a_port_another_process_holds(cx: &mut TestAppC
 fn a_script_under_another_name_never_gets_the_key(cx: &mut TestAppContext) {
     assert!(!spoken_to_as_the_person(cx, "com.example.helper", false));
 }
+
+#[gpui_kit::test]
+fn a_sign_in_is_never_sent_to_another_server(cx: &mut TestAppContext) {
+    let first = hosted(|_| {});
+    let window = launch(cx, &first);
+    sign_in(cx, &first, &window);
+    // Another server, which would take the very same tokens.
+    let other = hosted(|_| {});
+    let saved = first.tmp.path().join("connections.json");
+    close_workbench(cx, window.0, window.1, window.2);
+    let text = std::fs::read_to_string(&saved).expect("read");
+    let moved = text.replace(&first.server.base_url(), &other.server.base_url());
+    assert_ne!(moved, text);
+    std::fs::write(&saved, moved).expect("write");
+
+    let window = launch(cx, &first);
+    cx.update(|cx| {
+        window.2.update(cx, |c, cx| {
+            c.connect_at_launch(platinum_desktop::LaunchConnection::Saved, cx)
+        })
+    });
+    settled(cx, &window.2);
+
+    assert!(!connected(cx, &window), "its access token was not sent");
+    assert_eq!(how(cx, &window), Some(Standing::SignInAgain));
+    assert!(renewals(&other).is_empty(), "nor its renewal token");
+}

@@ -54,6 +54,9 @@ pub struct Renewal {
     /// Spent by the server the first time it is used.
     pub refresh_token: String,
     pub client_id: String,
+    /// The server that issued both tokens; neither goes anywhere else.
+    #[serde(default)]
+    pub origin: String,
     /// Unix seconds at which the access token stops working, when the server said.
     #[serde(default)]
     pub expires_at: Option<u64>,
@@ -82,6 +85,11 @@ pub fn unix_now() -> u64 {
 }
 
 impl Renewal {
+    /// Whether `address` is the server this sign-in came from.
+    pub fn issued_by(&self, address: &str) -> bool {
+        self.origin == address.trim_end_matches('/')
+    }
+
     /// Whether it should be renewed at `now` without waiting to be refused.
     pub fn due(&self, now: u64) -> bool {
         !self.refused
@@ -91,12 +99,18 @@ impl Renewal {
     }
 
     /// The sign-in a token response carries, when it can be renewed at all.
-    fn from_response(body: &serde_json::Value, client_id: &str, now: u64) -> Option<Self> {
+    fn from_response(
+        body: &serde_json::Value,
+        client_id: &str,
+        origin: &str,
+        now: u64,
+    ) -> Option<Self> {
         let word = |key: &str| body.get(key).and_then(|v| v.as_str()).map(str::to_string);
         Some(Self {
             access_token: word("access_token")?,
             refresh_token: word("refresh_token")?,
             client_id: client_id.to_string(),
+            origin: origin.to_string(),
             expires_at: body
                 .get("expires_in")
                 .and_then(|v| v.as_u64())
@@ -544,13 +558,16 @@ impl TheoremAuthClient {
         let Some(mut renewal) = self.renewal(env_id)? else {
             return Err(AuthError::RenewalRefused);
         };
+        let base = origin.trim_end_matches('/');
+        if !renewal.issued_by(base) {
+            return Err(AuthError::RenewalRefused);
+        }
         if renewal.access_token != stale {
             return Ok(renewal.access_token);
         }
         if renewal.refused {
             return Err(AuthError::RenewalRefused);
         }
-        let base = origin.trim_end_matches('/');
         let unreachable = |detail: String| AuthError::Unreachable {
             origin: base.to_string(),
             detail,
@@ -583,11 +600,18 @@ impl TheoremAuthClient {
         let status = response.status().as_u16();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
         if refuses_renewal(status, &body) {
+            // Another copy of the app may have renewed it first: its pair is
+            // the good one, and writing over it would end it.
+            if let Some(theirs) = self.renewal(env_id)?
+                && theirs.access_token != stale
+            {
+                return Ok(theirs.access_token);
+            }
             renewal.refused = true;
             self.save_renewal(env_id, &renewal)?;
             return Err(AuthError::RenewalRefused);
         }
-        let Some(next) = Renewal::from_response(&body, &renewal.client_id, unix_now()) else {
+        let Some(next) = Renewal::from_response(&body, &renewal.client_id, base, unix_now()) else {
             return Err(unreachable(format!("HTTP {status}")));
         };
         self.save_renewal(env_id, &next)?;
@@ -758,7 +782,7 @@ impl TheoremAuthClient {
                     access_token: token.to_string(),
                     attempt_id,
                     client_id: challenge.client_id.clone(),
-                    renewal: Renewal::from_response(&body, &challenge.client_id, unix_now()),
+                    renewal: Renewal::from_response(&body, &challenge.client_id, base, unix_now()),
                 };
                 self.store_session_token(&session)?;
                 return Ok(session);

@@ -196,6 +196,8 @@ pub struct Reached {
     pub snapshot: Result<EnvironmentSnapshot, TheoremChatError>,
     /// What the renewal could not do, in plain words.
     pub trouble: Option<String>,
+    /// The sign-in as it stands now, read here so the UI thread need not.
+    pub sign_in: Option<Renewal>,
 }
 
 /// The two HTTP clients of one connection, holding the same key.
@@ -236,6 +238,15 @@ pub async fn reach(
     }
     let mut trouble = None;
     let mut renewed = false;
+    // The address changed to another server: it gets neither token.
+    if sign_in
+        .as_ref()
+        .is_some_and(|held| !held.issued_by(base_url))
+    {
+        access.token = String::new();
+        access.standing = Some(Standing::SignInAgain);
+        sign_in = None;
+    }
     if let Some(held) = &sign_in {
         access.token.clone_from(&held.access_token);
         if held.due(unix_now()) {
@@ -268,7 +279,9 @@ pub async fn reach(
             Err(err) => trouble = renewal_trouble(&err),
         }
     }
+    let sign_in = sign_in.and_then(|_| auth.renewal(environment_id).ok().flatten());
     Ok(Reached {
+        sign_in,
         access,
         client,
         resources,

@@ -46,6 +46,7 @@ use platinum_core::topology::{
     RouteVerification, RuntimeNode, RuntimeNodeKind, TopologyEdge, TopologyEdgeKind, TopologyGraph,
     TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
+use platinum_theorem::auth::Renewal;
 use platinum_theorem::auth::{
     AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, DESKTOP_CLIENT_ID,
     TheoremAuthClient, unix_now,
@@ -193,6 +194,8 @@ pub struct DesktopController {
     pub node_keys: Option<NodeKeys>,
     pub recognition: Recognition,
     renewed_on_refusal: BTreeMap<EnvironmentId, std::time::Instant>,
+    /// Each hosted sign-in as the last connect found it.
+    sign_ins: BTreeMap<EnvironmentId, Renewal>,
     /// Settings is to open on its Sources page.
     pub sources_settings_requested: bool,
     pub incognito: IncognitoSessionState,
@@ -399,6 +402,7 @@ impl DesktopController {
             node_jobs: NodeJobs::default(),
             node_keys: None,
             renewed_on_refusal: BTreeMap::new(),
+            sign_ins: BTreeMap::new(),
             recognition,
             sources_settings_requested: false,
             incognito: IncognitoSessionState::default(),
@@ -937,6 +941,7 @@ impl DesktopController {
                     resources,
                     snapshot,
                     trouble,
+                    sign_in,
                 } = match outcome {
                     Some(Ok(reached)) => reached,
                     Some(Err(err)) => {
@@ -948,6 +953,10 @@ impl DesktopController {
                         cx.notify();
                         return;
                     }
+                };
+                match sign_in {
+                    Some(sign_in) => ctrl.sign_ins.insert(environment_id.clone(), sign_in),
+                    None => ctrl.sign_ins.remove(&environment_id),
                 };
                 ctrl.note_standing(&environment_id, access.standing, restore_saved_selection);
                 if trouble.is_some() {
@@ -1016,7 +1025,7 @@ impl DesktopController {
         saved: bool,
     ) {
         let standing = found.or_else(|| {
-            match self.auth_client.renewal(environment_id).ok().flatten() {
+            match self.sign_ins.get(environment_id) {
                 Some(sign_in) => {
                     (sign_in.client_id != DESKTOP_CLIENT_ID).then_some(Standing::ServiceNotUpdated)
                 }
@@ -1044,11 +1053,9 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) {
         let Some(wait) = self
-            .auth_client
-            .renewal(environment_id)
-            .ok()
-            .flatten()
-            .and_then(|sign_in| recognition::next_look(&sign_in, unix_now()))
+            .sign_ins
+            .get(environment_id)
+            .and_then(|sign_in| recognition::next_look(sign_in, unix_now()))
         else {
             return;
         };
@@ -1091,12 +1098,12 @@ impl DesktopController {
         base_url: &str,
         cx: &mut Context<Self>,
     ) {
-        let held = self.auth_client.renewal(environment_id).ok().flatten();
+        let held = self.sign_ins.get(environment_id);
         self.connect_environment_async(
             environment_id.clone(),
             label,
             base_url,
-            held.map(|sign_in| sign_in.access_token),
+            held.map(|sign_in| sign_in.access_token.clone()),
             true,
             cx,
         );
@@ -1106,10 +1113,8 @@ impl DesktopController {
     /// once a minute. What was being sent stays to be retried as it was.
     pub(crate) fn renew_sign_in(&mut self, environment_id: &EnvironmentId, cx: &mut Context<Self>) {
         let renewable = self
-            .auth_client
-            .renewal(environment_id)
-            .ok()
-            .flatten()
+            .sign_ins
+            .get(environment_id)
             .is_some_and(|sign_in| !sign_in.refused);
         let lately = self
             .renewed_on_refusal
@@ -3255,6 +3260,7 @@ impl DesktopController {
             ));
         }
         self.authenticated_sessions.remove(env_id);
+        self.sign_ins.remove(env_id);
         // A bootstrap still in flight for this environment belongs to the revoked session.
         self.next_connect_generation(env_id);
         self.notifications.clear_account(account_id);

@@ -2849,7 +2849,13 @@ mod renewal_tests {
     use crate::auth::{AuthError, MemoryCredentialStore, Renewal, TheoremAuthClient};
     use platinum_core::ids::EnvironmentId;
 
-    async fn signed_in() -> (LocalTheoremServer, TheoremAuthClient, EnvironmentId, String) {
+    async fn signed_in_with_store() -> (
+        LocalTheoremServer,
+        TheoremAuthClient,
+        EnvironmentId,
+        String,
+        Arc<MemoryCredentialStore>,
+    ) {
         let server = LocalTheoremServer::start(
             "t",
             "p",
@@ -2859,7 +2865,8 @@ mod renewal_tests {
         )
         .await
         .expect("server");
-        let auth = TheoremAuthClient::new(Arc::new(MemoryCredentialStore::new()));
+        let store = Arc::new(MemoryCredentialStore::new());
+        let auth = TheoremAuthClient::new(store.clone());
         let env = EnvironmentId::new("hosted");
         let base = server.base_url();
         let challenge = auth.start_device_flow(&base).await.expect("code");
@@ -2873,7 +2880,12 @@ mod renewal_tests {
             )
             .await
             .expect("signed in");
-        (server, auth, env, session.access_token)
+        (server, auth, env, session.access_token, store)
+    }
+
+    async fn signed_in() -> (LocalTheoremServer, TheoremAuthClient, EnvironmentId, String) {
+        let (server, auth, env, access, _) = signed_in_with_store().await;
+        (server, auth, env, access)
     }
 
     fn renewals(server: &LocalTheoremServer) -> usize {
@@ -2924,5 +2936,66 @@ mod renewal_tests {
         auth.renew(&base, &env, &stale).await.expect_err("refused");
         assert_eq!(renewals(&server), asked, "not asked again");
         assert!(!format!("{:?}", kept(&auth)).contains(&stale));
+    }
+
+    /// The Keychain as a second copy of the app left it: this one read the
+    /// sign-in just before the other renewed it.
+    struct ReadBeforeTheOtherCopy {
+        now: Arc<MemoryCredentialStore>,
+        earlier: Mutex<Option<String>>,
+    }
+
+    impl crate::auth::CredentialStore for ReadBeforeTheOtherCopy {
+        fn save_token(&self, key: &str, token: &str) -> Result<(), AuthError> {
+            self.now.save_token(key, token)
+        }
+        fn load_token(&self, key: &str) -> Result<Option<String>, AuthError> {
+            if key.ends_with("::renewal")
+                && let Some(earlier) = self.earlier.lock().expect("lock").take()
+            {
+                return Ok(Some(earlier));
+            }
+            self.now.load_token(key)
+        }
+        fn delete_token(&self, key: &str) -> Result<(), AuthError> {
+            self.now.delete_token(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_another_copy_renewed_keeps_its_sign_in() {
+        use crate::auth::CredentialStore as _;
+        let (server, auth, env, stale, store) = signed_in_with_store().await;
+        let base = server.base_url();
+        let earlier = store.load_token("hosted::renewal").expect("read");
+        let theirs = auth
+            .renew(&base, &env, &stale)
+            .await
+            .expect("the other copy");
+
+        let second = TheoremAuthClient::new(Arc::new(ReadBeforeTheOtherCopy {
+            now: store,
+            earlier: Mutex::new(earlier),
+        }));
+        let ours = second.renew(&base, &env, &stale).await.expect("theirs");
+
+        assert_eq!(ours, theirs);
+        assert!(!auth.renewal(&env).expect("read").expect("kept").refused);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_token_goes_only_to_the_server_that_issued_it() {
+        let (_server, auth, env, stale) = signed_in().await;
+        let (other, ..) = signed_in().await;
+        let before = renewals(&other);
+
+        let err = auth
+            .renew(&other.base_url(), &env, &stale)
+            .await
+            .expect_err("not sent");
+
+        assert!(matches!(err, AuthError::RenewalRefused), "{err}");
+        assert_eq!(renewals(&other), before);
+        assert!(!auth.renewal(&env).expect("read").expect("kept").refused);
     }
 }
