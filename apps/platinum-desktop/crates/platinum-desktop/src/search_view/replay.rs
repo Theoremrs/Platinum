@@ -2,14 +2,14 @@
 //! substitute live reads, acquisition, or synthesis for missing retained data.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
-    Styled, Window, div, prelude::FluentBuilder as _,
+    Styled, Subscription, Window, div, prelude::FluentBuilder as _,
 };
 use platinum_theorem::rustyweb::{
     AnswerStatus, EvidenceStatus, ExplainTarget, ExplanationReason, ReplayAction, ReplayResult,
@@ -17,6 +17,56 @@ use platinum_theorem::rustyweb::{
 };
 
 use super::{Inspector, OperationResult, Results, SearchView};
+
+#[derive(Clone, Copy)]
+enum InputPurpose {
+    Explain,
+    Rerank,
+}
+
+pub(super) struct RunInput {
+    field: Entity<InputState>,
+    purpose: InputPurpose,
+    _enter: Subscription,
+}
+
+impl InputPurpose {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Explain => "Why is a source missing?",
+            Self::Rerank => "Prefer a domain",
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Explain => "explain",
+            Self::Rerank => "rerank",
+        }
+    }
+
+    fn intent(self, text: &str) -> Option<ReplayAction> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let locator = safe_web_url(text);
+        Some(match self {
+            Self::Explain => ReplayAction::Explain(if locator.is_some() {
+                ExplainTarget::Url(text.to_owned())
+            } else {
+                ExplainTarget::Domain(text.to_owned())
+            }),
+            Self::Rerank => ReplayAction::PreferDomain(
+                locator
+                    .as_ref()
+                    .and_then(|url| url.host_str())
+                    .unwrap_or(text)
+                    .to_owned(),
+            ),
+        })
+    }
+}
 
 impl SearchView {
     fn replay(&mut self, intent: ReplayAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -38,6 +88,8 @@ impl SearchView {
             ReplayAction::Answer | ReplayAction::Explain(_) | ReplayAction::Verify(_)
         ) {
             self.open_projection(Inspector::PendingProjection, window, cx);
+        } else if self.inspector.is_some() {
+            self.close_inspector(window, cx);
         }
         self.start_job(
             binding,
@@ -97,7 +149,6 @@ impl SearchView {
         let busy = self.job.is_some();
         let inspect_view = view.clone();
         let map_view = view.clone();
-        let missing_view = view.clone();
         Button::new("rustyweb-tools")
             .small()
             .ghost()
@@ -105,7 +156,6 @@ impl SearchView {
             .dropdown_menu(move |menu, _, _| {
                 let inspect_view = inspect_view.clone();
                 let map_view = map_view.clone();
-                let missing_view = missing_view.clone();
                 menu.item(
                     PopupMenuItem::new(if operations.supports_inspect() {
                         "Run details"
@@ -136,27 +186,18 @@ impl SearchView {
                     }),
                 )
                 .separator()
-                .item(
-                    PopupMenuItem::new(if operations.supports("explain") {
-                        "Why is a source missing?"
-                    } else {
-                        "Omission explanations unavailable"
-                    })
-                    .disabled(busy || !operations.supports("explain"))
-                    .on_click(move |_, window, cx| {
-                        missing_view.update(cx, |this, cx| {
-                            let input = cx.new(|cx| {
-                                InputState::new(window, cx).placeholder("example.org or page URL")
-                            });
-                            this.open_projection(
-                                Inspector::MissingSource(input.clone()),
-                                window,
-                                cx,
-                            );
-                            input.read(cx).focus_handle(cx).focus(window, cx);
-                        });
-                    }),
-                )
+                .item(Self::run_input_item(
+                    InputPurpose::Explain,
+                    &operations,
+                    busy,
+                    &view,
+                ))
+                .item(Self::run_input_item(
+                    InputPurpose::Rerank,
+                    &operations,
+                    busy,
+                    &view,
+                ))
                 .item(Self::replay_item(
                     "Compare with My Web off",
                     ReplayAction::CompareWithoutMyWeb,
@@ -196,20 +237,52 @@ impl SearchView {
             })
     }
 
-    pub(super) fn render_missing_source(
-        &self,
-        input: &Entity<InputState>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = input.clone();
+    fn run_input_item(
+        purpose: InputPurpose,
+        operations: &SearchOperations,
+        busy: bool,
+        view: &Entity<Self>,
+    ) -> PopupMenuItem {
+        let capable = operations.supports(purpose.operation());
+        let label = if capable {
+            purpose.title().to_owned()
+        } else {
+            format!("{} · unavailable", purpose.title())
+        };
+        let view = view.clone();
+        PopupMenuItem::new(label)
+            .disabled(!capable || busy)
+            .on_click(move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    let field = cx.new(|cx| InputState::new(window, cx).placeholder("example.org"));
+                    let enter =
+                        cx.subscribe_in(&field, window, move |view, input, event, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. })
+                                && let Some(intent) = purpose.intent(&input.read(cx).value())
+                            {
+                                view.replay(intent, window, cx);
+                            }
+                        });
+                    this.open_projection(
+                        Inspector::Input(RunInput {
+                            field: field.clone(),
+                            purpose,
+                            _enter: enter,
+                        }),
+                        window,
+                        cx,
+                    );
+                    field.read(cx).focus_handle(cx).focus(window, cx);
+                });
+            })
+    }
+
+    pub(super) fn render_run_input(&self, input: &RunInput, cx: &mut Context<Self>) -> AnyElement {
+        let field = input.field.clone();
+        let purpose = input.purpose;
         v_flex()
             .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_medium()
-                    .child("Why is a source missing?"),
-            )
+            .child(div().text_sm().font_medium().child(purpose.title()))
             .child(
                 h_flex()
                     .gap_2()
@@ -217,22 +290,18 @@ impl SearchView {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .child(Input::new(input).aria_label("Expected source URL or domain")),
+                            .child(Input::new(&input.field).aria_label("Source domain or URL")),
                     )
                     .child(
-                        Button::new("rustyweb-explain-source")
+                        Button::new("rustyweb-submit-run-input")
                             .primary()
-                            .label("Check")
+                            .label(match purpose {
+                                InputPurpose::Explain => "Check",
+                                InputPurpose::Rerank => "Rerank",
+                            })
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                let text = state.read(cx).value();
-                                let text = text.trim();
-                                if !text.is_empty() {
-                                    let target = if safe_web_url(text).is_some() {
-                                        ExplainTarget::Url(text.to_owned())
-                                    } else {
-                                        ExplainTarget::Domain(text.to_owned())
-                                    };
-                                    view.replay(ReplayAction::Explain(target), window, cx);
+                                if let Some(intent) = purpose.intent(&field.read(cx).value()) {
+                                    view.replay(intent, window, cx);
                                 }
                             })),
                     ),

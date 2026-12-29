@@ -97,7 +97,7 @@ enum Inspector {
     Ready { key: Option<String>, run: SearchRun },
     Failed(String),
     PendingProjection,
-    MissingSource(Entity<InputState>),
+    Input(replay::RunInput),
     Projection(ReplayResult),
     Map(SearchRun),
 }

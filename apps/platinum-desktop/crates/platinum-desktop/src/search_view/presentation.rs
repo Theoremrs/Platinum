@@ -535,7 +535,7 @@ impl SearchView {
                             search_status(message.clone().into(), cx).into_any_element()
                         }
                         Inspector::Ready { key, run } => inspect_details(key.as_deref(), run, cx),
-                        Inspector::MissingSource(input) => self.render_missing_source(input, cx),
+                        Inspector::Input(input) => self.render_run_input(input, cx),
                         Inspector::Projection(reply) => self.render_projection(reply, cx),
                         Inspector::Map(run) => self.render_evidence_map(run, cx),
                     }),

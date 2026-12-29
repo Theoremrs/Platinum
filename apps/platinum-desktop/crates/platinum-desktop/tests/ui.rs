@@ -6017,7 +6017,8 @@ fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAp
     let search_calls = Arc::clone(&calls);
     let search_result = Arc::clone(&last_result);
     let routes = Router::new()
-        .route("/v1/rustyweb/operations", get(|| async {
+        .route("/v1/rustyweb/operations", get(move || async move {
+                discovery_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Json(json!({"schema":"rustyweb.operations/3","operations":[{"operation":"inspect","supported":true}]}))
         }))
         .route("/v1/rustyweb/search", post(move |Json(body): Json<Value>| async move {
