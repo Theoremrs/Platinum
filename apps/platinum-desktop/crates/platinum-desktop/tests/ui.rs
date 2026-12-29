@@ -6011,6 +6011,8 @@ fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAp
     let (handle, _view, controller) = mount_workbench(cx, profile.path(), Vec::new());
     let rt = cx.update(|cx| controller.read(cx).runtime_handle());
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let discovery = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let discovery_handler = Arc::clone(&discovery);
     let last_result = Arc::new(Mutex::new(Value::Null));
     let search_calls = Arc::clone(&calls);
     let search_result = Arc::clone(&last_result);
@@ -6080,6 +6082,8 @@ fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAp
             calls.lock().unwrap().is_empty(),
             "device-only never dispatches search"
         );
+        assert_eq!(discovery.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(window.find("rustyweb-search-submit").disabled(), Some(true));
 
         window.click("rustyweb-scope-Both", cx);
         window.click("rustyweb-search-query", cx);
@@ -6095,6 +6099,12 @@ fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAp
         .unwrap()
     });
     cx.update_window(handle, |_, window, cx| {
+        let status = window.find("rustyweb-status");
+        assert_eq!(status.role(), Some(gpui_kit::Role::Status));
+        assert_eq!(
+            status.label(),
+            Some("Partial results. Some sources could not be checked.")
+        );
         let social = window.find("rustyweb-row-social:1");
         let web = window.find("rustyweb-row-web:2");
         let record = window.find("rustyweb-row-record:3");
@@ -6115,6 +6125,7 @@ fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAp
     .unwrap();
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1, "inspect and Back never reacquire");
+    assert_eq!(discovery.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(calls[0]["query"], query);
     assert_eq!(calls[0]["models_off"], true);
     assert_eq!(calls[0]["mode"], "spine");

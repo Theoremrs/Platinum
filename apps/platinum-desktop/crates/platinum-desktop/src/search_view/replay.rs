@@ -95,6 +95,7 @@ impl SearchView {
         let view = cx.entity();
         let operations = results.operations.clone();
         let busy = self.job.is_some();
+        let inspect_view = view.clone();
         let map_view = view.clone();
         let missing_view = view.clone();
         Button::new("rustyweb-tools")
@@ -102,9 +103,21 @@ impl SearchView {
             .ghost()
             .label("Views & tools")
             .dropdown_menu(move |menu, _, _| {
+                let inspect_view = inspect_view.clone();
                 let map_view = map_view.clone();
                 let missing_view = missing_view.clone();
-                menu.item(Self::replay_item(
+                menu.item(
+                    PopupMenuItem::new(if operations.supports_inspect() {
+                        "Run details"
+                    } else {
+                        "Run details unavailable"
+                    })
+                    .disabled(busy || !operations.supports_inspect())
+                    .on_click(move |_, window, cx| {
+                        inspect_view.update(cx, |this, cx| this.inspect(None, window, cx))
+                    }),
+                )
+                .item(Self::replay_item(
                     "Answer evidence",
                     ReplayAction::Answer,
                     &operations,
@@ -360,7 +373,7 @@ impl SearchView {
                                 hit.title.clone()
                             })
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.inspect(key.clone(), window, cx)
+                                view.inspect(Some(key.clone()), window, cx)
                             })),
                     )
                     .child(div().text_color(muted).child(hit.lane.label()))

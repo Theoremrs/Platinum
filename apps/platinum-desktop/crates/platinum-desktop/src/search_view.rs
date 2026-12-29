@@ -93,8 +93,8 @@ enum OperationResult {
 }
 
 enum Inspector {
-    Pending(String),
-    Ready { key: String, run: SearchRun },
+    Pending(Option<String>),
+    Ready { key: Option<String>, run: SearchRun },
     Failed(String),
     PendingProjection,
     MissingSource(Entity<InputState>),
@@ -263,7 +263,7 @@ impl SearchView {
         );
     }
 
-    fn inspect(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn inspect(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(results) = &self.results else { return };
         let Some(binding) = self.binding.clone() else {
             return;
@@ -279,7 +279,7 @@ impl SearchView {
         let row_focus = self
             .inspector
             .is_none()
-            .then(|| self.row_focus.get(&key).cloned())
+            .then(|| self.row_focus.get(key.as_ref()?).cloned())
             .flatten();
         self.open_projection(Inspector::Pending(key), window, cx);
         if row_focus.is_some() {

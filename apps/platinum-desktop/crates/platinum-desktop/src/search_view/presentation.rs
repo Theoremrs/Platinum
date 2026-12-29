@@ -399,7 +399,7 @@ impl SearchView {
                 if let Some(url) = &url {
                     cx.open_url(url.as_str());
                 } else {
-                    view.inspect(title_key.clone(), window, cx);
+                    view.inspect(Some(title_key.clone()), window, cx);
                 }
             }));
         let inspect_button = Button::new(format!("rustyweb-inspect-{key}"))
@@ -412,7 +412,7 @@ impl SearchView {
                 button.track_focus(focus)
             })
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.inspect(inspect_key.clone(), window, cx)
+                view.inspect(Some(inspect_key.clone()), window, cx)
             }));
         let link_actions = self.source_actions(hit, title, results, cx);
         v_flex()
@@ -534,7 +534,7 @@ impl SearchView {
                         Inspector::Failed(message) => {
                             search_status(message.clone().into(), cx).into_any_element()
                         }
-                        Inspector::Ready { key, run } => inspect_details(key, run, cx),
+                        Inspector::Ready { key, run } => inspect_details(key.as_deref(), run, cx),
                         Inspector::MissingSource(input) => self.render_missing_source(input, cx),
                         Inspector::Projection(reply) => self.render_projection(reply, cx),
                         Inspector::Map(run) => self.render_evidence_map(run, cx),
@@ -568,8 +568,8 @@ fn source_label(hit: &SearchHit) -> String {
     fields.join(" · ")
 }
 
-fn inspect_details(key: &str, run: &SearchRun, cx: &App) -> AnyElement {
-    let hit = run.hits.iter().find(|hit| hit.resource_key == key);
+fn inspect_details(key: Option<&str>, run: &SearchRun, cx: &App) -> AnyElement {
+    let hit = key.and_then(|key| run.hits.iter().find(|hit| hit.resource_key == key));
     let providers = if run.observation.attempted_providers.is_empty() {
         "None reported".to_owned()
     } else {
@@ -612,14 +612,14 @@ fn inspect_details(key: &str, run: &SearchRun, cx: &App) -> AnyElement {
             .receipt
             .rank_explanations
             .iter()
-            .find(|rank| rank.resource_id == key)
+            .find(|rank| Some(rank.resource_id.as_str()) == key)
         {
             panel = panel.child(format!(
                 "Recorded rank {} · baseline {}",
                 rank.personalized_rank, rank.baseline_rank
             ));
         }
-    } else {
+    } else if key.is_some() {
         panel = panel.child(
             div()
                 .text_color(cx.theme().muted_foreground)
