@@ -950,6 +950,9 @@ pub struct WireRunSnapshot {
     pub has_more: bool,
 }
 
+#[path = "rustyweb_http.rs"]
+mod rustyweb_http;
+
 /// Production HTTP/SSE client for Theorem's `theorem-chat/1` contract.
 #[derive(Clone)]
 pub struct TheoremChatClient {
@@ -970,7 +973,18 @@ impl TheoremChatClient {
         config: TheoremChatConfig,
         request_timeout: Option<std::time::Duration>,
     ) -> Result<Self, TheoremChatError> {
-        let mut builder = reqwest::Client::builder();
+        let mut builder =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt
+                    .previous()
+                    .iter()
+                    .any(|url| url.path().contains("/v1/rustyweb/"))
+                {
+                    attempt.stop()
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }));
         if let Some(timeout) = request_timeout {
             builder = builder.timeout(timeout);
         }
