@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, StatusCode, header::AUTHORIZATION};
 use serde::de::DeserializeOwned;
 
 use super::TheoremChatClient;
@@ -16,6 +16,7 @@ use crate::rustyweb::{
 const OPERATIONS: &str = "/v1/rustyweb/operations";
 const SEARCH: &str = "/v1/rustyweb/search";
 const RUNS: &str = "/v1/rustyweb/runs";
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 impl TheoremChatClient {
     /// RustyWeb admission requires an authenticated environment connection.
@@ -279,14 +280,17 @@ impl TheoremChatClient {
         if !self.has_search_credential() {
             return Err(SearchError::Access);
         }
+        let mut headers = self
+            .common_headers(None, None, false)
+            .map_err(|_| SearchError::Contract)?;
+        if !headers.contains_key(AUTHORIZATION) {
+            return Err(SearchError::Access);
+        }
         self.record_path(if path.starts_with("/v1/rustyweb/runs/") {
             RUNS
         } else {
             path
         });
-        let mut headers = self
-            .common_headers(None, None, false)
-            .map_err(|_| SearchError::Contract)?;
         headers.insert(
             "x-theorem-expected-tenant",
             identity
@@ -342,7 +346,7 @@ async fn decode<T: DeserializeOwned>(
     })?;
     let status = response.status();
     if status.is_success() {
-        return response.json().await.map_err(|_| SearchError::Contract);
+        return read_reply(response).await;
     }
     match status {
         StatusCode::NOT_FOUND => return Err(missing),
@@ -350,7 +354,7 @@ async fn decode<T: DeserializeOwned>(
         StatusCode::GONE => return Err(SearchError::ReplayUnavailable),
         _ => {}
     }
-    if let Ok(problem) = response.json::<SearchProblem>().await
+    if let Ok(problem) = read_reply::<SearchProblem>(response).await
         && let Some(refused) = refusal(problem)
     {
         return Err(refused);
@@ -359,6 +363,25 @@ async fn decode<T: DeserializeOwned>(
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => SearchError::Access,
         _ => SearchError::Host,
     })
+}
+
+async fn read_reply<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, SearchError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_REPLY_BYTES as u64)
+    {
+        return Err(SearchError::Contract);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| SearchError::Offline)? {
+        if chunk.len() > MAX_REPLY_BYTES - bytes.len() {
+            return Err(SearchError::Contract);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| SearchError::Contract)
 }
 
 fn refusal(problem: SearchProblem) -> Option<SearchError> {
@@ -692,5 +715,24 @@ mod tests {
         let (_, final_run) = search.await.unwrap().unwrap();
         assert_eq!(final_run.hits[0].resource_key, "page:web");
         assert_eq!(final_run.hits[1].resource_key, "page:saved");
+    }
+    #[tokio::test]
+    async fn rw30_native_bad_bearer_does_not_send_a_search_or_probe() {
+        let app = Router::new().route(OPERATIONS, get(capabilities));
+        let url = serve(app).await;
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("search-test"),
+            url,
+            "bad\nheader",
+        ))
+        .unwrap();
+        let found = client
+            .rustyweb_search(
+                &identity(),
+                &SearchQuery::new("private phrase".into(), HostSearchScope::Saved),
+            )
+            .await;
+        assert!(matches!(found, Err(SearchError::Access)));
+        assert!(client.audit_snapshot().source_paths.is_empty());
     }
 }
