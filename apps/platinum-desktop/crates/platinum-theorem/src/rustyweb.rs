@@ -5,6 +5,20 @@ use platinum_core::ids::{PrincipalId, TenantId};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+#[path = "rustyweb_replay.rs"]
+mod replay;
+pub use replay::{
+    AnswerStatus, EvidenceStatus, ExplainTarget, ExplanationReason, ReplayAction, ReplayAnswer,
+    ReplayCoverage, ReplayEvidence, ReplayExplanation, ReplayRanking, ReplayResult, RevisionChange,
+    VerifiedExcerpt,
+};
+pub(super) use replay::{RefreshedRun, ReplayEnvelope};
+
+#[path = "rustyweb_progress.rs"]
+mod progress;
+pub use progress::SearchPreview;
+pub(super) use progress::{ProgressCursor, ProgressReply, ProgressRequest, ProgressStatus};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchIdentity {
     tenant: TenantId,
@@ -145,9 +159,13 @@ impl SearchOperations {
     }
 
     pub fn supports_inspect(&self) -> bool {
+        self.supports("inspect")
+    }
+
+    pub fn supports(&self, name: &str) -> bool {
         self.operations
             .iter()
-            .any(|operation| operation.operation == "inspect" && operation.supported)
+            .any(|operation| operation.operation == name && operation.supported)
     }
 }
 
@@ -166,18 +184,23 @@ impl SearchRun {
         if self.tenant != identity.tenant() {
             return Err(SearchError::Access);
         }
-        let mut keys = std::collections::HashSet::new();
-        if self.run_id.is_empty()
-            || self.hits.len() > 100
-            || self
-                .hits
-                .iter()
-                .any(|hit| hit.resource_key.is_empty() || !keys.insert(&hit.resource_key))
-        {
+        if self.run_id.is_empty() {
             return Err(SearchError::Contract);
         }
-        Ok(())
+        validate_hits(&self.hits)
     }
+}
+
+pub(super) fn validate_hits(hits: &[SearchHit]) -> Result<(), SearchError> {
+    let mut keys = std::collections::HashSet::new();
+    if hits.len() > 100
+        || hits
+            .iter()
+            .any(|hit| hit.resource_key.is_empty() || !keys.insert(&hit.resource_key))
+    {
+        return Err(SearchError::Contract);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -197,12 +220,7 @@ impl SearchHit {
     /// A source is opened only after an explicit action. Never pass other URL
     /// schemes, authority credentials, or an opaque resource ID to LaunchServices.
     pub fn web_url(&self) -> Option<Url> {
-        let url = Url::parse(&self.url).ok()?;
-        (matches!(url.scheme(), "http" | "https")
-            && url.has_host()
-            && url.username().is_empty()
-            && url.password().is_none())
-        .then_some(url)
+        safe_web_url(&self.url)
     }
 
     pub fn kind(&self) -> SearchKind {
@@ -210,6 +228,15 @@ impl SearchHit {
             .as_ref()
             .map_or(SearchKind::Unknown, |candidate| candidate.payload.kind)
     }
+}
+
+pub fn safe_web_url(locator: &str) -> Option<Url> {
+    let url = Url::parse(locator).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -294,6 +321,15 @@ pub struct SearchReceipt {
     pub coverage: Option<SearchWindow>,
     #[serde(default)]
     pub rank_explanations: Vec<SearchRank>,
+    #[serde(default)]
+    pub graph_derivations: Vec<SearchGraphPath>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SearchGraphPath {
+    pub resource_id: String,
+    pub node_path: Vec<String>,
+    pub relationships: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -360,8 +396,14 @@ pub enum SearchError {
     Unavailable,
     #[error("Search access changed or was refused")]
     Access,
+    #[error("Search source access expired")]
+    SourceExpired,
     #[error("This search run expired or is no longer available")]
     RunUnavailable,
+    #[error("The search host no longer has a replayable candidate pool for this run")]
+    ReplayUnavailable,
+    #[error("This operation is unavailable on the selected search host")]
+    OperationUnavailable,
     #[error("The search host returned search data this client cannot use")]
     Contract,
     #[error("The search host could not finish the request")]
@@ -383,6 +425,7 @@ pub(super) enum RunState {
     Cancelling,
     Completed { result: Box<SearchRun> },
     Failed { error: SearchProblem },
+    Cancelled { error: SearchProblem },
 }
 
 #[derive(Deserialize)]

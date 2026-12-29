@@ -69,3 +69,40 @@ python3 /path/to/acceptance/run_acceptance.py \
 - **T3 oracle (`PTD-AT-03`, `P4-AT-23`) boundary note:** `pass4_at_23_smoke_t3_replay_text_reaches_platinum_transcript` is a protocol and message-path smoke test. It runs T3's pinned `apps/server/scripts/dev-replay-agent.ts` (`f6c4ee5e39181f11af4b1154c89312e40b581d75`) on Node, installs that assistant text as the reply of Platinum's local owner, sends the same prompt through the mounted composer, and checks that the transcript paints the same prose in order. It does not compare two independently running clients: T3's tool calls, permission request, plan updates, cancellation and reconnection are not compared, so actual-client parity remains incomplete. The test is ignored by default; run it with `PLATINUM_T3_ORACLE_REPO=<T3 checkout at the pin> cargo test -p platinum-desktop --test ui pass4_at_23 -- --ignored`. A missing variable or a checkout at another commit fails as blocked rather than passing. The full upstream T3 Electron/web Effect server needs `vp`/`pnpm` dependencies and remains outside this host.
 - **Layer 2 (deferred):** Unity integration, native file index, and Theo desktop orchestration (reserved via typed `ResourceRef` and `UnknownPanelRecord` / `UnknownRichPart` seams).
 - **Layer 3 / `LB-01` (deferred):** Embedded Ladybird shared-surface integration and co-browsing (separate bounded branch/package; zero browser engine dependencies in Layer 1).
+
+## RustyWeb search
+
+Open **Search RustyWeb** in the workbench toolbar or press **⇧⌘F**. Search
+uses the selected authenticated Theorem environment. **Saved sources** searches
+only retained sources on that host. **Web** searches live providers allowed by
+the host. **Both** asks for both. **Device only** displays an unavailable
+state because Platinum Desktop has no local RustyWeb index. It sends no search
+request. Search leaves models and personal ranking off and keeps recent
+queries in the current window for the current connection.
+
+The list keeps the host's order and resource identities. Type and domain
+facets, and **More loaded results**, operate on the returned window. **Search
+again** and **Search more broadly** explicitly start new search runs. A results
+host that advertises progress can return a retained preview before the final
+rank. **Inspect** reads the same run under current source access. An ordinary
+result link opens the current page in the system browser.
+
+Hosts with compatible operations can reopen original evidence, explain a
+source's recorded position, rerank the captured pool, compare with My Web off,
+refresh from the original run, or return an Answer evidence view. Canvas
+shows a read-only evidence map from the same run. The current Answer operation
+does not synthesize a response for a models-off search. Replay depends on the
+host's bounded run retention. Teaching, method selection, and arranging
+Canvas nodes are unavailable in this client.
+
+The native search tests mount the existing workbench or bind the existing
+Theorem HTTP client to a loopback wire fixture. To run the narrow suite on the
+Theorem host, use:
+
+```sh
+~/.local/bin/theorem-cargo submit test --locked -p platinum-desktop --test ui rw30_
+~/.local/bin/theorem-cargo submit test --locked -p platinum-theorem rw30_native
+```
+
+Those fixtures do not qualify a live RustyWeb engine, provider access, or
+screen-reader behavior.

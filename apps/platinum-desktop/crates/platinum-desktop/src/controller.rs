@@ -1039,6 +1039,7 @@ impl DesktopController {
         let client = TheoremChatClient::new(cfg)?;
         let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
 
+        self.next_connect_generation(&environment_id);
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
             label.clone(),
@@ -1846,7 +1847,14 @@ impl DesktopController {
     pub(crate) fn search_binding(&self) -> Option<SearchBinding> {
         let environment = self.active_environment.as_ref()?;
         let connection = self.supervisor.get(environment)?;
-        if !connection.permits_requests() || self.connecting_environments.contains(environment) {
+        if !self
+            .environments
+            .get(environment)?
+            .client
+            .has_search_credential()
+            || !connection.permits_requests()
+            || self.connecting_environments.contains(environment)
+        {
             return None;
         }
         let AuthState::Authenticated {

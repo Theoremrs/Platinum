@@ -169,6 +169,31 @@ impl SearchView {
             .when(!status.is_empty(), |panel| {
                 panel.child(search_status(status, cx))
             })
+            .when_some(self.preview.as_ref(), |panel, preview| {
+                panel.child(
+                    div()
+                        .id("rustyweb-preview")
+                        .min_h_0()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(div().text_sm().font_medium().child("Saved source preview"))
+                                .child(div().text_sm().child("Ranking is still in progress."))
+                                .children(preview.hits.iter().map(|hit| {
+                                    v_flex()
+                                        .id(format!("rustyweb-row-{}", hit.resource_key))
+                                        .gap_1()
+                                        .py_2()
+                                        .child(
+                                            div().text_sm().font_medium().child(hit.title.clone()),
+                                        )
+                                        .child(div().text_sm().child(hit.snippet.clone()))
+                                })),
+                        ),
+                )
+            })
             .when_some(self.results.as_ref(), |panel, results| {
                 panel.child(self.render_ranked_window(results, cx))
             })
@@ -177,13 +202,12 @@ impl SearchView {
     fn render_ranked_window(&self, results: &Results, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let matching = results
-            .run
-            .hits
+            .hits()
             .iter()
             .filter(|hit| self.facet.as_ref().is_none_or(|facet| facet.includes(hit)))
             .collect::<Vec<_>>();
         let shown = matching.len().min(self.shown);
-        let loaded = results.run.hits.len();
+        let loaded = results.hits().len();
         let scope = Scope::Host(results.query.scope()).label();
         let window_label = format!(
             "Showing {shown} of {loaded} loaded · {scope} · {}",
@@ -197,11 +221,25 @@ impl SearchView {
             .min_w_0()
             .gap_2()
             .child(div().text_sm().text_color(muted).child(window_label))
+            .when_some(results.ranking.as_ref(), |panel, ranking| {
+                let coverage = &ranking.coverage;
+                panel.child(div().text_sm().text_color(muted).child(format!(
+                    "Derived order · {} eligible of {} recorded candidates · {}",
+                    coverage.qualified,
+                    coverage.retained,
+                    match (coverage.comparison.as_str(), coverage.truncated) {
+                        ("incomplete", _) => "Incomplete comparison",
+                        ("same_acquired_inputs", _) => "Compared on the same acquired inputs",
+                        (_, true) => "Bounded pool",
+                        _ => "Recorded pool",
+                    },
+                )))
+            })
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_1()
-                    .child(self.render_facets(&results.run, cx))
+                    .child(self.render_facets(results.hits(), cx))
                     .when(self.facet.is_some(), |row| {
                         row.child(
                             Button::new("rustyweb-clear-facet")
@@ -240,7 +278,22 @@ impl SearchView {
                                 }
                             })),
                     )
-                    .child(disabled_tools()),
+                    .when(results.ranking.is_some(), |row| {
+                        row.child(
+                            Button::new("rustyweb-original-ranking")
+                                .small()
+                                .ghost()
+                                .label("Original order")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(results) = &mut this.results {
+                                        results.ranking = None;
+                                    }
+                                    this.reset_window();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(self.render_tools(results, cx)),
             )
             .child(
                 div()
@@ -251,11 +304,12 @@ impl SearchView {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(
-                        v_flex()
-                            .gap_2()
-                            .children(matching.iter().take(shown).map(|hit| {
-                                self.render_hit(hit, results.operations.supports_inspect(), cx)
-                            })),
+                        v_flex().gap_2().children(
+                            matching
+                                .iter()
+                                .take(shown)
+                                .map(|hit| self.render_hit(hit, results, cx)),
+                        ),
                     )
                     .when(shown < matching.len(), |list| {
                         list.child(
@@ -280,9 +334,9 @@ impl SearchView {
             })
     }
 
-    fn render_facets(&self, run: &SearchRun, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_facets(&self, hits: &[SearchHit], cx: &mut Context<Self>) -> impl IntoElement {
         let mut counts = std::collections::BTreeMap::new();
-        for hit in &run.hits {
+        for hit in hits {
             *counts.entry(Facet::Kind(hit.kind())).or_insert(0usize) += 1;
             if let Some(domain) = hit
                 .web_url()
@@ -322,8 +376,10 @@ impl SearchView {
             })
     }
 
-    fn render_hit(&self, hit: &SearchHit, inspect: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
+    fn render_hit(&self, hit: &SearchHit, results: &Results, cx: &mut Context<Self>) -> AnyElement {
+        let inspect = results.operations.supports_inspect();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
         let title = if hit.title.is_empty() {
             hit.kind().label()
         } else {
@@ -358,7 +414,7 @@ impl SearchView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.inspect(inspect_key.clone(), window, cx)
             }));
-        let link_actions = self.source_actions(hit, title, cx);
+        let link_actions = self.source_actions(hit, title, results, cx);
         v_flex()
             .id(format!("rustyweb-row-{key}"))
             .test_support()
@@ -368,14 +424,9 @@ impl SearchView {
             .px_2()
             .py_2()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(border)
             .child(title_button)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(source),
-            )
+            .child(div().text_xs().text_color(muted).child(source))
             .when(!hit.snippet.is_empty(), |row| {
                 row.child(div().text_sm().child(hit.snippet.clone()))
             })
@@ -384,7 +435,7 @@ impl SearchView {
                     .flex_wrap()
                     .gap_1()
                     .child(inspect_button)
-                    .children(link_actions),
+                    .child(link_actions),
             )
             .into_any_element()
     }
@@ -393,34 +444,62 @@ impl SearchView {
         &self,
         hit: &SearchHit,
         title: &str,
+        results: &Results,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        hit.web_url()?;
+    ) -> AnyElement {
+        use platinum_theorem::rustyweb::{ExplainTarget, ReplayAction};
         let view = cx.entity();
         let hit = hit.clone();
-        Some(
-            Button::new(format!("rustyweb-source-actions-{}", hit.resource_key))
-                .small()
-                .ghost()
-                .label("Source")
-                .accessibility_label(format!("Source actions for {title}"))
-                .dropdown_menu(move |menu, _, _| {
+        let operations = results.operations.clone();
+        let busy = self.job.is_some();
+        Button::new(format!("rustyweb-source-actions-{}", hit.resource_key))
+            .small()
+            .ghost()
+            .label("Source")
+            .accessibility_label(format!("Source actions for {title}"))
+            .dropdown_menu(move |mut menu, _, _| {
+                if let Some(domain) = hit
+                    .web_url()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                {
                     let copy = hit.clone();
                     let background = hit.clone();
-                    let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::new("Copy source link").on_click(move |_, _, cx| {
-                            SearchView::copy_source(&copy, cx);
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Open in background").on_click(move |_, _, cx| {
-                            view.read(cx).open_in_background(&background, cx);
-                        }),
-                    )
-                })
-                .into_any_element(),
-        )
+                    let view_background = view.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Copy source link").on_click(move |_, _, cx| {
+                                SearchView::copy_source(&copy, cx);
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Open in background").on_click(move |_, _, cx| {
+                                view_background.read(cx).open_in_background(&background, cx);
+                            }),
+                        )
+                        .item(SearchView::replay_item(
+                            "Prefer this domain for this run",
+                            ReplayAction::PreferDomain(domain),
+                            &operations,
+                            busy,
+                            &view,
+                        ));
+                }
+                menu.item(SearchView::replay_item(
+                    "Why this result?",
+                    ReplayAction::Explain(ExplainTarget::ResourceKey(hit.resource_key.clone())),
+                    &operations,
+                    busy,
+                    &view,
+                ))
+                .item(SearchView::replay_item(
+                    "Open original evidence",
+                    ReplayAction::Verify(hit.resource_key.clone()),
+                    &operations,
+                    busy,
+                    &view,
+                ))
+            })
+            .into_any_element()
     }
 
     fn render_inspector(&self, inspector: &Inspector, cx: &mut Context<Self>) -> impl IntoElement {
@@ -436,6 +515,7 @@ impl SearchView {
                         .small()
                         .outline()
                         .label("Back to results")
+                        .track_focus(&self.inspector_focus)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.close_inspector(window, cx)),
                         ),
@@ -448,32 +528,19 @@ impl SearchView {
                     .flex_1()
                     .overflow_y_scroll()
                     .child(match inspector {
-                        Inspector::Pending(_) => {
+                        Inspector::Pending(_) | Inspector::PendingProjection => {
                             search_status("Checking current access…".into(), cx).into_any_element()
                         }
                         Inspector::Failed(message) => {
                             search_status(message.clone().into(), cx).into_any_element()
                         }
                         Inspector::Ready { key, run } => inspect_details(key, run, cx),
+                        Inspector::MissingSource(input) => self.render_missing_source(input, cx),
+                        Inspector::Projection(reply) => self.render_projection(reply, cx),
+                        Inspector::Map(run) => self.render_evidence_map(run, cx),
                     }),
             )
     }
-}
-
-fn disabled_tools() -> impl IntoElement {
-    Button::new("rustyweb-tools")
-        .small()
-        .ghost()
-        .label("Views & tools")
-        .dropdown_menu(|menu, _, _| {
-            menu.item(PopupMenuItem::new("Rerank unavailable").disabled(true))
-                .item(PopupMenuItem::new("Explain omissions unavailable").disabled(true))
-                .item(PopupMenuItem::new("Teaching unavailable").disabled(true))
-                .separator()
-                .item(PopupMenuItem::new("Answer unavailable").disabled(true))
-                .item(PopupMenuItem::new("Canvas unavailable").disabled(true))
-                .item(PopupMenuItem::new("Original snapshot unavailable").disabled(true))
-        })
 }
 
 fn search_status(text: SharedString, cx: &App) -> impl IntoElement {

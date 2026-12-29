@@ -1,4 +1,5 @@
 mod presentation;
+mod replay;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -9,7 +10,8 @@ use gpui_kit::{
     ScrollHandle, Subscription, Task, Window,
 };
 use platinum_theorem::rustyweb::{
-    HostSearchScope, SearchError, SearchHit, SearchKind, SearchOperations, SearchQuery, SearchRun,
+    HostSearchScope, ReplayRanking, ReplayResult, SearchError, SearchHit, SearchKind,
+    SearchOperations, SearchPreview, SearchQuery, SearchRun,
 };
 
 use crate::controller::{ActiveSurface, DesktopController, SearchBinding};
@@ -72,17 +74,32 @@ struct Results {
     query: SearchQuery,
     operations: SearchOperations,
     run: SearchRun,
+    ranking: Option<ReplayRanking>,
+}
+
+impl Results {
+    fn hits(&self) -> &[SearchHit] {
+        self.ranking
+            .as_ref()
+            .map_or(&self.run.hits, |ranking| &ranking.hits)
+    }
 }
 
 enum OperationResult {
     Search(Results),
     Inspect(SearchRun),
+    Replay(ReplayResult),
+    Map(SearchRun),
 }
 
 enum Inspector {
     Pending(String),
     Ready { key: String, run: SearchRun },
     Failed(String),
+    PendingProjection,
+    MissingSource(Entity<InputState>),
+    Projection(ReplayResult),
+    Map(SearchRun),
 }
 
 struct SearchJob {
@@ -105,6 +122,7 @@ pub(crate) struct SearchView {
     scope: Scope,
     history: VecDeque<(String, Scope)>,
     results: Option<Results>,
+    preview: Option<SearchPreview>,
     job: Option<SearchJob>,
     error: Option<SearchError>,
     inspector: Option<Inspector>,
@@ -113,6 +131,7 @@ pub(crate) struct SearchView {
     scroll: ScrollHandle,
     row_focus: BTreeMap<String, FocusHandle>,
     return_focus: Option<FocusHandle>,
+    inspector_focus: FocusHandle,
     _subscriptions: [Subscription; 2],
 }
 
@@ -138,6 +157,7 @@ impl SearchView {
             let current = controller.search_binding();
             if controller.active_surface != ActiveSurface::Search {
                 view.job = None;
+                view.preview = None;
                 view.inspector = None;
                 view.return_focus = None;
             }
@@ -157,6 +177,7 @@ impl SearchView {
             scope: Scope::Host(HostSearchScope::Saved),
             history: VecDeque::new(),
             results: None,
+            preview: None,
             job: None,
             error: None,
             inspector: None,
@@ -165,6 +186,7 @@ impl SearchView {
             scroll: ScrollHandle::new(),
             row_focus: BTreeMap::new(),
             return_focus: None,
+            inspector_focus: cx.focus_handle(),
             _subscriptions: [submit, connection],
         }
     }
@@ -176,6 +198,7 @@ impl SearchView {
     fn clear_run(&mut self) {
         self.job = None;
         self.results = None;
+        self.preview = None;
         self.error = None;
         self.inspector = None;
         self.return_focus = None;
@@ -221,16 +244,21 @@ impl SearchView {
         self.history.push_front(entry);
         self.history.truncate(HISTORY_LIMIT);
         let identity = binding.identity.clone();
+        let (preview_tx, preview_rx) = tokio::sync::watch::channel(None);
         self.start_job(
             binding,
             async move {
-                let (operations, run) = client.rustyweb_search(&identity, &query).await?;
+                let (operations, run) = client
+                    .rustyweb_search_with_progress(&identity, &query, Some(preview_tx))
+                    .await?;
                 Ok(OperationResult::Search(Results {
                     query,
                     operations,
                     run,
+                    ranking: None,
                 }))
             },
+            Some(preview_rx),
             cx,
         );
     }
@@ -248,12 +276,15 @@ impl SearchView {
         };
         let run_id = results.run.run_id.clone();
         let identity = binding.identity.clone();
-        self.return_focus = self
-            .row_focus
-            .get(&key)
-            .cloned()
-            .or_else(|| window.focused(cx));
-        self.inspector = Some(Inspector::Pending(key));
+        let row_focus = self
+            .inspector
+            .is_none()
+            .then(|| self.row_focus.get(&key).cloned())
+            .flatten();
+        self.open_projection(Inspector::Pending(key), window, cx);
+        if row_focus.is_some() {
+            self.return_focus = row_focus;
+        }
         self.start_job(
             binding,
             async move {
@@ -261,6 +292,7 @@ impl SearchView {
                     client.rustyweb_inspect(&identity, &run_id).await?,
                 ))
             },
+            None,
             cx,
         );
     }
@@ -269,14 +301,38 @@ impl SearchView {
         &mut self,
         binding: SearchBinding,
         work: impl Future<Output = Result<OperationResult, SearchError>> + Send + 'static,
+        preview: Option<tokio::sync::watch::Receiver<Option<SearchPreview>>>,
         cx: &mut Context<Self>,
     ) {
-        let task = self.controller.read(cx).runtime_handle().spawn(work);
+        let mut task = self.controller.read(cx).runtime_handle().spawn(work);
         let request = task.abort_handle();
         let observe = cx.spawn(async move |view, cx| {
-            let outcome = task.await.unwrap_or(Err(SearchError::Host));
+            let mut preview = preview;
+            let outcome = loop {
+                let Some(receiver) = &mut preview else {
+                    break task.await;
+                };
+                tokio::select! {
+                    biased;
+                    outcome = &mut task => break outcome,
+                    updated = receiver.changed() => {
+                        if updated.is_err() {
+                            preview = None;
+                            continue;
+                        }
+                        let window = receiver.borrow_and_update().clone();
+                        let _ = view.update(cx, |view, cx| {
+                            if view.is_current(&binding, cx) {
+                                view.preview = window;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            }
+            .unwrap_or(Err(SearchError::Host));
             let _ = view.update(cx, |view, cx| {
-                if view.controller.read(cx).search_binding().as_ref() == Some(&binding) {
+                if view.is_current(&binding, cx) {
                     view.finish(outcome, cx);
                 }
             });
@@ -288,8 +344,15 @@ impl SearchView {
         cx.notify();
     }
 
+    fn is_current(&self, binding: &SearchBinding, cx: &App) -> bool {
+        let controller = self.controller.read(cx);
+        controller.active_surface == ActiveSurface::Search
+            && controller.search_binding().as_ref() == Some(binding)
+    }
+
     fn finish(&mut self, outcome: Result<OperationResult, SearchError>, cx: &mut Context<Self>) {
         self.job = None;
+        self.preview = None;
         match outcome {
             Ok(OperationResult::Search(results)) => {
                 self.row_focus = results
@@ -305,15 +368,55 @@ impl SearchView {
                     self.inspector = Some(Inspector::Ready { key, run });
                 }
             }
+            Ok(OperationResult::Replay(ReplayResult::Ranking(ranking))) => {
+                let new_focus = ranking
+                    .hits
+                    .iter()
+                    .filter(|hit| !self.row_focus.contains_key(&hit.resource_key))
+                    .map(|hit| (hit.resource_key.clone(), cx.focus_handle()))
+                    .collect::<Vec<_>>();
+                self.row_focus.extend(new_focus);
+                if let Some(results) = &mut self.results {
+                    results.ranking = Some(ranking);
+                }
+                self.reset_window();
+            }
+            Ok(OperationResult::Replay(ReplayResult::Refreshed(run))) => {
+                self.row_focus = run
+                    .hits
+                    .iter()
+                    .map(|hit| (hit.resource_key.clone(), cx.focus_handle()))
+                    .collect();
+                if let Some(results) = &mut self.results {
+                    results.run = *run;
+                    results.ranking = None;
+                }
+                self.reset_window();
+            }
+            Ok(OperationResult::Replay(projection)) => {
+                self.inspector = Some(Inspector::Projection(projection));
+            }
+            Ok(OperationResult::Map(run)) => self.inspector = Some(Inspector::Map(run)),
             Err(error) if self.inspector.is_some() => {
-                if matches!(error, SearchError::Access | SearchError::RunUnavailable) {
+                if matches!(
+                    error,
+                    SearchError::Access | SearchError::SourceExpired | SearchError::RunUnavailable
+                ) {
                     self.results = None;
                     self.row_focus.clear();
                     self.return_focus = None;
                 }
                 self.inspector = Some(Inspector::Failed(error.to_string()));
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                if matches!(
+                    error,
+                    SearchError::Access | SearchError::SourceExpired | SearchError::RunUnavailable
+                ) {
+                    self.clear_run();
+                }
+                self.error = Some(error);
+            }
         }
         cx.notify();
     }
