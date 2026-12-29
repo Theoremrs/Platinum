@@ -6131,3 +6131,88 @@ fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAp
     assert_eq!(calls[0]["models_off"], true);
     assert_eq!(calls[0]["mode"], "spine");
 }
+
+#[gpui_kit::test]
+fn rw30_native_scope_change_discards_a_late_host_result(cx: &mut TestAppContext) {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let profile = TempDir::new().unwrap();
+    let (handle, _view, controller) = mount_workbench(cx, profile.path(), Vec::new());
+    let runtime = cx.update(|cx| controller.read(cx).runtime_handle());
+    let phases = Arc::new(AtomicUsize::new(0));
+    let host_phases = Arc::clone(&phases);
+    let release = Arc::new(Notify::new());
+    let host_release = Arc::clone(&release);
+    let routes = Router::new()
+        .route("/v1/rustyweb/operations", get(|| async {
+            Json(json!({"schema": "rustyweb.operations/3", "operations": []}))
+        }))
+        .route("/v1/rustyweb/search", post(move |Json(request): Json<Value>| async move {
+            host_phases.store(1, Ordering::SeqCst);
+            host_release.notified().await;
+            host_phases.store(2, Ordering::SeqCst);
+            Json(json!({
+                "tenant":"tenant-ui-test", "request_id":request["request_id"], "run_id":"searchrun_late",
+                "observation":{"reason":"matched","coverage":"retained_only"}, "receipt":{},
+                "hits":[{"resource_key":"late","url":"","title":"Late result","snippet":"","providers":[],"lane":"warm"}]
+            }))
+        }));
+    let server = runtime
+        .block_on(LocalTheoremServer::start_with_routes(
+            "tenant-ui-test",
+            "principal-ui-test",
+            "search-fixture",
+            None,
+            LocalProviderMode::default(),
+            routes,
+        ))
+        .unwrap();
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Loopback Theorem",
+                server.base_url(),
+                Some("search-fixture".to_owned()),
+                cx,
+            )
+            .unwrap();
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("platinum-tb-search", cx);
+        window.click("rustyweb-search-query", cx);
+        window.input("A retained search", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    pump_gpui_until(cx, Duration::from_secs(3), |_| {
+        phases.load(Ordering::SeqCst) == 1
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("rustyweb-scope-Device only", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("rustyweb-search-submit").disabled(), Some(true));
+    })
+    .unwrap();
+    release.notify_one();
+    // Allow the pending response to race the scope change without requiring the
+    // disconnected HTTP server future to finish. Both cancellation and a
+    // response discarded at the view boundary are valid.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    pump_gpui_until(cx, Duration::from_secs(2), |_| Instant::now() >= deadline);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("rustyweb-row-late").is_none());
+        assert_eq!(window.find("rustyweb-search-submit").disabled(), Some(true));
+    })
+    .unwrap();
+}
