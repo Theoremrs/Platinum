@@ -31,17 +31,10 @@ pub(super) struct RunInput {
 }
 
 impl InputPurpose {
-    fn title(self) -> &'static str {
+    fn command(self) -> (&'static str, &'static str) {
         match self {
-            Self::Explain => "Why is a source missing?",
-            Self::Rerank => "Prefer a domain",
-        }
-    }
-
-    fn operation(self) -> &'static str {
-        match self {
-            Self::Explain => "explain",
-            Self::Rerank => "rerank",
+            Self::Explain => ("Why is a source missing?", "explain"),
+            Self::Rerank => ("Prefer a domain", "rerank"),
         }
     }
 
@@ -243,11 +236,12 @@ impl SearchView {
         busy: bool,
         view: &Entity<Self>,
     ) -> PopupMenuItem {
-        let capable = operations.supports(purpose.operation());
+        let (title, operation) = purpose.command();
+        let capable = operations.supports(operation);
         let label = if capable {
-            purpose.title().to_owned()
+            title.to_owned()
         } else {
-            format!("{} · unavailable", purpose.title())
+            format!("{title} · unavailable")
         };
         let view = view.clone();
         PopupMenuItem::new(label)
@@ -282,7 +276,7 @@ impl SearchView {
         let purpose = input.purpose;
         v_flex()
             .gap_2()
-            .child(div().text_sm().font_medium().child(purpose.title()))
+            .child(div().text_sm().font_medium().child(purpose.command().0))
             .child(
                 h_flex()
                     .gap_2()
