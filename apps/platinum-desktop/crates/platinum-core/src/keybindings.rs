@@ -517,6 +517,13 @@ pub fn builtin_keybinding_definitions() -> Vec<KeybindingDefinition> {
             BindingContext::Global,
         ),
         (
+            "nav.search",
+            "Search RustyWeb",
+            "Navigation",
+            "shift-cmd-f",
+            BindingContext::Global,
+        ),
+        (
             "nav.devices",
             "Devices & Runtimes Map",
             "Navigation",

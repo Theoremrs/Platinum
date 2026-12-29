@@ -5977,3 +5977,145 @@ fn settings_form_stays_compact_and_theme_json_sits_behind_advanced(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn rw30_j01_native_search_opens_from_the_workbench(cx: &mut TestAppContext) {
+    let profile = TempDir::new().expect("temporary profile");
+    let (handle, _, _) = mount_workbench(cx, profile.path(), Vec::new());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-tb-search", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("rustyweb-search-query").is_some(),
+            "Search opens its query field inside the workbench"
+        );
+    })
+    .unwrap();
+}
+
+/// Mount the same browser-free workbench and use the production client to talk
+/// to a loopback wire fixture. This proves the native consumer and the HTTP
+/// boundary. The fixture does not exercise Theorem's RustyWeb engine.
+#[gpui_kit::test]
+fn rw30_j01_j03_l04_search_keeps_rank_and_inspects_url_less_rows(cx: &mut TestAppContext) {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    let profile = TempDir::new().unwrap();
+    let (handle, _view, controller) = mount_workbench(cx, profile.path(), Vec::new());
+    let rt = cx.update(|cx| controller.read(cx).runtime_handle());
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let last_result = Arc::new(Mutex::new(Value::Null));
+    let search_calls = Arc::clone(&calls);
+    let search_result = Arc::clone(&last_result);
+    let routes = Router::new()
+        .route("/v1/rustyweb/operations", get(|| async {
+            Json(json!({"schema":"rustyweb.operations/3","operations":[{"operation":"inspect","supported":true}]}))
+        }))
+        .route("/v1/rustyweb/search", post(move |Json(body): Json<Value>| async move {
+            let mut rows = vec![
+                ("social:1".to_owned(), "https://example.test/shared", "fresh"),
+                ("web:2".to_owned(), "https://example.test/shared", "warm"),
+                ("record:3".to_owned(), "", "warm"),
+            ];
+            rows.extend((4..16).map(|ix| (format!("record:{ix}"), "", "warm")));
+            let hits = rows.into_iter().map(|(key, url, lane)| json!({
+                "title":key, "resource_key":key, "url":url, "lane":lane,
+                "providers":[], "snippet":"A passage from the hearing record."
+            })).collect::<Vec<_>>();
+            let result = json!({
+                "tenant":"tenant-ui-test", "request_id":body["request_id"], "run_id":"searchrun_native",
+                "observation":{"reason":"partial", "coverage":"partial"}, "receipt":{}, "hits":hits
+            });
+            search_calls.lock().unwrap().push(body);
+            *search_result.lock().unwrap() = result.clone();
+            Json(result)
+        }))
+        .route("/v1/rustyweb/runs/searchrun_native", get(move || async move {
+            Json(json!({
+                "run_id":"searchrun_native", "status":"completed",
+                "result":*last_result.lock().unwrap()
+            }))
+        }));
+    let server = rt
+        .block_on(LocalTheoremServer::start_with_routes(
+            "tenant-ui-test",
+            "principal-ui-test",
+            "search-fixture",
+            None,
+            LocalProviderMode::default(),
+            routes,
+        ))
+        .unwrap();
+    cx.update(|cx| {
+        controller.update(cx, |ctrl, cx| {
+            ctrl.connect_environment(
+                EnvironmentId::new("local"),
+                "Loopback Theorem",
+                server.base_url(),
+                Some("search-fixture".to_owned()),
+                cx,
+            )
+            .unwrap();
+        })
+    });
+
+    let query = r#""E0308" v1.2.0-rc.1 ResultExt"#;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("platinum-tb-search", cx);
+        window.render_frame(cx);
+        window.click("rustyweb-scope-Device only", cx);
+        window.click("rustyweb-search-query", cx);
+        window.input(query, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "device-only never dispatches search"
+        );
+
+        window.click("rustyweb-scope-Both", cx);
+        window.click("rustyweb-search-query", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    pump_gpui_until(cx, Duration::from_secs(4), |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("rustyweb-row-record:3").is_some()
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let social = window.find("rustyweb-row-social:1");
+        let web = window.find("rustyweb-row-web:2");
+        let record = window.find("rustyweb-row-record:3");
+        assert!(social.bounds().origin.y < web.bounds().origin.y);
+        assert!(web.bounds().origin.y < record.bounds().origin.y);
+        assert!(window.try_find("rustyweb-row-record:15").is_none());
+        window.click("rustyweb-result-record:3", cx);
+        window.render_frame(cx);
+        assert!(window.find("rustyweb-inspector").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("rustyweb-inspect-record:3").focused(),
+            Some(true)
+        );
+        assert!(window.find("rustyweb-row-record:3").visible());
+    })
+    .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "inspect and Back never reacquire");
+    assert_eq!(calls[0]["query"], query);
+    assert_eq!(calls[0]["models_off"], true);
+    assert_eq!(calls[0]["mode"], "spine");
+}

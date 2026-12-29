@@ -457,6 +457,26 @@ impl LocalTheoremServer {
         storage_path: Option<PathBuf>,
         provider_mode: LocalProviderMode,
     ) -> anyhow::Result<Self> {
+        Self::start_with_routes(
+            tenant_id,
+            principal_id,
+            bearer_token,
+            storage_path,
+            provider_mode,
+            Router::new(),
+        )
+        .await
+    }
+
+    /// Add independent, opt-in contract routes to the same loopback origin.
+    pub async fn start_with_routes(
+        tenant_id: impl Into<String>,
+        principal_id: impl Into<String>,
+        bearer_token: impl Into<String>,
+        storage_path: Option<PathBuf>,
+        provider_mode: LocalProviderMode,
+        routes: Router,
+    ) -> anyhow::Result<Self> {
         let mut persisted = PersistedOwnerState::default();
         if let Some(path) = &storage_path
             && path.exists()
@@ -520,7 +540,8 @@ impl LocalTheoremServer {
                 post(handle_run_command),
             )
             .route("/api/resources/v1/resolve", post(handle_resolve_resource))
-            .with_state(Arc::clone(&inner));
+            .with_state(Arc::clone(&inner))
+            .merge(routes);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

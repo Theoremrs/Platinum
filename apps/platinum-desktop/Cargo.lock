@@ -5941,6 +5941,7 @@ name = "platinum-desktop"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "dirs 6.0.0",
  "gpui-kit",

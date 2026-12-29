@@ -18,7 +18,7 @@ use platinum_core::stream::{RunPhase, ThreadLifecycleState};
 
 use crate::actions::{
     CloseActivePanel, CyclePermissionMode, FindInThread, FocusComposer, NewThread,
-    OpenCommandPalette, OpenDevices, OpenHome, OpenSettings, Quit, RefreshWorkspace,
+    OpenCommandPalette, OpenDevices, OpenHome, OpenSearch, OpenSettings, Quit, RefreshWorkspace,
     SaveActiveFile, StopActiveRun, ToggleDiffPanel, ToggleFilesPanel, ToggleSidebar,
     ToggleTerminalPanel, ToggleThemeMode,
 };
@@ -29,6 +29,7 @@ use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
+use crate::search_view::SearchView;
 use crate::settings_view::SettingsView;
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
@@ -51,6 +52,9 @@ pub struct WorkbenchView {
     thread_workspace: Entity<ThreadWorkspaceView>,
     devices_view: Entity<DevicesView>,
     settings_view: Entity<SettingsView>,
+    search_view: Entity<SearchView>,
+    search_return: Option<(ActiveSurface, Option<FocusHandle>)>,
+    search_trigger: FocusHandle,
     terminal_view: Entity<TerminalView>,
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
@@ -70,6 +74,7 @@ impl WorkbenchView {
         let thread_workspace =
             cx.new(|cx| ThreadWorkspaceView::new(controller.clone(), window, cx));
         let devices_view = cx.new(|cx| DevicesView::new(controller.clone(), window, cx));
+        let search_view = cx.new(|cx| SearchView::new(controller.clone(), window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(controller.clone(), window, cx));
         let terminal_view = cx.new(|cx| TerminalView::new(controller.clone(), window, cx));
         let files_view = cx.new(|cx| FilesView::new(controller.clone(), window, cx));
@@ -90,6 +95,9 @@ impl WorkbenchView {
             thread_workspace,
             devices_view,
             settings_view,
+            search_view,
+            search_return: None,
+            search_trigger: cx.focus_handle(),
             terminal_view,
             files_view,
             git_review_view,
@@ -121,6 +129,33 @@ impl WorkbenchView {
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
+    }
+
+    fn on_open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.controller.read(cx).active_surface;
+        if active != ActiveSurface::Search {
+            self.search_return = Some((active, window.focused(cx)));
+            self.controller.update(cx, |ctrl, cx| {
+                ctrl.active_surface = ActiveSurface::Search;
+                cx.notify();
+            });
+        }
+        self.search_view
+            .update(cx, |view, cx| view.focus_query(window, cx));
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (surface, focus) = self
+            .search_return
+            .take()
+            .unwrap_or((ActiveSurface::Home, None));
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.active_surface = surface;
+            cx.notify();
+        });
+        focus
+            .unwrap_or_else(|| self.search_trigger.clone())
+            .focus(window, cx);
     }
 
     fn on_open_command_palette(
@@ -184,7 +219,20 @@ impl WorkbenchView {
         });
     }
 
-    fn on_stop_run(&mut self, _: &StopActiveRun, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_stop_run(&mut self, _: &StopActiveRun, window: &mut Window, cx: &mut Context<Self>) {
+        let ctrl = self.controller.read(cx);
+        if ctrl.active_surface == ActiveSurface::Search
+            && !ctrl.command_palette_open
+            && !ctrl.notifications_open
+        {
+            let closed_inspector = self
+                .search_view
+                .update(cx, |view, cx| view.back(window, cx));
+            if !closed_inspector {
+                self.close_search(window, cx);
+            }
+            return;
+        }
         self.controller.update(cx, |ctrl, cx| {
             if ctrl.command_palette_open {
                 ctrl.command_palette_open = false;
@@ -416,6 +464,7 @@ impl Render for WorkbenchView {
 
         let primary_content = match active_surface {
             ActiveSurface::Settings => self.settings_view.clone().into_any_element(),
+            ActiveSurface::Search => self.search_view.clone().into_any_element(),
             ActiveSurface::Devices => self.devices_view.clone().into_any_element(),
             _ => self.thread_workspace.clone().into_any_element(),
         };
@@ -445,6 +494,18 @@ impl Render for WorkbenchView {
 
         // Contextual left header slot inside the single integrated TitleBar.
         let header_context = match active_surface {
+            ActiveSurface::Search => h_flex()
+                .gap_1p5()
+                .child(
+                    Button::new("platinum-search-back")
+                        .small()
+                        .ghost()
+                        .icon(app_icon_name(AppIcon::Back))
+                        .accessibility_label("Return to workspace")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
+                )
+                .child(div().text_sm().font_medium().child("Search"))
+                .into_any_element(),
             ActiveSurface::Settings => h_flex()
                 .gap_1p5()
                 .items_center()
@@ -694,6 +755,7 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(Self::on_toggle_diff))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_home))
+            .on_action(cx.listener(Self::on_open_search))
             .on_action(cx.listener(Self::on_open_devices))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_refresh))
@@ -747,6 +809,18 @@ impl Render for WorkbenchView {
                                 .flex_shrink_0()
                                 .gap_0p5()
                                 .items_center()
+                                .child(
+                                    Button::new("platinum-tb-search")
+                                        .small()
+                                        .ghost()
+                                        .icon(app_icon_name(AppIcon::Search))
+                                        .accessibility_label("Search RustyWeb")
+                                        .tooltip_with_action("Search RustyWeb", &OpenSearch, None)
+                                        .track_focus(&self.search_trigger)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.on_open_search(&OpenSearch, window, cx)
+                                        })),
+                                )
                                 .child(
                                     Button::new("platinum-tb-cmd")
                                         .small()

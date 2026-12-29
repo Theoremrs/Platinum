@@ -52,12 +52,15 @@ use platinum_theorem::chat_client::{
     TheoremChatError, TransportAuditSnapshot, WireBootstrapResponse,
 };
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
-use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
+use platinum_theorem::connection::{
+    AuthState, ConnectionSupervisor, EnvironmentConnection, TransportHealth,
+};
 use platinum_theorem::files::{
     ConflictResolution, DeleteMode, DocumentKey, FileContentKind, SaveReceipt, SearchOutcome,
     WorkspaceFileOwner,
 };
 use platinum_theorem::resources::TheoremResourcesClient;
+use platinum_theorem::rustyweb::SearchIdentity;
 use platinum_theorem::scm::{
     AnchoredReviewDraft, BranchInfo, PreparedFileCommit, PreparedHunkCommit, RepositoryDiffGroup,
     ReviewSide, ScmError, ScmHunk, ScmService, ScmStatus,
@@ -81,6 +84,7 @@ pub enum ActiveSurface {
     Thread,
     Devices,
     Settings,
+    Search,
 }
 
 /// Human-friendly display name for known setting keys (keeps raw storage keys
@@ -121,6 +125,15 @@ pub struct EnvironmentClientEntry {
     pub selected_account: AccountId,
     pub selected_provider: ProviderDriverId,
     pub reasoning_effort: ReasoningEffort,
+}
+
+/// Connection and account epoch that owns a native search. The standalone
+/// HTTP door binds no task at this revision; a chat thread is not a search task.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SearchBinding {
+    environment: EnvironmentId,
+    generation: u64,
+    pub(crate) identity: SearchIdentity,
 }
 
 /// Configuration for initializing [`DesktopController`].
@@ -1830,6 +1843,44 @@ impl DesktopController {
         err
     }
 
+    pub(crate) fn search_binding(&self) -> Option<SearchBinding> {
+        let environment = self.active_environment.as_ref()?;
+        let connection = self.supervisor.get(environment)?;
+        if !connection.permits_requests() || self.connecting_environments.contains(environment) {
+            return None;
+        }
+        let AuthState::Authenticated {
+            tenant_id,
+            principal_id,
+        } = &connection.auth
+        else {
+            return None;
+        };
+        Some(SearchBinding {
+            environment: environment.clone(),
+            generation: self.connection_generation(environment),
+            identity: SearchIdentity::new(tenant_id.clone(), principal_id.clone()),
+        })
+    }
+
+    pub(crate) fn search_client(&self, binding: &SearchBinding) -> Option<TheoremChatClient> {
+        let current = self.search_binding()?;
+        (current == *binding)
+            .then(|| {
+                self.environments
+                    .get(&binding.environment)
+                    .map(|env| env.client.clone())
+            })
+            .flatten()
+    }
+
+    pub(crate) fn search_host_name(&self) -> Option<&str> {
+        let environment = self.active_environment.as_ref()?;
+        self.environments
+            .get(environment)
+            .map(|env| env.label.as_str())
+    }
+
     fn connected_client(&self, environment_id: &EnvironmentId) -> Result<TheoremChatClient> {
         self.environments
             .get(environment_id)
@@ -2936,6 +2987,14 @@ impl DesktopController {
         self.authenticated_sessions.remove(env_id);
         // A bootstrap still in flight for this environment belongs to the revoked session.
         self.next_connect_generation(env_id);
+        if self
+            .environments
+            .get(env_id)
+            .is_some_and(|env| &env.selected_account == account_id)
+        {
+            self.supervisor
+                .mark_unauthorized(env_id, "Account session revoked");
+        }
         self.notifications.clear_account(account_id);
         if let Some(env) = self.environments.get_mut(env_id) {
             env.available_accounts.retain(|a| a != account_id);
