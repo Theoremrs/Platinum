@@ -1375,6 +1375,9 @@ impl DesktopController {
             self.end_incognito(AfterIncognito::SelectEnvironment(environment_id), cx);
             return Ok(());
         }
+        if self.active_environment.as_ref() != Some(&environment_id) {
+            self.close_comparison_locally();
+        }
         self.active_environment = Some(environment_id.clone());
         self.supervisor.select(&environment_id);
         self.reopen_saved_fork(&environment_id, cx);
@@ -1663,6 +1666,7 @@ impl DesktopController {
         }
         if self.active_environment.as_ref() != Some(&key.environment_id) {
             self.stop_reading(cx);
+            self.close_comparison_locally();
             self.memory.forget_derived();
             self.memory.sources.clear();
         }
@@ -3270,6 +3274,7 @@ impl DesktopController {
             return;
         }
         self.stop_reading(cx);
+        self.close_comparison_locally();
         self.memory.forget_derived();
         self.memory.sources.clear();
         self.memory.settings = None;

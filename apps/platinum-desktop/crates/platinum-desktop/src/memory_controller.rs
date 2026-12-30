@@ -2002,8 +2002,7 @@ impl DesktopController {
             },
             move |ctrl, answer, _| {
                 if answer.is_ok() && ctrl.memory.fork.as_ref().is_some_and(|fork| fork.session == session) {
-                    ctrl.memory.fork = None;
-                    ctrl.restore_isolated_chat();
+                    ctrl.close_comparison_locally();
                     ctrl.forget_saved_fork();
                 }
             },
@@ -2111,9 +2110,7 @@ impl DesktopController {
             self.memory.notice = Some("Finish your current chat turn before opening the comparison.".into());
             return false;
         }
-        if self.memory.fork.is_some() {
-            self.restore_isolated_chat();
-        }
+        self.close_comparison_locally();
         self.begin_isolated_chat();
         self.memory.fork = Some(ActiveFork {
             fork_id: fork.fork_id,
@@ -2130,6 +2127,12 @@ impl DesktopController {
         });
         cx.notify();
         true
+    }
+
+    pub(crate) fn close_comparison_locally(&mut self) {
+        if self.memory.fork.take().is_some() {
+            self.restore_isolated_chat();
+        }
     }
 
     /// Tick or untick one change of the comparison.
