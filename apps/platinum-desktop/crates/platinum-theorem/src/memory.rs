@@ -1053,6 +1053,33 @@ pub struct ForkPreviewResponse {
     pub scope_preview: ForkScopePreview,
 }
 
+/// Single-use browser authorization. Never include the code in diagnostics.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePairingCode {
+    pub code: String,
+    pub expires_in_seconds: u64,
+}
+
+impl std::fmt::Debug for SourcePairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourcePairingCode")
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourcePairing {
+    pub id: String,
+    pub origin: String,
+}
+
+#[derive(Deserialize)]
+struct SourcePairings {
+    pairings: Vec<SourcePairing>,
+}
+
 /// Typed native HTTP client for `/api/memory/v1/*`.
 #[derive(Clone)]
 pub struct TheoremMemoryClient {
@@ -1136,6 +1163,73 @@ impl TheoremMemoryClient {
             .send()
             .await?;
         Self::decode_response(resp).await
+    }
+
+    pub fn pairing_address(&self) -> &str {
+        &self.config.base_url
+    }
+
+    fn pairing_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, MemoryClientError> {
+        // This explicit handoff may reach the configured local owner only.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        Ok(client
+            .request(method, format!("{}{path}", self.config.base_url))
+            .headers(self.auth_headers(None)))
+    }
+
+    pub async fn issue_source_pairing(
+        &self,
+        origin: &str,
+    ) -> Result<SourcePairingCode, MemoryClientError> {
+        const PATH: &str = "/api/memory/v1/sources/pairings";
+        let response = self
+            .pairing_request(reqwest::Method::POST, PATH)?
+            .json(&serde_json::json!({ "origin": origin }))
+            .send()
+            .await?;
+        Self::decode_response(response).await
+    }
+
+    pub async fn list_source_pairings(&self) -> Result<Vec<SourcePairing>, MemoryClientError> {
+        const PATH: &str = "/api/memory/v1/sources/pairings";
+        let response = self
+            .pairing_request(reqwest::Method::GET, PATH)?
+            .send()
+            .await?;
+        Ok(Self::decode_response::<SourcePairings>(response)
+            .await?
+            .pairings)
+    }
+
+    pub async fn revoke_source_pairing(&self, id: &str) -> Result<(), MemoryClientError> {
+        if id.len() != 36
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err(MemoryClientError::Problem {
+                status: 400,
+                code: "invalid_pairing_id".into(),
+                detail: "Invalid local Sources pairing identifier.".into(),
+            });
+        }
+        let path = format!("/api/memory/v1/sources/pairings/{id}");
+        let response = self
+            .pairing_request(reqwest::Method::DELETE, &path)?
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        Self::decode_response(response).await
     }
 
     pub async fn list_sources(

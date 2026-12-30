@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::mpsc::{TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -59,6 +59,13 @@ pub enum MemoryAction {
     CheckNode,
     StopNode,
     StartNode,
+    ListSourcePairings,
+    IssueSourcePairing {
+        origin: String,
+    },
+    RevokeSourcePairing {
+        id: String,
+    },
     Preview,
     /// Ask how far the owner's reading has got.
     PollPreview,
@@ -133,6 +140,9 @@ impl MemoryAction {
             Self::CheckNode => "Couldn't check this computer's node",
             Self::StopNode => "Couldn't stop the node",
             Self::StartNode => "Couldn't start the node",
+            Self::ListSourcePairings => "Couldn't read the browser pairings",
+            Self::IssueSourcePairing { .. } => "Couldn't create a Sources pairing code",
+            Self::RevokeSourcePairing { .. } => "Couldn't disconnect the browser",
             Self::Preview => "Couldn't preview the import",
             Self::PollPreview => "Couldn't check how far the reading has got",
             Self::CancelPreview { .. } => "Couldn't stop the reading",
@@ -296,6 +306,8 @@ pub struct MemoryState {
     pub reviews: Vec<ReviewQueueItem>,
     /// This computer's node, once it has been asked.
     pub node: Option<LocalNodeView>,
+    pub source_pairings: Vec<SourcePairing>,
+    pub source_pairing_code: Option<(String, SourcePairingCode, Instant)>,
     /// "Review assumptions" narrows the questions to one source.
     pub review_source: Option<String>,
     /// The person's value and the record's, for an answer that met a change.
@@ -978,6 +990,9 @@ impl DesktopController {
             MemoryAction::CheckNode => self.check_node(cx),
             MemoryAction::StopNode => self.control_node(again, cx),
             MemoryAction::StartNode => self.control_node(again, cx),
+            MemoryAction::ListSourcePairings => self.list_source_pairings(cx),
+            MemoryAction::IssueSourcePairing { origin } => self.issue_source_pairing(origin, cx),
+            MemoryAction::RevokeSourcePairing { id } => self.revoke_source_pairing(id, cx),
             MemoryAction::Preview => self.preview_setup(cx),
             MemoryAction::PollPreview => self.poll_preview(cx),
             MemoryAction::CancelPreview { preview_id } => self.cancel_preview(preview_id, cx),
@@ -2001,7 +2016,13 @@ impl DesktopController {
                 }
             },
             move |ctrl, answer, _| {
-                if answer.is_ok() && ctrl.memory.fork.as_ref().is_some_and(|fork| fork.session == session) {
+                if answer.is_ok()
+                    && ctrl
+                        .memory
+                        .fork
+                        .as_ref()
+                        .is_some_and(|fork| fork.session == session)
+                {
                     ctrl.close_comparison_locally();
                     ctrl.forget_saved_fork();
                 }
@@ -2107,7 +2128,8 @@ impl DesktopController {
             || !self.connections.state().active_runs.is_empty()
             || !self.connections.state().pending_sends.is_empty()
         {
-            self.memory.notice = Some("Finish your current chat turn before opening the comparison.".into());
+            self.memory.notice =
+                Some("Finish your current chat turn before opening the comparison.".into());
             return false;
         }
         self.close_comparison_locally();
@@ -2374,6 +2396,72 @@ impl DesktopController {
             .chain(self.environments.keys())
             .find(|environment| self.runs_on_this_computer(environment))
             .cloned()
+    }
+
+    fn local_pairing_client(&self) -> Result<TheoremMemoryClient, String> {
+        let environment = self
+            .local_environment()
+            .ok_or("Connect to this computer's Theorem node first.")?;
+        if !self.runs_on_this_computer(&environment) {
+            return Err("Sources can only be paired on this computer.".into());
+        }
+        self.memory_client(&environment)
+    }
+
+    fn list_source_pairings(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let client = self.local_pairing_client()?;
+        self.memory_call(
+            MemoryAction::ListSourcePairings,
+            async move { client.list_source_pairings().await },
+            |ctrl, answer, _| {
+                if let Ok(pairings) = answer {
+                    ctrl.memory.source_pairings = pairings;
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn issue_source_pairing(
+        &mut self,
+        origin: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let client = self.local_pairing_client()?;
+        self.memory.source_pairing_code = None;
+        self.memory_call(
+            MemoryAction::IssueSourcePairing {
+                origin: origin.clone(),
+            },
+            async move {
+                let code = client.issue_source_pairing(&origin).await?;
+                Ok((client.pairing_address().to_string(), code))
+            },
+            |ctrl, answer, _| {
+                if let Ok((address, code)) = answer {
+                    let expires = Instant::now() + Duration::from_secs(code.expires_in_seconds);
+                    ctrl.memory.source_pairing_code = Some((address, code, expires));
+                }
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    fn revoke_source_pairing(&mut self, id: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let client = self.local_pairing_client()?;
+        self.memory_call(
+            MemoryAction::RevokeSourcePairing { id: id.clone() },
+            async move { client.revoke_source_pairing(&id).await },
+            |ctrl, answer, cx| {
+                if answer.is_ok() {
+                    ctrl.run_memory(MemoryAction::ListSourcePairings, cx);
+                }
+            },
+            cx,
+        );
+        Ok(())
     }
 
     fn local_port(&self, environment: &EnvironmentId) -> u16 {

@@ -34,6 +34,7 @@ pub struct DevicesView {
     add_env_url_input: Entity<InputState>,
     add_env_token_input: Entity<InputState>,
     add_env_error: Option<String>,
+    source_origin_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -53,6 +54,8 @@ impl DevicesView {
         let add_env_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Bearer token (optional)"));
 
+        let source_origin_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Browser site origin (https://…)"));
         let ctrl_search = controller.clone();
         let search_sub = cx.subscribe(&search_input, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -74,6 +77,7 @@ impl DevicesView {
             add_env_url_input,
             add_env_token_input,
             add_env_error: None,
+            source_origin_input,
             _subscriptions: vec![search_sub, ctrl_sub],
         }
     }
@@ -275,7 +279,11 @@ impl Render for DevicesView {
                             ),
                     ),
             )
-            .children(render_this_computer(&self.controller, cx))
+            .children(render_this_computer(
+                &self.controller,
+                &self.source_origin_input,
+                cx,
+            ))
             .when(add_open, |el| {
                 el.child(
                     v_flex()
@@ -1202,7 +1210,11 @@ fn render_operation_status(
 
 /// This computer's node: its real state, what waits while it is stopped, and the
 /// controls for the job that runs it.
-fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Option<AnyElement> {
+fn render_this_computer(
+    controller: &Entity<DesktopController>,
+    source_origin_input: &Entity<InputState>,
+    cx: &App,
+) -> Option<AnyElement> {
     let ctrl = controller.read(cx);
     let node = ctrl.memory.node.as_ref()?;
     let theme = cx.theme();
@@ -1264,6 +1276,9 @@ fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Opt
                 )
             })
             .children(memory_notices(controller, cx))
+            .when(node.state == NodeState::Running, |panel| {
+                panel.child(source_pairing_controls(controller, source_origin_input, cx))
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -1303,4 +1318,71 @@ fn render_this_computer(controller: &Entity<DesktopController>, cx: &App) -> Opt
             )
             .into_any_element(),
     )
+}
+
+fn source_pairing_controls(
+    controller: &Entity<DesktopController>,
+    origin_input: &Entity<InputState>,
+    cx: &App,
+) -> impl IntoElement {
+    let create = controller.clone();
+    let list = controller.clone();
+    let copy = controller.clone();
+    let input = origin_input.clone();
+    let memory = &controller.read(cx).memory;
+    let pairings = memory.source_pairings.clone();
+    let address = memory
+        .source_pairing_code
+        .as_ref()
+        .map(|(address, _, _)| address.clone());
+    v_flex()
+        .gap_1p5()
+        .child(div().text_xs().child(
+            "Pair browser Sources. The site you enter can preview, sync and manage local Sources, including removal.",
+        ))
+        .child(
+            h_flex().gap_2()
+                .child(Input::new(origin_input).xsmall())
+                .child(Button::new("platinum-source-pair-code").xsmall().outline()
+                    .label("Create Sources code")
+                    .on_click(move |_, _, cx| {
+                        let origin = input.read(cx).value().trim().to_string();
+                        create.update(cx, |ctrl, cx| {
+                            ctrl.run_memory(MemoryAction::IssueSourcePairing { origin }, cx)
+                        });
+                    }))
+                .child(Button::new("platinum-source-pair-list").xsmall().outline()
+                    .label("Check paired browsers")
+                    .on_click(move |_, _, cx| list.update(cx, |ctrl, cx| {
+                        ctrl.run_memory(MemoryAction::ListSourcePairings, cx)
+                    }))),
+        )
+        .when_some(address, |panel, address| {
+            panel.child(
+                h_flex().gap_2()
+                    .child(div().text_xs().child(address))
+                    .child(Button::new("platinum-source-pair-copy").xsmall().outline()
+                        .label("Copy single-use code")
+                        .on_click(move |_, _, cx| {
+                            let code = copy.update(cx, |ctrl, cx| {
+                                let (_, code, expires) = ctrl.memory.source_pairing_code.take()?;
+                                cx.notify();
+                                (std::time::Instant::now() < expires).then_some(code.code)
+                            });
+                            if let Some(code) = code {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code));
+                            }
+                        })),
+            )
+        })
+        .children(pairings.into_iter().enumerate().map(|(index, pairing)| {
+            let controller = controller.clone();
+            h_flex().gap_2().child(div().text_xs().child(pairing.origin)).child(
+                Button::new(("platinum-source-pair-revoke", index)).xsmall().outline()
+                    .label("Disconnect")
+                    .on_click(move |_, _, cx| controller.update(cx, |ctrl, cx| {
+                        ctrl.run_memory(MemoryAction::RevokeSourcePairing { id: pairing.id.clone() }, cx)
+                    })),
+            )
+        }))
 }
