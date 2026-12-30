@@ -968,6 +968,51 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
 }
 
 #[gpui_kit::test]
+fn switching_environments_restores_the_ordinary_draft_from_a_comparison(cx: &mut TestAppContext) {
+    let b = bench(cx);
+    b.server.memory(|memory| memory.seed_samples());
+    let other = start_local_server(
+        b.owner.handle(),
+        TOKEN,
+        LocalProviderMode::FixedReply("Other environment.".into()),
+    );
+    other.seed_thread("thr-other", "Other thread", Some("another-owner"));
+    connect(cx, &b.ctrl, "other", other.base_url());
+    open_thread(cx, &b, "thr-a");
+    let ordinary = "the ordinary draft stays with its own thread";
+    let private = "comparison text in the first environment";
+    type_draft(cx, &b, "thr-a", ordinary);
+    cx.update(|cx| {
+        b.ctrl.update(cx, |controller, cx| {
+            controller.run_memory(
+                platinum_desktop::memory_controller::MemoryAction::PreviewFork {
+                    issue_key: "avery:commitment:C:due".into(),
+                },
+                cx,
+            );
+        });
+    });
+    shown(cx, b.win, "platinum-memory-confirm-0");
+    click(cx, b.win, "platinum-memory-confirm-0");
+    shown(cx, b.win, "platinum-composer-fork-indicator");
+    type_draft(cx, &b, "thr-a", private);
+    assert_eq!(draft(cx, &b, "thr-a"), private);
+
+    cx.update(|cx| {
+        b.ctrl.update(cx, |controller, cx| {
+            controller
+                .select_environment(EnvironmentId::new("other"), cx)
+                .expect("switch to the other owner");
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(draft(cx, &b, "thr-a"), ordinary);
+    assert!(!visible(cx, b.win, "platinum-composer-fork-indicator"));
+    let persisted = std::fs::read_to_string(b.tmp.path().join("drafts.json")).unwrap_or_default();
+    assert!(!persisted.contains(private));
+}
+
+#[gpui_kit::test]
 fn a_question_about_history_is_answered_beside_the_chat(cx: &mut TestAppContext) {
     let b = bench(cx);
     b.server.memory(|m| m.seed_samples());
