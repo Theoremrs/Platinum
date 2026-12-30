@@ -246,6 +246,8 @@ pub struct RunView {
 #[derive(Debug, Clone)]
 pub struct ActiveFork {
     pub fork_id: String,
+    pub(crate) environment: EnvironmentId,
+    pub(crate) session: uuid::Uuid,
     pub label: String,
     pub base_graph_version: u64,
     pub isolation_mode: String,
@@ -1930,6 +1932,7 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let (environment, _) = self.active_client()?;
+        let fork_environment = environment.clone();
         let mut body = Self::fork_body(&issue_key);
         self.memory_operation(
             action,
@@ -1942,9 +1945,10 @@ impl DesktopController {
             },
             move |ctrl, fork: CreateForkResponse, cx| {
                 let fork_id = fork.fork_id.clone();
-                ctrl.save_fork(&fork.fork_id);
-                ctrl.take_fork(fork);
-                ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
+                if ctrl.take_fork(fork_environment, fork, cx) {
+                    ctrl.save_fork(&fork_id);
+                    ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
+                }
             },
             cx,
         )
@@ -1979,10 +1983,12 @@ impl DesktopController {
     }
 
     fn discard_fork(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(fork_id) = self.memory.fork.as_ref().map(|fork| fork.fork_id.clone()) else {
+        let Some(fork) = &self.memory.fork else {
             return Ok(());
         };
-        let (_, client) = self.active_client()?;
+        let fork_id = fork.fork_id.clone();
+        let session = fork.session;
+        let client = self.memory_client(&fork.environment)?;
         self.memory_call(
             MemoryAction::DiscardFork,
             async move {
@@ -1994,9 +2000,10 @@ impl DesktopController {
                     other => other.map(|_| ()),
                 }
             },
-            |ctrl, answer, _| {
-                if answer.is_ok() {
+            move |ctrl, answer, _| {
+                if answer.is_ok() && ctrl.memory.fork.as_ref().is_some_and(|fork| fork.session == session) {
                     ctrl.memory.fork = None;
+                    ctrl.restore_isolated_chat();
                     ctrl.forget_saved_fork();
                 }
             },
@@ -2059,7 +2066,7 @@ impl DesktopController {
         fork_id: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let (_, client) = self.active_client()?;
+        let (environment, client) = self.active_client()?;
         self.memory_call(
             action,
             async move {
@@ -2070,11 +2077,12 @@ impl DesktopController {
                     other => other.map(Some),
                 }
             },
-            |ctrl, answer, cx| match answer {
+            move |ctrl, answer, cx| match answer {
                 Ok(Some(fork)) => {
                     let fork_id = fork.fork_id.clone();
-                    ctrl.take_fork(fork);
-                    ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
+                    if ctrl.take_fork(environment, fork, cx) {
+                        ctrl.run_memory(MemoryAction::CompareFork { fork_id }, cx);
+                    }
                 }
                 Ok(None) => {
                     ctrl.forget_saved_fork();
@@ -2087,9 +2095,30 @@ impl DesktopController {
         Ok(())
     }
 
-    fn take_fork(&mut self, fork: CreateForkResponse) {
+    fn take_fork(
+        &mut self,
+        environment: EnvironmentId,
+        fork: CreateForkResponse,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active_environment.as_ref() != Some(&environment) {
+            return false;
+        }
+        if self.incognito.is_active()
+            || !self.connections.state().active_runs.is_empty()
+            || !self.connections.state().pending_sends.is_empty()
+        {
+            self.memory.notice = Some("Finish your current chat turn before opening the comparison.".into());
+            return false;
+        }
+        if self.memory.fork.is_some() {
+            self.restore_isolated_chat();
+        }
+        self.begin_isolated_chat();
         self.memory.fork = Some(ActiveFork {
             fork_id: fork.fork_id,
+            environment,
+            session: uuid::Uuid::new_v4(),
             label: "Trying without one conclusion".into(),
             base_graph_version: fork.base_graph_version,
             isolation_mode: fork.isolation_mode,
@@ -2099,6 +2128,8 @@ impl DesktopController {
             selected: BTreeSet::new(),
             kept: BTreeSet::new(),
         });
+        cx.notify();
+        true
     }
 
     /// Tick or untick one change of the comparison.

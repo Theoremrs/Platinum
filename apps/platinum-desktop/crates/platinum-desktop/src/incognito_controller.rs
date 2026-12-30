@@ -67,9 +67,7 @@ impl DesktopController {
         // Before the session opens: nothing asks memory anything once it has.
         self.stop_reading(cx);
         self.incognito.open();
-        self.drafts.enter_private();
-        self.connections.set_ephemeral_mode(true);
-        self.scm.set_ephemeral_mode(true);
+        self.begin_isolated_chat();
         self.memory.forget_derived();
         cx.notify();
     }
@@ -280,7 +278,13 @@ impl DesktopController {
         matches!(self.incognito_error, Some((_, AfterIncognito::Quit)))
     }
 
-    fn forget_incognito(&mut self, then: AfterIncognito, cx: &mut Context<Self>) {
+    pub(crate) fn begin_isolated_chat(&mut self) {
+        self.drafts.enter_private();
+        self.connections.set_ephemeral_mode(true);
+        self.scm.set_ephemeral_mode(true);
+    }
+
+    pub(crate) fn restore_isolated_chat(&mut self) {
         for (key, mut before) in std::mem::take(&mut self.private_before) {
             before.pinned = self.catalog.thread(&key).is_some_and(|t| t.pinned);
             self.catalog.upsert_thread(before);
@@ -289,12 +293,15 @@ impl DesktopController {
         let saved = self.connections.purge_ephemeral_threads();
         self.report_unsaved("the next launch may open another thread", saved);
         let _ = self.scm.purge_ephemeral_review_drafts();
+        self.last_error = None;
+        self.expanded_parts.clear();
+    }
+
+    fn forget_incognito(&mut self, then: AfterIncognito, cx: &mut Context<Self>) {
+        self.restore_isolated_chat();
         self.incognito.close();
         self.incognito_closing = false;
         self.incognito_error = None;
-        // Errors raised by private turns may quote them.
-        self.last_error = None;
-        self.expanded_parts.clear();
         self.after_incognito(then, cx);
         cx.notify();
     }

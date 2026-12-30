@@ -897,6 +897,7 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
         m.changed_in_fork = vec![changed.into()];
     });
     open_thread(cx, &b, "thr-a");
+    type_draft(cx, &b, "thr-a", "ordinary draft before comparison");
     cx.update(|cx| {
         b.ctrl.update(cx, |c, cx| {
             c.run_memory(
@@ -912,6 +913,27 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
     assert!(asked(&b.server, "POST /api/memory/v1/forks").is_empty());
     click(cx, b.win, "platinum-memory-confirm-0");
     shown(cx, b.win, "platinum-composer-fork-indicator");
+
+    const WORDS: &str = "Only the comparison should hear these words";
+    assert!(draft(cx, &b, "thr-a").is_empty());
+    type_draft(cx, &b, "thr-a", WORDS);
+    let stored = |name| std::fs::read_to_string(b.tmp.path().join(name)).unwrap_or_default();
+    assert!(!stored("drafts.json").contains(WORDS));
+    cx.update(|cx| {
+        b.ctrl.update(cx, |ctrl, cx| {
+            ctrl.send_prompt_for_thread(&key("thr-a"), None, cx).expect("comparison turn");
+        });
+    });
+    assert!(!stored("connections.json").contains(WORDS));
+    let has_comparison_message = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            b.ctrl.read(cx).active_thread_record().unwrap().messages.iter()
+                .any(|message| message.parts.iter().any(|part| {
+                    matches!(part, platinum_core::stream::MessagePart::Text { text, .. } if text == WORDS)
+                }))
+        })
+    };
+    assert!(has_comparison_message(cx));
 
     // The comparison is a second answer, after the fork itself.
     shown(cx, b.win, "platinum-fork-keep-0");
@@ -941,6 +963,8 @@ fn a_comparison_keeps_only_the_change_that_was_chosen_and_can_be_discarded(
                     .any(|(line, _)| line.starts_with("DELETE /api/memory/v1/forks/"))
             })
     });
+    assert_eq!(draft(cx, &b, "thr-a"), "ordinary draft before comparison");
+    assert!(!has_comparison_message(cx));
 }
 
 #[gpui_kit::test]

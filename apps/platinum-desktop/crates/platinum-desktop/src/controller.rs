@@ -2032,6 +2032,14 @@ impl DesktopController {
             .resolve_draft_file_context_receipts(target)
             .map_err(|err| self.refuse_send(err, cx))?;
         let is_incognito = self.incognito.is_active();
+        let fork = self.memory.fork.as_ref();
+        if fork.is_some_and(|fork| fork.environment != target.environment_id) {
+            return Err(self.refuse_send(
+                anyhow!("Leave the comparison before sending to another connection."),
+                cx,
+            ));
+        }
+        let memory_fork_id = fork.map(|fork| fork.fork_id.clone());
         let admission = TurnAdmission {
             thread_key: target.clone(),
             idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
@@ -2049,7 +2057,7 @@ impl DesktopController {
             context_receipts,
             upload_ids: Vec::new(),
             incognito: is_incognito,
-            memory_fork_id: self.memory.fork.as_ref().map(|fork| fork.fork_id.clone()),
+            memory_fork_id,
             generative_models_disabled: false,
         };
         self.connections
@@ -2057,6 +2065,8 @@ impl DesktopController {
             .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
         if is_incognito {
             self.incognito.note_thread(target.clone());
+        }
+        if is_incognito || admission.memory_fork_id.is_some() {
             self.private_before
                 .entry(target.clone())
                 .or_insert_with(|| thread.clone());
@@ -2111,13 +2121,15 @@ impl DesktopController {
         self.mark_turn_accepted(&admission.thread_key);
         cx.notify();
         let (mut updates, rx) = self.stream_updates(&admission.thread_key);
-        updates.session = admission
-            .incognito
-            .then(|| self.incognito.session())
-            .flatten();
+        updates.session = self.isolated_session();
         self.runtime.spawn(run_turn(client, admission, updates));
         self.consume_stream_updates(rx, cx);
         Ok(())
+    }
+
+    fn isolated_session(&self) -> Option<IsolatedChatSession> {
+        self.incognito.session().map(IsolatedChatSession::Incognito)
+            .or_else(|| self.memory.fork.as_ref().map(|fork| IsolatedChatSession::Comparison(fork.session)))
     }
 
     /// The environment's current connection generation (see [`Self::next_connect_generation`]).
@@ -2148,8 +2160,8 @@ impl DesktopController {
     /// still current (no newer connect, no revoked session), and an update about a run is
     /// about the run the thread follows. Which thread is open plays no part.
     fn speaks_for_now(&self, update: &StreamUpdate) -> bool {
-        // Nothing from an ended Incognito session may touch the normal one.
-        if update.session.is_some() && update.session != self.incognito.session() {
+        // A late result must not enter a different conversation scope.
+        if update.session != self.isolated_session() {
             return false;
         }
         self.connection_generation(&update.target.environment_id) == update.generation
@@ -2204,6 +2216,9 @@ impl DesktopController {
         run_id: RunId,
         cx: &mut Context<Self>,
     ) {
+        if self.isolated_session().is_some() {
+            return;
+        }
         let Some(env) = self.environments.get(&target.environment_id) else {
             return;
         };
@@ -2456,9 +2471,11 @@ impl DesktopController {
             }
             StreamUpdateMsg::Interrupted { err, .. } => {
                 self.handle_chat_error(&target.environment_id, &err);
-                self.last_error = Some(format!(
-                    "Lost the run's live updates; it continues on its owner and reattaches on reconnect: {err}"
-                ));
+                self.last_error = Some(if session.is_some() {
+                    format!("Could not read this private reply: {err}")
+                } else {
+                    format!("Lost the run's live updates; it continues on its owner and reattaches on reconnect: {err}")
+                });
                 cx.notify();
             }
         }
@@ -2478,10 +2495,7 @@ impl DesktopController {
         let client = self.connected_client(&target.environment_id)?;
         self.mark_turn_accepted(target);
         let (mut updates, rx) = self.stream_updates(target);
-        updates.session = admission
-            .incognito
-            .then(|| self.incognito.session())
-            .flatten();
+        updates.session = self.isolated_session();
         self.runtime.block_on(run_turn(client, admission, updates));
         let mut admitted = None;
         let mut refusal = None;
@@ -5340,13 +5354,19 @@ impl DesktopController {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsolatedChatSession {
+    Incognito(u64),
+    Comparison(uuid::Uuid),
+}
+
 /// One update from a background run task, with the authority it speaks for.
 struct StreamUpdate {
     target: ScopedThreadKey,
     /// The environment's connection generation when the task started.
     generation: u64,
     msg: StreamUpdateMsg,
-    session: Option<u64>,
+    session: Option<IsolatedChatSession>,
 }
 
 /// Where a run task sends its updates, each stamped with the authority it started under.
@@ -5354,7 +5374,7 @@ struct StreamUpdates {
     target: ScopedThreadKey,
     generation: u64,
     tx: std::sync::mpsc::Sender<StreamUpdate>,
-    session: Option<u64>,
+    session: Option<IsolatedChatSession>,
 }
 
 impl StreamUpdates {
@@ -5477,11 +5497,11 @@ async fn follow_run(
             break;
         }
     }
-    let authoritative_detail = client
-        .get_thread(&updates.target.thread_id)
-        .await
-        .ok()
-        .map(Box::new);
+    let authoritative_detail = if updates.session.is_none() {
+        client.get_thread(&updates.target.thread_id).await.ok().map(Box::new)
+    } else {
+        None
+    };
     updates.send(StreamUpdateMsg::Finished {
         run_id,
         projector: Box::new(projector),
