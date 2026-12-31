@@ -1,4 +1,4 @@
-//! M09 and M14 against a real Theorem node. Opt in with the node running:
+//! M09, M12, and M14 against a real Theorem node. Opt in with the node running:
 //!
 //! `THEOREM_REAL_URL=http://127.0.0.1:8397 THEOREM_REAL_TOKEN=... \
 //!  cargo test -p platinum-desktop --test ui real_owner -- --ignored --nocapture`
@@ -8,6 +8,8 @@
 use super::memory::*;
 use super::*;
 use platinum_core::ids::ScopedThreadKey;
+use platinum_theorem::chat_client::TheoremChatConfig;
+use platinum_theorem::memory::{BeliefsQuery, CreateForkRequest, TheoremMemoryClient};
 
 struct Real {
     url: String,
@@ -19,6 +21,37 @@ fn real() -> Real {
         url: std::env::var("THEOREM_REAL_URL").expect("THEOREM_REAL_URL"),
         token: std::env::var("THEOREM_REAL_TOKEN").expect("THEOREM_REAL_TOKEN"),
     }
+}
+
+fn memory_client(node: &Real) -> TheoremMemoryClient {
+    TheoremMemoryClient::new(TheoremChatConfig::new(
+        EnvironmentId::new("local"),
+        &node.url,
+        &node.token,
+    ))
+    .expect("memory client")
+}
+
+/// Recursively scan every file under `dir` for a synthetic marker string.
+fn dir_contains_marker(dir: &Path, needle: &str) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                if String::from_utf8_lossy(&bytes).contains(needle) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 type Workbench = (
@@ -101,32 +134,66 @@ fn m09_incognito_leaves_nothing_behind_on_a_real_node(cx: &mut TestAppContext) {
 
     let normal = turn(cx, &ctrl, &thread, "NORMALMARK-one");
     println!("normal turn: {normal:?}");
+    assert_eq!(
+        normal.0,
+        RunPhase::Completed,
+        "normal turn failed: {normal:?}"
+    );
 
     click(cx, win, "platinum-composer-incognito");
+    shown(cx, win, "platinum-composer-incognito-banner");
     let private = turn(cx, &ctrl, &thread, "PRIVATEMARK-opal");
     println!("private turn: {private:?}");
+    assert_eq!(
+        private.0,
+        RunPhase::Completed,
+        "first private turn failed: {private:?}"
+    );
     let again = turn(cx, &ctrl, &thread, "PRIVATEMARK-opal-again");
     println!("second private turn: {again:?}");
-    let shown = cx.update(|cx| {
+    assert_eq!(
+        again.0,
+        RunPhase::Completed,
+        "second private turn failed: {again:?}"
+    );
+    let shown_private = cx.update(|cx| {
         let record = ctrl.read(cx).catalog.thread(&thread).expect("thread");
         format!("{:?}", record.messages)
     });
     for said in ["PRIVATEMARK-opal", "PRIVATEMARK-opal-again"] {
-        assert!(shown.contains(said), "{said} left the screen");
+        assert!(shown_private.contains(said), "{said} left the screen");
     }
     end_incognito(cx, win, &ctrl);
     println!("ended");
+    cx.update(|cx| {
+        let record = ctrl.read(cx).catalog.thread(&thread).expect("thread");
+        assert!(
+            !format!("{:?}", record.messages).contains("PRIVATEMARK"),
+            "private text remained on screen after ending Incognito"
+        );
+    });
 
     let after = turn(cx, &ctrl, &thread, "NORMALMARK-two");
     println!("normal turn after: {after:?}");
+    assert_eq!(
+        after.0,
+        RunPhase::Completed,
+        "normal turn after exit failed: {after:?}"
+    );
 
     // A crash in the middle of a private session: nothing ends it.
     click(cx, win, "platinum-composer-incognito");
+    shown(cx, win, "platinum-composer-incognito-banner");
     let lost = turn(cx, &ctrl, &thread, "PRIVATEMARK-quartz");
     println!("private turn before the crash: {lost:?}");
+    assert_eq!(
+        lost.0,
+        RunPhase::Completed,
+        "pre-crash private turn failed: {lost:?}"
+    );
     close_workbench(cx, win, view, ctrl);
 
-    let (win, _view, ctrl) = launch(cx, tmp.path(), &node);
+    let (win, view, ctrl) = launch(cx, tmp.path(), &node);
     cx.update(|cx| {
         ctrl.update(cx, |c, cx| {
             let project = c.active_project.clone().expect("project");
@@ -137,31 +204,40 @@ fn m09_incognito_leaves_nothing_behind_on_a_real_node(cx: &mut TestAppContext) {
     });
     let refused = turn(cx, &ctrl, &thread, "NORMALMARK-three");
     println!("normal turn after the crash: {refused:?}");
-    if visible(cx, win, "platinum-composer-end-stale") {
-        click(cx, win, "platinum-composer-end-stale");
-        pump_gpui_until(cx, Duration::from_secs(30), |cx| {
-            !visible(cx, win, "platinum-composer-end-stale")
-        });
-        let retried = turn(cx, &ctrl, &thread, "NORMALMARK-four");
-        println!("after ending it: {retried:?}");
-    } else {
-        println!("no stale session offered");
-    }
+    assert_eq!(
+        refused.0,
+        RunPhase::Failed,
+        "ordinary turn must be refused while stale incognito session is open: {refused:?}"
+    );
+    shown(cx, win, "platinum-composer-end-stale");
+    click(cx, win, "platinum-composer-end-stale");
+    pump_gpui_until(cx, Duration::from_secs(30), |cx| {
+        !visible(cx, win, "platinum-composer-end-stale")
+    });
+    let retried = turn(cx, &ctrl, &thread, "NORMALMARK-four");
+    println!("after ending it: {retried:?}");
+    assert_eq!(
+        retried.0,
+        RunPhase::Completed,
+        "ordinary turn after ending stale incognito session failed: {retried:?}"
+    );
+    cx.update(|cx| {
+        let record = ctrl
+            .read(cx)
+            .catalog
+            .thread(&thread)
+            .expect("reopened thread");
+        assert!(
+            !format!("{:?}", record.messages).contains("PRIVATEMARK"),
+            "private text appeared on reopened thread"
+        );
+    });
+    close_workbench(cx, win, view, ctrl);
 
-    let written: String = std::fs::read_dir(tmp.path())
-        .expect("profile")
-        .flatten()
-        .filter(|entry| entry.path().is_file())
-        .map(|entry| {
-            String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap_or_default()).into_owned()
-        })
-        .collect();
     assert!(
-        !written.contains("PRIVATEMARK"),
+        !dir_contains_marker(tmp.path(), "PRIVATEMARK"),
         "the app wrote private text"
     );
-    assert_eq!(private.0, RunPhase::Completed);
-    assert_eq!(after.0, RunPhase::Completed);
 }
 
 /// A stand-in for `launchctl` that stops and starts the test's own node, so Stop
@@ -176,14 +252,20 @@ fn node_jobs_for(stack: &Path, dir: &Path, port: u16) -> platinum_desktop::local
     });
     std::fs::write(agents.join("node.plist"), job.to_string()).expect("plist");
     let launchctl = dir.join("launchctl");
-    let stack = stack.display();
+    let stack_quoted = stack.to_string_lossy().replace('\'', "'\\''");
     let script = format!(
         "#!/bin/sh\n\
-         pid=$(cat '{stack}/server.pid')\n\
+         pid=$(cat '{stack_quoted}/server.pid' 2>/dev/null || true)\n\
          case \"$1\" in\n\
-         print) kill -0 $pid 2>/dev/null && echo \" pid = $pid\" || exit 1;;\n\
-         bootout) kill $pid;;\n\
-         bootstrap) sh '{stack}/start.sh' >/dev/null 2>&1 </dev/null;;\n\
+         print)\n\
+           case \"$pid\" in ''|*[!0-9]*) exit 1;; esac\n\
+           kill -0 \"$pid\" 2>/dev/null && echo \" pid = $pid\" || exit 1\n\
+           ;;\n\
+         bootout)\n\
+           case \"$pid\" in ''|*[!0-9]*) exit 1;; esac\n\
+           kill \"$pid\"\n\
+           ;;\n\
+         bootstrap) sh '{stack_quoted}/start.sh' >/dev/null 2>&1 </dev/null;;\n\
          esac\n"
     );
     std::fs::write(&launchctl, script).expect("script");
@@ -213,7 +295,7 @@ print(sum(any(mark in text for text in texts(path.read_bytes()))
 /// How many files under `dir` hold `mark`. Needs `python3` and `zstd`.
 fn files_holding(dir: &Path, mark: &str) -> usize {
     let found = std::process::Command::new("python3")
-        .args(["-I", "-c", SEARCH])
+        .args(["-I", "-B", "-c", SEARCH])
         .arg(dir)
         .arg(mark)
         .output()
@@ -367,31 +449,57 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
         shown(cx, win, &format!("src-reason-{id}-{ix}"));
     }
     cx.update(|cx| {
-        for reason in ctrl.read(cx).memory.item_reasons.values() {
+        let reasons = &ctrl.read(cx).memory.item_reasons;
+        assert!(
+            reasons.len() >= 2,
+            "expected explain reasons for both source items, got {}",
+            reasons.len()
+        );
+        for reason in reasons.values() {
+            assert!(!reason.display_value.is_empty(), "empty explain reason");
             println!("why: {}", reason.display_value);
         }
     });
     // Nothing about the person was concluded from a coding-only import.
-    let beliefs = std::process::Command::new("/usr/bin/curl")
-        .args(["-fsS", "-m", "20", "-H"])
-        .arg(format!("Authorization: Bearer {}", node.token))
-        .arg(format!("{}/api/memory/v1/beliefs", node.url))
-        .output()
-        .expect("curl");
-    assert!(beliefs.status.success());
-    let beliefs: serde_json::Value = serde_json::from_slice(&beliefs.stdout).expect("json");
-    println!("beliefs after import: {beliefs}");
-    assert_eq!(beliefs["beliefs"].as_array().map(Vec::len), Some(0));
+    let rt = cx.update(|cx| ctrl.read(cx).runtime_handle());
+    let beliefs = rt
+        .block_on(memory_client(&node).query_beliefs(&BeliefsQuery::default()))
+        .expect("query beliefs");
+    println!("beliefs after import: {}", beliefs.beliefs.len());
+    assert!(
+        beliefs.beliefs.is_empty(),
+        "coding-only import concluded beliefs: {:?}",
+        beliefs.beliefs
+    );
     let pid = std::fs::read_to_string(stack.join("server.pid")).expect("pid");
+    let pid = pid.trim();
+    assert!(
+        !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()),
+        "invalid server.pid: {pid:?}"
+    );
     let sockets = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", pid.trim(), "-i"])
+        .args(["-nP", "-a", "-p", pid, "-i"])
         .output()
         .expect("lsof");
-    let remote: Vec<String> = String::from_utf8_lossy(&sockets.stdout)
+    assert!(
+        sockets.status.success(),
+        "lsof failed for pid {pid}: {}",
+        String::from_utf8_lossy(&sockets.stderr)
+    );
+    let socket_lines: Vec<String> = String::from_utf8_lossy(&sockets.stdout)
         .lines()
         .skip(1)
-        .filter(|line| !line.contains("127.0.0.1") && !line.contains("[::1]"))
         .map(str::to_string)
+        .collect();
+    assert!(
+        socket_lines
+            .iter()
+            .any(|line| line.contains("127.0.0.1") || line.contains("[::1]")),
+        "expected loopback listener in lsof output: {socket_lines:?}"
+    );
+    let remote: Vec<String> = socket_lines
+        .into_iter()
+        .filter(|line| !line.contains("127.0.0.1") && !line.contains("[::1]"))
         .collect();
     println!("node sockets that are not loopback: {remote:?}");
 
@@ -408,6 +516,10 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
         (sources.offline, sources.all_sources().count())
     });
     println!("stopped: (last known coverage shown, sources kept) = {offline:?}");
+    assert_eq!(
+        offline.1, 1,
+        "connected source must stay listed while stopped"
+    );
     click(cx, win, "platinum-node-start");
     pump_gpui_until(cx, Duration::from_secs(90), |cx| {
         if !cx.update(|cx| {
@@ -421,6 +533,7 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
     });
     println!("started again");
     assert!(remote.is_empty(), "{remote:?}");
+    close_workbench(cx, win, view, ctrl);
 
     // What is on the node's disk. The coding session was filed, so its words are
     // there and the search shows it can find such words; the left-out one's are not.
@@ -436,35 +549,21 @@ fn m14_a_coding_only_setup_keeps_the_personal_session_out(cx: &mut TestAppContex
 fn m12_a_fork_is_reopened_from_the_profile_on_a_real_node(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let node = real();
-    let curl = |method: &str, path: &str, body: Option<String>| {
-        let mut command = std::process::Command::new("/usr/bin/curl");
-        command
-            .args(["-fsS", "-m", "20", "-X", method, "-H"])
-            .arg(format!("Authorization: Bearer {}", node.token))
-            .args(["-H", "Content-Type: application/json"]);
-        if let Some(body) = body {
-            command.args(["-d", &body]);
-        }
-        let out = command
-            .arg(format!("{}{path}", node.url))
-            .output()
-            .expect("curl");
-        assert!(out.status.success(), "{method} {path}: {out:?}");
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("json")
-    };
-    let made = curl(
-        "POST",
-        "/api/memory/v1/forks",
-        Some(
-            json!({
-                "operationId": uuid::Uuid::new_v4().to_string(),
-                "mode": "exclude_connected_evidence",
-                "strict": false,
-            })
-            .to_string(),
-        ),
-    );
-    let fork_id = made["forkId"].as_str().expect("fork").to_string();
+    let rt = owner_runtime();
+    let client = memory_client(&node);
+    let made = rt
+        .block_on(client.create_fork(&CreateForkRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            label: None,
+            exclude_person_ids: None,
+            exclude_source_ids: None,
+            exclude_era: None,
+            exclude_issue_keys: None,
+            mode: "exclude_connected_evidence".into(),
+            strict: false,
+        }))
+        .expect("create fork");
+    let fork_id = made.fork_id;
     let tmp = TempDir::new().expect("profile");
     std::fs::write(
         tmp.path().join("memory_fork.json"),
@@ -472,7 +571,7 @@ fn m12_a_fork_is_reopened_from_the_profile_on_a_real_node(cx: &mut TestAppContex
     )
     .expect("note");
 
-    let (_win, _view, ctrl) = launch(cx, tmp.path(), &node);
+    let (win, view, ctrl) = launch(cx, tmp.path(), &node);
     pump_gpui_until(cx, Duration::from_secs(30), |cx| {
         cx.update(|cx| {
             let memory = &ctrl.read(cx).memory;
@@ -488,10 +587,20 @@ fn m12_a_fork_is_reopened_from_the_profile_on_a_real_node(cx: &mut TestAppContex
         assert_eq!(memory.failure, None);
         let fork = memory.fork.as_ref().expect("reopened");
         assert_eq!(fork.fork_id, fork_id);
+        let comparison = fork.comparison.as_ref().expect("comparison loaded");
         println!(
-            "reopened {} comparison stable {:?}",
-            fork.isolation_mode,
-            fork.comparison.as_ref().map(|c| c.stable_count)
+            "reopened {} comparison stable {}",
+            fork.isolation_mode, comparison.stable_count
         );
     });
+    cx.update(|cx| {
+        ctrl.update(cx, |c, cx| {
+            c.create_thread(Some("Synthetic fork reopen proof".into()), cx)
+                .expect("thread for fork indicator");
+        });
+    });
+    shown(cx, win, "platinum-composer-fork-indicator");
+    close_workbench(cx, win, view, ctrl);
+    rt.block_on(client.delete_fork(&fork_id))
+        .expect("discard synthetic fork");
 }
