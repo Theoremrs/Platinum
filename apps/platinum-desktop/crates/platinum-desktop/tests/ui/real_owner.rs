@@ -582,16 +582,13 @@ fn m12_a_fork_is_reopened_from_the_profile_on_a_real_node(cx: &mut TestAppContex
                     .is_some_and(|fork| fork.comparison.is_some())
         })
     });
-    cx.update(|cx| {
+    let (isolation_mode, stable_count) = cx.update(|cx| {
         let memory = &ctrl.read(cx).memory;
         assert_eq!(memory.failure, None);
         let fork = memory.fork.as_ref().expect("reopened");
         assert_eq!(fork.fork_id, fork_id);
         let comparison = fork.comparison.as_ref().expect("comparison loaded");
-        println!(
-            "reopened {} comparison stable {}",
-            fork.isolation_mode, comparison.stable_count
-        );
+        (fork.isolation_mode.clone(), comparison.stable_count)
     });
     cx.update(|cx| {
         ctrl.update(cx, |c, cx| {
@@ -603,4 +600,8 @@ fn m12_a_fork_is_reopened_from_the_profile_on_a_real_node(cx: &mut TestAppContex
     close_workbench(cx, win, view, ctrl);
     rt.block_on(client.delete_fork(&fork_id))
         .expect("discard synthetic fork");
+    println!(
+        "reopened {isolation_mode} comparison stable Some({stable_count}); \
+         indicator verified, workbench released, fork discarded"
+    );
 }

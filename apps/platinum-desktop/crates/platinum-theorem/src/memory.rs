@@ -252,12 +252,21 @@ pub struct WireActionableError {
     pub retry_ref: Option<String>,
 }
 
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceConnectionView {
     pub id: String,
     pub adapter: String,
     pub preset: String,
+    #[serde(default, deserialize_with = "default_on_null")]
     pub account_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_ref: Option<String>,
@@ -1599,5 +1608,80 @@ mod tests {
             assert!(!is_this_computer(elsewhere), "{elsewhere}");
         }
         assert_eq!(segment("t|o|a/b?c#d"), "t%7Co%7Ca%2Fb%3Fc%23d");
+    }
+
+    #[test]
+    fn source_connect_response_accepts_omitted_or_null_account_ref() {
+        let omitted = serde_json::json!({
+            "connection": {
+                "id": "conn-1",
+                "adapter": "claude-code",
+                "preset": "coding_history",
+                "deviceRef": null,
+                "status": "active",
+                "keepUpToDate": true,
+                "grantRevision": 1,
+                "policyEpoch": 1,
+                "lastSuccessAt": null,
+                "coveredIntervals": [],
+                "undatedItems": 0,
+                "gaps": [],
+                "nextCheckAt": null,
+                "processingLocation": "local",
+                "counts": {
+                    "read": 0,
+                    "filed": 0,
+                    "searchable": 0,
+                    "hypothesesPending": 0,
+                    "applied": 0,
+                    "duplicate": 0,
+                    "excluded": 0,
+                    "held": 0,
+                    "quarantined": 0,
+                    "failed": 0
+                },
+                "actionableErrors": [],
+                "lastRunId": "run-1"
+            },
+            "initialRunId": "run-1"
+        });
+        let decoded: SourceConnectResponse =
+            serde_json::from_value(omitted).expect("omitted accountRef decodes");
+        assert_eq!(decoded.connection.account_ref, "");
+        assert_eq!(decoded.initial_run_id, "run-1");
+
+        let with_null = serde_json::json!({
+            "sources": [{
+                "id": "conn-2",
+                "adapter": "claude-code",
+                "preset": "coding_history",
+                "accountRef": null,
+                "status": "active",
+                "keepUpToDate": true,
+                "grantRevision": 1,
+                "policyEpoch": 1,
+                "processingLocation": "local"
+            }]
+        });
+        let listed: SourceListResponse =
+            serde_json::from_value(with_null).expect("null accountRef decodes");
+        assert_eq!(listed.sources[0].account_ref, "");
+
+        let named = serde_json::json!({
+            "sources": [{
+                "id": "conn-3",
+                "adapter": "codex",
+                "preset": "coding_history",
+                "accountRef": "avery@example.invalid",
+                "status": "active",
+                "keepUpToDate": true,
+                "grantRevision": 1,
+                "policyEpoch": 1,
+                "processingLocation": "local"
+            }]
+        });
+        let listed_named: SourceListResponse =
+            serde_json::from_value(named).expect("named accountRef decodes");
+        assert_eq!(listed_named.sources[0].account_ref, "avery@example.invalid");
     }
 }

@@ -248,8 +248,8 @@ fn removal_progress(removal: &RemovalProgress) -> &'static str {
 /// The tool and, when the owner knows whose it is, the account.
 fn source_title(adapter: &str, account: &str) -> String {
     let tool = adapter_label(adapter);
-    // "default:…" stands for no account having been named.
-    if account.starts_with("default:") {
+    // Empty or "default:…" stands for no account having been named.
+    if account.trim().is_empty() || account.starts_with("default:") {
         tool
     } else {
         format!("{tool} · {account}")
@@ -2343,6 +2343,8 @@ mod tests {
             source_title("claude-code", "default:claude-code"),
             "Claude Code"
         );
+        assert_eq!(source_title("claude-code", ""), "Claude Code");
+        assert_eq!(source_title("claude-code", "   "), "Claude Code");
         assert_eq!(
             source_title("codex", "me@example.com"),
             "Codex · me@example.com"
