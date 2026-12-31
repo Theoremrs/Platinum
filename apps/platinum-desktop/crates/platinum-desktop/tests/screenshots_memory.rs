@@ -116,6 +116,25 @@ impl Stage {
         self.cx.run_until_parked();
     }
 
+    fn read_ctrl<R>(&mut self, f: impl FnOnce(&DesktopController) -> R) -> R {
+        let ctrl = self.ctrl.clone();
+        self.cx.update(|cx| f(ctrl.read(cx)))
+    }
+
+    fn update_ctrl<R>(
+        &mut self,
+        f: impl FnOnce(&mut DesktopController, &mut gpui_kit::Context<DesktopController>) -> R,
+    ) -> R {
+        let ctrl = self.ctrl.clone();
+        let out = self.cx.update(|cx| ctrl.update(cx, f));
+        self.cx.run_until_parked();
+        out
+    }
+
+    fn until_ctrl(&mut self, what: &str, mut done: impl FnMut(&DesktopController) -> bool) {
+        self.until(what, |s| s.read_ctrl(|c| done(c)));
+    }
+
     fn connect(&mut self, url: &str, token: &str) {
         let (url, token) = (url.to_string(), token.to_string());
         self.drive(move |c, cx| {
@@ -176,9 +195,10 @@ impl Stage {
         drop(view);
         drop(ctrl);
         cx.run_until_parked();
-        // A dropped view's state, and the controller handle it holds, is freed only when an
-        // effect cycle ends; parking the executor alone does not end one.
-        cx.update(|_| ());
+        // HeadlessAppContext::update does not run a GPUI effect cycle; creating a
+        // dummy entity invokes App::update -> flush_effects -> release_dropped_entities
+        // so WorkbenchView, its child views, and DesktopController are actually released.
+        drop(cx.new(|_| ()));
         released.assert_released();
     }
 }
@@ -333,12 +353,7 @@ fn capture_real_incognito(
     s.connect(url, token);
 
     let title = format!("Synthetic incognito proof ({mode})");
-    let ctrl = s.ctrl.clone();
-    let thread = s.cx.update(|cx| {
-        ctrl.update(cx, |c, cx| {
-            c.create_thread(Some(title), cx).expect("create thread")
-        })
-    });
+    let thread = s.update_ctrl(|c, cx| c.create_thread(Some(title), cx).expect("create thread"));
 
     let ordinary_draft = format!("Synthetic ordinary draft ({mode})");
     let draft_thread = thread.clone();
@@ -350,9 +365,7 @@ fn capture_real_incognito(
     // Enter Incognito: banner appears, ordinary draft is hidden, memory reads are blocked.
     s.click("platinum-composer-incognito");
     s.shown("platinum-composer-incognito-banner");
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
-        let c = ctrl.read(cx);
+    s.read_ctrl(|c| {
         assert!(c.incognito.is_active(), "incognito must be active");
         assert_eq!(
             c.drafts
@@ -366,10 +379,8 @@ fn capture_real_incognito(
 
     s.drive(|c, cx| c.run_memory(MemoryAction::LoadReviews, cx));
     s.shown("platinum-memory-failure");
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
-        let failure = ctrl
-            .read(cx)
+    s.read_ctrl(|c| {
+        let failure = c
             .memory
             .failure
             .as_ref()
@@ -386,27 +397,36 @@ fn capture_real_incognito(
     // for owner-side Incognito cleanup (whether generative models are on or off).
     let private_marker = format!("SYNTHETIC-INCOGNITO-{mode}-QUARTZ");
     let send_thread = thread.clone();
+    let send_marker = private_marker.clone();
     s.drive(move |c, cx| {
-        c.send_prompt_async(send_thread, Some(private_marker), cx)
+        c.send_prompt_async(send_thread, Some(send_marker), cx)
             .expect("private turn admitted locally");
     });
-    let ctrl = s.ctrl.clone();
-    let wait_thread = thread.clone();
-    s.until("private turn to settle", |s| {
-        s.cx.update(|cx| {
-            ctrl.read(cx).catalog.thread(&wait_thread).is_some_and(|t| {
-                t.active_run_id.is_none()
-                    && matches!(
-                        t.run_phase,
-                        RunPhase::Completed | RunPhase::Failed | RunPhase::UnknownOutcome
-                    )
-            })
+    s.until_ctrl("private turn to settle", |c| {
+        c.catalog.thread(&thread).is_some_and(|t| {
+            t.active_run_id.is_none()
+                && matches!(
+                    t.run_phase,
+                    RunPhase::Completed | RunPhase::Failed | RunPhase::UnknownOutcome
+                )
         })
     });
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
+    // Keep the synthetic private marker visible in the RAM-only private composer
+    // draft if the node refused the turn without restoring the text.
+    let active_draft_thread = thread.clone();
+    let active_draft_marker = private_marker;
+    s.drive(move |c, _| {
+        let empty = c
+            .drafts
+            .draft(&active_draft_thread)
+            .is_none_or(|d| d.text.is_empty());
+        if empty {
+            c.sync_draft_from_editor(&active_draft_thread, active_draft_marker, 0..0, false);
+        }
+    });
+    s.read_ctrl(|c| {
         assert!(
-            ctrl.read(cx).incognito.threads().contains(&thread),
+            c.incognito.threads().contains(&thread),
             "thread must be tracked for owner-side incognito cleanup"
         );
     });
@@ -426,21 +446,17 @@ fn capture_real_incognito(
         "synthetic-invalid-incognito-retry-token",
     ))
     .expect("invalid synthetic client");
-    let ctrl = s.ctrl.clone();
-    let saved_client = s.cx.update(|cx| {
-        ctrl.update(cx, |c, _| {
-            let entry = c.environments.get_mut(&env_id).expect("local environment");
-            std::mem::replace(&mut entry.client, invalid_client)
-        })
+    let saved_client = s.update_ctrl(|c, _| {
+        let entry = c.environments.get_mut(&env_id).expect("local environment");
+        std::mem::replace(&mut entry.client, invalid_client)
     });
 
     s.click("platinum-composer-incognito-close");
     s.shown("platinum-incognito-error");
     s.shown("platinum-incognito-retry");
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
+    s.read_ctrl(|c| {
         assert!(
-            ctrl.read(cx).incognito.is_active(),
+            c.incognito.is_active(),
             "refused close must keep Incognito active"
         );
     });
@@ -456,15 +472,10 @@ fn capture_real_incognito(
         entry.client = saved_client;
     });
     s.click("platinum-incognito-retry");
-    let ctrl = s.ctrl.clone();
-    s.until("incognito retry exit", |s| {
-        s.cx.update(|cx| !ctrl.read(cx).incognito.is_active())
-    });
+    s.until_ctrl("incognito retry exit", |c| !c.incognito.is_active());
     assert!(!s.visible("platinum-composer-incognito-banner"));
     assert!(!s.visible("platinum-incognito-error"));
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
-        let c = ctrl.read(cx);
+    s.read_ctrl(|c| {
         assert_eq!(
             c.drafts
                 .draft(&thread)
@@ -514,9 +525,7 @@ fn capture_real_incognito(
             .expect("refresh threads on reopen");
         c.select_thread(reopen_thread, cx);
     });
-    let ctrl = reopened.ctrl.clone();
-    reopened.cx.update(|cx| {
-        let c = ctrl.read(cx);
+    reopened.read_ctrl(|c| {
         assert!(
             !c.incognito.is_active(),
             "reopened workbench must not resume Incognito"
@@ -541,6 +550,7 @@ fn capture_real_incognito(
         "private marker leaked after reopen"
     );
     reopened.shot("10d-incognito-reopened-isolated");
+    reopened.close();
     println!("incognito lifecycle passed ({mode})");
 }
 
@@ -762,17 +772,14 @@ fn capture_real_belief_correction(
             cx,
         );
     });
-    let ctrl = s.ctrl.clone();
-    s.until("template archive export", |s| {
-        s.cx.update(|cx| {
-            let memory = &ctrl.read(cx).memory;
-            assert_eq!(memory.failure, None);
-            memory
-                .archive
-                .summary
-                .as_deref()
-                .is_some_and(|said| said.starts_with("Saved "))
-        })
+    s.until_ctrl("template archive export", |c| {
+        let memory = &c.memory;
+        assert_eq!(memory.failure, None);
+        memory
+            .archive
+            .summary
+            .as_deref()
+            .is_some_and(|said| said.starts_with("Saved "))
     });
 
     let subject_id = format!("note:platinum-real-{mode}");
@@ -801,22 +808,17 @@ fn capture_real_belief_correction(
     s.shown("platinum-archive-preview");
     s.click("platinum-archive-restore");
     s.click("platinum-memory-confirm-0");
-    let ctrl = s.ctrl.clone();
-    s.until("non-empty seed restore", |s| {
-        s.cx.update(|cx| {
-            let memory = &ctrl.read(cx).memory;
-            assert_eq!(memory.failure, None);
-            memory
-                .archive
-                .summary
-                .as_deref()
-                .is_some_and(|said| said.starts_with("Restored "))
-        })
+    s.until_ctrl("non-empty seed restore", |c| {
+        let memory = &c.memory;
+        assert_eq!(memory.failure, None);
+        memory
+            .archive
+            .summary
+            .as_deref()
+            .is_some_and(|said| said.starts_with("Restored "))
     });
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
-        let summary = ctrl
-            .read(cx)
+    s.read_ctrl(|c| {
+        let summary = c
             .memory
             .archive
             .summary
@@ -831,8 +833,7 @@ fn capture_real_belief_correction(
 
     // Query the real node for the restored belief's exact issue key and revision.
     let env_id = EnvironmentId::new("local");
-    let (rt, mem_client) = s.cx.update(|cx| {
-        let c = s.ctrl.read(cx);
+    let (rt, mem_client) = s.read_ctrl(|c| {
         let cfg = c
             .environments
             .get(&env_id)
@@ -860,12 +861,9 @@ fn capture_real_belief_correction(
     let before_revision = seeded.revision;
 
     // Open a thread so the belief inspector renders beside the conversation.
-    let ctrl = s.ctrl.clone();
     let title = format!("Synthetic belief proof ({mode})");
-    s.cx.update(|cx| {
-        ctrl.update(cx, |c, cx| {
-            c.create_thread(Some(title), cx).expect("belief thread");
-        });
+    s.update_ctrl(|c, cx| {
+        c.create_thread(Some(title), cx).expect("belief thread");
     });
     let explain_before = issue_key.clone();
     s.drive(move |c, cx| {
@@ -876,15 +874,13 @@ fn capture_real_belief_correction(
             cx,
         );
     });
+    s.until_ctrl("initial belief explanation", |c| {
+        assert_eq!(c.memory.failure, None);
+        c.memory.explanation.is_some()
+    });
     s.shown("platinum-belief-inspector");
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
-        let explained = ctrl
-            .read(cx)
-            .memory
-            .explanation
-            .as_ref()
-            .expect("initial explanation");
+    s.read_ctrl(|c| {
+        let explained = c.memory.explanation.as_ref().expect("initial explanation");
         assert_eq!(explained.display_value, initial_value);
         assert_eq!(explained.revision, before_revision);
     });
@@ -906,17 +902,14 @@ fn capture_real_belief_correction(
             cx,
         );
     });
-    let ctrl = s.ctrl.clone();
-    s.until("belief correction saved", |s| {
-        s.cx.update(|cx| {
-            let memory = &ctrl.read(cx).memory;
-            assert_eq!(memory.failure, None);
-            memory.notice.as_deref() == Some("Answer saved.")
-                && memory
-                    .explanation
-                    .as_ref()
-                    .is_some_and(|view| view.display_value == corrected_value)
-        })
+    s.until_ctrl("belief correction saved", |c| {
+        let memory = &c.memory;
+        assert_eq!(memory.failure, None);
+        memory.notice.as_deref() == Some("Answer saved.")
+            && memory
+                .explanation
+                .as_ref()
+                .is_some_and(|view| view.display_value == corrected_value)
     });
 
     // Clear and re-read from the real node via Explain to verify durable readback.
@@ -924,19 +917,13 @@ fn capture_real_belief_correction(
         c.memory.explanation = None;
         c.run_memory(MemoryAction::Explain { issue_key }, cx);
     });
-    let ctrl = s.ctrl.clone();
-    s.until("corrected belief readback", |s| {
-        s.cx.update(|cx| {
-            let memory = &ctrl.read(cx).memory;
-            assert_eq!(memory.failure, None);
-            memory.explanation.is_some()
-        })
+    s.until_ctrl("corrected belief readback", |c| {
+        assert_eq!(c.memory.failure, None);
+        c.memory.explanation.is_some()
     });
     s.shown("platinum-belief-inspector");
-    let ctrl = s.ctrl.clone();
-    s.cx.update(|cx| {
-        let explained = ctrl
-            .read(cx)
+    s.read_ctrl(|c| {
+        let explained = c
             .memory
             .explanation
             .as_ref()
@@ -965,6 +952,7 @@ fn capture_real_belief_correction(
         );
     });
     s.shot("11b-belief-corrected");
+    s.close();
 }
 
 /// The app's window on a profile under `dir`, in one of the two presets.
