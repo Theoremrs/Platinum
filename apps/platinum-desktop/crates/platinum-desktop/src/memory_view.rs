@@ -22,8 +22,8 @@ use platinum_core::onboarding::IntakeStartingChoice;
 use platinum_core::sources::{RemovalProgress, SourceConnectionSummary, SourceStatus, StageCounts};
 use platinum_theorem::memory::ReviewRequest;
 use platinum_theorem::memory::{
-    AdapterInfo, ArchiveAccount, BeliefAssessmentView, DiscoveryQueryResponse, MixedContentCheck,
-    ReviewQueueItem, SourcePreviewResponse,
+    AdapterInfo, ArchiveAccount, BeliefAssessmentView, BeliefUseView, DiscoveryQueryResponse,
+    MixedContentCheck, ReviewQueueItem, SourcePreviewResponse,
 };
 
 use crate::controller::DesktopController;
@@ -2003,7 +2003,52 @@ fn explanation_lines(view: &BeliefAssessmentView, cx: &App) -> Vec<AnyElement> {
             .iter()
             .map(|c| muted(format!("Against: {}", c.summary), cx).into_any_element()),
     );
+    if !view.uses.is_empty() {
+        out.push(
+            v_flex()
+                .id("platinum-belief-used-in")
+                .test_support()
+                .mt_1()
+                .gap_1()
+                .child(div().text_xs().font_semibold().child("Used in"))
+                .children(view.uses.iter().enumerate().map(|(ix, usage)| {
+                    div()
+                        .id(SharedString::from(format!("platinum-belief-use-{ix}")))
+                        .test_support()
+                        .child(muted(used_in_line(usage), cx))
+                }))
+                .into_any_element(),
+        );
+    }
     out
+}
+
+fn use_kind_label(target_kind: &str) -> String {
+    match target_kind {
+        "draft" => "Draft".to_string(),
+        "response" => "Reply".to_string(),
+        "proposal" => "Proposal".to_string(),
+        "recommendation" => "Recommendation".to_string(),
+        "summary" => "Summary".to_string(),
+        other => sentence(other),
+    }
+}
+
+fn used_in_line(usage: &BeliefUseView) -> String {
+    let kind = use_kind_label(&usage.target_kind);
+    let when = day(&usage.used_at);
+    let stale = if usage.stale {
+        " · Used an earlier version"
+    } else {
+        ""
+    };
+    let summary = usage.summary.trim();
+    match (summary.is_empty(), when.is_empty()) {
+        (false, false) => format!("{kind}: {summary}{stale} · {when}"),
+        (false, true) => format!("{kind}: {summary}{stale}"),
+        (true, false) => format!("{kind}{stale} · {when}"),
+        (true, true) => format!("{kind}{stale}"),
+    }
 }
 
 fn discovery_lines(question: &str, found: &DiscoveryQueryResponse, cx: &App) -> Option<AnyElement> {
@@ -2261,8 +2306,11 @@ mod tests {
     use super::{
         answer_warning, archive_counts, comparison_summary, conclusion, coverage_line,
         earlier_answer_lines, integrity_line, kept_line, source_line, source_title, unjudged_line,
+        used_in_line,
     };
-    use platinum_theorem::memory::{ArchiveAccount, BeliefAssessmentView, MixedContentCheck};
+    use platinum_theorem::memory::{
+        ArchiveAccount, BeliefAssessmentView, BeliefUseView, MixedContentCheck,
+    };
 
     #[test]
     fn an_archive_lists_only_what_it_holds_in_words() {
@@ -2425,6 +2473,46 @@ mod tests {
             "Nothing in this file has been damaged."
         );
         assert!(integrity_line(false).contains("cannot be restored"));
+    }
+
+    #[test]
+    fn used_in_line_formats_kind_summary_date_and_staleness() {
+        let draft = BeliefUseView {
+            use_id: "u1".into(),
+            target_kind: "draft".into(),
+            target_id: "d1".into(),
+            used_at: "2026-11-26T15:00:00Z".into(),
+            revision_used: 1,
+            stale: true,
+            summary: "Follow-up to Noor".into(),
+        };
+        assert_eq!(
+            used_in_line(&draft),
+            "Draft: Follow-up to Noor · Used an earlier version · 2026-11-26"
+        );
+        let reply = BeliefUseView {
+            use_id: "u2".into(),
+            target_kind: "response".into(),
+            target_id: "r1".into(),
+            used_at: "2026-11-27T12:00:00Z".into(),
+            revision_used: 2,
+            stale: false,
+            summary: "Workshop scheduling answer".into(),
+        };
+        assert_eq!(
+            used_in_line(&reply),
+            "Reply: Workshop scheduling answer · 2026-11-27"
+        );
+        let custom = BeliefUseView {
+            use_id: "u3".into(),
+            target_kind: "briefing_note".into(),
+            target_id: "n1".into(),
+            used_at: String::new(),
+            revision_used: 2,
+            stale: false,
+            summary: String::new(),
+        };
+        assert_eq!(used_in_line(&custom), "Briefing note");
     }
 
     fn belief_json() -> serde_json::Value {
