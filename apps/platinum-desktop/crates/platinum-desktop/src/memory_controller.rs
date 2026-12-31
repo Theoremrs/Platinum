@@ -59,11 +59,15 @@ pub enum MemoryAction {
     CheckNode,
     StopNode,
     StartNode,
-    ListSourcePairings,
+    ListSourcePairings {
+        target: SourcePairingTarget,
+    },
     IssueSourcePairing {
+        target: SourcePairingTarget,
         origin: String,
     },
     RevokeSourcePairing {
+        target: SourcePairingTarget,
         id: String,
     },
     Preview,
@@ -140,7 +144,7 @@ impl MemoryAction {
             Self::CheckNode => "Couldn't check this computer's node",
             Self::StopNode => "Couldn't stop the node",
             Self::StartNode => "Couldn't start the node",
-            Self::ListSourcePairings => "Couldn't read the browser pairings",
+            Self::ListSourcePairings { .. } => "Couldn't read the browser pairings",
             Self::IssueSourcePairing { .. } => "Couldn't create a Sources pairing code",
             Self::RevokeSourcePairing { .. } => "Couldn't disconnect the browser",
             Self::Preview => "Couldn't preview the import",
@@ -165,8 +169,20 @@ impl MemoryAction {
         }
     }
 
+    fn pairing_target(&self) -> Option<&SourcePairingTarget> {
+        match self {
+            Self::ListSourcePairings { target }
+            | Self::IssueSourcePairing { target, .. }
+            | Self::RevokeSourcePairing { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
     fn busy_key(&self) -> String {
-        format!("{self:?}")
+        match self.pairing_target() {
+            Some(target) => format!("source-pairing:{target:?}"),
+            None => format!("{self:?}"),
+        }
     }
 }
 
@@ -286,6 +302,31 @@ pub struct ArchiveState {
     selection: u64,
 }
 
+/// The local connection and uninterrupted selection that own a pairing action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePairingTarget {
+    environment: EnvironmentId,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct PendingSourcePairingCode {
+    id: uuid::Uuid,
+    address: String,
+    value: SourcePairingCode,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct SourcePairingState {
+    generation: u64,
+    // Sign-out keeps the environment in the workspace catalog. Its old client
+    // must stay unavailable here until the environment connects successfully.
+    signed_out: BTreeSet<EnvironmentId>,
+    pairings: Vec<SourcePairing>,
+    code: Option<PendingSourcePairingCode>,
+}
+
 #[derive(Debug, Default)]
 pub struct MemoryState {
     pub sources: SourcesState,
@@ -306,8 +347,7 @@ pub struct MemoryState {
     pub reviews: Vec<ReviewQueueItem>,
     /// This computer's node, once it has been asked.
     pub node: Option<LocalNodeView>,
-    pub source_pairings: Vec<SourcePairing>,
-    pub source_pairing_code: Option<(String, SourcePairingCode, Instant)>,
+    pairing: SourcePairingState,
     /// "Review assumptions" narrows the questions to one source.
     pub review_source: Option<String>,
     /// The person's value and the record's, for an answer that met a change.
@@ -338,9 +378,33 @@ impl MemoryState {
         self.busy.contains(&action.busy_key())
     }
 
+    pub(crate) fn forget_source_pairing(&mut self) {
+        self.pairing.generation += 1;
+        self.pairing.pairings.clear();
+        self.pairing.code = None;
+        if self
+            .failure
+            .as_ref()
+            .and_then(|failure| failure.retry.as_ref())
+            .and_then(MemoryAction::pairing_target)
+            .is_some()
+        {
+            self.failure = None;
+        }
+    }
+
+    pub(crate) fn source_pairing_signed_out(&mut self, environment: &EnvironmentId) {
+        self.pairing.signed_out.insert(environment.clone());
+    }
+
+    pub(crate) fn source_pairing_connected(&mut self, environment: &EnvironmentId) {
+        self.pairing.signed_out.remove(environment);
+    }
+
     /// Drop everything derived from what an owner said; it is asked again when needed.
     pub fn forget_derived(&mut self) {
         self.generation += 1;
+        self.forget_source_pairing();
         self.busy.clear();
         self.explanation = None;
         self.discovery = None;
@@ -688,6 +752,11 @@ fn is_answered(err: &MemoryClientError) -> bool {
 impl DesktopController {
     /// Do what was asked. Returns at once; the screen follows the state.
     pub fn run_memory(&mut self, action: MemoryAction, cx: &mut Context<Self>) {
+        if let Some(target) = action.pairing_target()
+            && (!self.is_source_pairing_target(target) || self.memory.is_busy(&action))
+        {
+            return;
+        }
         // Only what this action answers goes away: a refresh running behind the
         // person must not clear a failure or a question they are looking at.
         if self.memory.failure.as_ref().is_some_and(|failure| {
@@ -824,6 +893,12 @@ impl DesktopController {
                     return;
                 }
                 ctrl.memory.busy.remove(&key);
+                if action
+                    .pairing_target()
+                    .is_some_and(|target| !ctrl.is_source_pairing_target(target))
+                {
+                    return;
+                }
                 match answer {
                     Some(answer) => {
                         ctrl.note_failure(&action, &answer, cx);
@@ -839,9 +914,12 @@ impl DesktopController {
 
     /// What would let this app be taken for the person, when anything would.
     pub(crate) fn how_to_be_recognised(&self) -> Option<&'static str> {
-        self.active_environment
-            .as_ref()
-            .and_then(|environment| self.recognition.standing(environment))
+        self.recognition_help(self.active_environment.as_ref()?)
+    }
+
+    fn recognition_help(&self, environment: &EnvironmentId) -> Option<&'static str> {
+        self.recognition
+            .standing(environment)
             .filter(|standing| standing.dismissable())
             .and_then(Standing::words)
     }
@@ -853,16 +931,25 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = answer {
+            let pairing = action.pairing_target();
+            let environment = pairing
+                .map(|target| target.environment.clone())
+                .or_else(|| self.active_environment.clone());
+            if pairing.is_some() && matches!(err, MemoryClientError::Unauthorized { .. }) {
+                self.memory.forget_source_pairing();
+            }
             if matches!(err, MemoryClientError::Unauthorized { status: 401, .. })
-                && let Some(environment) = self.active_environment.clone()
+                && let Some(environment) = &environment
             {
-                self.recognition.refused(&environment);
-                self.renew_sign_in(&environment, cx);
+                self.recognition.refused(environment);
+                self.renew_sign_in(environment, cx);
             }
             let mut failure = plain_failure(action, err);
             if let MemoryClientError::Problem { code, .. } = err {
                 if code == NEEDS_PERSON
-                    && let Some(how) = self.how_to_be_recognised()
+                    && let Some(how) = environment
+                        .as_ref()
+                        .and_then(|environment| self.recognition_help(environment))
                 {
                     failure.message = format!("{} {how}", failure.message);
                 }
@@ -990,9 +1077,13 @@ impl DesktopController {
             MemoryAction::CheckNode => self.check_node(cx),
             MemoryAction::StopNode => self.control_node(again, cx),
             MemoryAction::StartNode => self.control_node(again, cx),
-            MemoryAction::ListSourcePairings => self.list_source_pairings(cx),
-            MemoryAction::IssueSourcePairing { origin } => self.issue_source_pairing(origin, cx),
-            MemoryAction::RevokeSourcePairing { id } => self.revoke_source_pairing(id, cx),
+            MemoryAction::ListSourcePairings { target } => self.list_source_pairings(target, cx),
+            MemoryAction::IssueSourcePairing { target, origin } => {
+                self.issue_source_pairing(target, origin, cx)
+            }
+            MemoryAction::RevokeSourcePairing { target, id } => {
+                self.revoke_source_pairing(target, id, cx)
+            }
             MemoryAction::Preview => self.preview_setup(cx),
             MemoryAction::PollPreview => self.poll_preview(cx),
             MemoryAction::CancelPreview { preview_id } => self.cancel_preview(preview_id, cx),
@@ -2398,24 +2489,65 @@ impl DesktopController {
             .cloned()
     }
 
-    fn local_pairing_client(&self) -> Result<TheoremMemoryClient, String> {
-        let environment = self
-            .local_environment()
-            .ok_or("Connect to this computer's Theorem node first.")?;
-        if !self.runs_on_this_computer(&environment) {
-            return Err("Sources can only be paired on this computer.".into());
+    /// Capture the current local pairing authority for a control or a request.
+    pub fn source_pairing_target(&self) -> Option<SourcePairingTarget> {
+        let environment = self.local_environment()?;
+        if self.incognito.is_active()
+            || self.connecting_environments.contains(&environment)
+            || self.memory.is_busy(&MemoryAction::StopNode)
+            || self.memory.pairing.signed_out.contains(&environment)
+        {
+            return None;
         }
-        self.memory_client(&environment)
+        Some(SourcePairingTarget {
+            environment,
+            generation: self.memory.pairing.generation,
+        })
     }
 
-    fn list_source_pairings(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let client = self.local_pairing_client()?;
+    fn is_source_pairing_target(&self, target: &SourcePairingTarget) -> bool {
+        self.source_pairing_target().as_ref() == Some(target)
+    }
+
+    pub(crate) fn source_pairings(&self) -> &[SourcePairing] {
+        &self.memory.pairing.pairings
+    }
+
+    pub(crate) fn pending_source_pairing_code(&self) -> Option<(&str, uuid::Uuid)> {
+        self.memory
+            .pairing
+            .code
+            .as_ref()
+            .filter(|code| Instant::now() < code.expires_at)
+            .map(|code| (code.address.as_str(), code.id))
+    }
+
+    pub(crate) fn take_source_pairing_code(
+        &mut self,
+        target: &SourcePairingTarget,
+        id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if !self.is_source_pairing_target(target) || self.pending_source_pairing_code()?.1 != id {
+            return None;
+        }
+        let code = self.memory.pairing.code.take()?;
+        cx.notify();
+        Some(code.value.code)
+    }
+
+    fn list_source_pairings(
+        &mut self,
+        target: SourcePairingTarget,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let client = self.memory_client(&target.environment)?;
         self.memory_call(
-            MemoryAction::ListSourcePairings,
+            MemoryAction::ListSourcePairings { target },
             async move { client.list_source_pairings().await },
             |ctrl, answer, _| {
                 if let Ok(pairings) = answer {
-                    ctrl.memory.source_pairings = pairings;
+                    ctrl.memory.pairing.pairings = pairings;
                 }
             },
             cx,
@@ -2425,23 +2557,34 @@ impl DesktopController {
 
     fn issue_source_pairing(
         &mut self,
+        target: SourcePairingTarget,
         origin: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let client = self.local_pairing_client()?;
-        self.memory.source_pairing_code = None;
+        let client = self.memory_client(&target.environment)?;
+        self.memory.pairing.code = None;
         self.memory_call(
             MemoryAction::IssueSourcePairing {
+                target,
                 origin: origin.clone(),
             },
             async move {
+                // Start the lifetime before the request so latency never extends it.
+                let requested_at = Instant::now();
                 let code = client.issue_source_pairing(&origin).await?;
-                Ok((client.pairing_address().to_string(), code))
+                Ok((client.pairing_address().to_string(), code, requested_at))
             },
             |ctrl, answer, _| {
-                if let Ok((address, code)) = answer {
-                    let expires = Instant::now() + Duration::from_secs(code.expires_in_seconds);
-                    ctrl.memory.source_pairing_code = Some((address, code, expires));
+                if let Ok((address, value, requested_at)) = answer
+                    && let Some(expires_at) =
+                        requested_at.checked_add(Duration::from_secs(value.expires_in_seconds))
+                {
+                    ctrl.memory.pairing.code = Some(PendingSourcePairingCode {
+                        id: uuid::Uuid::new_v4(),
+                        address,
+                        value,
+                        expires_at,
+                    });
                 }
             },
             cx,
@@ -2449,14 +2592,35 @@ impl DesktopController {
         Ok(())
     }
 
-    fn revoke_source_pairing(&mut self, id: String, cx: &mut Context<Self>) -> Result<(), String> {
-        let client = self.local_pairing_client()?;
+    fn revoke_source_pairing(
+        &mut self,
+        target: SourcePairingTarget,
+        id: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self
+            .source_pairings()
+            .iter()
+            .any(|pairing| pairing.id == id)
+        {
+            return Ok(());
+        }
+        let client = self.memory_client(&target.environment)?;
+        let action = MemoryAction::RevokeSourcePairing {
+            target: target.clone(),
+            id: id.clone(),
+        };
+        let requested_id = id.clone();
         self.memory_call(
-            MemoryAction::RevokeSourcePairing { id: id.clone() },
-            async move { client.revoke_source_pairing(&id).await },
-            |ctrl, answer, cx| {
+            action,
+            async move { client.revoke_source_pairing(&requested_id).await },
+            move |ctrl, answer, cx| {
                 if answer.is_ok() {
-                    ctrl.run_memory(MemoryAction::ListSourcePairings, cx);
+                    ctrl.memory
+                        .pairing
+                        .pairings
+                        .retain(|pairing| pairing.id != id);
+                    ctrl.run_memory(MemoryAction::ListSourcePairings { target }, cx);
                 }
             },
             cx,
@@ -2523,6 +2687,9 @@ impl DesktopController {
             .ok_or("No Theorem on this computer is connected.")?;
         let port = self.local_port(&environment);
         let stopping = action == MemoryAction::StopNode;
+        if stopping {
+            self.memory.forget_source_pairing();
+        }
         let remember = StoppedNode(stopping.then(|| (job.clone(), port)));
         self.memory_call(
             action,

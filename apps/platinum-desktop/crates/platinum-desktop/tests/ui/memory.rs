@@ -809,6 +809,162 @@ fn this_computer_shows_its_real_state_and_stops_only_after_asking(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn browser_pairings_disappear_on_local_node_switch_and_sign_out(cx: &mut TestAppContext) {
+    let revoke = "platinum-source-pair-revoke-7bfe21fa-0441-461f-ba50-c9fdc325ab14";
+    let b = bench(cx);
+    let other = start_local_server(
+        b.owner.handle(),
+        TOKEN,
+        LocalProviderMode::FixedReply("Other local owner.".into()),
+    );
+    connect(cx, &b.ctrl, "other-local", other.base_url());
+    b.server
+        .memory(|m| m.source_pairing_origin = Some("https://first.example".into()));
+    other.memory(|m| m.source_pairing_origin = Some("https://other.example".into()));
+
+    click(cx, b.win, "platinum-nav-devices");
+    shown(cx, b.win, "platinum-source-pair-list");
+    click(cx, b.win, "platinum-source-pair-list");
+    shown(cx, b.win, revoke);
+    click(cx, b.win, "platinum-source-pair-code");
+    shown(cx, b.win, "platinum-source-pair-copy");
+
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.select_environment(EnvironmentId::new("other-local"), cx)
+                .expect("select other local node");
+        });
+    });
+    assert!(!visible(cx, b.win, revoke));
+    assert!(!visible(cx, b.win, "platinum-source-pair-copy"));
+
+    click(cx, b.win, "platinum-source-pair-list");
+    shown(cx, b.win, revoke);
+    click(cx, b.win, "platinum-source-pair-code");
+    shown(cx, b.win, "platinum-source-pair-copy");
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            let env = EnvironmentId::new("other-local");
+            let account = c.account_of(&env).expect("other local account");
+            c.revoke_account_session(&env, &account, cx);
+        });
+    });
+    assert!(!visible(cx, b.win, revoke));
+    assert!(!visible(cx, b.win, "platinum-source-pair-copy"));
+    assert!(!visible(cx, b.win, "platinum-source-pair-list"));
+
+    connect(cx, &b.ctrl, "other-local", other.base_url());
+    shown(cx, b.win, "platinum-source-pair-list");
+    click(cx, b.win, "platinum-source-pair-list");
+    shown(cx, b.win, revoke);
+    click(cx, b.win, revoke);
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        !visible(cx, b.win, revoke)
+    });
+    assert!(other.memory(|m| m.source_pairing_origin.is_none()));
+    assert!(b.server.memory(|m| m.source_pairing_origin.is_some()));
+    let delete = "DELETE /api/memory/v1/sources/pairings/7bfe21fa-0441-461f-ba50-c9fdc325ab14";
+    assert_eq!(asked(&other, delete).len(), 1);
+    assert!(asked(&b.server, delete).is_empty());
+}
+
+#[gpui_kit::test]
+fn browser_pairing_actions_and_replies_expire_when_returning_to_a_node(cx: &mut TestAppContext) {
+    use platinum_desktop::memory_controller::MemoryAction;
+
+    let b = bench(cx);
+    let local = EnvironmentId::new("local");
+    let other = EnvironmentId::new("other-local");
+    connect(cx, &b.ctrl, other.as_str(), b.server.base_url());
+    click(cx, b.win, "platinum-nav-devices");
+    shown(cx, b.win, "platinum-source-pair-list");
+
+    let (old_target, old_issue) = cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            let target = c.source_pairing_target().expect("local pairing authority");
+            let issue = MemoryAction::IssueSourcePairing {
+                target: target.clone(),
+                origin: "https://first.example".into(),
+            };
+            c.run_memory(issue.clone(), cx);
+            assert!(c.memory.is_busy(&issue));
+            // The callback cannot run inside this entity update. Return to the
+            // original node before allowing it to receive the earlier answer.
+            c.select_environment(other, cx).expect("switch away");
+            c.select_environment(local, cx).expect("switch back");
+            (target, issue)
+        })
+    });
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| !b.ctrl.read(cx).memory.is_busy(&old_issue))
+    });
+    let post = "POST /api/memory/v1/sources/pairings";
+    assert_eq!(asked(&b.server, post).len(), 1);
+    assert!(!visible(cx, b.win, "platinum-source-pair-copy"));
+
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            let stale = MemoryAction::ListSourcePairings { target: old_target };
+            c.run_memory(stale.clone(), cx);
+            assert!(!c.memory.is_busy(&stale));
+        });
+    });
+    assert!(asked(&b.server, "GET /api/memory/v1/sources/pairings").is_empty());
+
+    click(cx, b.win, "platinum-source-pair-code");
+    shown(cx, b.win, "platinum-source-pair-copy");
+    assert_eq!(asked(&b.server, post).len(), 2);
+    click(cx, b.win, "platinum-source-pair-copy");
+    assert!(!visible(cx, b.win, "platinum-source-pair-copy"));
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("fixture-pairing-code")
+    );
+}
+
+#[gpui_kit::test]
+fn browser_pairing_refusal_is_reported_against_the_local_owner(cx: &mut TestAppContext) {
+    use platinum_desktop::recognition::Standing;
+
+    let b = bench(cx);
+    let local = EnvironmentId::new("local");
+    let hosted = EnvironmentId::new("hosted");
+    let fake_hosted = start_local_server(
+        b.owner.handle(),
+        TOKEN,
+        LocalProviderMode::FixedReply("Hosted test owner.".into()),
+    );
+    connect(cx, &b.ctrl, hosted.as_str(), fake_hosted.base_url());
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            // Keep the fixture transport on loopback while exercising a hosted selection.
+            c.environments
+                .get_mut(&hosted)
+                .expect("hosted entry")
+                .base_url = "https://hosted.example".into();
+            c.select_environment(hosted.clone(), cx)
+                .expect("select hosted");
+            c.recognition.set(&local, Some(Standing::OwnKey));
+            c.recognition.set(&hosted, Some(Standing::OwnKey));
+        });
+    });
+    click(cx, b.win, "platinum-nav-devices");
+    shown(cx, b.win, "platinum-source-pair-list");
+    b.server.update_faults(|faults| faults.revoked = true);
+    click(cx, b.win, "platinum-source-pair-list");
+    pump_gpui_until(cx, Duration::from_secs(10), |cx| {
+        cx.update(|cx| b.ctrl.read(cx).memory.failure.is_some())
+    });
+    cx.update(|cx| {
+        let c = b.ctrl.read(cx);
+        assert_eq!(c.recognition.standing(&local), Some(Standing::KeyRefused));
+        assert_eq!(c.recognition.standing(&hosted), Some(Standing::OwnKey));
+    });
+}
+
+#[gpui_kit::test]
 fn a_job_that_is_not_what_answers_is_left_alone(cx: &mut TestAppContext) {
     let b = bench(cx);
     let port: u16 = b

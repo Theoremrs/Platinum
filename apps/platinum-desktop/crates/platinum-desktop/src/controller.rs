@@ -613,7 +613,11 @@ impl DesktopController {
         if let Some(env_id) = self.active_environment.clone()
             && let Some(env) = self.environments.get_mut(&env_id)
         {
+            let changed = env.selected_account != account;
             env.selected_account = account;
+            if changed && self.runs_on_this_computer(&env_id) {
+                self.memory.forget_source_pairing();
+            }
             self.persist_environment_descriptor(&env_id);
             cx.notify();
         }
@@ -667,6 +671,9 @@ impl DesktopController {
                 .unwrap_or(0);
             let next_ix = (cur_ix + 1) % env.available_accounts.len();
             env.selected_account = env.available_accounts[next_ix].clone();
+            if self.runs_on_this_computer(env_id) {
+                self.memory.forget_source_pairing();
+            }
             cx.notify();
         }
     }
@@ -774,11 +781,12 @@ impl DesktopController {
             selected_provider: driver,
             reasoning_effort: ReasoningEffort::Medium,
         };
-        self.environments.insert(environment_id.clone(), entry);
+        self.install_environment(entry);
+        self.memory.source_pairing_connected(&environment_id);
         self.persist_environment_descriptor(&environment_id);
 
         if self.active_environment.is_none() {
-            self.active_environment = Some(environment_id.clone());
+            self.set_active_environment(environment_id.clone());
             self.supervisor.select(&environment_id);
         }
 
@@ -813,7 +821,7 @@ impl DesktopController {
             let saved_proj = self.connections.state().active_project.clone();
             let saved_thr = self.connections.state().active_thread.clone();
             if saved_env.as_ref() == Some(&environment_id) {
-                self.active_environment = Some(environment_id.clone());
+                self.set_active_environment(environment_id.clone());
                 self.supervisor.select(&environment_id);
                 if let Some(pid) = saved_proj
                     && self.catalog.project(&pid).is_some()
@@ -902,6 +910,9 @@ impl DesktopController {
         ));
         let expected_gen = self.next_connect_generation(&environment_id);
         self.connecting_environments.insert(environment_id.clone());
+        if self.local_environment().as_ref() == Some(&environment_id) {
+            self.memory.forget_source_pairing();
+        }
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -935,11 +946,11 @@ impl DesktopController {
                 }
             };
             let _ = weak.update(cx, |ctrl, cx| {
-                ctrl.connecting_environments.remove(&environment_id);
                 if ctrl.connect_request_gens.get(&environment_id).copied() != Some(expected_gen) {
                     // Superseded by a newer connect attempt: drop stale result cleanly!
                     return;
                 }
+                ctrl.connecting_environments.remove(&environment_id);
                 let Reached {
                     access,
                     client,
@@ -1011,7 +1022,7 @@ impl DesktopController {
                             selected_provider: ProviderDriverId::new("theorem"),
                             reasoning_effort: ReasoningEffort::Medium,
                         };
-                        ctrl.environments.insert(environment_id.clone(), entry);
+                        ctrl.install_environment(entry);
                         ctrl.last_error = Some(ctrl.refusal_words(&environment_id, &err));
                         ctrl.rebuild_live_topology();
                         cx.notify();
@@ -1273,10 +1284,10 @@ impl DesktopController {
                     selected_provider: ProviderDriverId::new("theorem"),
                     reasoning_effort: ReasoningEffort::Medium,
                 };
-                self.environments.insert(environment_id.clone(), entry);
+                self.install_environment(entry);
                 let environment_id_refused = environment_id.clone();
                 if self.active_environment.is_none() {
-                    self.active_environment = Some(environment_id);
+                    self.set_active_environment(environment_id);
                 }
                 let words = self.refusal_words(&environment_id_refused, &err);
                 self.last_error = Some(words.clone());
@@ -1363,6 +1374,25 @@ impl DesktopController {
         Ok(count)
     }
 
+    fn set_active_environment(&mut self, environment_id: EnvironmentId) {
+        let previous_local = self.local_environment();
+        self.active_environment = Some(environment_id);
+        if previous_local != self.local_environment() {
+            self.memory.forget_source_pairing();
+        }
+    }
+
+    fn install_environment(&mut self, entry: EnvironmentClientEntry) {
+        let previous_local = self.local_environment();
+        let environment = entry.environment_id.clone();
+        self.environments.insert(environment.clone(), entry);
+        if previous_local.as_ref() == Some(&environment)
+            || previous_local != self.local_environment()
+        {
+            self.memory.forget_source_pairing();
+        }
+    }
+
     pub fn select_environment(
         &mut self,
         environment_id: EnvironmentId,
@@ -1378,7 +1408,7 @@ impl DesktopController {
         if self.active_environment.as_ref() != Some(&environment_id) {
             self.close_comparison_locally();
         }
-        self.active_environment = Some(environment_id.clone());
+        self.set_active_environment(environment_id.clone());
         self.supervisor.select(&environment_id);
         self.reopen_saved_fork(&environment_id, cx);
         self.active_project = self
@@ -1670,7 +1700,7 @@ impl DesktopController {
             self.memory.forget_derived();
             self.memory.sources.clear();
         }
-        self.active_environment = Some(key.environment_id.clone());
+        self.set_active_environment(key.environment_id.clone());
         self.supervisor.select(&key.environment_id);
         if let Some(thread) = self.catalog.thread(&key) {
             self.active_project = Some(thread.project_id.clone());
@@ -3285,6 +3315,8 @@ impl DesktopController {
         }
         self.authenticated_sessions.remove(env_id);
         self.sign_ins.remove(env_id);
+        self.memory.source_pairing_signed_out(env_id);
+        self.connecting_environments.remove(env_id);
         // A bootstrap still in flight for this environment belongs to the revoked session.
         self.next_connect_generation(env_id);
         self.notifications.clear_account(account_id);
@@ -4465,7 +4497,7 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) {
         if self.environments.contains_key(&env_id) {
-            self.active_environment = Some(env_id.clone());
+            self.set_active_environment(env_id.clone());
             self.supervisor.select(&env_id);
             self.last_notice = Some(format!(
                 "New threads will start on {}. Existing threads stay where they are.",

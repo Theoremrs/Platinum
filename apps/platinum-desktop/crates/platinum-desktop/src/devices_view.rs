@@ -2,7 +2,9 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
@@ -1277,7 +1279,7 @@ fn render_this_computer(
             })
             .children(memory_notices(controller, cx))
             .when(node.state == NodeState::Running, |panel| {
-                panel.child(source_pairing_controls(controller, source_origin_input, cx))
+                panel.children(source_pairing_controls(controller, source_origin_input, cx))
             })
             .child(
                 h_flex()
@@ -1324,65 +1326,103 @@ fn source_pairing_controls(
     controller: &Entity<DesktopController>,
     origin_input: &Entity<InputState>,
     cx: &App,
-) -> impl IntoElement {
+) -> Option<impl IntoElement> {
+    let ctrl = controller.read(cx);
+    let target = ctrl.source_pairing_target()?;
+    let list_action = MemoryAction::ListSourcePairings {
+        target: target.clone(),
+    };
+    let busy = ctrl.memory.is_busy(&list_action);
+    let pending_code = ctrl
+        .pending_source_pairing_code()
+        .map(|(address, id)| (address.to_owned(), id));
     let create = controller.clone();
-    let list = controller.clone();
+    let create_target = target.clone();
     let copy = controller.clone();
+    let copy_target = target.clone();
+    let list = controller.clone();
     let input = origin_input.clone();
-    let memory = &controller.read(cx).memory;
-    let pairings = memory.source_pairings.clone();
-    let address = memory
-        .source_pairing_code
-        .as_ref()
-        .map(|(address, _, _)| address.clone());
-    v_flex()
-        .gap_1p5()
-        .child(div().text_xs().child(
-            "Pair browser Sources. The site you enter can preview, sync and manage local Sources, including removal.",
-        ))
-        .child(
-            h_flex().gap_2()
-                .child(Input::new(origin_input).xsmall())
-                .child(Button::new("platinum-source-pair-code").xsmall().outline()
-                    .label("Create Sources code")
-                    .on_click(move |_, _, cx| {
-                        let origin = input.read(cx).value().trim().to_string();
-                        create.update(cx, |ctrl, cx| {
-                            ctrl.run_memory(MemoryAction::IssueSourcePairing { origin }, cx)
-                        });
-                    }))
-                .child(Button::new("platinum-source-pair-list").xsmall().outline()
-                    .label("Check paired browsers")
-                    .on_click(move |_, _, cx| list.update(cx, |ctrl, cx| {
-                        ctrl.run_memory(MemoryAction::ListSourcePairings, cx)
-                    }))),
-        )
-        .when_some(address, |panel, address| {
-            panel.child(
-                h_flex().gap_2()
-                    .child(div().text_xs().child(address))
-                    .child(Button::new("platinum-source-pair-copy").xsmall().outline()
-                        .label("Copy single-use code")
+
+    Some(
+        v_flex()
+            .gap_1p5()
+            .child(div().text_xs().child(
+                "Pair browser Sources. The site you enter can preview, sync and manage local Sources, including removal.",
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Input::new(origin_input).xsmall())
+                    .child(
+                        Button::new("platinum-source-pair-code")
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .label("Create Sources code")
+                            .on_click(move |_, _, cx| {
+                                let origin = input.read(cx).value().trim().to_string();
+                                create.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(
+                                        MemoryAction::IssueSourcePairing {
+                                            target: create_target.clone(),
+                                            origin,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("platinum-source-pair-list")
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .label("Check paired browsers")
+                            .on_click(move |_, _, cx| {
+                                list.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(list_action.clone(), cx);
+                                });
+                            }),
+                    ),
+            )
+            .when_some(pending_code, |panel, (address, id)| {
+                panel.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().text_xs().child(address))
+                        .child(
+                            Button::new("platinum-source-pair-copy")
+                                .xsmall()
+                                .outline()
+                                .label("Copy single-use code")
+                                .on_click(move |_, _, cx| {
+                                    let code = copy.update(cx, |ctrl, cx| {
+                                        ctrl.take_source_pairing_code(&copy_target, id, cx)
+                                    });
+                                    if let Some(code) = code {
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code));
+                                    }
+                                }),
+                        ),
+                )
+            })
+            .children(ctrl.source_pairings().iter().cloned().map(|pairing| {
+                let controller = controller.clone();
+                let id = SharedString::from(format!("platinum-source-pair-revoke-{}", pairing.id));
+                let action = MemoryAction::RevokeSourcePairing {
+                    target: target.clone(),
+                    id: pairing.id,
+                };
+                h_flex().gap_2().child(div().text_xs().child(pairing.origin)).child(
+                    Button::new(id)
+                        .xsmall()
+                        .outline()
+                        .disabled(busy)
+                        .label("Disconnect")
                         .on_click(move |_, _, cx| {
-                            let code = copy.update(cx, |ctrl, cx| {
-                                let (_, code, expires) = ctrl.memory.source_pairing_code.take()?;
-                                cx.notify();
-                                (std::time::Instant::now() < expires).then_some(code.code)
-                            });
-                            if let Some(code) = code {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code));
-                            }
-                        })),
-            )
-        })
-        .children(pairings.into_iter().enumerate().map(|(index, pairing)| {
-            let controller = controller.clone();
-            h_flex().gap_2().child(div().text_xs().child(pairing.origin)).child(
-                Button::new(("platinum-source-pair-revoke", index)).xsmall().outline()
-                    .label("Disconnect")
-                    .on_click(move |_, _, cx| controller.update(cx, |ctrl, cx| {
-                        ctrl.run_memory(MemoryAction::RevokeSourcePairing { id: pairing.id.clone() }, cx)
-                    })),
-            )
-        }))
+                            controller.update(cx, |ctrl, cx| ctrl.run_memory(action.clone(), cx));
+                        }),
+                )
+            })),
+    )
 }

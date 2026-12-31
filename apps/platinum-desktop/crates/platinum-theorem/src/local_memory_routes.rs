@@ -70,6 +70,8 @@ pub struct LocalMemoryState {
     pub lose_responses: u32,
     pub fail_incognito_delete: bool,
     pub fail_source_detail: bool,
+    #[serde(default)]
+    pub source_pairing_origin: Option<String>,
     /// Beliefs a comparison reports as changed.
     pub changed_in_fork: Vec<String>,
     /// Edits an apply refuses because the record was written since the fork.
@@ -110,6 +112,7 @@ impl Default for LocalMemoryState {
             lose_responses: 0,
             fail_incognito_delete: false,
             fail_source_detail: false,
+            source_pairing_origin: None,
             changed_in_fork: Vec::new(),
             refused_on_apply: Vec::new(),
             preview_reading_polls: 0,
@@ -279,6 +282,14 @@ pub(crate) fn attach_memory_routes(
             post(handle_source_connect),
         )
         .route("/api/memory/v1/sources", get(handle_list_sources))
+        .route(
+            "/api/memory/v1/sources/pairings",
+            get(handle_list_pairings).post(handle_issue_pairing),
+        )
+        .route(
+            "/api/memory/v1/sources/pairings/{id}",
+            delete(handle_revoke_pairing),
+        )
         .route("/api/memory/v1/sources/{id}/sync", post(handle_source_sync))
         .route(
             "/api/memory/v1/runs/{run_id}/events",
@@ -363,6 +374,47 @@ async fn record_request(
         );
     }
     response
+}
+
+async fn handle_list_pairings(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    let pairings: Vec<_> = guard
+        .state
+        .memory
+        .source_pairing_origin
+        .iter()
+        .map(|origin| json!({ "id": "7bfe21fa-0441-461f-ba50-c9fdc325ab14", "origin": origin }))
+        .collect();
+    Json(json!({ "pairings": pairings })).into_response()
+}
+
+async fn handle_issue_pairing(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    Json(json!({ "code": "fixture-pairing-code", "expiresInSeconds": 60 })).into_response()
+}
+
+async fn handle_revoke_pairing(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    if let Err(resp) = check_auth(&headers, &guard, false) {
+        return resp;
+    }
+    guard.state.memory.source_pairing_origin = None;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn handle_upload(
