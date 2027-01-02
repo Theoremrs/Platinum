@@ -15,6 +15,8 @@ use crate::chat_client::{
     WireProjectedEvent, WireRunSnapshot, WireStartRunResponse, WireStoredPart, WireThreadView,
     WireTurnResponse,
 };
+pub use crate::local_memory_routes::LocalMemoryState;
+use crate::local_memory_routes::attach_memory_routes;
 use crate::resources::{ResolvedResource, ResourceState, TypedResourceRef};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -70,6 +72,9 @@ const OWNER_TURN_KEYS: &[&str] = &[
     "responseStyle",
     "clientOperations",
     "clientSurface",
+    "incognito",
+    "memoryForkId",
+    "generativeModelsDisabled",
 ];
 
 /// Deterministic provider response configuration for controlled testing/fixtures.
@@ -120,6 +125,12 @@ pub struct LocalServerFaults {
     pub revoked: bool,
     /// Controlled OAuth device-code approval/expiry behavior (`P3-AT-07`, `P3-AT-08`).
     pub device_auth_mode: LocalDeviceAuthMode,
+    /// A service that has not been told of `theorem-desktop` yet.
+    pub desktop_client_unknown: bool,
+    /// How long a sign-in lasts, in seconds; a day when unset.
+    pub access_lifetime_secs: Option<u64>,
+    /// Answer renewals with this status and OAuth error.
+    pub renewal_fault: Option<(u16, String)>,
     /// Delay interactive approval/question command responses in ms (`P4-AT-02`, `P4-AT-03`).
     pub command_delay_ms: Option<u64>,
     /// Delay bootstrap/project/thread/command responses in ms (`P4-AT-21`).
@@ -182,9 +193,20 @@ struct StoredThread {
     live_run: Option<WireLiveRun>,
 }
 
+/// Recorded memory/incognito turn options for end-to-end wire inspection (`M08`, `M09`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmittedTurnOptionsRecord {
+    pub thread_id: String,
+    pub incognito: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fork_id: Option<String>,
+    pub generative_models_disabled: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedOwnerState {
-    projects: BTreeMap<String, WireChatProject>,
+pub(crate) struct PersistedOwnerState {
+    pub projects: BTreeMap<String, WireChatProject>,
     threads: BTreeMap<String, StoredThread>,
     runs: BTreeMap<String, StoredRun>,
     provider_invocations: u64,
@@ -198,19 +220,32 @@ struct PersistedOwnerState {
     admitted_approvals: Vec<AdmittedDecisionRecord>,
     #[serde(default)]
     model_catalog: LocalModelCatalog,
+    #[serde(default)]
+    pub memory: LocalMemoryState,
 }
 
-struct ServerInner {
-    tenant_id: String,
-    principal_id: String,
+pub(crate) struct ServerInner {
+    pub tenant_id: String,
+    pub principal_id: String,
     bearer_token: String,
     csrf_token: String,
     storage_path: Option<PathBuf>,
     provider_mode: LocalProviderMode,
-    faults: LocalServerFaults,
-    state: PersistedOwnerState,
+    pub faults: LocalServerFaults,
+    pub state: PersistedOwnerState,
+    /// Ephemeral turn-options inspection buffer (never flushed to disk).
+    admitted_turn_options: Vec<AdmittedTurnOptionsRecord>,
+    /// Unpersisted Incognito runs so subsequent normal flushes NEVER serialize Incognito transcripts.
+    ephemeral_runs: BTreeMap<String, StoredRun>,
+    /// Unpersisted Incognito idempotency receipts.
+    ephemeral_idempotency_receipts: BTreeMap<String, (String, Value)>,
     send_unhold: Arc<Notify>,
     device_code_polls: BTreeMap<String, usize>,
+    /// Renewal tokens not yet spent, with the client each belongs to.
+    renewals: BTreeMap<String, String>,
+    device_clients: BTreeMap<String, String>,
+    /// Every sign-in request: path, client and scope.
+    oauth_requests: Vec<(String, String, String)>,
     /// Bumped after every run event append; open SSE streams wait on it.
     events_changed: watch::Sender<u64>,
 }
@@ -224,6 +259,26 @@ impl ServerInner {
         }
     }
 
+    fn run(&self, run_id: &str) -> Option<&StoredRun> {
+        self.ephemeral_runs
+            .get(run_id)
+            .or_else(|| self.state.runs.get(run_id))
+    }
+
+    fn run_mut(&mut self, run_id: &str) -> Option<&mut StoredRun> {
+        if self.ephemeral_runs.contains_key(run_id) {
+            self.ephemeral_runs.get_mut(run_id)
+        } else {
+            self.state.runs.get_mut(run_id)
+        }
+    }
+
+    fn lookup_idempotency(&self, key: &str) -> Option<&(String, Value)> {
+        self.ephemeral_idempotency_receipts
+            .get(key)
+            .or_else(|| self.state.idempotency_receipts.get(key))
+    }
+
     /// Append one owner event to a run and wake open streams. Returns its sequence.
     fn append_event(
         &mut self,
@@ -233,7 +288,8 @@ impl ServerInner {
         payload: Value,
         idempotency_key: Option<&str>,
     ) -> Option<u64> {
-        let run = self.state.runs.get_mut(run_id)?;
+        let is_ephemeral = self.ephemeral_runs.contains_key(run_id);
+        let run = self.run_mut(run_id)?;
         run.last_sequence += 1;
         let seq = run.last_sequence;
         run.events.push(owner_event(
@@ -245,12 +301,13 @@ impl ServerInner {
             idempotency_key,
         ));
         let thread_id = run.thread_id.clone();
-        if let Some(live) = self
-            .state
-            .threads
-            .get_mut(&thread_id)
-            .and_then(|st| st.live_run.as_mut())
-            .filter(|live| live.run_id == run_id)
+        if !is_ephemeral
+            && let Some(live) = self
+                .state
+                .threads
+                .get_mut(&thread_id)
+                .and_then(|st| st.live_run.as_mut())
+                .filter(|live| live.run_id == run_id)
         {
             live.cursor = seq;
         }
@@ -439,6 +496,8 @@ pub struct OwnerConversationReadback {
     pub admitted_context_references: Vec<Value>,
     #[serde(default)]
     pub admitted_approvals: Vec<AdmittedDecisionRecord>,
+    #[serde(default)]
+    pub admitted_turn_options: Vec<AdmittedTurnOptionsRecord>,
 }
 
 /// Handle to a live loopback Theorem HTTP/SSE server.
@@ -449,6 +508,18 @@ pub struct LocalTheoremServer {
 }
 
 impl LocalTheoremServer {
+    /// Every sign-in request so far: path, client and scope or grant.
+    pub fn oauth_requests(&self) -> Vec<(String, String, String)> {
+        let inner = self.inner.lock().expect("server lock poisoned");
+        inner.oauth_requests.clone()
+    }
+
+    /// End the present access token, as time would.
+    pub fn expire_access_token(&self) {
+        let mut inner = self.inner.lock().expect("server lock poisoned");
+        inner.bearer_token = format!("expired-{}", uuid::Uuid::new_v4().simple());
+    }
+
     /// Start a real loopback HTTP/SSE Theorem server on an ephemeral local port.
     pub async fn start(
         tenant_id: impl Into<String>,
@@ -486,14 +557,26 @@ impl LocalTheoremServer {
             provider_mode,
             faults: LocalServerFaults::default(),
             state: persisted,
+            admitted_turn_options: Vec::new(),
+            ephemeral_runs: BTreeMap::new(),
+            ephemeral_idempotency_receipts: BTreeMap::new(),
             send_unhold: Arc::new(Notify::new()),
             device_code_polls: BTreeMap::new(),
+            renewals: BTreeMap::new(),
+            device_clients: BTreeMap::new(),
+            oauth_requests: Vec::new(),
             events_changed: watch::Sender::new(0),
         }));
 
+        let person_only = Arc::clone(&inner);
         let router = Router::new()
             .route("/oauth/device/code", post(handle_oauth_device_code))
             .route("/oauth/device/token", post(handle_oauth_device_token))
+            .route("/oauth/token", post(handle_oauth_token))
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(handle_protected_resource),
+            )
             .route("/api/chat/v1/bootstrap", get(handle_bootstrap))
             .route("/api/chat/v1/models", get(handle_models))
             .route(
@@ -519,7 +602,39 @@ impl LocalTheoremServer {
                 "/v1/theorem/agent/stream/{run_id}/commands",
                 post(handle_run_command),
             )
-            .route("/api/resources/v1/resolve", post(handle_resolve_resource))
+            .route("/api/resources/v1/resolve", post(handle_resolve_resource));
+        let router = attach_memory_routes(router, Arc::clone(&inner))
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let inner = Arc::clone(&person_only);
+                    async move {
+                        let memory_change = request.method() != axum::http::Method::GET
+                            && only_the_person(request.uri().path());
+                        let (refuse, staging_gone) = {
+                            let guard = inner.lock().expect("server lock poisoned");
+                            (
+                                guard.state.memory.needs_person,
+                                guard.state.memory.staging_gone,
+                            )
+                        };
+                        if staging_gone && request.uri().path().ends_with("/archive/restore") {
+                            return problem(
+                                StatusCode::NOT_FOUND,
+                                "archive_staging_not_found",
+                                "That preview is gone.",
+                            );
+                        }
+                        if refuse && memory_change {
+                            return problem(
+                                StatusCode::FORBIDDEN,
+                                "needs_person",
+                                "Only you can do this, from your own app.",
+                            );
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
             .with_state(Arc::clone(&inner));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -543,6 +658,16 @@ impl LocalTheoremServer {
     /// Base HTTP URL (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Read or change the memory owner's state, for tests.
+    pub fn memory<T>(&self, f: impl FnOnce(&mut LocalMemoryState) -> T) -> T {
+        f(&mut self
+            .inner
+            .lock()
+            .expect("server lock poisoned")
+            .state
+            .memory)
     }
 
     /// Update deterministic provider response behavior.
@@ -850,6 +975,7 @@ impl LocalTheoremServer {
             selected_model: target_thread.and_then(|st| st.thread.selected_model.clone()),
             admitted_context_references: guard.state.admitted_context_references.clone(),
             admitted_approvals: guard.state.admitted_approvals.clone(),
+            admitted_turn_options: guard.admitted_turn_options.clone(),
         }
     }
 
@@ -867,7 +993,7 @@ impl Drop for LocalTheoremServer {
     }
 }
 
-fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
+pub(crate) fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     let body = json!({
         "type": format!("/problems/{code}"),
         "title": code,
@@ -883,7 +1009,7 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     resp
 }
 
-fn check_auth(
+pub(crate) fn check_auth(
     headers: &HeaderMap,
     inner: &ServerInner,
     require_csrf: bool,
@@ -1373,7 +1499,7 @@ async fn handle_post_message(
     };
 
     let request_sig = serde_json::to_string(&body).unwrap_or_default();
-    if let Some((prev_sig, cached_resp)) = guard.state.idempotency_receipts.get(&idem) {
+    if let Some((prev_sig, cached_resp)) = guard.lookup_idempotency(&idem) {
         if prev_sig == &request_sig {
             return (StatusCode::CREATED, Json(cached_resp.clone())).into_response();
         }
@@ -1443,11 +1569,39 @@ async fn handle_post_message(
         );
     }
 
+    if turn.incognito {
+        guard.state.memory.live_incognito.insert(thread_id.clone());
+    }
+    if !turn.incognito && guard.state.memory.live_incognito.contains(&thread_id) {
+        return problem(
+            StatusCode::CONFLICT,
+            "incognito_session_active",
+            "A private session is still open on this thread",
+        );
+    }
+    if turn.incognito && turn.memory_fork_id.is_some() {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "incognito_fork_conflict",
+            "Incognito and a memory fork do not combine",
+        );
+    }
+    if turn.generative_models_disabled || guard.state.memory.settings.generative_models_disabled {
+        return problem(
+            StatusCode::CONFLICT,
+            "generative_models_disabled",
+            "Generative models are switched off",
+        );
+    }
+
     let OwnerTurn {
         branch_id,
         text,
         model,
         context_references,
+        incognito,
+        memory_fork_id,
+        generative_models_disabled,
     } = turn;
     let user_msg_id = format!("msg-u-{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
@@ -1465,12 +1619,20 @@ async fn handle_post_message(
         }],
     };
 
+    guard.admitted_turn_options.push(AdmittedTurnOptionsRecord {
+        thread_id: thread_id.clone(),
+        incognito,
+        memory_fork_id: memory_fork_id.clone(),
+        generative_models_disabled,
+    });
     guard.state.provider_invocations += 1;
     guard.state.send_count += 1;
-    guard
-        .state
-        .admitted_context_references
-        .extend(context_references);
+    if !incognito {
+        guard
+            .state
+            .admitted_context_references
+            .extend(context_references);
+    }
     let st = guard
         .state
         .threads
@@ -1479,47 +1641,39 @@ async fn handle_post_message(
     if let Some(model) = model {
         st.thread.selected_model = Some(model);
     }
-    st.messages.push(user_message.clone());
-    st.thread.revision += 1;
+    if !incognito {
+        st.messages.push(user_message.clone());
+        st.thread.revision += 1;
+    }
     let new_rev = st.thread.revision;
-    st.live_run = Some(WireLiveRun {
-        run_id: run_id.clone(),
-        cursor: 0,
-    });
-    guard.state.runs.insert(
-        run_id.clone(),
-        StoredRun {
+    if !incognito {
+        st.live_run = Some(WireLiveRun {
             run_id: run_id.clone(),
-            thread_id: thread_id.clone(),
-            status: "running".into(),
-            terminal: false,
-            events: Vec::new(),
-            last_sequence: 0,
-        },
-    );
-
-    let (chunks, completes) = match guard.provider_mode.clone() {
-        LocalProviderMode::FixedReply(reply) => (vec![reply], true),
-        LocalProviderMode::ChunkedReply(chunks) => (chunks, true),
-        LocalProviderMode::HeldActiveRun { partial_text } => (vec![partial_text], false),
+            cursor: 0,
+        });
+    }
+    let stored_run = StoredRun {
+        run_id: run_id.clone(),
+        thread_id: thread_id.clone(),
+        status: "running".into(),
+        terminal: false,
+        events: Vec::new(),
+        last_sequence: 0,
     };
-    guard.append_event(&run_id, "run", "RUN.CREATED", json!({}), Some(&idem));
-    let part_id = run_text_part_id(&run_id);
-    let mut streamed = String::new();
-    for chunk in &chunks {
-        streamed.push_str(chunk);
-        let payload = text_delta_payload(&part_id, &streamed, chunk);
-        guard.append_event(
-            &run_id,
-            "message",
-            "CHAT.MESSAGE.PART",
-            payload,
-            Some(&idem),
-        );
+    if incognito {
+        guard.ephemeral_runs.insert(run_id.clone(), stored_run);
+    } else {
+        guard.state.runs.insert(run_id.clone(), stored_run);
     }
-    if completes {
-        guard.close_run(&run_id, Some(&idem));
-    }
+
+    emit_turn_events(
+        &mut guard,
+        &run_id,
+        &idem,
+        incognito,
+        memory_fork_id.as_deref(),
+        generative_models_disabled,
+    );
 
     let response = WireTurnResponse {
         record: user_message,
@@ -1540,17 +1694,25 @@ async fn handle_post_message(
         thread_revision: new_rev,
     };
     let val = serde_json::to_value(&response).unwrap_or(Value::Null);
-    guard
-        .state
-        .idempotency_receipts
-        .insert(idem, (request_sig, val));
+    if incognito {
+        guard
+            .ephemeral_idempotency_receipts
+            .insert(idem, (request_sig, val));
+    } else {
+        guard
+            .state
+            .idempotency_receipts
+            .insert(idem, (request_sig, val));
+    }
     let drop_response = if guard.faults.drop_send_response_after_admit {
         guard.faults.drop_send_response_after_admit = false;
         true
     } else {
         false
     };
-    guard.flush();
+    if !incognito {
+        guard.flush();
+    }
 
     if drop_response {
         return problem(
@@ -1567,6 +1729,98 @@ async fn handle_post_message(
     resp
 }
 
+fn emit_context_manifest_event(
+    guard: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    incognito: bool,
+    memory_fork_id: Option<&str>,
+    generative_models_disabled: bool,
+) {
+    let omitted: Vec<&str> = incognito
+        .then_some("incognito_session")
+        .into_iter()
+        .collect();
+    let pending: Vec<&str> = generative_models_disabled
+        .then_some("generative_models_disabled")
+        .into_iter()
+        .collect();
+    let manifest_part = json!({
+        "type": "context_manifest",
+        "partId": format!("cm-{run_id}"),
+        "schema": "theorem.life_context_manifest.v1",
+        "admittedRecordRefs": [],
+        "omittedReasons": omitted,
+        "memoryForkId": memory_fork_id,
+        "incognito": incognito,
+        "policyEpoch": guard.state.memory.policy_epoch,
+        "pendingAnalyses": pending,
+    });
+    guard.append_event(
+        run_id,
+        "message",
+        "CHAT.MESSAGE.PART",
+        json!({ "part": manifest_part }),
+        Some(idem),
+    );
+}
+
+fn emit_turn_events(
+    guard: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    incognito: bool,
+    memory_fork_id: Option<&str>,
+    generative_models_disabled: bool,
+) {
+    let (chunks, completes) = match guard.provider_mode.clone() {
+        LocalProviderMode::FixedReply(reply) => (vec![reply], true),
+        LocalProviderMode::ChunkedReply(chunks) => (chunks, true),
+        LocalProviderMode::HeldActiveRun { partial_text } => (vec![partial_text], false),
+    };
+    guard.append_event(run_id, "run", "RUN.CREATED", json!({}), Some(idem));
+    if incognito || memory_fork_id.is_some() {
+        emit_context_manifest_event(
+            guard,
+            run_id,
+            idem,
+            incognito,
+            memory_fork_id,
+            generative_models_disabled,
+        );
+    }
+    let part_id = run_text_part_id(run_id);
+    let mut streamed = String::new();
+    for chunk in &chunks {
+        streamed.push_str(chunk);
+        let payload = text_delta_payload(&part_id, &streamed, chunk);
+        guard.append_event(run_id, "message", "CHAT.MESSAGE.PART", payload, Some(idem));
+    }
+    finish_turn_events(guard, run_id, idem, incognito, completes);
+}
+
+fn finish_turn_events(
+    guard: &mut ServerInner,
+    run_id: &str,
+    idem: &str,
+    incognito: bool,
+    completes: bool,
+) {
+    if !completes {
+        return;
+    }
+    if incognito {
+        let closed = json!({ "stopReason": "end_turn" });
+        guard.append_event(run_id, "run", "RUN.CLOSED", closed, Some(idem));
+        if let Some(run) = guard.run_mut(run_id) {
+            run.terminal = true;
+            run.status = "closed".into();
+        }
+    } else {
+        guard.close_run(run_id, Some(idem));
+    }
+}
+
 /// A send turn the owner would admit (`split_turn_request` plus the options it reads here).
 struct OwnerTurn {
     branch_id: String,
@@ -1574,6 +1828,45 @@ struct OwnerTurn {
     /// `provider/model` from the owner's `ChatResolvedModel`.
     model: Option<String>,
     context_references: Vec<Value>,
+    incognito: bool,
+    memory_fork_id: Option<String>,
+    generative_models_disabled: bool,
+}
+
+fn validate_turn_keys(fields: &Map<String, Value>) -> Result<(), (&'static str, String)> {
+    let invalid = |detail: String| ("invalid_chat_request", detail);
+    if let Some(key) = fields
+        .keys()
+        .find(|key| !OWNER_TURN_KEYS.contains(&key.as_str()))
+    {
+        return Err(invalid(format!("unknown field `{key}`")));
+    }
+    if let Some(surface) = fields.get("clientSurface") {
+        let known = |key: &String| matches!(key.as_str(), "revision" | "capabilities");
+        if surface
+            .as_object()
+            .is_none_or(|surface| !surface.keys().all(known))
+        {
+            return Err(invalid(
+                "clientSurface takes only revision and capabilities".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_turn_model(fields: &Map<String, Value>) -> Result<Option<String>, (&'static str, String)> {
+    let Some(model) = fields.get("model") else {
+        return Ok(None);
+    };
+    let part = |key: &str| model.get(key).and_then(Value::as_str);
+    let (Some(provider), Some(name)) = (part("provider"), part("model")) else {
+        return Err((
+            "invalid_chat_request",
+            "model must be {provider, model}".into(),
+        ));
+    };
+    Ok(Some(format!("{provider}/{name}")))
 }
 
 impl OwnerTurn {
@@ -1582,33 +1875,8 @@ impl OwnerTurn {
         let fields = body
             .as_object()
             .ok_or_else(|| invalid("the turn must be a JSON object".into()))?;
-        if let Some(key) = fields
-            .keys()
-            .find(|key| !OWNER_TURN_KEYS.contains(&key.as_str()))
-        {
-            return Err(invalid(format!("unknown field `{key}`")));
-        }
-        if let Some(surface) = fields.get("clientSurface") {
-            let known = |key: &String| matches!(key.as_str(), "revision" | "capabilities");
-            if surface
-                .as_object()
-                .is_none_or(|surface| !surface.keys().all(known))
-            {
-                return Err(invalid(
-                    "clientSurface takes only revision and capabilities".into(),
-                ));
-            }
-        }
-        let model = match fields.get("model") {
-            None => None,
-            Some(model) => {
-                let part = |key: &str| model.get(key).and_then(Value::as_str);
-                let (Some(provider), Some(name)) = (part("provider"), part("model")) else {
-                    return Err(invalid("model must be {provider, model}".into()));
-                };
-                Some(format!("{provider}/{name}"))
-            }
-        };
+        validate_turn_keys(fields)?;
+        let model = parse_turn_model(fields)?;
         let context_references = fields
             .get("contextReferences")
             .and_then(Value::as_array)
@@ -1633,6 +1901,18 @@ impl OwnerTurn {
                 .to_string(),
             model,
             context_references,
+            incognito: fields
+                .get("incognito")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            memory_fork_id: fields
+                .get("memoryForkId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            generative_models_disabled: fields
+                .get("generativeModelsDisabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 }
@@ -1688,7 +1968,7 @@ async fn handle_get_run(
     if let Err(resp) = check_auth(&headers, &guard, false) {
         return resp;
     }
-    let Some(run) = guard.state.runs.get(&run_id) else {
+    let Some(run) = guard.run(&run_id) else {
         return problem(
             StatusCode::NOT_FOUND,
             "chat_resource_not_found",
@@ -1730,7 +2010,7 @@ async fn handle_stream_run(
         if let Err(resp) = check_auth(&headers, &guard, false) {
             return resp;
         }
-        let Some(run) = guard.state.runs.get(&run_id) else {
+        let Some(run) = guard.run(&run_id) else {
             return problem(
                 StatusCode::NOT_FOUND,
                 "chat_resource_not_found",
@@ -1796,7 +2076,7 @@ fn live_run_events(
                 }
                 let terminal = {
                     let guard = state.lock().expect("server lock poisoned");
-                    let run = guard.state.runs.get(&run_id)?;
+                    let run = guard.run(&run_id)?;
                     pending.extend(run.events.iter().filter(|e| e.seq > cursor).cloned());
                     run.terminal
                 };
@@ -1821,7 +2101,8 @@ async fn handle_cancel_run(
     if let Err(resp) = check_auth(&headers, &guard, true) {
         return resp;
     }
-    let Some(run) = guard.state.runs.get_mut(&run_id) else {
+    let is_ephemeral = guard.ephemeral_runs.contains_key(&run_id);
+    let Some(run) = guard.run_mut(&run_id) else {
         return problem(
             StatusCode::NOT_FOUND,
             "chat_resource_not_found",
@@ -1835,13 +2116,17 @@ async fn handle_cancel_run(
         let seq = guard
             .append_event(&run_id, "run", "RUN.CANCELLED", cancel, None)
             .expect("verified run exists");
-        let cancel_ev = guard.state.runs[&run_id]
+        let cancel_ev = guard
+            .run(&run_id)
+            .expect("verified run exists")
             .events
             .iter()
             .find(|event| event.seq == seq)
             .cloned()
             .expect("the cancel event was just appended");
-        guard.flush();
+        if !is_ephemeral {
+            guard.flush();
+        }
         return Json(json!({
             "schema": THEOREM_CHAT_SCHEMA,
             "cancellation": {
@@ -2250,13 +2535,43 @@ async fn handle_resolve_resource(
     .into_response()
 }
 
+/// The routes an owner keeps for the person's own client.
+fn only_the_person(path: &str) -> bool {
+    [
+        "/api/memory/v1/sources",
+        "/api/memory/v1/settings",
+        "/api/memory/v1/forks/",
+        "/api/memory/v1/archive",
+        "/api/memory/v1/incognito/",
+    ]
+    .iter()
+    .any(|kept| path.starts_with(kept))
+        && !path.ends_with("/preview")
+}
+
 async fn handle_oauth_device_code(
     State(state): State<Arc<Mutex<ServerInner>>>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Response {
     let mut guard = state.lock().expect("server lock poisoned");
+    let word = |key: &str| body[key].as_str().unwrap_or_default().to_string();
+    let (client, scope) = (word("client_id"), word("scope"));
+    guard
+        .oauth_requests
+        .push(("device/code".into(), client.clone(), scope));
+    if guard.faults.desktop_client_unknown && client == "theorem-desktop" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "error_description": "requested scope is not supported",
+            })),
+        )
+            .into_response();
+    }
     let device_code = format!("dev-{}", uuid::Uuid::new_v4().simple());
     guard.device_code_polls.insert(device_code.clone(), 0);
+    guard.device_clients.insert(device_code.clone(), client);
     Json(DeviceCodeChallenge {
         device_code,
         user_code: "PLAT-2026".to_string(),
@@ -2266,6 +2581,7 @@ async fn handle_oauth_device_code(
         ),
         expires_in: 60,
         interval: 0,
+        client_id: String::new(),
     })
     .into_response()
 }
@@ -2306,13 +2622,76 @@ async fn handle_oauth_device_token(
             Json(json!({ "error": "authorization_pending" })),
         )
             .into_response(),
-        LocalDeviceAuthMode::ApproveAfterPolls(_) => Json(json!({
-            "access_token": guard.bearer_token,
-            "tenant": guard.tenant_id,
-            "principal_id": guard.principal_id,
-        }))
-        .into_response(),
+        LocalDeviceAuthMode::ApproveAfterPolls(_) => {
+            let client = guard.device_clients.get(&body.device_code).cloned();
+            let access = guard.bearer_token.clone();
+            Json(token_response(
+                &mut guard,
+                access,
+                client.unwrap_or_default(),
+            ))
+            .into_response()
+        }
     }
+}
+
+/// An access token with a renewal token that works once.
+fn token_response(inner: &mut ServerInner, access: String, client: String) -> Value {
+    let refresh = format!("refresh-{}", uuid::Uuid::new_v4().simple());
+    inner.renewals.insert(refresh.clone(), client);
+    json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": inner.faults.access_lifetime_secs.unwrap_or(86_400),
+        "tenant": inner.tenant_id,
+        "principal_id": inner.principal_id,
+    })
+}
+
+async fn handle_protected_resource(headers: HeaderMap) -> Response {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    Json(json!({ "resource": format!("http://{host}/mcp") })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RefreshForm {
+    grant_type: String,
+    client_id: String,
+    refresh_token: String,
+    resource: String,
+}
+
+async fn handle_oauth_token(
+    State(state): State<Arc<Mutex<ServerInner>>>,
+    axum::Form(form): axum::Form<RefreshForm>,
+) -> Response {
+    let mut guard = state.lock().expect("server lock poisoned");
+    guard.oauth_requests.push((
+        "token".into(),
+        form.client_id.clone(),
+        form.grant_type.clone(),
+    ));
+    let refuse = |status: u16, error: &str| {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+        (status, Json(json!({ "error": error }))).into_response()
+    };
+    if let Some((status, error)) = guard.faults.renewal_fault.clone() {
+        return refuse(status, &error);
+    }
+    if !form.resource.ends_with("/mcp") {
+        return refuse(400, "invalid_target");
+    }
+    if guard.renewals.get(&form.refresh_token) != Some(&form.client_id) {
+        return refuse(400, "invalid_grant");
+    }
+    guard.renewals.remove(&form.refresh_token);
+    // The token it replaces stops working.
+    guard.bearer_token = format!("access-{}", uuid::Uuid::new_v4().simple());
+    let access = guard.bearer_token.clone();
+    Json(token_response(&mut guard, access, form.client_id)).into_response()
 }
 
 #[cfg(test)]
@@ -2374,6 +2753,9 @@ mod tests {
             permission_mode: ExecutionPermissionMode::Supervised,
             context_receipts: Vec::new(),
             upload_ids: Vec::new(),
+            incognito: false,
+            memory_fork_id: None,
+            generative_models_disabled: false,
         };
 
         // Inject reordered + duplicated + early-dropped delivery on first stream pass.
@@ -2507,5 +2889,162 @@ mod tests {
                 .expect("load"),
             Some("tok-live-secret".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use crate::auth::{AuthError, MemoryCredentialStore, Renewal, TheoremAuthClient};
+    use platinum_core::ids::EnvironmentId;
+
+    async fn signed_in_with_store() -> (
+        LocalTheoremServer,
+        TheoremAuthClient,
+        EnvironmentId,
+        String,
+        Arc<MemoryCredentialStore>,
+    ) {
+        let server = LocalTheoremServer::start(
+            "t",
+            "p",
+            "first-access",
+            None,
+            LocalProviderMode::FixedReply("ok".into()),
+        )
+        .await
+        .expect("server");
+        let store = Arc::new(MemoryCredentialStore::new());
+        let auth = TheoremAuthClient::new(store.clone());
+        let env = EnvironmentId::new("hosted");
+        let base = server.base_url();
+        let challenge = auth.start_device_flow(&base).await.expect("code");
+        let session = auth
+            .poll_device_token(
+                env.clone(),
+                &base,
+                "attempt".into(),
+                &challenge,
+                &Default::default(),
+            )
+            .await
+            .expect("signed in");
+        (server, auth, env, session.access_token, store)
+    }
+
+    async fn signed_in() -> (LocalTheoremServer, TheoremAuthClient, EnvironmentId, String) {
+        let (server, auth, env, access, _) = signed_in_with_store().await;
+        (server, auth, env, access)
+    }
+
+    fn renewals(server: &LocalTheoremServer) -> usize {
+        let asked = server.oauth_requests();
+        asked.iter().filter(|(path, ..)| path == "token").count()
+    }
+
+    #[tokio::test]
+    async fn two_callers_with_one_stale_token_spend_the_renewal_token_once() {
+        let (server, auth, env, stale) = signed_in().await;
+        let base = server.base_url();
+
+        let (first, second) = tokio::join!(
+            auth.renew(&base, &env, &stale),
+            auth.renew(&base, &env, &stale)
+        );
+
+        let first = first.expect("renewed");
+        assert_eq!(second.expect("renewed"), first);
+        assert_ne!(first, stale);
+        assert_eq!(renewals(&server), 1);
+        // The new pair is what was saved, so the next renewal works too.
+        auth.renew(&base, &env, &first)
+            .await
+            .expect("renewed again");
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_marks_the_sign_in_as_over() {
+        let (server, auth, env, stale) = signed_in().await;
+        let base = server.base_url();
+        let kept = |auth: &TheoremAuthClient| -> Renewal {
+            auth.renewal(&env).expect("read").expect("kept")
+        };
+
+        for fault in [(500, "server_error"), (503, "invalid_grant")] {
+            server.update_faults(|f| f.renewal_fault = Some((fault.0, fault.1.into())));
+            let err = auth.renew(&base, &env, &stale).await.expect_err("failed");
+            assert!(matches!(err, AuthError::Unreachable { .. }), "{err}");
+            assert!(!kept(&auth).refused);
+        }
+
+        server.update_faults(|f| f.renewal_fault = Some((401, "invalid_client".into())));
+        let err = auth.renew(&base, &env, &stale).await.expect_err("refused");
+        assert!(matches!(err, AuthError::RenewalRefused), "{err}");
+        assert!(kept(&auth).refused);
+        let asked = renewals(&server);
+        auth.renew(&base, &env, &stale).await.expect_err("refused");
+        assert_eq!(renewals(&server), asked, "not asked again");
+        assert!(!format!("{:?}", kept(&auth)).contains(&stale));
+    }
+
+    /// The Keychain as a second copy of the app left it: this one read the
+    /// sign-in just before the other renewed it.
+    struct ReadBeforeTheOtherCopy {
+        now: Arc<MemoryCredentialStore>,
+        earlier: Mutex<Option<String>>,
+    }
+
+    impl crate::auth::CredentialStore for ReadBeforeTheOtherCopy {
+        fn save_token(&self, key: &str, token: &str) -> Result<(), AuthError> {
+            self.now.save_token(key, token)
+        }
+        fn load_token(&self, key: &str) -> Result<Option<String>, AuthError> {
+            if key.ends_with("::renewal")
+                && let Some(earlier) = self.earlier.lock().expect("lock").take()
+            {
+                return Ok(Some(earlier));
+            }
+            self.now.load_token(key)
+        }
+        fn delete_token(&self, key: &str) -> Result<(), AuthError> {
+            self.now.delete_token(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_another_copy_renewed_keeps_its_sign_in() {
+        use crate::auth::CredentialStore as _;
+        let (server, auth, env, stale, store) = signed_in_with_store().await;
+        let base = server.base_url();
+        let earlier = store.load_token("hosted::renewal").expect("read");
+        let theirs = auth
+            .renew(&base, &env, &stale)
+            .await
+            .expect("the other copy");
+
+        let second = TheoremAuthClient::new(Arc::new(ReadBeforeTheOtherCopy {
+            now: store,
+            earlier: Mutex::new(earlier),
+        }));
+        let ours = second.renew(&base, &env, &stale).await.expect("theirs");
+
+        assert_eq!(ours, theirs);
+        assert!(!auth.renewal(&env).expect("read").expect("kept").refused);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_token_goes_only_to_the_server_that_issued_it() {
+        let (_server, auth, env, stale) = signed_in().await;
+        let (other, ..) = signed_in().await;
+        let before = renewals(&other);
+
+        let err = auth
+            .renew(&other.base_url(), &env, &stale)
+            .await
+            .expect_err("not sent");
+
+        assert!(matches!(err, AuthError::RenewalRefused), "{err}");
+        assert_eq!(renewals(&other), before);
+        assert!(!auth.renewal(&env).expect("read").expect("kept").refused);
     }
 }

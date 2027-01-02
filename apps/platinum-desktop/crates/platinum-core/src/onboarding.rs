@@ -35,12 +35,92 @@ impl HelperOwnership {
     }
 }
 
+/// Starting source intake choice presented in onboarding and Sources (§1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntakeStartingChoice {
+    CodingHistory,
+    FullHistory,
+    StartFresh,
+}
+
+impl IntakeStartingChoice {
+    const METADATA: [(&'static str, &'static str); 3] = [
+        ("coding_history", "Bring my coding history"),
+        ("full_history", "Bring my full history"),
+        ("start_fresh", "Start fresh"),
+    ];
+
+    pub const fn wire_name(self) -> &'static str {
+        Self::METADATA[self as usize].0
+    }
+
+    pub const fn title(self) -> &'static str {
+        Self::METADATA[self as usize].1
+    }
+
+    pub const fn withholds_general_life_profile(self) -> bool {
+        matches!(self, Self::CodingHistory | Self::StartFresh)
+    }
+}
+
+/// Processing location policy for source intake (§2, M14).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessingMode {
+    #[default]
+    LocalOnly,
+    PairedDevice,
+    HostedOptIn,
+}
+
+impl ProcessingMode {
+    const WIRE_NAMES: [&'static str; 3] = ["local_only", "paired_device", "hosted_opt_in"];
+
+    pub const fn wire_name(self) -> &'static str {
+        Self::WIRE_NAMES[self as usize]
+    }
+
+    pub const fn allows_remote_processing(self) -> bool {
+        matches!(self, Self::HostedOptIn)
+    }
+}
+
+/// Explicit per-source permission flags; every capability starts disabled (`false`)
+/// and requires explicit user opt-in (§1, §2, M14).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePermissionGrants {
+    #[serde(default)]
+    pub allow_raw_storage: bool,
+    #[serde(default)]
+    pub allow_server_storage: bool,
+    #[serde(default)]
+    pub allow_cross_device_sync: bool,
+    #[serde(default)]
+    pub allow_remote_model: bool,
+    #[serde(default)]
+    pub allow_training: bool,
+}
+
+impl SourcePermissionGrants {
+    /// Validate that no remote-only grant is requested on a local-only processing path.
+    pub fn validate_for_mode(&self, mode: ProcessingMode) -> Result<(), OnboardingError> {
+        if !mode.allows_remote_processing()
+            && (self.allow_remote_model || self.allow_server_storage)
+        {
+            return Err(OnboardingError::RemoteFallbackForbidden);
+        }
+        Ok(())
+    }
+}
+
 /// Resumable onboarding step progression (`PTD-016`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnboardingStep {
     ChooseEnvironment,
     ConfigureProvider,
+    ChooseSources,
     SelectProject,
     Completed,
 }
@@ -60,6 +140,12 @@ pub struct OnboardingRecord {
     pub setup_completion_count: u64,
     pub registered_environments: Vec<String>,
     pub registered_projects: Vec<String>,
+    #[serde(default)]
+    pub starting_choice: Option<IntakeStartingChoice>,
+    #[serde(default)]
+    pub default_processing_mode: ProcessingMode,
+    #[serde(default)]
+    pub default_permissions: SourcePermissionGrants,
 }
 
 impl Default for OnboardingRecord {
@@ -75,6 +161,9 @@ impl Default for OnboardingRecord {
             setup_completion_count: 0,
             registered_environments: Vec::new(),
             registered_projects: Vec::new(),
+            starting_choice: None,
+            default_processing_mode: ProcessingMode::LocalOnly,
+            default_permissions: SourcePermissionGrants::default(),
         }
     }
 }
@@ -86,6 +175,8 @@ pub enum OnboardingError {
     Io(String),
     #[error("onboarding JSON failed: {0}")]
     Json(String),
+    #[error("remote model or server storage cannot be enabled on a local-only processing path")]
+    RemoteFallbackForbidden,
 }
 
 /// Durable controller for onboarding steps and idempotent completion.
@@ -170,6 +261,18 @@ impl OnboardingStore {
         self.flush()
     }
 
+    /// Record the §1 starting choice (`CodingHistory`, `FullHistory`, or `StartFresh`).
+    pub fn choose_starting_intake(
+        &mut self,
+        choice: IntakeStartingChoice,
+    ) -> Result<(), OnboardingError> {
+        self.record.starting_choice = Some(choice);
+        if !self.record.completed {
+            self.record.current_step = OnboardingStep::ChooseSources;
+        }
+        self.flush()
+    }
+
     /// Step 3: Register an initial project idempotently.
     pub fn register_project(
         &mut self,
@@ -242,6 +345,61 @@ mod tests {
         assert!(
             !HelperOwnership::AttachedExisting.stops_on_client_quit(false),
             "attached existing service must survive quit"
+        );
+    }
+
+    #[test]
+    fn legacy_onboarding_json_deserializes_with_safe_source_defaults() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "current_step": "select_project",
+            "chosen_backend": "theorem",
+            "server_url": "http://127.0.0.1:4100",
+            "server_ownership": "attached-existing",
+            "leave_background": true,
+            "completed": false,
+            "setup_completion_count": 0,
+            "registered_environments": ["local"],
+            "registered_projects": []
+        }"#;
+        let rec: OnboardingRecord =
+            serde_json::from_str(legacy_json).expect("legacy onboarding json must still parse");
+        assert_eq!(rec.starting_choice, None);
+        assert_eq!(rec.default_processing_mode, ProcessingMode::LocalOnly);
+        assert!(!rec.default_permissions.allow_raw_storage);
+        assert!(!rec.default_permissions.allow_server_storage);
+        assert!(!rec.default_permissions.allow_cross_device_sync);
+        assert!(!rec.default_permissions.allow_remote_model);
+        assert!(!rec.default_permissions.allow_training);
+    }
+
+    #[test]
+    fn onboarding_starting_choice_and_local_only_refuse_silent_remote_fallback() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("onboarding.json");
+        let mut store = OnboardingStore::open(&path);
+
+        store
+            .choose_starting_intake(IntakeStartingChoice::CodingHistory)
+            .expect("choose coding history");
+        assert_eq!(
+            store.record().starting_choice,
+            Some(IntakeStartingChoice::CodingHistory)
+        );
+        assert_eq!(store.record().current_step, OnboardingStep::ChooseSources);
+
+        let remote = SourcePermissionGrants {
+            allow_remote_model: true,
+            ..SourcePermissionGrants::default()
+        };
+        assert!(matches!(
+            remote.validate_for_mode(ProcessingMode::LocalOnly),
+            Err(OnboardingError::RemoteFallbackForbidden)
+        ));
+        assert!(
+            remote
+                .validate_for_mode(ProcessingMode::HostedOptIn)
+                .is_ok()
         );
     }
 }

@@ -5941,6 +5941,7 @@ name = "platinum-desktop"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "dirs 6.0.0",
  "gpui-kit",
@@ -5954,6 +5955,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -5974,6 +5976,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "futures",
  "notify",
  "platinum-core",

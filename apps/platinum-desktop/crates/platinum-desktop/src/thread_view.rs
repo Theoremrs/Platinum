@@ -16,14 +16,18 @@ use gpui_kit::{
 use platinum_core::ids::{EnvironmentId, RequestId, ScopedThreadKey};
 use platinum_core::onboarding::HelperOwnership;
 use platinum_core::stream::{
-    MessagePart, MessageRole, RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
+    BeliefChangePart, ContextManifestPart, MessagePart, MessageRole, RecordChangeProposalPart,
+    RequestDeliveryState, RunPhase, ThreadMessage, UnknownRichPart,
 };
 use platinum_theorem::auth::AuthFlowState;
 use platinum_theorem::chat_client::DecisionChoice;
 
 use crate::composer::ComposerView;
 use crate::controller::{ActiveSurface, DesktopController};
+use crate::counted;
 use crate::icons::{AppIcon, app_icon_name};
+use crate::memory_controller::MemoryAction;
+use crate::memory_view::{MemoryPlacement, MemorySourcesView, memory_panel};
 
 /// Center workspace view switching cleanly between Home, Onboarding, and the
 /// active Thread transcript + Composer (`MessageScroller` + `TextView`).
@@ -40,6 +44,7 @@ pub struct ThreadWorkspaceView {
     scroller: Entity<MessageScrollerState>,
     find_input: Entity<InputState>,
     onboard_url_input: Entity<InputState>,
+    onboarding_sources: Entity<MemorySourcesView>,
     last_message_count: usize,
     _subscriptions: Vec<Subscription>,
 }
@@ -57,6 +62,10 @@ impl ThreadWorkspaceView {
             InputState::new(window, cx)
                 .placeholder("https://api.theorem.rs or http://127.0.0.1:8390")
                 .default_value("http://127.0.0.1:8390")
+        });
+
+        let onboarding_sources = cx.new(|cx| {
+            MemorySourcesView::new(controller.clone(), MemoryPlacement::Onboarding, window, cx)
         });
 
         let ctrl_find = controller.clone();
@@ -90,6 +99,7 @@ impl ThreadWorkspaceView {
             scroller,
             find_input,
             onboard_url_input,
+            onboarding_sources,
             last_message_count: 0,
             _subscriptions: vec![find_sub, subscription],
         }
@@ -211,6 +221,7 @@ impl ThreadWorkspaceView {
                     .px(px(d.page_inset_x_px + 6.0))
                     .py(px(d.section_gap_px + 8.0))
                     .gap(px(d.section_gap_px))
+                    .children(memory_panel(&self.controller, cx))
                     .child(
                         // Calm work-first header: no redundant Settings trigger or helper prose
                         h_flex()
@@ -616,8 +627,6 @@ impl ThreadWorkspaceView {
         let theme = cx.theme();
         let ctrl = self.controller.read(cx);
         let d = ctrl.appearance.resolved_density();
-        let rec = ctrl.onboarding.record();
-        let step = rec.current_step;
         let auth_state = ctrl.auth_state.clone();
         let url_input = self.onboard_url_input.clone();
         let ctrl_signin = self.controller.clone();
@@ -656,11 +665,7 @@ impl ThreadWorkspaceView {
                             .child(Input::new(&self.onboard_url_input).small()),
                     )
                     .child(match auth_state {
-                        AuthFlowState::Idle => div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Step: {step:?}"))
-                            .into_any_element(),
+                        AuthFlowState::Idle => div().into_any_element(),
                         AuthFlowState::RequestingCode { origin, .. } => div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
@@ -710,6 +715,7 @@ impl ThreadWorkspaceView {
                             Alert::error("platinum-onboard-auth-err", message).into_any_element()
                         }
                     })
+                    .child(self.onboarding_sources.clone())
                     .child(
                         h_flex()
                             .gap_2()
@@ -834,6 +840,13 @@ impl ThreadWorkspaceView {
             (files.len(), adds, dels)
         };
 
+        // Beside chat it keeps the composer's column, edge for edge.
+        let memory_side = memory_panel(&self.controller, cx).map(|panel| {
+            div()
+                .w_full()
+                .px(px(d.page_inset_x_px))
+                .child(div().w_full().max_w(rems(48.0)).mx_auto().child(panel))
+        });
         let ctrl_rows = self.controller.clone();
         let ctrl_find_prev = self.controller.clone();
         let ctrl_find_next = self.controller.clone();
@@ -1127,6 +1140,7 @@ impl ThreadWorkspaceView {
                         ),
                 )
             })
+            .children(memory_side)
             .child(self.composer.clone())
             .into_any_element()
     }
@@ -1997,6 +2011,19 @@ fn render_message_part(
         .title(code.clone())
         .into_any_element(),
 
+        MessagePart::ContextManifest(manifest) => {
+            render_context_manifest_part(manifest, msg_ix, part_ix, cx).into_any_element()
+        }
+
+        MessagePart::RecordChangeProposal(proposal) => {
+            render_record_change_proposal_part(proposal, msg_ix, part_ix, cx).into_any_element()
+        }
+
+        MessagePart::BeliefChange(belief) => {
+            render_belief_change_part(belief, msg_ix, part_ix, controller.clone(), cx)
+                .into_any_element()
+        }
+
         // Quiet single-line placeholder for unavailable future components (Details on demand, `F03`)
         MessagePart::Unknown(unknown) => {
             let ctrl_raw = controller.clone();
@@ -2080,4 +2107,168 @@ fn render_message_part(
                 .into_any_element()
         }
     }
+}
+
+fn render_context_manifest_part(
+    manifest: &ContextManifestPart,
+    msg_ix: usize,
+    part_ix: usize,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let mode_tag = if manifest.incognito {
+        "Incognito: nothing personal was used".to_string()
+    } else if manifest.memory_fork_id.is_some() {
+        "From a comparison".to_string()
+    } else {
+        format!(
+            "{} used",
+            counted(manifest.admitted_record_refs.len(), "record")
+        )
+    };
+    h_flex()
+        .id(SharedString::from(format!(
+            "context-manifest-part-{msg_ix}-{part_ix}"
+        )))
+        .test_support()
+        .px_2()
+        .py_1()
+        .gap_2()
+        .items_center()
+        .rounded_sm()
+        .bg(theme.secondary)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(Tag::secondary().xsmall().child("Context"))
+        .child(div().text_color(theme.foreground).child(mode_tag))
+        .when(!manifest.pending_analyses.is_empty(), |el| {
+            el.child(div().child(format!("Pending: {}", manifest.pending_analyses.join(", "))))
+        })
+}
+
+fn render_record_change_proposal_part(
+    proposal: &RecordChangeProposalPart,
+    msg_ix: usize,
+    part_ix: usize,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let badge = if proposal.outcome.is_some() {
+        "Record Change Outcome"
+    } else {
+        "Record Change Proposal"
+    };
+    v_flex()
+        .id(SharedString::from(format!(
+            "record-change-proposal-part-{msg_ix}-{part_ix}"
+        )))
+        .test_support()
+        .p_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Tag::secondary().xsmall().child(badge))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(proposal.summary.clone()),
+                ),
+        )
+        .when(!proposal.stale_draft_ids.is_empty(), |el| {
+            el.child(div().text_xs().text_color(theme.warning).child(format!(
+                "Out of date: review {} before using them",
+                counted(proposal.stale_draft_ids.len(), "unsent draft")
+            )))
+        })
+}
+
+fn render_belief_change_part(
+    belief: &BeliefChangePart,
+    msg_ix: usize,
+    part_ix: usize,
+    controller: Entity<DesktopController>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let issue_explain = belief.issue_key.clone();
+    let issue_fork = belief.issue_key.clone();
+    let ctrl_explain = controller.clone();
+    let ctrl_fork = controller;
+
+    v_flex()
+        .id(SharedString::from(format!(
+            "belief-change-part-{msg_ix}-{part_ix}"
+        )))
+        .test_support()
+        .p_2()
+        .gap_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Tag::secondary().xsmall().child(belief.category.label()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(belief.summary.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "belief-explain-{msg_ix}-{part_ix}"
+                            )))
+                            .xsmall()
+                            .outline()
+                            .label("Explain belief")
+                            .on_click(move |_, _, cx| {
+                                let issue_key = issue_explain.clone();
+                                ctrl_explain.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(MemoryAction::Explain { issue_key }, cx);
+                                });
+                            }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "belief-try-without-{msg_ix}-{part_ix}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .label("Try without")
+                            .on_click(move |_, _, cx| {
+                                let issue_key = issue_fork.clone();
+                                ctrl_fork.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(MemoryAction::PreviewFork { issue_key }, cx);
+                                });
+                            }),
+                        ),
+                ),
+        )
+        .when(!belief.stale_draft_ids.is_empty(), |el| {
+            el.child(div().text_xs().text_color(theme.warning).child(format!(
+                "Out of date: {}",
+                counted(belief.stale_draft_ids.len(), "unsent draft")
+            )))
+        })
 }

@@ -27,11 +27,16 @@ use serde_json::json;
 use crate::controller::{
     DesktopController, ThemePresetSpec, builtin_theme_presets, setting_display_name,
 };
+use crate::counted;
 use crate::icons::{AppIcon, app_icon_name};
+use crate::memory_view::{MemoryPlacement, MemorySourcesView};
 
 /// The widest the settings form grows (page list plus its fields), so a wide window keeps each
 /// label beside its value instead of spreading them across the screen.
 pub const SETTINGS_FORM_MAX_WIDTH_PX: f32 = 960.0;
+
+/// Page index of the Memory & Sources page inside [`SettingsView`].
+pub const SOURCES_PAGE_IX: usize = 7;
 
 /// Focused Settings & Appearance surface built with GPUI Kit `Settings`.
 ///
@@ -55,6 +60,7 @@ pub struct SettingsView {
     kb_editing_action: Option<String>,
     kb_error: Option<String>,
     conn_url_input: Entity<InputState>,
+    memory_view: Entity<MemorySourcesView>,
     /// Whether Appearance > Advanced shows the theme JSON importer.
     theme_json_open: bool,
     _subscriptions: Vec<Subscription>,
@@ -80,7 +86,16 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder("https://api.theorem.rs or http://127.0.0.1:8390")
         });
-        let ctrl_sub = cx.observe(&controller, |_, _, cx| cx.notify());
+        let memory_view = cx.new(|cx| {
+            MemorySourcesView::new(controller.clone(), MemoryPlacement::Settings, window, cx)
+        });
+        let ctrl_sub = cx.observe(&controller, |this: &mut Self, controller, cx| {
+            if controller.read(cx).sources_settings_requested {
+                controller.update(cx, |ctrl, _| ctrl.sources_settings_requested = false);
+                this.select_page(SOURCES_PAGE_IX, cx);
+            }
+            cx.notify();
+        });
         let json_sub = cx.subscribe(&theme_json_input, |_, _, _: &InputEvent, cx| cx.notify());
         let kb_search_sub = cx.subscribe(&kb_search_input, |_, _, _: &InputEvent, cx| cx.notify());
         let kb_chord_sub = cx.subscribe(&kb_chord_input, |_, _, _: &InputEvent, cx| cx.notify());
@@ -95,6 +110,7 @@ impl SettingsView {
             kb_editing_action: None,
             kb_error: None,
             conn_url_input,
+            memory_view,
             theme_json_open: false,
             _subscriptions: vec![ctrl_sub, json_sub, kb_search_sub, kb_chord_sub, state_sub],
         }
@@ -125,8 +141,11 @@ impl SettingsView {
             .as_ref()
             .map(|r| {
                 format!(
-                    "Migrated ({} untouched legacy file(s) preserved)",
-                    r.receipt.preserved_legacy_hashes.len()
+                    "Migrated ({} preserved)",
+                    counted(
+                        r.receipt.preserved_legacy_hashes.len(),
+                        "untouched legacy file"
+                    )
                 )
             })
             .unwrap_or_else(|| "Fresh Platinum profile (no legacy migration needed)".to_string());
@@ -181,6 +200,7 @@ impl SettingsView {
         let kb_search_state = self.kb_search_input.clone();
         let kb_chord_state = self.kb_chord_input.clone();
         let conn_url_state = self.conn_url_input.clone();
+        let memory_view = self.memory_view.clone();
         let this_view = cx.entity();
         let auth_state_label = format!("{:?}", ctrl_read.auth_state);
 
@@ -290,8 +310,8 @@ impl SettingsView {
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child(format!(
-                                                        "Updated {} environment(s), {} failed",
-                                                        r.succeeded.len(),
+                                                        "Updated {}, {} failed",
+                                                        counted(r.succeeded.len(), "environment"),
                                                         r.failed.len()
                                                     )),
                                             )
@@ -1375,6 +1395,11 @@ impl SettingsView {
                         ),
                     ]),
                 ]),
+            SettingPage::new("Sources")
+                .icon(IconName::FolderOpen)
+                .groups(vec![SettingGroup::new().items(vec![
+                    SettingItem::render(move |_, _, _| memory_view.clone()),
+                ])]),
         ]
     }
 }

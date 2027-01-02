@@ -12,6 +12,7 @@ use gpui_kit::{
 use platinum_core::ids::ScopedThreadKey;
 
 use crate::controller::{ActiveSurface, DesktopController, builtin_theme_presets};
+use crate::memory_controller::MemoryAction;
 
 /// Keyboard-driven `⌘K` Command Palette prioritizing recent threads and everyday
 /// workspace actions first, surfacing theme presets on search or via "Change theme".
@@ -51,6 +52,7 @@ impl CommandPaletteView {
 }
 
 enum PaletteCommand {
+    AskHistory { question: String },
     SelectThread { key: ScopedThreadKey },
     NewThread,
     OpenHome,
@@ -183,7 +185,7 @@ impl Render for CommandPaletteView {
             }
         }
 
-        let filtered: Vec<PaletteRow> = rows
+        let mut filtered: Vec<PaletteRow> = rows
             .into_iter()
             .filter(|r| {
                 query.is_empty()
@@ -192,6 +194,19 @@ impl Render for CommandPaletteView {
             })
             .take(10)
             .collect();
+
+        // The search field also asks about the person's own history.
+        let question = self.query_input.read(cx).value().trim().to_string();
+        if !self.show_themes_mode && !question.is_empty() && !ctrl.incognito.is_active() {
+            filtered.push(PaletteRow {
+                id: "cmd-ask-history".to_string(),
+                icon: IconName::Search,
+                title: format!("Ask about your history: {question}"),
+                category: "Memory",
+                shortcut: None,
+                command: PaletteCommand::AskHistory { question },
+            });
+        }
 
         let ctrl_close_bg = self.controller.clone();
         let ctrl_close_btn = self.controller.clone();
@@ -339,6 +354,15 @@ impl Render for CommandPaletteView {
                                                             cx,
                                                         );
                                                     }
+                                                }
+                                                PaletteCommand::AskHistory { question } => {
+                                                    ctrl.active_surface = ActiveSurface::Thread;
+                                                    ctrl.run_memory(
+                                                        MemoryAction::Discover {
+                                                            question: question.clone(),
+                                                        },
+                                                        cx,
+                                                    );
                                                 }
                                                 PaletteCommand::ShowThemes => {}
                                             }

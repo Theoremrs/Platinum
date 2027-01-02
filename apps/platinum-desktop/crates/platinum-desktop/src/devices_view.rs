@@ -2,11 +2,13 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use platinum_core::ids::EnvironmentId;
 use platinum_core::topology::{
@@ -16,7 +18,11 @@ use platinum_core::topology::{
 };
 
 use crate::controller::DesktopController;
+use crate::counted;
 use crate::icons::{AppIcon, app_icon_name};
+use crate::local_node::NodeState;
+use crate::memory_controller::{Confirmation, MemoryAction};
+use crate::memory_view::memory_notices;
 use crate::topology_canvas::TopologyCanvasView;
 
 /// First-class **Devices & Runtimes** interactive spatial map, accessible list view,
@@ -30,6 +36,7 @@ pub struct DevicesView {
     add_env_url_input: Entity<InputState>,
     add_env_token_input: Entity<InputState>,
     add_env_error: Option<String>,
+    source_origin_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -49,6 +56,8 @@ impl DevicesView {
         let add_env_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Bearer token (optional)"));
 
+        let source_origin_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Browser site origin (https://…)"));
         let ctrl_search = controller.clone();
         let search_sub = cx.subscribe(&search_input, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -70,6 +79,7 @@ impl DevicesView {
             add_env_url_input,
             add_env_token_input,
             add_env_error: None,
+            source_origin_input,
             _subscriptions: vec![search_sub, ctrl_sub],
         }
     }
@@ -271,6 +281,11 @@ impl Render for DevicesView {
                             ),
                     ),
             )
+            .children(render_this_computer(
+                &self.controller,
+                &self.source_origin_input,
+                cx,
+            ))
             .when(add_open, |el| {
                 el.child(
                     v_flex()
@@ -927,7 +942,10 @@ fn render_kind_section(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{os} · {active_sessions} active session(s)")),
+                    .child(format!(
+                        "{os} · {}",
+                        counted(*active_sessions, "active session")
+                    )),
             )
             .child(
                 h_flex().gap_1().flex_wrap().children(
@@ -949,8 +967,8 @@ fn render_kind_section(
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(format!(
-                        "Agent Edge {version} · {} thread(s)",
-                        active_threads.len()
+                        "Agent Edge {version} · {}",
+                        counted(active_threads.len(), "thread")
                     )),
             )
             .child(
@@ -1131,7 +1149,7 @@ fn render_kind_section(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{image} · {sessions} session(s)")),
+                    .child(format!("{image} · {}", counted(*sessions, "session"))),
             )
             .when_some(checkpoint_label.clone(), |col, cp| {
                 col.child(Tag::secondary().xsmall().child(format!("Checkpoint: {cp}")))
@@ -1190,4 +1208,221 @@ fn render_operation_status(
                 .into_any_element(),
         ),
     }
+}
+
+/// This computer's node: its real state, what waits while it is stopped, and the
+/// controls for the job that runs it.
+fn render_this_computer(
+    controller: &Entity<DesktopController>,
+    source_origin_input: &Entity<InputState>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let ctrl = controller.read(cx);
+    let node = ctrl.memory.node.as_ref()?;
+    let theme = cx.theme();
+    let sources = &ctrl.memory.sources;
+    let last_sync = sources
+        .all_sources()
+        .filter_map(|source| source.last_success_at.as_deref())
+        .max()
+        .map_or("never".to_string(), |at| at.chars().take(10).collect());
+    let kept_current = sources
+        .all_sources()
+        .filter(|source| source.keep_up_to_date)
+        .count();
+    let state = match node.state {
+        NodeState::Running => "Running",
+        NodeState::Stopped => "Stopped",
+        NodeState::Unreachable => "Cannot be reached",
+    };
+    let button =
+        |id: &'static str, label: &'static str| Button::new(id).xsmall().outline().label(label);
+    let stop = controller.clone();
+    let start = controller.clone();
+    let check = controller.clone();
+    Some(
+        v_flex()
+            .id("platinum-devices-this-computer")
+            .test_support()
+            .px_4()
+            .py_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .child(format!("Theorem on this Mac · {state}")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Last source sync: {last_sync}")),
+            )
+            .when(node.state != NodeState::Running, |el| {
+                el.child(div().text_xs().child(format!(
+                    "Waiting until it runs again: {} kept up to date. \
+                     Nothing is sent anywhere else in the meantime.",
+                    counted(kept_current, "source")
+                )))
+            })
+            .when(node.job.is_none(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Platinum can't find the job that runs this node, so it can't stop or start it here."),
+                )
+            })
+            .children(memory_notices(controller, cx))
+            .when(node.state == NodeState::Running, |panel| {
+                panel.children(source_pairing_controls(controller, source_origin_input, cx))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(node.job.is_some() && node.state == NodeState::Running, |row| {
+                        row.child(button("platinum-node-stop", "Stop…").on_click(
+                            move |_, _, cx| {
+                                stop.update(cx, |ctrl, cx| {
+                                    ctrl.ask_memory(
+                                        Confirmation {
+                                            about: None,
+                                            title: "Stop this computer's node?".into(),
+                                            detail: "Imports and syncing wait until you start it. Other apps on this computer that use it lose it too.".into(),
+                                            choices: vec![("Stop".into(), MemoryAction::StopNode)],
+                                        },
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                    })
+                    .when(node.job.is_some() && node.state != NodeState::Running, |row| {
+                        row.child(button("platinum-node-start", "Start").on_click(
+                            move |_, _, cx| {
+                                start.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(MemoryAction::StartNode, cx);
+                                });
+                            },
+                        ))
+                    })
+                    .child(button("platinum-node-check", "Check again").on_click(
+                        move |_, _, cx| {
+                            check.update(cx, |ctrl, cx| {
+                                ctrl.run_memory(MemoryAction::CheckNode, cx);
+                            });
+                        },
+                    )),
+            )
+            .into_any_element(),
+    )
+}
+
+fn source_pairing_controls(
+    controller: &Entity<DesktopController>,
+    origin_input: &Entity<InputState>,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let ctrl = controller.read(cx);
+    let target = ctrl.source_pairing_target()?;
+    let list_action = MemoryAction::ListSourcePairings {
+        target: target.clone(),
+    };
+    let busy = ctrl.memory.is_busy(&list_action);
+    let pending_code = ctrl
+        .pending_source_pairing_code()
+        .map(|(address, id)| (address.to_owned(), id));
+    let create = controller.clone();
+    let create_target = target.clone();
+    let copy = controller.clone();
+    let copy_target = target.clone();
+    let list = controller.clone();
+    let input = origin_input.clone();
+
+    Some(
+        v_flex()
+            .gap_1p5()
+            .child(div().text_xs().child(
+                "Pair browser Sources. The site you enter can preview, sync and manage local Sources, including removal.",
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Input::new(origin_input).xsmall())
+                    .child(
+                        Button::new("platinum-source-pair-code")
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .label("Create Sources code")
+                            .on_click(move |_, _, cx| {
+                                let origin = input.read(cx).value().trim().to_string();
+                                create.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(
+                                        MemoryAction::IssueSourcePairing {
+                                            target: create_target.clone(),
+                                            origin,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("platinum-source-pair-list")
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .label("Check paired browsers")
+                            .on_click(move |_, _, cx| {
+                                list.update(cx, |ctrl, cx| {
+                                    ctrl.run_memory(list_action.clone(), cx);
+                                });
+                            }),
+                    ),
+            )
+            .when_some(pending_code, |panel, (address, id)| {
+                panel.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().text_xs().child(address))
+                        .child(
+                            Button::new("platinum-source-pair-copy")
+                                .xsmall()
+                                .outline()
+                                .label("Copy single-use code")
+                                .on_click(move |_, _, cx| {
+                                    let code = copy.update(cx, |ctrl, cx| {
+                                        ctrl.take_source_pairing_code(&copy_target, id, cx)
+                                    });
+                                    if let Some(code) = code {
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code));
+                                    }
+                                }),
+                        ),
+                )
+            })
+            .children(ctrl.source_pairings().iter().cloned().map(|pairing| {
+                let controller = controller.clone();
+                let id = SharedString::from(format!("platinum-source-pair-revoke-{}", pairing.id));
+                let action = MemoryAction::RevokeSourcePairing {
+                    target: target.clone(),
+                    id: pairing.id,
+                };
+                h_flex().gap_2().child(div().text_xs().child(pairing.origin)).child(
+                    Button::new(id)
+                        .xsmall()
+                        .outline()
+                        .disabled(busy)
+                        .label("Disconnect")
+                        .on_click(move |_, _, cx| {
+                            controller.update(cx, |ctrl, cx| ctrl.run_memory(action.clone(), cx));
+                        }),
+                )
+            })),
+    )
 }

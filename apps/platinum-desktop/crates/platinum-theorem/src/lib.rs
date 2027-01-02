@@ -9,7 +9,10 @@ pub mod cloud;
 pub mod connection;
 pub mod files;
 #[cfg(feature = "local-server")]
+mod local_memory_routes;
+#[cfg(feature = "local-server")]
 pub mod local_server;
+pub mod memory;
 pub mod resources;
 pub mod scm;
 pub mod terminal;

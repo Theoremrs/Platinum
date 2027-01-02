@@ -58,6 +58,9 @@ const OWNER_TURN_KEYS: &[&str] = &[
     "responseStyle",
     "clientOperations",
     "clientSurface",
+    "incognito",
+    "memoryForkId",
+    "generativeModelsDisabled",
 ];
 
 /// Fields (and aliases) `RunCommandRequest` declares; it refuses any other.
@@ -357,6 +360,9 @@ fn admission(thread: &ThreadId, branch: &str, revision: u64, model: &str) -> Tur
         permission_mode: ExecutionPermissionMode::FullAccess,
         context_receipts: vec![receipt()],
         upload_ids: Vec::new(),
+        incognito: false,
+        memory_fork_id: None,
+        generative_models_disabled: false,
     }
 }
 
@@ -921,4 +927,581 @@ mod local_server_fidelity {
             "a terminal run ends its stream"
         );
     }
+
+    #[test]
+    fn memory_and_discovery_wire_parts_decode_into_typed_message_parts() {
+        let cm = stored(json!({
+            "type": "context_manifest",
+            "partId": "cm-1",
+            "schema": "theorem.life_context_manifest.v1",
+            "admittedRecordRefs": ["commitment:C@2"],
+            "omittedReasons": ["excluded by fork"],
+            "memoryForkId": "fork-1",
+            "incognito": false,
+            "policyEpoch": 3,
+            "pendingAnalyses": ["workshop-sync"]
+        }))
+        .into_domain_part();
+        let MessagePart::ContextManifest(manifest) = cm else {
+            panic!("expected typed ContextManifest, got {cm:?}");
+        };
+        assert_eq!(manifest.memory_fork_id.as_deref(), Some("fork-1"));
+        assert_eq!(manifest.policy_epoch, Some(3));
+
+        let proposal = stored(json!({
+            "type": "record_change_proposal",
+            "partId": "rcp-1",
+            "proposalId": "prop-1",
+            "recordId": "commitment:C",
+            "field": "due",
+            "summary": "Update deadline to Friday",
+            "status": "proposed",
+            "basisAssessmentId": "asmt-2",
+            "basisRevision": 2,
+            "staleDraftIds": ["draft-wed"]
+        }))
+        .into_domain_part();
+        let MessagePart::RecordChangeProposal(prop) = proposal else {
+            panic!("expected typed RecordChangeProposal, got {proposal:?}");
+        };
+        assert_eq!(prop.stale_draft_ids, vec!["draft-wed"]);
+        assert_eq!(prop.basis_revision, Some(2));
+
+        let belief = stored(json!({
+            "type": "belief_change",
+            "partId": "bc-1",
+            "receiptId": "rcpt-1",
+            "issueKey": "avery:commitment:C:due",
+            "holder": "theorem",
+            "subjectId": "commitment:C",
+            "predicate": "due",
+            "category": "corrected",
+            "summary": "Avery corrected deadline from Wednesday to Friday.",
+            "recordedAt": "2026-11-27T12:00:00Z",
+            "staleDraftIds": ["draft-wed"],
+            "affectedCount": 1
+        }))
+        .into_domain_part();
+        assert!(matches!(belief, MessagePart::BeliefChange(_)));
+    }
+
+    #[tokio::test]
+    async fn turn_options_carry_incognito_and_memory_fork_to_local_server() {
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let (thread, branch, revision) = fx.thread().await;
+        let mut incog_turn = admission(&thread, &branch, revision, LOCAL_DEFAULT_MODEL_REF);
+        incog_turn.incognito = true;
+        incog_turn.memory_fork_id = Some("fork-noor".into());
+        incog_turn.generative_models_disabled = true;
+
+        let body = turn_request_body(&incog_turn);
+        assert_eq!(body["incognito"], json!(true));
+        assert_eq!(body["memoryForkId"], json!("fork-noor"));
+        assert_eq!(body["generativeModelsDisabled"], json!(true));
+
+        // The owner refuses the combination, then a turn that asks for no model.
+        let refused = |err: platinum_theorem::chat_client::TheoremChatError| format!("{err:?}");
+        let both = fx
+            .client
+            .send_turn(&incog_turn)
+            .await
+            .expect_err("combined");
+        assert!(refused(both).contains("incognito_fork_conflict"));
+        incog_turn.memory_fork_id = None;
+        let models = fx
+            .client
+            .send_turn(&incog_turn)
+            .await
+            .expect_err("no model");
+        assert!(refused(models).contains("generative_models_disabled"));
+
+        incog_turn.generative_models_disabled = false;
+        fx.client
+            .send_turn(&incog_turn)
+            .await
+            .expect("owner admits the incognito turn");
+        let owner = fx.server.read_owner_state(Some(thread.as_str()));
+        assert_eq!(owner.admitted_turn_options.len(), 1);
+        assert!(owner.admitted_turn_options[0].incognito);
+        assert!(
+            owner.user_messages.is_empty(),
+            "incognito turns must not persist into durable thread messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_v1_client_round_trips_sources_beliefs_forks_archive_idempotency_and_revocation()
+    {
+        use platinum_theorem::memory::BeliefDecideResponse;
+        use platinum_theorem::memory::{
+            ArchiveExportRequest, ArchivePreviewRequest, ArchiveRestoreRequest,
+            BeliefDecideRequest, BeliefsQuery, CreateForkRequest, DiscoveryQueryRequest,
+            ForkApplyRequest, MemoryClientError, SourceConnectGrants, SourceConnectRequest,
+            SourceControlRequest, SourcePreviewRequest, SourceSyncRequest, TheoremMemoryClient,
+        };
+
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        fx.server.memory(|memory| memory.seed_samples());
+        let mem = TheoremMemoryClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-c"),
+            fx.server.base_url(),
+            TOKEN,
+        ))
+        .expect("memory client");
+
+        let preview = mem
+            .preview_source(&SourcePreviewRequest {
+                adapter: "claude_code".into(),
+                preset: "coding_history".into(),
+                account_ref: Some("local".into()),
+                device_ref: Some("mac-1".into()),
+                partitions: Some(vec!["sessions".into()]),
+                since: None,
+                until: None,
+                processing_mode: "local_only".into(),
+                allow_remote_model: Some(false),
+                roots: Vec::new(),
+                upload_ids: Vec::new(),
+            })
+            .await
+            .expect("preview");
+        assert_eq!(preview.adapter, "claude_code");
+        assert!(!preview.remote_processing_disclosed);
+
+        let connect_req = SourceConnectRequest {
+            preview_id: preview.preview_id.clone(),
+            operation_id: "op-connect-1".into(),
+            grants: SourceConnectGrants {
+                partitions: vec!["sessions".into()],
+                purposes: vec!["coding_context".into()],
+                allow_raw_storage: false,
+                allow_server_storage: false,
+                allow_cross_device_sync: false,
+                allow_remote_model: false,
+                allow_training: false,
+            },
+            keep_up_to_date: false,
+            excluded_items: None,
+            retention: "local_only".into(),
+            accept_unchecked: None,
+        };
+        let connected = mem.connect_source(&connect_req).await.expect("connect");
+        let replayed = mem
+            .connect_source(&connect_req)
+            .await
+            .expect("exact retry returns original receipt");
+        assert_eq!(connected.connection.id, replayed.connection.id);
+
+        let mut conflicting = connect_req.clone();
+        conflicting.keep_up_to_date = true;
+        let conflict = mem
+            .connect_source(&conflicting)
+            .await
+            .expect_err("reused operationId with different payload must 409");
+        assert!(matches!(
+            conflict,
+            MemoryClientError::OperationIdConflict { .. }
+        ));
+
+        let listed = mem.list_sources(None, None, None).await.expect("list");
+        assert_eq!(listed.sources.len(), 1);
+
+        let synced = mem
+            .sync_source(
+                &connected.connection.id,
+                &SourceSyncRequest {
+                    operation_id: "op-sync-1".into(),
+                    expected_grant_revision: connected.connection.grant_revision,
+                    budget: None,
+                },
+            )
+            .await
+            .expect("sync");
+        let run_events = mem
+            .observe_run_events(&synced.run_id, 0)
+            .await
+            .expect("events");
+        assert!(run_events.completed);
+
+        let paused = mem
+            .control_source(
+                &connected.connection.id,
+                &SourceControlRequest {
+                    operation_id: "op-pause-1".into(),
+                    command: "pause".into(),
+                    retain_allowed_history: None,
+                    narrowed_partitions: None,
+                    basis_revision: None,
+                },
+            )
+            .await
+            .expect("pause");
+        assert_eq!(paused.connection.status, "paused");
+
+        let beliefs = mem
+            .query_beliefs(&BeliefsQuery::default())
+            .await
+            .expect("beliefs");
+        assert!(!beliefs.beliefs.is_empty());
+        let issue_key = beliefs.beliefs[0].issue_key.clone();
+        let _explained = mem.explain(&issue_key).await.expect("explain");
+        let _history = mem.belief_history(&issue_key).await.expect("history");
+        let decided = mem
+            .decide_belief(
+                &issue_key,
+                &BeliefDecideRequest {
+                    reverts_receipt_id: None,
+                    operation_id: "op-decide-1".into(),
+                    expected_revision: Some(2),
+                    action: "confirm".into(),
+                    new_value: None,
+                    effective_mode: None,
+                    effective_from: None,
+                    scope_override: None,
+                    allow_personalization: Some(false),
+                    rationale: Some("verified".into()),
+                },
+            )
+            .await
+            .expect("decide");
+        let BeliefDecideResponse::Done { receipt, .. } = &decided else {
+            panic!("the person's answer is done, not left waiting: {decided:?}");
+        };
+        assert_eq!(receipt.issue_key, issue_key);
+
+        let reviews = mem
+            .list_reviews(None, None, Some(5), None)
+            .await
+            .expect("reviews");
+        assert!(!reviews.items.is_empty());
+
+        let discovery = mem
+            .discovery_query(&DiscoveryQueryRequest {
+                question: "Which beliefs depend on one project?".into(),
+                scope: None,
+                project_id: None,
+                temporary_exploration: Some(true),
+            })
+            .await
+            .expect("discovery");
+        assert!(!discovery.answer.is_empty());
+
+        let fork = mem
+            .create_fork(&CreateForkRequest {
+                operation_id: "op-fork-1".into(),
+                label: Some("Without Noor".into()),
+                exclude_person_ids: Some(vec!["person:noor".into()]),
+                exclude_source_ids: None,
+                exclude_era: None,
+                exclude_issue_keys: None,
+                mode: "exclude_connected_evidence".into(),
+                strict: true,
+            })
+            .await
+            .expect("fork");
+        let cmp = mem.compare_fork(&fork.fork_id).await.expect("compare");
+        assert_eq!(cmp.fork_id, fork.fork_id);
+        let applied = mem
+            .apply_fork(
+                &fork.fork_id,
+                &ForkApplyRequest {
+                    operation_id: "op-apply-1".into(),
+                    expected_parent_version: fork.base_graph_version,
+                    reviewed_edits: Vec::new(),
+                },
+            )
+            .await
+            .expect("apply");
+        assert_eq!(applied.applied_count, 0);
+        let discarded = mem.delete_fork(&fork.fork_id).await.expect("discard");
+        assert!(discarded.discarded);
+
+        let exported = mem
+            .export_archive(&ArchiveExportRequest {
+                operation_id: "op-exp-1".into(),
+                include_raw_payloads: false,
+                passphrase: None,
+            })
+            .await
+            .expect("export");
+        let staged = mem
+            .preview_archive(&ArchivePreviewRequest {
+                archive_base64: exported.archive_base64,
+                target_owner_id: "owner-2".into(),
+                passphrase: None,
+            })
+            .await
+            .expect("preview archive");
+        assert!(staged.valid_integrity);
+        let restored = mem
+            .restore_archive(&ArchiveRestoreRequest {
+                operation_id: "op-rest-1".into(),
+                staging_id: staged.staging_id,
+                confirm_principal_remap: true,
+            })
+            .await
+            .expect("restore");
+        assert_eq!(restored.grants_restored, 0);
+
+        // Fail-closed revocation check
+        fx.server.update_faults(|f| f.revoked = true);
+        let revoked_err = mem
+            .list_sources(None, None, None)
+            .await
+            .expect_err("revoked credentials must fail closed");
+        assert!(matches!(
+            revoked_err,
+            MemoryClientError::Unauthorized { .. }
+        ));
+    }
+
+    #[test]
+    fn nested_real_server_context_manifest_and_proposal_payloads_decode_cleanly() {
+        let nested_cm = stored(json!({
+            "type": "context_manifest",
+            "partId": "cm-nested",
+            "schema": "theorem.life_context_manifest.v1",
+            "manifest": {
+                "included": [
+                    {"recordRef": "commitment:C@2"},
+                    {"id": "person:noor"}
+                ],
+                "withheld": [
+                    {"reason": "excluded by memory fork"}
+                ],
+                "memoryForkId": "fork-nested",
+                "incognito": false,
+                "policyEpoch": 9,
+                "pendingAnalyses": ["workshop-sync"]
+            }
+        }))
+        .into_domain_part();
+        let MessagePart::ContextManifest(manifest) = nested_cm else {
+            panic!("expected ContextManifest, got {nested_cm:?}");
+        };
+        assert_eq!(
+            manifest.admitted_record_refs,
+            vec!["commitment:C@2", "person:noor"]
+        );
+        assert_eq!(manifest.omitted_reasons, vec!["excluded by memory fork"]);
+        assert_eq!(manifest.memory_fork_id.as_deref(), Some("fork-nested"));
+        assert_eq!(manifest.policy_epoch, Some(9));
+
+        let nested_prop = stored(json!({
+            "type": "record_change_proposal",
+            "partId": "rcp-nested",
+            "proposal": {
+                "proposalId": "prop-nested-1",
+                "recordId": "commitment:C",
+                "field": "due",
+                "summary": "Nested deadline update to Friday",
+                "status": "proposed",
+                "basisAssessmentId": "asmt-nested",
+                "basisRevision": 4,
+                "staleDraftIds": ["draft-stale-1"]
+            }
+        }))
+        .into_domain_part();
+        let MessagePart::RecordChangeProposal(prop) = nested_prop else {
+            panic!("expected RecordChangeProposal, got {nested_prop:?}");
+        };
+        assert_eq!(prop.proposal_id, "prop-nested-1");
+        assert_eq!(prop.summary, "Nested deadline update to Friday");
+        assert_eq!(prop.basis_revision, Some(4));
+        assert_eq!(prop.stale_draft_ids, vec!["draft-stale-1"]);
+    }
+
+    #[tokio::test]
+    async fn local_only_and_unknown_preview_refuse_silent_remote_fallback() {
+        use platinum_theorem::memory::{
+            MemoryClientError, SourceConnectGrants, SourceConnectRequest, SourcePreviewRequest,
+            TheoremMemoryClient,
+        };
+
+        let fx = Fixture::start(LocalProviderMode::default()).await;
+        let mem = TheoremMemoryClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-c"),
+            fx.server.base_url(),
+            TOKEN,
+        ))
+        .expect("memory client");
+
+        for mode in ["local_only", "paired_device"] {
+            let err = mem
+                .preview_source(&SourcePreviewRequest {
+                    adapter: "claude_code".into(),
+                    preset: "coding_history".into(),
+                    account_ref: Some("local".into()),
+                    device_ref: Some("mac-1".into()),
+                    partitions: None,
+                    since: None,
+                    until: None,
+                    processing_mode: mode.into(),
+                    allow_remote_model: Some(true),
+                    roots: Vec::new(),
+                    upload_ids: Vec::new(),
+                })
+                .await
+                .expect_err("non-hosted processing_mode must refuse allow_remote_model");
+            assert!(
+                matches!(err, MemoryClientError::Problem { status: 422, .. }),
+                "expected 422 for {mode}, got {err:?}"
+            );
+        }
+
+        let missing = mem
+            .connect_source(&SourceConnectRequest {
+                preview_id: "prev-does-not-exist".into(),
+                operation_id: "op-missing-prev".into(),
+                grants: SourceConnectGrants::default(),
+                keep_up_to_date: false,
+                excluded_items: None,
+                retention: "local_only".into(),
+                accept_unchecked: None,
+            })
+            .await
+            .expect_err("unknown previewId must be refused");
+        assert!(matches!(
+            missing,
+            MemoryClientError::Problem {
+                status: 404 | 422,
+                ..
+            }
+        ));
+
+        let local_preview = mem
+            .preview_source(&SourcePreviewRequest {
+                adapter: "claude_code".into(),
+                preset: "coding_history".into(),
+                account_ref: Some("local".into()),
+                device_ref: Some("mac-1".into()),
+                partitions: None,
+                since: None,
+                until: None,
+                processing_mode: "local_only".into(),
+                allow_remote_model: Some(false),
+                roots: Vec::new(),
+                upload_ids: Vec::new(),
+            })
+            .await
+            .expect("valid local preview");
+        let remote_grant_err = mem
+            .connect_source(&SourceConnectRequest {
+                preview_id: local_preview.preview_id,
+                operation_id: "op-remote-grant-on-local".into(),
+                grants: SourceConnectGrants {
+                    allow_remote_model: true,
+                    ..SourceConnectGrants::default()
+                },
+                keep_up_to_date: false,
+                excluded_items: None,
+                retention: "local_only".into(),
+                accept_unchecked: None,
+            })
+            .await
+            .expect_err("local preview must refuse remote grant on connect");
+        assert!(matches!(
+            remote_grant_err,
+            MemoryClientError::Problem { status: 422, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn incognito_runs_never_persist_to_local_server_disk_even_after_later_normal_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_path = dir.path().join("owner_state.json");
+        let server = LocalTheoremServer::start(
+            "tenant-c",
+            "principal-c",
+            TOKEN,
+            Some(storage_path.clone()),
+            LocalProviderMode::FixedReply("Server reply text".into()),
+        )
+        .await
+        .expect("server");
+        let client = TheoremChatClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-c"),
+            server.base_url(),
+            TOKEN,
+        ))
+        .expect("client");
+        client.bootstrap().await.expect("bootstrap");
+        let created = client
+            .create_thread(
+                &ProjectId::new("proj-default"),
+                "Incognito Disk Leak Check",
+                &IdempotencyKey::new("k-thr-incog"),
+            )
+            .await
+            .expect("thread");
+        let thread = ThreadId::new(created.record.thread_id);
+        let branch = created.record.selected_branch_id;
+        let rev = created.record.revision;
+
+        let mut incog = admission(&thread, &branch, rev, LOCAL_DEFAULT_MODEL_REF);
+        incog.prompt_text = "ultra-secret-incognito-phrase".into();
+        incog.incognito = true;
+        let incog_resp = client.send_turn(&incog).await.expect("incognito turn");
+        let incog_run_id = incog_resp.run.run_id.clone();
+
+        // Stream the incognito run to confirm it still works live over SSE.
+        let snapshot = client
+            .get_run_snapshot(&RunId::new(incog_run_id.clone()), 0, 50)
+            .await
+            .expect("incognito run readable in memory");
+        assert!(snapshot.terminal);
+
+        // An owner takes no ordinary turn while the private session is open.
+        platinum_theorem::memory::TheoremMemoryClient::new(TheoremChatConfig::new(
+            EnvironmentId::new("env-incog"),
+            server.base_url(),
+            TOKEN,
+        ))
+        .expect("memory client")
+        .delete_incognito(thread.as_str())
+        .await
+        .expect("end the private session");
+
+        // Now send a normal turn that flushes PersistedOwnerState to disk.
+        let mut normal = admission(&thread, &branch, rev, LOCAL_DEFAULT_MODEL_REF);
+        normal.prompt_text = "ordinary-public-phrase".into();
+        client.send_turn(&normal).await.expect("normal turn");
+
+        let persisted = std::fs::read_to_string(&storage_path).expect("owner_state.json exists");
+        assert!(persisted.contains("ordinary-public-phrase"));
+        assert!(
+            !persisted.contains("ultra-secret-incognito-phrase")
+                && !persisted.contains(&incog_run_id),
+            "incognito prompt and run_id must NEVER serialize to owner_state.json: {persisted}"
+        );
+    }
+}
+
+/// The receipt a real owner sends names a hash of the idempotency key, not the key.
+#[test]
+fn a_mutation_receipt_decodes_as_the_owner_sends_it() {
+    let sent = json!({
+        "record": {},
+        "receipt": {
+            "receiptId": "r1", "schema": "theorem.chat_mutation.v1", "operation": "thread.create",
+            "requestHash": "h", "idempotencyKeyHash": "k", "resourceId": "t1",
+            "revision": 1, "createdAtMs": 1, "reused": false
+        }
+    });
+    let decoded: platinum_theorem::chat_client::WireChatMutation<Value> =
+        serde_json::from_value(sent).expect("the owner's receipt");
+    assert_eq!(decoded.receipt.receipt_id, "r1");
+}
+
+/// A durable message names the branch it began on; only a private one says `branchId`.
+#[test]
+fn a_durable_message_decodes_as_the_owner_sends_it() {
+    let sent = json!({
+        "schema": "theorem-chat/1", "messageId": "m1", "tenantId": "t", "threadId": "th",
+        "originBranchId": "br", "role": "user", "createdAtMs": 1,
+        "parts": [{ "partId": "text", "type": "text", "payload": { "text": "hi" } }]
+    });
+    let message: platinum_theorem::chat_client::WireChatMessage =
+        serde_json::from_value(sent).expect("the owner's message");
+    assert_eq!(message.branch_id, "br");
 }

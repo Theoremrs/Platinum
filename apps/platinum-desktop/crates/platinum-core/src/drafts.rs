@@ -226,6 +226,12 @@ struct PersistedDrafts {
     entries: Vec<(ScopedThreadKey, ThreadDraft)>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct HeldDrafts {
+    drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
+    recall_cursors: BTreeMap<ScopedThreadKey, usize>,
+}
+
 /// Owns all per-thread drafts, IME composition state, queued prompts, prompt recall,
 /// and captured voice/async-attachment routing.
 #[derive(Debug, Clone, Default)]
@@ -233,6 +239,8 @@ pub struct DraftStore {
     storage_path: Option<PathBuf>,
     quarantined: Option<QuarantinedFile>,
     drafts: BTreeMap<ScopedThreadKey, ThreadDraft>,
+    /// The normal session's drafts while an Incognito session is typing into `drafts`.
+    held: Option<Box<HeldDrafts>>,
     active_thread: Option<ScopedThreadKey>,
     next_capture_id: u64,
     voice_captures: BTreeMap<u64, VoiceCaptureHandle>,
@@ -262,6 +270,38 @@ impl DraftStore {
     /// The damaged file this store could not read at open, if any.
     pub fn quarantined(&self) -> Option<&QuarantinedFile> {
         self.quarantined.as_ref()
+    }
+
+    /// Begin an Incognito session: it starts from empty drafts, queues and recall
+    /// history, nothing it types reaches `drafts.json`, and the normal session's
+    /// drafts are held exactly as they were (`§9.2`, `M09`).
+    pub fn enter_private(&mut self) {
+        if self.held.is_some() {
+            return;
+        }
+        self.cancel_open_captures();
+        self.held = Some(Box::new(HeldDrafts {
+            drafts: std::mem::take(&mut self.drafts),
+            recall_cursors: std::mem::take(&mut self.recall_cursors),
+        }));
+    }
+
+    /// End the Incognito session: what it typed and queued is destroyed and the
+    /// normal session's drafts come back.
+    pub fn leave_private(&mut self) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        self.cancel_open_captures();
+        self.drafts = held.drafts;
+        self.recall_cursors = held.recall_cursors;
+    }
+
+    /// Dictation started in one session must not land in the other.
+    fn cancel_open_captures(&mut self) {
+        for capture in self.voice_captures.values_mut() {
+            capture.cancelled |= !capture.completed;
+        }
     }
 
     /// Set the currently focused/selected thread in the UI.
@@ -532,6 +572,9 @@ impl DraftStore {
     }
 
     fn flush(&self) {
+        if self.held.is_some() {
+            return;
+        }
         let Some(ref path) = self.storage_path else {
             return;
         };
@@ -684,5 +727,31 @@ mod tests {
                 .clamp_to_ceiling(ExecutionPermissionMode::FullAccess),
             ExecutionPermissionMode::Supervised
         );
+    }
+
+    #[test]
+    fn an_incognito_session_starts_empty_writes_nothing_and_gives_normal_drafts_back() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("drafts.json");
+        let a = key("A");
+
+        let mut store = DraftStore::open(&path);
+        store.set_text(&a, "reply to Noor about the list");
+        let before = std::fs::read(&path).expect("saved");
+
+        store.enter_private();
+        store.set_active_thread(a.clone());
+        assert_eq!(store.draft(&a).map(|d| d.text.as_str()), Some(""));
+        store.set_text(&a, "private words");
+        assert_eq!(std::fs::read(&path).expect("unchanged"), before);
+
+        store.leave_private();
+        assert_eq!(
+            store.draft(&a).map(|d| d.text.as_str()),
+            Some("reply to Noor about the list")
+        );
+        store.set_text(&key("B"), "later");
+        let after = std::fs::read_to_string(&path).expect("saved");
+        assert!(after.contains("reply to Noor") && !after.contains("private words"));
     }
 }

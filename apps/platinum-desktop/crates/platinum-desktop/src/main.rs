@@ -4,6 +4,7 @@ use clap::Parser;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use platinum_desktop::actions::{bind_keys_and_menus, bind_keys_from_store};
+use platinum_desktop::incognito_controller::AfterIncognito;
 use platinum_desktop::{DesktopController, DesktopLaunchConfig, LaunchConnection, WorkbenchView};
 use tracing_subscriber::EnvFilter;
 
@@ -100,6 +101,18 @@ fn main() {
 
             let ctrl_for_window = controller.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
+                let closing = ctrl_for_window.clone();
+                // Closing the window quits: an open Incognito session ends first.
+                window.on_window_should_close(cx, move |_, cx| {
+                    closing.update(cx, |ctrl, cx| {
+                        if ctrl.quit_needs_incognito_end() {
+                            ctrl.end_incognito(AfterIncognito::Quit, cx);
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                });
                 cx.new(|cx| WorkbenchView::new(ctrl_for_window.clone(), window, cx))
             })
             .expect("open platinum desktop window");

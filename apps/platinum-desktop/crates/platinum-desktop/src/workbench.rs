@@ -29,6 +29,7 @@ use crate::devices_view::DevicesView;
 use crate::files_view::FilesView;
 use crate::git_review_view::GitReviewView;
 use crate::icons::{AppIcon, app_icon, app_icon_name};
+use crate::incognito_controller::AfterIncognito;
 use crate::settings_view::SettingsView;
 use crate::sidebar::SidebarView;
 use crate::terminal_view::TerminalView;
@@ -55,7 +56,7 @@ pub struct WorkbenchView {
     files_view: Entity<FilesView>,
     git_review_view: Entity<GitReviewView>,
     command_palette: Entity<CommandPaletteView>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl WorkbenchView {
@@ -77,6 +78,12 @@ impl WorkbenchView {
         let command_palette = cx.new(|cx| CommandPaletteView::new(controller.clone(), window, cx));
         let subscriptions = [
             cx.observe(&controller, |_, _, cx| cx.notify()),
+            // The Dock, the menu bar and logging out terminate without asking.
+            cx.on_app_quit(|this, cx| {
+                this.controller
+                    .update(cx, |ctrl, _| ctrl.end_incognito_before_exit());
+                async {}
+            }),
             // Match System follows macOS when its light/dark appearance changes.
             cx.observe_window_appearance(window, |this, window, cx| {
                 Self::apply_active_appearance(&this.controller, window, cx);
@@ -120,7 +127,14 @@ impl WorkbenchView {
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
+        self.controller.update(cx, |ctrl, cx| {
+            if ctrl.quit_needs_incognito_end() {
+                ctrl.active_surface = ActiveSurface::Thread;
+                ctrl.end_incognito(AfterIncognito::Quit, cx);
+            } else {
+                cx.quit();
+            }
+        });
     }
 
     fn on_open_command_palette(

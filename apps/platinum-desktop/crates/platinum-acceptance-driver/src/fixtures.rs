@@ -2281,5 +2281,8 @@ fn driver_admission(
         permission_mode: ExecutionPermissionMode::default(),
         context_receipts: Vec::new(),
         upload_ids: Vec::new(),
+        incognito: false,
+        memory_fork_id: None,
+        generative_models_disabled: false,
     })
 }

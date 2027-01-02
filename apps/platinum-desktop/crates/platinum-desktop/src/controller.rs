@@ -25,6 +25,7 @@ use platinum_core::ids::{
     ProjectId, ProviderDriverId, RepositoryId, RequestId, ResourceRef, Revision, RunId,
     ScopedThreadKey, TenantId, TerminalSessionId, ThreadId,
 };
+use platinum_core::incognito::IncognitoSessionState;
 use platinum_core::keybindings::{BindingContext, KeybindingStore};
 use platinum_core::migration::{MigrationOutcome, migrate_legacy_preferences};
 use platinum_core::notifications::{
@@ -32,8 +33,9 @@ use platinum_core::notifications::{
     NotificationTarget,
 };
 use platinum_core::onboarding::{HelperOwnership, OnboardingStore};
+use platinum_core::operations::OperationJournal;
 use platinum_core::panels::{KnownPanelKind, PanelLayoutStore, PanelPlacement, UnknownPanelRecord};
-use platinum_core::profile_file::QuarantinedFile;
+use platinum_core::profile_file::{QuarantinedFile, load_or_quarantine};
 use platinum_core::settings::{BulkWriteReport, FailedSettingWrite, SettingScope, SettingsStore};
 use platinum_core::stream::{
     MessagePart, ProjectRecord, RepositoryRoot, RequestDeliveryState, RunPhase, StreamProjector,
@@ -44,12 +46,14 @@ use platinum_core::topology::{
     RouteVerification, RuntimeNode, RuntimeNodeKind, TopologyEdge, TopologyEdgeKind, TopologyGraph,
     TopologyLayoutStore, TopologyScope, TopologyViewMode, TransportRoute,
 };
+use platinum_theorem::auth::Renewal;
 use platinum_theorem::auth::{
-    AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, TheoremAuthClient,
+    AuthCancellationToken, AuthFlowState, AuthenticatedSession, CredentialStore, DESKTOP_CLIENT_ID,
+    TheoremAuthClient, unix_now,
 };
 use platinum_theorem::chat_client::{
-    DecisionChoice, DecisionReceipt, EnvironmentSnapshot, TheoremChatClient, TheoremChatConfig,
-    TheoremChatError, TransportAuditSnapshot, WireBootstrapResponse,
+    DecisionChoice, DecisionReceipt, EnvironmentSnapshot, TheoremChatClient, TheoremChatError,
+    TransportAuditSnapshot, WireBootstrapResponse,
 };
 use platinum_theorem::cloud::{CloudResourceAdapter, UnavailableCloudAdapter};
 use platinum_theorem::connection::{ConnectionSupervisor, EnvironmentConnection, TransportHealth};
@@ -70,6 +74,10 @@ use serde_json::Value;
 
 use crate::actions::bind_keys_from_store;
 use crate::icons::IconRegistry;
+use crate::incognito_controller::AfterIncognito;
+use crate::local_node::{NodeJobs, StoppedNode};
+use crate::memory_controller::{MemoryAction, MemoryState};
+use crate::recognition::{self, NodeKeys, Reached, Recognition, Standing, clients};
 use crate::theme_bridge::apply_appearance_to_theme;
 
 /// Which top-level center surface is active in the workbench.
@@ -179,6 +187,26 @@ pub struct DesktopController {
     pub settings: SettingsStore,
     pub appearance: AppearanceStore,
     pub onboarding: OnboardingStore,
+    pub memory: MemoryState,
+    /// How this computer's node is found and controlled.
+    pub node_jobs: NodeJobs,
+    /// Where this computer's node keys are read; unset, they are never read.
+    pub node_keys: Option<NodeKeys>,
+    pub recognition: Recognition,
+    pub(crate) stopped_node: StoppedNode,
+    renewed_on_refusal: BTreeMap<EnvironmentId, std::time::Instant>,
+    /// Each hosted sign-in as the last connect found it.
+    sign_ins: BTreeMap<EnvironmentId, Renewal>,
+    /// Settings is to open on its Sources page.
+    pub sources_settings_requested: bool,
+    pub incognito: IncognitoSessionState,
+    /// Threads as they were before their first private turn.
+    pub(crate) private_before: BTreeMap<ScopedThreadKey, ThreadRecord>,
+    pub(crate) incognito_closing: bool,
+    /// Why the session is still open, and what was to happen once it ended.
+    pub incognito_error: Option<(String, AfterIncognito)>,
+    /// A thread whose owner still holds a private session nobody closed.
+    pub stale_private: Option<ScopedThreadKey>,
     pub drafts: DraftStore,
     pub panels: PanelLayoutStore,
     pub keybindings: KeybindingStore,
@@ -283,7 +311,10 @@ impl DesktopController {
     /// Load durable stores from `config.profile_dir` (running idempotent legacy
     /// migration if a legacy browser profile directory is provided).
     pub fn load(config: DesktopLaunchConfig) -> Result<Self> {
-        Self::load_with_auth_client(config, TheoremAuthClient::with_macos_keychain())
+        let mut controller =
+            Self::load_with_auth_client(config, TheoremAuthClient::with_macos_keychain())?;
+        controller.node_keys = NodeKeys::of_this_person();
+        Ok(controller)
     }
 
     /// Load durable stores with an explicit [`CredentialStore`] (used by tests to avoid
@@ -329,8 +360,12 @@ impl DesktopController {
             TopologyLayoutStore::open(config.profile_dir.join("topology_layout.json"));
         let connections =
             WorkspaceConnectionsStore::open(config.profile_dir.join("connections.json"));
+        let journal = OperationJournal::open(config.profile_dir.join("memory_ops.json"));
         let icons = IconRegistry::load_from_dir(config.profile_dir.join("icons"));
         let scm = ScmService::open(config.profile_dir.join("review_drafts.json"));
+        let recognition = Recognition::open(config.profile_dir.join("recognition.json"));
+        let (stopped_node, stopped_damaged) =
+            load_or_quarantine::<StoppedNode>(&config.profile_dir.join("stopped_node.json"));
         let profile_recoveries: Vec<QuarantinedFile> = [
             settings.quarantined(),
             appearance.quarantined(),
@@ -341,11 +376,14 @@ impl DesktopController {
             notifications.quarantined(),
             topology_layout.quarantined(),
             connections.quarantined(),
+            journal.quarantined(),
             scm.quarantined(),
+            recognition.quarantined(),
         ]
         .into_iter()
         .flatten()
         .chain(files.quarantined())
+        .chain(stopped_damaged.as_ref())
         .cloned()
         .collect();
 
@@ -364,6 +402,19 @@ impl DesktopController {
             settings,
             appearance,
             onboarding,
+            memory: MemoryState::open(journal),
+            node_jobs: NodeJobs::default(),
+            node_keys: None,
+            renewed_on_refusal: BTreeMap::new(),
+            sign_ins: BTreeMap::new(),
+            recognition,
+            stopped_node,
+            sources_settings_requested: false,
+            incognito: IncognitoSessionState::default(),
+            private_before: BTreeMap::new(),
+            incognito_closing: false,
+            incognito_error: None,
+            stale_private: None,
             drafts,
             panels,
             keybindings,
@@ -526,7 +577,7 @@ impl DesktopController {
     }
 
     /// Tell the user a workspace record was not saved, and what that costs them.
-    fn report_unsaved(&mut self, consequence: &str, saved: std::io::Result<()>) {
+    pub(crate) fn report_unsaved(&mut self, consequence: &str, saved: std::io::Result<()>) {
         if let Err(err) = saved {
             self.last_error = Some(format!(
                 "Platinum could not save its workspace record ({err}), so {consequence}. \
@@ -562,7 +613,11 @@ impl DesktopController {
         if let Some(env_id) = self.active_environment.clone()
             && let Some(env) = self.environments.get_mut(&env_id)
         {
+            let changed = env.selected_account != account;
             env.selected_account = account;
+            if changed && self.runs_on_this_computer(&env_id) {
+                self.memory.forget_source_pairing();
+            }
             self.persist_environment_descriptor(&env_id);
             cx.notify();
         }
@@ -616,8 +671,18 @@ impl DesktopController {
                 .unwrap_or(0);
             let next_ix = (cur_ix + 1) % env.available_accounts.len();
             env.selected_account = env.available_accounts[next_ix].clone();
+            if self.runs_on_this_computer(env_id) {
+                self.memory.forget_source_pairing();
+            }
             cx.notify();
         }
+    }
+
+    /// The account a connection acts as.
+    pub fn account_of(&self, environment: &EnvironmentId) -> Option<AccountId> {
+        self.environments
+            .get(environment)
+            .map(|entry| entry.selected_account.clone())
     }
 
     /// Apply a bootstrapped owner response & fetched threads cleanly to controller state (`F09`, `F10`, `P4-AT-18`, `P4-AT-20`).
@@ -634,6 +699,7 @@ impl DesktopController {
         restore_saved_selection: bool,
         cx: &mut Context<Self>,
     ) {
+        let reopen = environment_id.clone();
         let EnvironmentSnapshot {
             bootstrap: resp,
             catalog,
@@ -715,11 +781,12 @@ impl DesktopController {
             selected_provider: driver,
             reasoning_effort: ReasoningEffort::Medium,
         };
-        self.environments.insert(environment_id.clone(), entry);
+        self.install_environment(entry);
+        self.memory.source_pairing_connected(&environment_id);
         self.persist_environment_descriptor(&environment_id);
 
         if self.active_environment.is_none() {
-            self.active_environment = Some(environment_id.clone());
+            self.set_active_environment(environment_id.clone());
             self.supervisor.select(&environment_id);
         }
 
@@ -754,7 +821,7 @@ impl DesktopController {
             let saved_proj = self.connections.state().active_project.clone();
             let saved_thr = self.connections.state().active_thread.clone();
             if saved_env.as_ref() == Some(&environment_id) {
-                self.active_environment = Some(environment_id.clone());
+                self.set_active_environment(environment_id.clone());
                 self.supervisor.select(&environment_id);
                 if let Some(pid) = saved_proj
                     && self.catalog.project(&pid).is_some()
@@ -813,6 +880,7 @@ impl DesktopController {
         self.last_error = None;
         self.rebuild_live_topology();
         cx.notify();
+        self.reopen_saved_fork(&reopen, cx);
     }
 
     /// Connect and bootstrap a Theorem environment asynchronously off the GPUI UI thread (`F11`, `P4-AT-21`).
@@ -830,18 +898,10 @@ impl DesktopController {
     ) {
         let base_url = base_url.into();
         let label = label.into();
-        let token_str = bearer_token.unwrap_or_default();
-        let cfg =
-            TheoremChatConfig::new(environment_id.clone(), base_url.clone(), token_str.clone());
-        let Ok(client) = TheoremChatClient::new(cfg) else {
-            self.last_error = Some(format!(
-                "Failed to build HTTP client for `{}`.",
-                environment_id.as_str()
-            ));
-            cx.notify();
-            return;
-        };
-        let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
+        let supplied = bearer_token.unwrap_or_default();
+        let jobs = self.node_jobs.clone();
+        let keys = self.node_keys.clone();
+        let auth = self.auth_client.clone();
 
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
@@ -850,13 +910,27 @@ impl DesktopController {
         ));
         let expected_gen = self.next_connect_generation(&environment_id);
         self.connecting_environments.insert(environment_id.clone());
+        if self.local_environment().as_ref() == Some(&environment_id) {
+            self.memory.forget_source_pairing();
+        }
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let env_bg = environment_id.clone();
-        let client_bg = client.clone();
+        let url_bg = base_url.clone();
         self.runtime.spawn(async move {
-            let _ = tx.send(client_bg.environment_snapshot(&env_bg).await);
+            let url = url_bg.clone();
+            // Finding the node and reading its key start processes.
+            let Ok(access) = tokio::task::spawn_blocking(move || {
+                recognition::access(&url, supplied, &jobs, keys.as_ref())
+            })
+            .await
+            else {
+                return;
+            };
+            let reached =
+                recognition::reach(&auth, &env_bg, &url_bg, access, restore_saved_selection).await;
+            let _ = tx.send(reached);
         });
 
         let task = cx.spawn(async move |weak, cx| {
@@ -872,18 +946,46 @@ impl DesktopController {
                 }
             };
             let _ = weak.update(cx, |ctrl, cx| {
-                ctrl.connecting_environments.remove(&environment_id);
                 if ctrl.connect_request_gens.get(&environment_id).copied() != Some(expected_gen) {
                     // Superseded by a newer connect attempt: drop stale result cleanly!
                     return;
                 }
-                match outcome {
-                    Some(Ok(snapshot)) => {
+                ctrl.connecting_environments.remove(&environment_id);
+                let Reached {
+                    access,
+                    client,
+                    resources,
+                    snapshot,
+                    trouble,
+                    sign_in,
+                } = match outcome {
+                    Some(Ok(reached)) => reached,
+                    Some(Err(err)) => {
+                        ctrl.last_error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    None => {
+                        cx.notify();
+                        return;
+                    }
+                };
+                match sign_in {
+                    Some(sign_in) => ctrl.sign_ins.insert(environment_id.clone(), sign_in),
+                    None => ctrl.sign_ins.remove(&environment_id),
+                };
+                ctrl.note_standing(&environment_id, access.standing, restore_saved_selection);
+                if trouble.is_some() {
+                    ctrl.last_error = trouble;
+                }
+                ctrl.look_at_sign_in_later(&environment_id, &label, &base_url, expected_gen, cx);
+                match snapshot {
+                    Ok(snapshot) => {
                         ctrl.apply_bootstrap_result(
                             environment_id,
                             label,
                             base_url,
-                            token_str,
+                            access.kept(),
                             client,
                             resources,
                             snapshot,
@@ -891,7 +993,7 @@ impl DesktopController {
                             cx,
                         );
                     }
-                    Some(Err(err)) => {
+                    Err(err) => {
                         ctrl.handle_chat_error(&environment_id, &err);
                         let saved_desc = ctrl
                             .connections
@@ -920,18 +1022,129 @@ impl DesktopController {
                             selected_provider: ProviderDriverId::new("theorem"),
                             reasoning_effort: ReasoningEffort::Medium,
                         };
-                        ctrl.environments.insert(environment_id.clone(), entry);
-                        ctrl.last_error = Some(err.to_string());
+                        ctrl.install_environment(entry);
+                        ctrl.last_error = Some(ctrl.refusal_words(&environment_id, &err));
                         ctrl.rebuild_live_topology();
-                        cx.notify();
-                    }
-                    None => {
                         cx.notify();
                     }
                 }
             });
         });
         self._active_stream_tasks.push(task);
+    }
+
+    /// Record how the owner will take what this app says on this connection.
+    fn note_standing(
+        &mut self,
+        environment_id: &EnvironmentId,
+        found: Option<Standing>,
+        saved: bool,
+    ) {
+        let standing = found.or_else(|| {
+            match self.sign_ins.get(environment_id) {
+                Some(sign_in) => {
+                    (sign_in.client_id != DESKTOP_CLIENT_ID).then_some(Standing::ServiceNotUpdated)
+                }
+                // Signed in by the version of this app that had no client of its own.
+                None => (saved
+                    && self
+                        .onboarding
+                        .record()
+                        .registered_environments
+                        .iter()
+                        .any(|known| known == environment_id.as_str()))
+                .then_some(Standing::SignInAsSelf),
+            }
+        });
+        self.recognition.set(environment_id, standing);
+    }
+
+    /// Renew a hosted sign-in before it ends, while the app stays open.
+    fn look_at_sign_in_later(
+        &mut self,
+        environment_id: &EnvironmentId,
+        label: &str,
+        base_url: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wait) = self
+            .sign_ins
+            .get(environment_id)
+            .and_then(|sign_in| recognition::next_look(sign_in, unix_now()))
+        else {
+            return;
+        };
+        let (environment_id, label, base_url) = (
+            environment_id.clone(),
+            label.to_string(),
+            base_url.to_string(),
+        );
+        let task = cx.spawn(async move |weak, cx| {
+            let mut wait = wait;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let done = weak.update(cx, |ctrl, cx| {
+                    // A later connect, or signing out, took over.
+                    if ctrl.connect_request_gens.get(&environment_id) != Some(&generation) {
+                        return true;
+                    }
+                    let busy = ctrl
+                        .environments
+                        .get(&environment_id)
+                        .is_some_and(|env| !env.active_streams.is_empty());
+                    if !busy {
+                        ctrl.reconnect(&environment_id, &label, &base_url, cx);
+                    }
+                    !busy
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+                wait = Duration::from_secs(30);
+            }
+        });
+        self._active_stream_tasks.push(task);
+    }
+
+    fn reconnect(
+        &mut self,
+        environment_id: &EnvironmentId,
+        label: &str,
+        base_url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let held = self.sign_ins.get(environment_id);
+        self.connect_environment_async(
+            environment_id.clone(),
+            label,
+            base_url,
+            held.map(|sign_in| sign_in.access_token.clone()),
+            true,
+            cx,
+        );
+    }
+
+    /// An owner stopped taking a sign-in in the middle of work: renew it, at most
+    /// once a minute. What was being sent stays to be retried as it was.
+    pub(crate) fn renew_sign_in(&mut self, environment_id: &EnvironmentId, cx: &mut Context<Self>) {
+        let renewable = self
+            .sign_ins
+            .get(environment_id)
+            .is_some_and(|sign_in| !sign_in.refused);
+        let lately = self
+            .renewed_on_refusal
+            .get(environment_id)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+        let Some(env) = self.environments.get(environment_id) else {
+            return;
+        };
+        if renewable && !lately {
+            let (label, base_url) = (env.label.clone(), env.base_url.clone());
+            self.renewed_on_refusal
+                .insert(environment_id.clone(), std::time::Instant::now());
+            self.reconnect(environment_id, &label, &base_url, cx);
+        }
     }
 
     /// Supersede any connect in flight for `environment_id`: when its bootstrap returns,
@@ -1019,12 +1232,14 @@ impl DesktopController {
     ) -> Result<WireBootstrapResponse> {
         let base_url = base_url.into();
         let label = label.into();
-        let token_str = bearer_token.unwrap_or_default();
-        let cfg =
-            TheoremChatConfig::new(environment_id.clone(), base_url.clone(), token_str.clone());
-
-        let client = TheoremChatClient::new(cfg)?;
-        let resources = TheoremResourcesClient::new(base_url.clone(), token_str.clone());
+        let access = recognition::access(
+            &base_url,
+            bearer_token.unwrap_or_default(),
+            &self.node_jobs,
+            self.node_keys.as_ref(),
+        );
+        let (client, resources) = clients(&environment_id, &base_url, &access.token)?;
+        self.recognition.set(&environment_id, access.standing);
 
         self.supervisor.register(EnvironmentConnection::new(
             environment_id.clone(),
@@ -1042,7 +1257,7 @@ impl DesktopController {
                     environment_id,
                     label,
                     base_url,
-                    token_str,
+                    access.kept(),
                     client,
                     resources,
                     snapshot,
@@ -1069,13 +1284,15 @@ impl DesktopController {
                     selected_provider: ProviderDriverId::new("theorem"),
                     reasoning_effort: ReasoningEffort::Medium,
                 };
-                self.environments.insert(environment_id.clone(), entry);
+                self.install_environment(entry);
+                let environment_id_refused = environment_id.clone();
                 if self.active_environment.is_none() {
-                    self.active_environment = Some(environment_id);
+                    self.set_active_environment(environment_id);
                 }
-                self.last_error = Some(err.to_string());
+                let words = self.refusal_words(&environment_id_refused, &err);
+                self.last_error = Some(words.clone());
                 cx.notify();
-                Err(err.into())
+                Err(anyhow!(words))
             }
         }
     }
@@ -1086,6 +1303,19 @@ impl DesktopController {
         } else if let Some(conn) = self.supervisor.get_mut(env_id) {
             conn.transport = TransportHealth::Reconnecting;
         }
+    }
+
+    /// What to say when a connection is refused. A refused own key asks for a
+    /// restart, and no other key is tried in its place.
+    fn refusal_words(&mut self, env_id: &EnvironmentId, err: &TheoremChatError) -> String {
+        if matches!(err, TheoremChatError::Unauthorized { status: 401, .. }) {
+            self.recognition.refused(env_id);
+        }
+        self.recognition
+            .standing(env_id)
+            .filter(|standing| standing.explains_refusal())
+            .and_then(Standing::words)
+            .map_or_else(|| err.to_string(), str::to_string)
     }
 
     fn fresh_idempotency_key(env_id: &EnvironmentId) -> IdempotencyKey {
@@ -1144,6 +1374,25 @@ impl DesktopController {
         Ok(count)
     }
 
+    fn set_active_environment(&mut self, environment_id: EnvironmentId) {
+        let previous_local = self.local_environment();
+        self.active_environment = Some(environment_id);
+        if previous_local != self.local_environment() {
+            self.memory.forget_source_pairing();
+        }
+    }
+
+    fn install_environment(&mut self, entry: EnvironmentClientEntry) {
+        let previous_local = self.local_environment();
+        let environment = entry.environment_id.clone();
+        self.environments.insert(environment.clone(), entry);
+        if previous_local.as_ref() == Some(&environment)
+            || previous_local != self.local_environment()
+        {
+            self.memory.forget_source_pairing();
+        }
+    }
+
     pub fn select_environment(
         &mut self,
         environment_id: EnvironmentId,
@@ -1152,8 +1401,16 @@ impl DesktopController {
         if !self.environments.contains_key(&environment_id) {
             return Err(anyhow!("unknown environment `{environment_id}`"));
         }
-        self.active_environment = Some(environment_id.clone());
+        if self.incognito.is_active() {
+            self.end_incognito(AfterIncognito::SelectEnvironment(environment_id), cx);
+            return Ok(());
+        }
+        if self.active_environment.as_ref() != Some(&environment_id) {
+            self.close_comparison_locally();
+        }
+        self.set_active_environment(environment_id.clone());
         self.supervisor.select(&environment_id);
+        self.reopen_saved_fork(&environment_id, cx);
         self.active_project = self
             .catalog
             .projects()
@@ -1280,6 +1537,9 @@ impl DesktopController {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<ScopedThreadKey> {
+        if self.incognito.is_active() {
+            return Err(anyhow!("End Incognito before starting another thread."));
+        }
         let env_id = self
             .active_environment
             .clone()
@@ -1332,6 +1592,10 @@ impl DesktopController {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.incognito.is_active() {
+            self.end_incognito(AfterIncognito::NewThread(title), cx);
+            return Ok(());
+        }
         let env_id = self
             .active_environment
             .clone()
@@ -1425,17 +1689,32 @@ impl DesktopController {
     }
 
     pub fn select_thread(&mut self, key: ScopedThreadKey, cx: &mut Context<Self>) {
-        self.active_environment = Some(key.environment_id.clone());
+        // A message belongs to the session it was typed in, so changing thread ends it.
+        if self.incognito.is_active() && self.active_thread.as_ref() != Some(&key) {
+            self.end_incognito(AfterIncognito::SelectThread(key), cx);
+            return;
+        }
+        if self.active_environment.as_ref() != Some(&key.environment_id) {
+            self.stop_reading(cx);
+            self.close_comparison_locally();
+            self.memory.forget_derived();
+            self.memory.sources.clear();
+        }
+        self.set_active_environment(key.environment_id.clone());
         self.supervisor.select(&key.environment_id);
         if let Some(thread) = self.catalog.thread(&key) {
             self.active_project = Some(thread.project_id.clone());
         }
         self.active_thread = Some(key.clone());
         self.drafts.set_active_thread(key.clone());
-        self.notifications.mark_thread_read(&key);
+        if !self.incognito.is_active() {
+            self.notifications.mark_thread_read(&key);
+        }
         self.thread_scroll_locked = false;
         self.active_surface = ActiveSurface::Thread;
-        self.persist_active_selection();
+        if !self.incognito.is_active() {
+            self.persist_active_selection();
+        }
         cx.notify();
     }
 
@@ -1674,6 +1953,10 @@ impl DesktopController {
     }
 
     pub fn delete_thread(&mut self, key: &ScopedThreadKey, cx: &mut Context<Self>) -> Result<()> {
+        if self.incognito.is_active() {
+            self.end_incognito(AfterIncognito::DeleteThread(key.clone()), cx);
+            return Ok(());
+        }
         if let Some(env) = self.environments.get(&key.environment_id) {
             let client = env.client.clone();
             let revision = self.catalog.thread(key).map_or(Revision(1), |t| t.revision);
@@ -1782,6 +2065,15 @@ impl DesktopController {
         let context_receipts = self
             .resolve_draft_file_context_receipts(target)
             .map_err(|err| self.refuse_send(err, cx))?;
+        let is_incognito = self.incognito.is_active();
+        let fork = self.memory.fork.as_ref();
+        if fork.is_some_and(|fork| fork.environment != target.environment_id) {
+            return Err(self.refuse_send(
+                anyhow!("Leave the comparison before sending to another connection."),
+                cx,
+            ));
+        }
+        let memory_fork_id = fork.map(|fork| fork.fork_id.clone());
         let admission = TurnAdmission {
             thread_key: target.clone(),
             idempotency_key: Self::fresh_idempotency_key(&target.environment_id)
@@ -1798,10 +2090,21 @@ impl DesktopController {
                 .clamp_to_ceiling(self.permission_mode_ceiling),
             context_receipts,
             upload_ids: Vec::new(),
+            incognito: is_incognito,
+            memory_fork_id,
+            generative_models_disabled: false,
         };
         self.connections
             .record_pending_send(admission.clone())
             .map_err(|unresolved| self.refuse_send(unresolved.into(), cx))?;
+        if is_incognito {
+            self.incognito.note_thread(target.clone());
+        }
+        if is_incognito || admission.memory_fork_id.is_some() {
+            self.private_before
+                .entry(target.clone())
+                .or_insert_with(|| thread.clone());
+        }
         Ok(admission)
     }
 
@@ -1851,10 +2154,16 @@ impl DesktopController {
         let client = self.connected_client(&admission.thread_key.environment_id)?;
         self.mark_turn_accepted(&admission.thread_key);
         cx.notify();
-        let (updates, rx) = self.stream_updates(&admission.thread_key);
+        let (mut updates, rx) = self.stream_updates(&admission.thread_key);
+        updates.session = self.isolated_session();
         self.runtime.spawn(run_turn(client, admission, updates));
         self.consume_stream_updates(rx, cx);
         Ok(())
+    }
+
+    fn isolated_session(&self) -> Option<IsolatedChatSession> {
+        self.incognito.session().map(IsolatedChatSession::Incognito)
+            .or_else(|| self.memory.fork.as_ref().map(|fork| IsolatedChatSession::Comparison(fork.session)))
     }
 
     /// The environment's current connection generation (see [`Self::next_connect_generation`]).
@@ -1875,6 +2184,7 @@ impl DesktopController {
         let updates = StreamUpdates {
             target: target.clone(),
             generation: self.connection_generation(&target.environment_id),
+            session: None,
             tx,
         };
         (updates, rx)
@@ -1884,6 +2194,10 @@ impl DesktopController {
     /// still current (no newer connect, no revoked session), and an update about a run is
     /// about the run the thread follows. Which thread is open plays no part.
     fn speaks_for_now(&self, update: &StreamUpdate) -> bool {
+        // A late result must not enter a different conversation scope.
+        if update.session != self.isolated_session() {
+            return false;
+        }
         self.connection_generation(&update.target.environment_id) == update.generation
             && update.msg.run_id().is_none_or(|run_id| {
                 self.connections
@@ -1936,6 +2250,9 @@ impl DesktopController {
         run_id: RunId,
         cx: &mut Context<Self>,
     ) {
+        if self.isolated_session().is_some() {
+            return;
+        }
         let Some(env) = self.environments.get(&target.environment_id) else {
             return;
         };
@@ -1968,7 +2285,12 @@ impl DesktopController {
         if !self.speaks_for_now(&update) {
             return;
         }
-        let StreamUpdate { target, msg, .. } = update;
+        let StreamUpdate {
+            target,
+            msg,
+            session,
+            ..
+        } = update;
         match msg {
             StreamUpdateMsg::Admitted {
                 user_msg,
@@ -2028,6 +2350,11 @@ impl DesktopController {
                     let mut updated = (*detail).into_domain_thread(target.environment_id.clone());
                     if let Some(prev) = self.catalog.thread(&target) {
                         updated.pinned = prev.pinned;
+                        // The owner keeps nothing said in Incognito, so its copy
+                        // of the thread would take the turn off the screen.
+                        if session.is_some() {
+                            updated.messages = prev.messages.clone();
+                        }
                     }
                     updated.applied_cursor = projector.applied_cursor();
                     if is_terminal {
@@ -2046,7 +2373,9 @@ impl DesktopController {
                         thread.active_run_id = None;
                     }
                 }
-                if !is_terminal && let Some(thread) = self.catalog.thread_mut(&target) {
+                if (!is_terminal || session.is_some())
+                    && let Some(thread) = self.catalog.thread_mut(&target)
+                {
                     thread.show_in_flight(
                         &run_id,
                         projector.assistant_text(),
@@ -2075,7 +2404,7 @@ impl DesktopController {
                     RunPhase::Failed => Some(NotificationCategory::RunFailed),
                     _ => None,
                 };
-                if let Some(cat) = notif_category {
+                if let Some(cat) = notif_category.filter(|_| session.is_none()) {
                     let event_key = NotificationEventKey {
                         environment_id: target.environment_id.clone(),
                         run_id: Some(run_id.clone()),
@@ -2133,8 +2462,21 @@ impl DesktopController {
                                 ..
                             }
                     );
+                let refused_text = matches!(
+                    &err,
+                    TheoremChatError::Problem { code, .. } if code == "generative_models_disabled"
+                )
+                .then(|| {
+                    self.connections
+                        .pending_send(&target)
+                        .map(|sent| sent.prompt_text.clone())
+                })
+                .flatten();
                 if !outcome_unknown {
                     self.resolve_pending_send(&target);
+                }
+                if let Some(text) = &refused_text {
+                    self.keep_refused_text(&target, text);
                 }
                 if let Some(thread) = self.catalog.thread_mut(&target) {
                     if outcome_unknown {
@@ -2144,14 +2486,30 @@ impl DesktopController {
                         thread.active_run_id = None;
                     }
                 }
-                self.last_error = Some(err.to_string());
+                if matches!(
+                    &err,
+                    TheoremChatError::Problem { code, .. } if code == "incognito_session_active"
+                ) {
+                    self.stale_private = Some(target.clone());
+                }
+                self.last_error = Some(if self.stale_private.as_ref() == Some(&target) {
+                    "Not sent: a private session is still open on this thread.".into()
+                } else if refused_text.is_some() {
+                    "Your message was not sent: generative models are switched off. It is back \
+                     in the box."
+                        .into()
+                } else {
+                    err.to_string()
+                });
                 cx.notify();
             }
             StreamUpdateMsg::Interrupted { err, .. } => {
                 self.handle_chat_error(&target.environment_id, &err);
-                self.last_error = Some(format!(
-                    "Lost the run's live updates; it continues on its owner and reattaches on reconnect: {err}"
-                ));
+                self.last_error = Some(if session.is_some() {
+                    format!("Could not read this private reply: {err}")
+                } else {
+                    format!("Lost the run's live updates; it continues on its owner and reattaches on reconnect: {err}")
+                });
                 cx.notify();
             }
         }
@@ -2170,7 +2528,8 @@ impl DesktopController {
         let admission = self.admit_turn(target, explicit_text, cx)?;
         let client = self.connected_client(&target.environment_id)?;
         self.mark_turn_accepted(target);
-        let (updates, rx) = self.stream_updates(target);
+        let (mut updates, rx) = self.stream_updates(target);
+        updates.session = self.isolated_session();
         self.runtime.block_on(run_turn(client, admission, updates));
         let mut admitted = None;
         let mut refusal = None;
@@ -2434,6 +2793,7 @@ impl DesktopController {
     /// Export a thread losslessly as JSON, preserving all unknown rich parts and
     /// typed `ResourceRef`s (`PTD-009`, `PTD-AT-15`).
     pub fn export_thread(&mut self, target: &ScopedThreadKey, out_path: &Path) -> Result<PathBuf> {
+        self.explain_external_action()?;
         let thread = self
             .catalog
             .thread(target)
@@ -2932,8 +3292,31 @@ impl DesktopController {
         account_id: &AccountId,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.auth_client.revoke_session_token(env_id, account_id);
+        // A person's Incognito sessions end before their account does.
+        if self.incognito.is_active() {
+            self.end_incognito(
+                AfterIncognito::SignOut {
+                    environment: env_id.clone(),
+                    account: account_id.clone(),
+                },
+                cx,
+            );
+            return;
+        }
+        self.stop_reading(cx);
+        self.close_comparison_locally();
+        self.memory.forget_derived();
+        self.memory.sources.clear();
+        self.memory.settings = None;
+        if let Err(err) = self.auth_client.revoke_session_token(env_id, account_id) {
+            self.last_error = Some(format!(
+                "Signed out here, but the saved session could not be removed ({err})."
+            ));
+        }
         self.authenticated_sessions.remove(env_id);
+        self.sign_ins.remove(env_id);
+        self.memory.source_pairing_signed_out(env_id);
+        self.connecting_environments.remove(env_id);
         // A bootstrap still in flight for this environment belongs to the revoked session.
         self.next_connect_generation(env_id);
         self.notifications.clear_account(account_id);
@@ -3854,7 +4237,9 @@ impl DesktopController {
                     None
                 }
             });
-            let edge_label = if paired_host_id.is_some() && !env.label.contains("Edge") {
+            let edge_label = if self.runs_on_this_computer(&env.environment_id) {
+                "Theorem on this Mac".to_string()
+            } else if paired_host_id.is_some() && !env.label.contains("Edge") {
                 format!("{} Edge", env.label)
             } else {
                 env.label.clone()
@@ -4033,6 +4418,7 @@ impl DesktopController {
         }
         self.topology_scope = TopologyScope::SupportingCurrentWork;
         self.active_surface = ActiveSurface::Devices;
+        self.run_memory(MemoryAction::CheckNode, cx);
         cx.notify();
     }
 
@@ -4111,7 +4497,7 @@ impl DesktopController {
         cx: &mut Context<Self>,
     ) {
         if self.environments.contains_key(&env_id) {
-            self.active_environment = Some(env_id.clone());
+            self.set_active_environment(env_id.clone());
             self.supervisor.select(&env_id);
             self.last_notice = Some(format!(
                 "New threads will start on {}. Existing threads stay where they are.",
@@ -4598,6 +4984,11 @@ impl DesktopController {
     }
 
     pub fn save_active_document(&mut self, cx: &mut Context<Self>) -> Result<SaveReceipt> {
+        if let Err(explanation) = self.explain_external_action() {
+            self.last_error = Some(explanation.to_string());
+            cx.notify();
+            return Err(explanation);
+        }
         let Some(ref key) = self.active_document_key.clone() else {
             return Err(anyhow!("no open text file to save"));
         };
@@ -5000,12 +5391,19 @@ impl DesktopController {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsolatedChatSession {
+    Incognito(u64),
+    Comparison(uuid::Uuid),
+}
+
 /// One update from a background run task, with the authority it speaks for.
 struct StreamUpdate {
     target: ScopedThreadKey,
     /// The environment's connection generation when the task started.
     generation: u64,
     msg: StreamUpdateMsg,
+    session: Option<IsolatedChatSession>,
 }
 
 /// Where a run task sends its updates, each stamped with the authority it started under.
@@ -5013,6 +5411,7 @@ struct StreamUpdates {
     target: ScopedThreadKey,
     generation: u64,
     tx: std::sync::mpsc::Sender<StreamUpdate>,
+    session: Option<IsolatedChatSession>,
 }
 
 impl StreamUpdates {
@@ -5020,6 +5419,7 @@ impl StreamUpdates {
         let _ = self.tx.send(StreamUpdate {
             target: self.target.clone(),
             generation: self.generation,
+            session: self.session,
             msg,
         });
     }
@@ -5134,11 +5534,11 @@ async fn follow_run(
             break;
         }
     }
-    let authoritative_detail = client
-        .get_thread(&updates.target.thread_id)
-        .await
-        .ok()
-        .map(Box::new);
+    let authoritative_detail = if updates.session.is_none() {
+        client.get_thread(&updates.target.thread_id).await.ok().map(Box::new)
+    } else {
+        None
+    };
     updates.send(StreamUpdateMsg::Finished {
         run_id,
         projector: Box::new(projector),
