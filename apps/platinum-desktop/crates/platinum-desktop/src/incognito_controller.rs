@@ -123,6 +123,7 @@ impl DesktopController {
                 };
                 let outcome = match deleted {
                     // The owner's own record says where the thread stands now.
+                    Ok(_) if limit.is_some() => Ok(None),
                     Ok(_) => Ok(chat.get_thread(&key.thread_id).await.ok().map(Box::new)),
                     Err(err) => Err(Box::new(err)),
                 };
@@ -145,8 +146,18 @@ impl DesktopController {
                 let done = this.update(cx, |ctrl, cx| match received {
                     Ok(ended) => ctrl.incognito_thread_ended(ended, &then, cx),
                     Err(_) => {
-                        ctrl.incognito_closing = false;
-                        ctrl.forget_incognito(then.clone(), cx);
+                        // The sender also drops on cancellation or panic. Only
+                        // explicit acknowledgements can clear private threads.
+                        if ctrl.incognito.threads().is_empty() {
+                            ctrl.forget_incognito(then.clone(), cx);
+                        } else {
+                            ctrl.incognito_not_ended(
+                                "one or more threads were not confirmed closed",
+                                None,
+                                then.clone(),
+                                cx,
+                            );
+                        }
                         true
                     }
                 });
@@ -218,20 +229,40 @@ impl DesktopController {
         if !self.quit_needs_incognito_end() {
             return;
         }
-        let Ok(requests) = self.ending_requests() else {
-            tracing::warn!("an Incognito session was left to end: its owner is not connected");
-            return;
-        };
+        // Give every connected owner the same exit window. One missing
+        // connection or refused request must not prevent the other attempts.
+        let requests: Vec<_> = self
+            .incognito
+            .threads()
+            .iter()
+            .map(|key| {
+                (
+                    self.memory_client(&key.environment_id),
+                    key.thread_id.clone(),
+                )
+            })
+            .collect();
         let ended = self.runtime_handle().block_on(async {
             tokio::time::timeout(EXIT_LIMIT, async {
-                for (key, client, _) in requests {
-                    client.delete_incognito(key.thread_id.as_str()).await?;
+                let mut pending = tokio::task::JoinSet::new();
+                let mut complete = true;
+                for (client, thread) in requests {
+                    if let Ok(client) = client {
+                        pending.spawn(async move {
+                            client.delete_incognito(thread.as_str()).await.is_ok()
+                        });
+                    } else {
+                        complete = false;
+                    }
                 }
-                Ok::<_, MemoryClientError>(())
+                while let Some(outcome) = pending.join_next().await {
+                    complete &= matches!(outcome, Ok(true));
+                }
+                complete
             })
             .await
         });
-        if !matches!(ended, Ok(Ok(()))) {
+        if !matches!(ended, Ok(true)) {
             tracing::warn!("an Incognito session was not confirmed ended before quitting");
         }
     }

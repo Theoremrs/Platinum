@@ -1811,3 +1811,25 @@ fn after_quitting_anyway_the_thread_is_not_taken_for_an_ordinary_one(cx: &mut Te
     shown(cx, b.win, "platinum-composer-end-stale");
     assert_eq!(draft(cx, &b, "thr-a"), "an ordinary message");
 }
+
+#[gpui_kit::test]
+fn a_private_thread_without_a_close_receipt_keeps_incognito_on(cx: &mut TestAppContext) {
+    use platinum_desktop::incognito_controller::AfterIncognito;
+
+    let b = private_session(cx);
+    cx.update(|cx| {
+        b.ctrl.update(cx, |c, cx| {
+            c.end_incognito(AfterIncognito::Stay, cx);
+            // The pending batch can confirm only thr-a. Closing its channel
+            // must not clear another session that was not acknowledged.
+            c.incognito.note_thread(key("thr-b"));
+        });
+    });
+    shown(cx, b.win, "platinum-incognito-error");
+    cx.update(|cx| {
+        let state = &b.ctrl.read(cx).incognito;
+        assert!(state.is_active());
+        assert!(state.threads().contains(&key("thr-b")));
+        assert!(!state.threads().contains(&key("thr-a")));
+    });
+}
